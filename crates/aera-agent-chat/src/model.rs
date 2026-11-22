@@ -38,6 +38,99 @@ pub struct PlanLine {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOptionValue {
+    pub value: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfigOption {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub current_value: String,
+    pub options: Vec<ConfigOptionValue>,
+}
+
+impl SessionConfigOption {
+    pub fn current_label(&self) -> &str {
+        self.options
+            .iter()
+            .find(|opt| opt.value == self.current_value)
+            .map_or(self.current_value.as_str(), |opt| opt.name.as_str())
+    }
+}
+
+pub fn default_mock_config_options() -> Vec<SessionConfigOption> {
+    vec![
+        SessionConfigOption {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            category: "model".to_string(),
+            current_value: "gemini-4-hydrogen".to_string(),
+            options: vec![
+                ConfigOptionValue {
+                    value: "gemini-4-hydrogen".to_string(),
+                    name: "Gemini 4 Hydrogen".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "claude-sonnet-5.5".to_string(),
+                    name: "Claude Sonnet 5.5".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "mock-pro".to_string(),
+                    name: "Mock Model (Pro)".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "mock-fast".to_string(),
+                    name: "Mock Model (Fast)".to_string(),
+                },
+            ],
+        },
+        SessionConfigOption {
+            id: "reasoning_effort".to_string(),
+            name: "Thinking Level".to_string(),
+            category: "reasoning".to_string(),
+            current_value: "high".to_string(),
+            options: vec![
+                ConfigOptionValue {
+                    value: "low".to_string(),
+                    name: "Low".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "medium".to_string(),
+                    name: "Medium".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "high".to_string(),
+                    name: "High".to_string(),
+                },
+            ],
+        },
+        SessionConfigOption {
+            id: "mode".to_string(),
+            name: "Session Mode".to_string(),
+            category: "mode".to_string(),
+            current_value: "yolo".to_string(),
+            options: vec![
+                ConfigOptionValue {
+                    value: "ask".to_string(),
+                    name: "Ask".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "edit".to_string(),
+                    name: "Edit".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "yolo".to_string(),
+                    name: "YOLO".to_string(),
+                },
+            ],
+        },
+    ]
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatBlockItem {
     pub id: u64,
@@ -94,6 +187,7 @@ pub struct ChatSessionModel {
     tool_index_by_id: HashMap<String, usize>,
     pub stress_batch: usize,
     pub stream_seq: u32,
+    pub config_options: Vec<SessionConfigOption>,
 }
 
 impl Default for ChatSessionModel {
@@ -124,11 +218,31 @@ impl Default for ChatSessionModel {
             tool_index_by_id: HashMap::new(),
             stress_batch: 3,
             stream_seq: 1,
+            config_options: default_mock_config_options(),
         }
     }
 }
 
 impl ChatSessionModel {
+    pub fn selected_model_label(&self) -> &str {
+        self.config_options
+            .iter()
+            .find(|opt| opt.id == "model" || opt.category == "model")
+            .or_else(|| self.config_options.first())
+            .map_or("Model", SessionConfigOption::current_label)
+    }
+
+    pub fn set_config_option(&mut self, id: &str, value: String) -> bool {
+        let Some(opt) = self.config_options.iter_mut().find(|opt| opt.id == id) else {
+            return false;
+        };
+        if opt.current_value == value {
+            return false;
+        }
+        opt.current_value = value;
+        true
+    }
+
     pub fn load_initial_demo(&mut self) -> ListOp {
         let notifs = initial_mock_notifications(&self.session_id);
         for notif in notifs {
@@ -853,5 +967,23 @@ mod tests {
 
         model.toggle_expanded(big_group_ix);
         assert_eq!(model.items.len(), before + 1003);
+    }
+
+    #[test]
+    fn dynamic_config_options_update_model_and_modes() {
+        let mut model = ChatSessionModel::default();
+        assert_eq!(model.selected_model_label(), "Gemini 4 Hydrogen");
+        assert!(model.set_config_option("model", "claude-sonnet-5.5".to_string()));
+        assert_eq!(model.selected_model_label(), "Claude Sonnet 5.5");
+        assert!(!model.set_config_option("model", "claude-sonnet-5.5".to_string()));
+        assert!(model.set_config_option("reasoning_effort", "medium".to_string()));
+        assert_eq!(
+            model
+                .config_options
+                .iter()
+                .find(|o| o.id == "reasoning_effort")
+                .map(SessionConfigOption::current_label),
+            Some("Medium")
+        );
     }
 }

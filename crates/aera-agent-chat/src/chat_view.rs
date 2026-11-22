@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::schema::SessionId;
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable as _, FontWeight, Image,
-    ImageFormat, IntoElement, KeyBinding, ListAlignment, ListOffset, ListState, MouseButton,
-    Pixels, Point, SharedString, Subscription, Window, WindowControlArea, actions, div, list,
-    prelude::*, px,
+    Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable as _,
+    FontWeight, Image, ImageFormat, IntoElement, KeyBinding, ListAlignment, ListOffset, ListState,
+    MouseButton, Pixels, Point, SharedString, Subscription, Window, WindowControlArea, actions,
+    anchored, deferred, div, list, prelude::*, px,
 };
 
 use crate::acp_mock;
@@ -43,6 +43,12 @@ pub(crate) struct StickyAvatarState {
     pub sticky_y: Pixels,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ConfigMenuState {
+    pub anchor: Point<Pixels>,
+    pub active_option_id: Option<String>,
+}
+
 pub struct ChatView {
     pub model: ChatSessionModel,
     pub list_state: ListState,
@@ -64,6 +70,7 @@ pub struct ChatView {
     pub chevron_down: Arc<Image>,
     pub toast: Option<SharedString>,
     pub toast_seq: u64,
+    pub(crate) config_menu: Option<ConfigMenuState>,
     show_titlebar: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -130,9 +137,204 @@ impl ChatView {
             chevron_down: svg_img(CHEVRON_DOWN_SVG),
             toast: None,
             toast_seq: 0,
+            config_menu: None,
             show_titlebar: true,
             _subscriptions: vec![sub_submit, sub_input],
         }
+    }
+
+    pub(crate) fn toggle_config_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.config_menu.is_some() {
+            self.config_menu = None;
+        } else {
+            self.config_menu = Some(ConfigMenuState {
+                anchor,
+                active_option_id: None,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_config_menu(&mut self, cx: &mut Context<Self>) {
+        if self.config_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn open_config_submenu(&mut self, option_id: String, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.config_menu {
+            menu.active_option_id = Some(option_id);
+            cx.notify();
+        }
+    }
+
+    fn back_to_config_root(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.config_menu {
+            menu.active_option_id = None;
+            cx.notify();
+        }
+    }
+
+    fn select_config_option(&mut self, option_id: &str, value: String, cx: &mut Context<Self>) {
+        let _ = self.model.set_config_option(option_id, value);
+        self.config_menu = None;
+        cx.notify();
+    }
+
+    fn render_config_popover(&self, menu: &ConfigMenuState, cx: &mut Context<Self>) -> AnyElement {
+        let anchor = Point::new(menu.anchor.x, menu.anchor.y - px(14.));
+        let content = if let Some(active_id) = &menu.active_option_id
+            && let Some(opt) = self
+                .model
+                .config_options
+                .iter()
+                .find(|opt| opt.id == *active_id)
+        {
+            let opt_id = opt.id.clone();
+            let opt_name = opt.name.clone();
+            let current_val = opt.current_value.clone();
+            let items: Vec<_> = opt
+                .options
+                .iter()
+                .enumerate()
+                .map(|(ix, val)| {
+                    let is_selected = val.value == current_val;
+                    let val_str = val.value.clone();
+                    let label = val.name.clone();
+                    let opt_id_click = opt_id.clone();
+
+                    div()
+                        .id(("cfg-val", ix))
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(12.))
+                        .text_color(if is_selected {
+                            v::c(v::FG)
+                        } else {
+                            v::c(v::TEXT)
+                        })
+                        .hover(|s| s.bg(v::c(v::HOVER)))
+                        .cursor(CursorStyle::PointingHand)
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .text_size(px(11.5))
+                                .text_color(v::c(v::MINT))
+                                .child(if is_selected { "✓" } else { "" }),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_config_option(&opt_id_click, val_str.clone(), cx);
+                        }))
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .id("cfg-back-btn")
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(v::c(v::MUTED))
+                        .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                        .cursor(CursorStyle::PointingHand)
+                        .child("‹")
+                        .child(opt_name)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.back_to_config_root(cx);
+                        })),
+                )
+                .child(div().h(px(1.)).w_full().my(px(2.)).bg(v::c(v::BORDER)))
+                .children(items)
+        } else {
+            let rows: Vec<_> = self
+                .model
+                .config_options
+                .iter()
+                .enumerate()
+                .map(|(ix, opt)| {
+                    let opt_id = opt.id.clone();
+                    let row_text = format!("{} — {}", opt.name, opt.current_label());
+
+                    div()
+                        .id(("cfg-opt", ix))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .text_size(px(12.5))
+                        .text_color(v::c(v::FG))
+                        .hover(|s| s.bg(v::c(v::HOVER)))
+                        .cursor(CursorStyle::PointingHand)
+                        .child(div().flex_1().min_w_0().truncate().child(row_text))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(13.))
+                                .text_color(v::c(v::DIM))
+                                .child("›"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_config_submenu(opt_id.clone(), cx);
+                        }))
+                })
+                .collect();
+
+            div().flex().flex_col().gap(px(2.)).children(rows)
+        };
+
+        div()
+            .id("config-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_config_menu(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| this.close_config_menu(cx)),
+            )
+            .child(deferred(
+                anchored()
+                    .anchor(Anchor::BottomLeft)
+                    .position(anchor)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id("config-menu-popover")
+                            .w(px(264.))
+                            .p(px(5.))
+                            .rounded(px(10.))
+                            .bg(v::c(v::SURFACE))
+                            .border_1()
+                            .border_color(v::c(0x303030))
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .child(content),
+                    ),
+            ))
+            .into_any_element()
     }
 
     pub fn sync_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
@@ -795,6 +997,9 @@ impl Render for ChatView {
                                     cx.notify();
                                 })),
                         )
+                    })
+                    .when_some(self.config_menu.as_ref(), |d, menu| {
+                        d.child(self.render_config_popover(menu, cx))
                     }),
             )
     }
