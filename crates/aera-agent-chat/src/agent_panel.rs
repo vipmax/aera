@@ -102,6 +102,18 @@ impl AgentSession {
     fn is_streaming(&self, cx: &App) -> bool {
         self.chat.read(cx).model.is_streaming
     }
+
+    fn display_short_id(&self, cx: &App) -> SharedString {
+        let chat = self.chat.read(cx);
+        if self.agent.is_some() && !chat.is_connecting {
+            let sid = chat.model.session_id.0.as_ref();
+            if !sid.is_empty() {
+                let prefix: String = sid.chars().take(8).collect();
+                return SharedString::from(prefix);
+            }
+        }
+        self.short_id.clone()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1415,7 +1427,7 @@ impl AgentPanel {
                 let title = session.title(cx);
                 let msg_count = session.message_count(cx);
                 let streaming = session.is_streaming(cx);
-                let short_id = session.short_id.clone();
+                let short_id = session.display_short_id(cx);
                 let short_id_for_menu = short_id.clone();
                 let agent_name = session.agent_name.clone();
                 let profile = session.profile.clone();

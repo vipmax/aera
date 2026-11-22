@@ -10,7 +10,7 @@ use crate::avatar_settings::{
     load_avatar_image_from_path,
 };
 
-use agent_client_protocol::v1::schema::SessionId;
+use agent_client_protocol::v1::schema::{ContentBlock, ImageContent, SessionId, TextContent};
 use gpui::{
     Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
     Focusable as _, FontWeight, Image, ImageFormat, IntoElement, KeyBinding, ListAlignment,
@@ -25,7 +25,7 @@ use crate::acp_mock;
 use crate::chat_selection::SelectionMode;
 use crate::model::{AuthorRole, ChatSessionModel, ListOp};
 use crate::selection::{ChatSelection, PostListSync, PrepaintReset, RenderedTextBlock};
-use crate::text_input::{PromptInput, SubmitPrompt};
+use crate::text_input::{PromptInput, PromptPart, SubmitPrompt};
 use crate::theme_vesper as v;
 
 actions!(chat_view, [CopySelection, ClearSelection, CloseWindow]);
@@ -80,7 +80,6 @@ impl EventEmitter<ConfigOptionSelected> for ChatView {}
 pub struct ChatView {
     pub model: ChatSessionModel,
     pub list_state: ListState,
-    pub follow_tail: bool,
     pub focus_handle: FocusHandle,
     pub input_state: Entity<PromptInput>,
     pub selection: Option<ChatSelection>,
@@ -125,7 +124,9 @@ pub struct ChatView {
 
 impl ChatView {
     pub fn can_send(&self, cx: &App) -> bool {
-        !self.model.is_streaming && !self.input_state.read(cx).value().trim().is_empty()
+        !self.is_connecting
+            && !self.model.is_streaming
+            && !self.input_state.read(cx).parts().is_empty()
     }
     pub fn input_focus_handle(&self, cx: &App) -> gpui::FocusHandle {
         self.input_state.focus_handle(cx)
@@ -194,15 +195,6 @@ impl ChatView {
         let total_rows = model.items.len() + 1;
         let list_state = ListState::new(total_rows, ListAlignment::Bottom, px(400.)).measure_all();
 
-        let weak = cx.weak_entity();
-        list_state.set_scroll_handler(move |ev, _, cx| {
-            let _ = weak.update(cx, |this, _| {
-                if !ev.is_scrolled || ev.visible_range.end < ev.count {
-                    this.follow_tail = !ev.is_scrolled;
-                }
-            });
-        });
-
         let input_state = cx.new(|cx| PromptInput::new("Ask anything…", cx));
 
         let sub_submit = cx.subscribe(&input_state, |this, _, _: &SubmitPrompt, cx| {
@@ -216,7 +208,6 @@ impl ChatView {
         Self {
             model,
             list_state,
-            follow_tail: true,
             focus_handle: cx.focus_handle(),
             input_state,
             selection: None,
@@ -328,7 +319,6 @@ impl ChatView {
         Self {
             model,
             list_state,
-            follow_tail: true,
             focus_handle: cx.focus_handle(),
             input_state,
             selection: None,
@@ -418,9 +408,6 @@ impl ChatView {
                 self.is_connecting = false;
                 let ops = self.model.apply_acp_notification(notif);
                 self.apply_ops(ops);
-                if self.follow_tail {
-                    self.scroll_to_end();
-                }
             }
             AcpEvent::PermissionPrompt {
                 title,
@@ -444,9 +431,6 @@ impl ChatView {
                 self.is_connecting = false;
                 let ops = self.model.push_system_error(&err);
                 self.apply_ops(ops);
-                if self.follow_tail {
-                    self.scroll_to_end();
-                }
             }
             AcpEvent::Disconnected => {
                 self.is_connecting = false;
@@ -724,19 +708,9 @@ impl ChatView {
             let total = self.model.items.len() + 1;
             let bottom_state =
                 ListState::new(total, ListAlignment::Bottom, px(400.)).measure_all();
-            let weak_scroll = cx.weak_entity();
-            bottom_state.set_scroll_handler(move |ev, _, cx| {
-                let _ = weak_scroll.update(cx, |this, _| {
-                    if !ev.is_scrolled || ev.visible_range.end < ev.count {
-                        this.follow_tail = !ev.is_scrolled;
-                    }
-                });
-            });
             self.list_state = bottom_state;
             self.is_top_aligned = false;
-            if self.follow_tail {
-                self.scroll_to_end();
-            }
+            self.scroll_to_end();
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
@@ -745,7 +719,6 @@ impl ChatView {
         }
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
-        self.follow_tail = !scrolled_up;
 
         if sticky != self.last_render_sticky || scrolled_up != self.last_render_scrolled_up {
             let weak = cx.weak_entity();
@@ -789,7 +762,6 @@ impl ChatView {
     }
 
     pub fn scroll_to_end(&mut self) {
-        self.follow_tail = true;
         let total = self.model.items.len() + 1;
         if self.list_state.viewport_bounds().size.height > px(1.) {
             // For `ListAlignment::Bottom`, setting scrollbar offset to bottom clears
@@ -825,7 +797,7 @@ impl ChatView {
     }
 
     pub fn toggle_expanded(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let was_at_bottom = self.follow_tail || self.is_at_bottom();
+        let was_at_bottom = self.is_at_bottom();
         let ops = self.model.toggle_expanded(idx);
         self.apply_ops(ops);
         if was_at_bottom {
@@ -865,12 +837,11 @@ impl ChatView {
     }
 
     pub fn submit_input(&mut self, cx: &mut Context<Self>) {
-        if self.model.is_streaming {
+        if self.is_connecting || self.model.is_streaming {
             return;
         }
-        let raw = self.input_state.read(cx).value().to_string();
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
+        let parts = self.input_state.read(cx).parts();
+        if parts.is_empty() {
             return;
         }
 
@@ -878,17 +849,35 @@ impl ChatView {
             state.set_value("", cx);
         });
 
-        let (seq, ops) = self.model.begin_user_and_agent_turn(&trimmed);
+        let (seq, ops) = self.model.begin_user_parts_and_agent_turn(&parts);
         self.apply_ops(ops);
         self.scroll_to_end();
         cx.notify();
 
         let sid = self.model.session_id.clone();
         if let Some(tx) = &self.acp_cmd_tx {
-            let _ = tx.try_send(AcpCommand::SendPrompt(trimmed));
+            let blocks: Vec<ContentBlock> = parts
+                .into_iter()
+                .map(|part| match part {
+                    PromptPart::Text(text) => ContentBlock::Text(TextContent::new(text)),
+                    PromptPart::Image(img) => ContentBlock::Image(ImageContent::new(
+                        encode_base64(&img.bytes),
+                        img.mime_type,
+                    )),
+                })
+                .collect();
+            let _ = tx.try_send(AcpCommand::SendPrompt(blocks));
         } else {
+            let text_summary: String = parts
+                .into_iter()
+                .filter_map(|p| match p {
+                    PromptPart::Text(t) => Some(t),
+                    PromptPart::Image(_) => Some("[image]".to_string()),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             self.model.bump_mock_context_usage();
-            self.spawn_stream_task(sid, trimmed, seq, cx);
+            self.spawn_stream_task(sid, text_summary, seq, cx);
         }
     }
 
@@ -906,9 +895,6 @@ impl ChatView {
                 let _ = this.update(cx, |view, cx| {
                     let ops = view.model.apply_acp_notification(notif);
                     view.apply_ops(ops);
-                    if view.follow_tail {
-                        view.scroll_to_end();
-                    }
                     cx.notify();
                 });
             }
@@ -1410,9 +1396,15 @@ impl Render for ChatView {
         };
 
         div()
+            .id("chat-view-root")
             .on_action(|_: &CloseWindow, window, _| {
                 window.remove_window();
             })
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                this.input_state.update(cx, |input, cx| {
+                    input.insert_image_paths(paths, window, cx);
+                });
+            }))
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -1433,10 +1425,7 @@ impl Render for ChatView {
                     .on_action(cx.listener(Self::copy_selection))
                     .on_action(cx.listener(Self::clear_selection))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
-                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, window, cx| {
-                        if ev.delta.pixel_delta(window.line_height()).y > px(0.) {
-                            this.follow_tail = false;
-                        }
+                    .on_scroll(cx.listener(|this, _, _, cx| {
                         this.flash_scrollbar(cx);
                     }))
                     .relative()
@@ -1535,4 +1524,28 @@ impl Render for ChatView {
                 d.child(self.render_permission_banner(perm, cx))
             })
     }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }

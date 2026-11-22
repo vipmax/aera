@@ -59,6 +59,7 @@ pub struct PanelView {
     custom_body: Option<AnyElement>,
     header_extra: Option<AnyElement>,
     show_back: bool,
+    show_icon: bool,
     title_override: Option<SharedString>,
 }
 
@@ -84,6 +85,7 @@ impl PanelView {
             custom_body: None,
             header_extra: None,
             show_back: false,
+            show_icon: true,
             title_override: None,
         }
     }
@@ -103,6 +105,12 @@ impl PanelView {
     /// Shows a back button (`<`) next to the panel's close button.
     pub fn with_back(mut self, show: bool) -> Self {
         self.show_back = show;
+        self
+    }
+
+    /// Hides the content icon next to the panel title.
+    pub fn hide_icon(mut self, hide: bool) -> Self {
+        self.show_icon = !hide;
         self
     }
 
@@ -157,7 +165,7 @@ impl PanelView {
                     .frame(22.0, 22.0, 5.0),
                 )
             })
-            .when(!self.show_back, |header| {
+            .when(!self.show_back && self.show_icon, |header| {
                 header.child(render_icon(content.icon(), 14.0, content.accent_color()))
             })
             .child({
@@ -170,7 +178,7 @@ impl PanelView {
                     .id(("panel-title", id.index()))
                     .relative()
                     .h(px(22.))
-                    .px(px(6.))
+                    .when(show_back, |el| el.px(px(6.)))
                     .rounded(px(5.))
                     .flex()
                     .items_center()

@@ -27,7 +27,6 @@ impl ChatView {
         let text = sel.extract_text(&self.model.items);
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.show_toast("Selection copied", cx);
         }
     }
 
@@ -51,7 +50,6 @@ impl ChatView {
         }
         self.last_escape_at = None;
         self.cancel_turn(cx);
-        self.show_toast("Agent stopped", cx);
     }
 
     pub fn on_chat_mouse_down(
@@ -197,11 +195,6 @@ impl ChatView {
             let target_y = (cur_y + delta).clamp(px(0.), max_y);
             self.list_state
                 .set_offset_from_scrollbar(Point::new(px(0.), -target_y));
-            self.follow_tail = if delta < px(0.) {
-                false
-            } else {
-                self.is_at_bottom()
-            };
         }
 
         let hit_pos = Point::new(

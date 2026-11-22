@@ -3,11 +3,13 @@
 mod app;
 mod content;
 mod empty_panel;
+mod git;
 mod icons;
 mod layout;
 mod panel;
 mod storage;
 mod theme;
+mod watcher;
 mod widgets;
 mod workspace;
 

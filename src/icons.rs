@@ -13,7 +13,10 @@ pub enum Icon {
     ChevronDown,
     ChevronLeft,
     ChevronRight,
+    ChevronsUpDown,
     Close,
+    Refresh,
+    Search,
     PanelLeftOpen,
     PanelLeftClosed,
     PanelCenterOpen,
@@ -35,7 +38,10 @@ impl Icon {
             Self::ChevronDown => include_bytes!("../assets/icons/chevron_down.svg"),
             Self::ChevronLeft => include_bytes!("../assets/icons/chevron_left.svg"),
             Self::ChevronRight => include_bytes!("../assets/icons/chevron_right.svg"),
+            Self::ChevronsUpDown => include_bytes!("../assets/icons/chevrons_up_down.svg"),
             Self::Close => include_bytes!("../assets/icons/close.svg"),
+            Self::Refresh => include_bytes!("../assets/icons/refresh.svg"),
+            Self::Search => include_bytes!("../assets/icons/search.svg"),
             Self::PanelLeftOpen => include_bytes!("../assets/icons/panel_left_open.svg"),
             Self::PanelLeftClosed => include_bytes!("../assets/icons/panel_left_closed.svg"),
             Self::PanelCenterOpen => include_bytes!("../assets/icons/panel_center_open.svg"),
@@ -59,7 +65,7 @@ pub fn render_icon(icon: Icon, size: f32, color: Rgba) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 16] = [
+    const ALL: [Icon; 19] = [
         Icon::Changes,
         Icon::Files,
         Icon::History,
@@ -69,7 +75,10 @@ mod tests {
         Icon::ChevronDown,
         Icon::ChevronLeft,
         Icon::ChevronRight,
+        Icon::ChevronsUpDown,
         Icon::Close,
+        Icon::Refresh,
+        Icon::Search,
         Icon::PanelLeftOpen,
         Icon::PanelLeftClosed,
         Icon::PanelCenterOpen,

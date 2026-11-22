@@ -1,0 +1,25 @@
+[package]
+name = "aera-multibuffer"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Reusable GPUI multi-buffer component for unified diff and multi-file viewing"
+publish = false
+
+[dependencies]
+gpui = { workspace = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"

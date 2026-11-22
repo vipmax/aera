@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, PlanEntryStatus, SessionId, SessionNotification, SessionUpdate, ToolCallContent,
@@ -8,9 +9,9 @@ use agent_client_protocol::v1::schema::{
 
 use crate::acp_mock::{
     initial_mock_notifications, stress_mock_notifications, stress_tools_notifications,
-    user_notification,
 };
 use crate::markdown::{ParsedBlockKind, split_markdown_blocks};
+use crate::text_input::PromptPart;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockKind {
@@ -22,6 +23,7 @@ pub enum BlockKind {
     ToolCall,
     Thought,
     Plan,
+    Image,
     Loading,
 }
 
@@ -149,6 +151,8 @@ pub struct ChatBlockItem {
     pub tool_status: String,
     pub tool_detail: String,
     pub plan_lines: Vec<PlanLine>,
+    pub image: Option<Arc<gpui::Image>>,
+    pub image_size: Option<(u32, u32)>,
     pub expanded: bool,
 }
 
@@ -343,10 +347,68 @@ impl ChatSessionModel {
     }
 
     pub fn begin_user_and_agent_turn(&mut self, text: &str) -> (u32, Vec<ListOp>) {
+        self.begin_user_parts_and_agent_turn(&[PromptPart::Text(text.to_string())])
+    }
+
+    pub fn begin_user_parts_and_agent_turn(&mut self, parts: &[PromptPart]) -> (u32, Vec<ListOp>) {
         self.stream_seq += 1;
         let seq = self.stream_seq;
-        let user_notif = user_notification(&self.session_id, &format!("user-live-{seq}"), text);
-        let mut ops = self.apply_acp_notification(user_notif);
+        let mut ops = Vec::new();
+        self.begin_turn(AuthorRole::User);
+
+        for part in parts {
+            match part {
+                PromptPart::Text(text) => {
+                    let id = self.alloc_id();
+                    let item = ChatBlockItem {
+                        id,
+                        kind: BlockKind::Text,
+                        turn_id: self.current_turn_id,
+                        group_id: 0,
+                        author: AuthorRole::User,
+                        is_first_in_turn: false,
+                        is_last_in_turn: true,
+                        markdown: text.clone(),
+                        raw_text: text.clone(),
+                        code_lang: String::new(),
+                        tool_id: String::new(),
+                        tool_title: String::new(),
+                        tool_status: String::new(),
+                        tool_detail: String::new(),
+                        plan_lines: Vec::new(),
+                        image: None,
+                        image_size: None,
+                        expanded: false,
+                    };
+                    self.push_block(item, &mut ops);
+                }
+                PromptPart::Image(img) => {
+                    let id = self.alloc_id();
+                    let item = ChatBlockItem {
+                        id,
+                        kind: BlockKind::Image,
+                        turn_id: self.current_turn_id,
+                        group_id: 0,
+                        author: AuthorRole::User,
+                        is_first_in_turn: false,
+                        is_last_in_turn: true,
+                        markdown: String::new(),
+                        raw_text: "[image]".to_string(),
+                        code_lang: String::new(),
+                        tool_id: String::new(),
+                        tool_title: String::new(),
+                        tool_status: String::new(),
+                        tool_detail: String::new(),
+                        plan_lines: Vec::new(),
+                        image: Some(img.gpui_image.clone()),
+                        image_size: Some((img.width, img.height)),
+                        expanded: false,
+                    };
+                    self.push_block(item, &mut ops);
+                }
+            }
+        }
+
         self.begin_turn(AuthorRole::Agent);
         self.is_streaming = true;
         self.status_text = "Streaming mock ACP v1…".to_string();
@@ -361,13 +423,15 @@ impl ChatSessionModel {
             is_first_in_turn: true,
             is_last_in_turn: true,
             markdown: String::new(),
-            raw_text: "Loading...".to_string(),
+            raw_text: "Thinking...".to_string(),
             code_lang: String::new(),
             tool_id: String::new(),
             tool_title: String::new(),
             tool_status: String::new(),
             tool_detail: String::new(),
             plan_lines: Vec::new(),
+            image: None,
+            image_size: None,
             expanded: false,
         };
         let loading_idx = self.push_block(loading_item, &mut ops);
@@ -665,6 +729,8 @@ impl ChatSessionModel {
                         tool_status: "completed".to_string(),
                         tool_detail: self.active_thought_buf.clone(),
                         plan_lines: Vec::new(),
+                        image: None,
+                        image_size: None,
                         expanded: false,
                     };
                     let idx = self.push_block(item, &mut ops);
@@ -763,6 +829,8 @@ impl ChatSessionModel {
                     tool_status: status,
                     tool_detail: detail,
                     plan_lines: Vec::new(),
+                    image: None,
+                    image_size: None,
                     expanded: false,
                 };
 
@@ -820,6 +888,8 @@ impl ChatSessionModel {
                         tool_status: String::new(),
                         tool_detail: String::new(),
                         plan_lines: Vec::new(),
+                        image: None,
+                        image_size: None,
                         expanded: true,
                     };
                     self.items.insert(first_idx, header);
@@ -916,6 +986,8 @@ impl ChatSessionModel {
                         tool_status: status.to_string(),
                         tool_detail: String::new(),
                         plan_lines,
+                        image: None,
+                        image_size: None,
                         expanded: true,
                     };
                     let idx = self.push_block(item, &mut ops);
@@ -968,6 +1040,8 @@ impl ChatSessionModel {
             tool_status: String::new(),
             tool_detail: String::new(),
             plan_lines: Vec::new(),
+            image: None,
+            image_size: None,
             expanded: false,
         }
     }

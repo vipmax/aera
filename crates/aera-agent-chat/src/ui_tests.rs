@@ -379,8 +379,8 @@ fn test_sticky_avatar_survives_toggle_expanded_at_bottom(cx: &mut TestAppContext
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         assert!(
-            !view.read(cx).follow_tail,
-            "scrolling up via mouse wheel must disable follow_tail"
+            !view.read(cx).is_at_bottom(),
+            "scrolling up via mouse wheel must leave the bottom"
         );
         assert!(
             view.read(cx).compute_sticky_avatar().is_sticking,
@@ -454,9 +454,6 @@ fn test_double_escape_stops_streaming_agent(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(!v.model.is_streaming, "escape must stop the agent");
-        assert_eq!(
-            v.toast.as_ref().map(|s| s.as_ref()),
-            Some("Agent stopped")
-        );
+        assert!(v.toast.is_none());
     });
 }

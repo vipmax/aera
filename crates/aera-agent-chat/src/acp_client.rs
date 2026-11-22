@@ -14,7 +14,6 @@ use agent_client_protocol::v1::schema::{
     SelectedPermissionOutcome, SessionConfigId, SessionConfigKind, SessionConfigOption as AcpSchemaConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
     SessionConfigValueId, SessionId, SessionNotification, SetSessionConfigOptionRequest,
-    TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent};
 use futures::FutureExt as _;
@@ -51,7 +50,7 @@ pub struct PermissionOptionChoice {
 
 #[derive(Debug, Clone)]
 pub enum AcpCommand {
-    SendPrompt(String),
+    SendPrompt(Vec<ContentBlock>),
     Cancel,
     SetConfigOption { config_id: String, value: String },
     Shutdown,
@@ -257,11 +256,8 @@ pub async fn run_acp_connection(
                             }
                         }
                     }
-                    AcpCommand::SendPrompt(text) => {
-                        let req = PromptRequest::new(
-                            session_id.clone(),
-                            vec![ContentBlock::Text(TextContent::new(text))],
-                        );
+                    AcpCommand::SendPrompt(blocks) => {
+                        let req = PromptRequest::new(session_id.clone(), blocks);
                         let prompt_raw = std::pin::pin!(connection.send_request(req).block_task());
                         let mut prompt_fut = prompt_raw.fuse();
                         let mut shutdown = false;

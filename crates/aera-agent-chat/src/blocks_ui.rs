@@ -125,10 +125,11 @@ impl ChatView {
             BlockKind::ToolCall => self.render_tool_call(idx, item, cx),
             BlockKind::Thought => self.render_thought(idx, item, cx),
             BlockKind::Plan => render_plan_block(item),
+            BlockKind::Image => render_image_block(item),
             BlockKind::Loading => div()
                 .text_size(px(13.5))
                 .text_color(v::c(v::MUTED))
-                .child("Loading...")
+                .child("Thinking...")
                 .with_animation(
                     ("agent-loading-pulse", item.id),
                     Animation::new(Duration::from_millis(1200))
@@ -541,7 +542,7 @@ impl ChatView {
                 let show_aura = self.is_connecting;
                 d.child(
                     div()
-                        .mt(px(16.))
+                        .mt(px(10.))
                         .relative()
                         .w_full()
                         .min_h(px(av))
@@ -604,6 +605,31 @@ fn tool_pill_icon(kind: &str) -> Arc<Image> {
             })
             .clone(),
     }
+}
+
+fn render_image_block(item: &ChatBlockItem) -> AnyElement {
+    let Some(image) = &item.image else {
+        return div().into_any_element();
+    };
+    let (w, h) = item.image_size.unwrap_or((320, 180));
+    let max_w = 320.0_f32;
+    let max_h = 200.0_f32;
+    let scale = (max_w / w.max(1) as f32)
+        .min(max_h / h.max(1) as f32)
+        .min(1.0);
+    let disp_w = (w.max(1) as f32 * scale).round();
+    let disp_h = (h.max(1) as f32 * scale).round();
+
+    div()
+        .w(px(disp_w))
+        .h(px(disp_h))
+        .rounded(px(8.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(v::c(v::BORDER))
+        .bg(v::c(v::SURFACE))
+        .child(img(image.clone()).w(px(disp_w)).h(px(disp_h)))
+        .into_any_element()
 }
 
 fn render_plan_block(item: &ChatBlockItem) -> AnyElement {

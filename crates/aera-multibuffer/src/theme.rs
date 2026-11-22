@@ -1,0 +1,116 @@
+use gpui::{Rgba, rgb};
+
+/// Color palette used to render [`crate::MultiBufferView`].
+#[derive(Clone, Debug)]
+pub struct MultiBufferTheme {
+    pub bg_editor: Rgba,
+    pub bg_file_header: Rgba,
+    pub bg_hunk_header: Rgba,
+    pub bg_line_added: Rgba,
+    pub bg_line_deleted: Rgba,
+    pub border: Rgba,
+
+    pub fg_primary: Rgba,
+    pub fg_secondary: Rgba,
+    pub fg_muted: Rgba,
+    pub fg_added: Rgba,
+    pub fg_deleted: Rgba,
+    pub fg_hunk: Rgba,
+
+    pub badge_modified_bg: Rgba,
+    pub badge_modified_fg: Rgba,
+    pub badge_added_bg: Rgba,
+    pub badge_added_fg: Rgba,
+    pub badge_deleted_bg: Rgba,
+    pub badge_deleted_fg: Rgba,
+
+    pub syn_keyword: Rgba,
+    pub syn_type: Rgba,
+    pub syn_function: Rgba,
+    pub syn_string: Rgba,
+    pub syn_number: Rgba,
+    pub syn_comment: Rgba,
+    pub syn_property: Rgba,
+    pub syn_operator: Rgba,
+    pub syn_punctuation: Rgba,
+}
+
+impl Default for MultiBufferTheme {
+    fn default() -> Self {
+        Self::vesper()
+    }
+}
+
+impl MultiBufferTheme {
+    /// Deep pitch-black Vesper dark theme.
+    pub fn vesper() -> Self {
+        Self {
+            bg_editor: rgb(0x101010),
+            bg_file_header: rgb(0x141414),
+            bg_hunk_header: rgb(0x121212),
+            bg_line_added: rgb(0x192e26),
+            bg_line_deleted: rgb(0x342121),
+            border: rgb(0x282828),
+
+            fg_primary: rgb(0xffffff),
+            fg_secondary: rgb(0xb2b2b2),
+            fg_muted: rgb(0x666666),
+            fg_added: rgb(0x99ffe4),
+            fg_deleted: rgb(0xff8080),
+            fg_hunk: rgb(0xa0a0a0),
+
+            badge_modified_bg: rgb(0x282828),
+            badge_modified_fg: rgb(0xffc799),
+            badge_added_bg: rgb(0x192e26),
+            badge_added_fg: rgb(0x99ffe4),
+            badge_deleted_bg: rgb(0x342121),
+            badge_deleted_fg: rgb(0xff8080),
+
+            syn_keyword: rgb(0xa0a0a0),
+            syn_type: rgb(0xffc799),
+            syn_function: rgb(0xffc799),
+            syn_string: rgb(0x99ffe4),
+            syn_number: rgb(0xffc799),
+            syn_comment: rgb(0x666666),
+            syn_property: rgb(0xa5fcb6),
+            syn_operator: rgb(0xa0a0a0),
+            syn_punctuation: rgb(0xa0a0a0),
+        }
+    }
+
+    /// Unified warm gray dark theme.
+    pub fn unified_dark() -> Self {
+        Self {
+            bg_editor: rgb(0x2b2928),
+            bg_file_header: rgb(0x2b2928),
+            bg_hunk_header: rgb(0x262423),
+            bg_line_added: rgb(0x233a2a),
+            bg_line_deleted: rgb(0x412227),
+            border: rgb(0x373534),
+
+            fg_primary: rgb(0xebedf5),
+            fg_secondary: rgb(0xa0a2aa),
+            fg_muted: rgb(0x757a8a),
+            fg_added: rgb(0x47c770),
+            fg_deleted: rgb(0xeb5261),
+            fg_hunk: rgb(0xa0a2aa),
+
+            badge_modified_bg: rgb(0x383534),
+            badge_modified_fg: rgb(0xa0a2aa),
+            badge_added_bg: rgb(0x283a2e),
+            badge_added_fg: rgb(0x47c770),
+            badge_deleted_bg: rgb(0x422428),
+            badge_deleted_fg: rgb(0xeb5261),
+
+            syn_keyword: rgb(0xf07a94),
+            syn_type: rgb(0xebd27a),
+            syn_function: rgb(0x6bb8fa),
+            syn_string: rgb(0x9ad685),
+            syn_number: rgb(0xe6a366),
+            syn_comment: rgb(0x808a99),
+            syn_property: rgb(0xbcd6f5),
+            syn_operator: rgb(0x8ac2e0),
+            syn_punctuation: rgb(0xb8c2d6),
+        }
+    }
+}
