@@ -140,10 +140,6 @@ impl SessionListKind {
             Self::Popover => 340.0,
         }
     }
-
-    const fn show_new(self) -> bool {
-        matches!(self, Self::Popover)
-    }
 }
 
 struct SessionContextMenu {
@@ -402,15 +398,15 @@ impl AgentPanel {
             )
     }
 
-    fn render_sessions_section(
+    fn render_sessions_box(
         &self,
         kind: SessionListKind,
         highlight_id: Option<usize>,
         scroll_handle: &ScrollHandle,
+        border_color: gpui::Rgba,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let store = self.store.read(cx);
-        let count = store.sessions().len();
         let row_prefix = kind.row_prefix();
         let rows: Vec<_> = store
             .sessions()
@@ -497,6 +493,62 @@ impl AgentPanel {
             })
             .collect();
 
+        let scroll_for_canvas = scroll_handle.clone();
+        div()
+            .relative()
+            .w_full()
+            .p(px(4.))
+            .rounded(px(12.))
+            .bg(v::c(v::SURFACE))
+            .border_1()
+            .border_color(border_color)
+            .child(
+                div()
+                    .id(kind.scroll_id())
+                    .w_full()
+                    .max_h(px(kind.max_height()))
+                    .overflow_y_scroll()
+                    .track_scroll(scroll_handle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(rows),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        let max_f = f32::from(scroll_for_canvas.max_offset().y);
+                        let vp_f = f32::from(bounds.size.height);
+                        if max_f <= 0.5 || vp_f <= 16.0 {
+                            return;
+                        }
+                        let cur_f = (-f32::from(scroll_for_canvas.offset().y)).clamp(0.0, max_f);
+                        let track_h = (vp_f - 12.0).max(12.0);
+                        let thumb_h = (track_h * (vp_f / (max_f + vp_f))).clamp(20.0, track_h);
+                        let max_travel = (track_h - thumb_h).max(0.0);
+                        let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
+                        let thumb_bounds = Bounds::new(
+                            gpui::point(bounds.right() - px(6.), bounds.top() + px(6. + top_off)),
+                            size(px(3.5), px(thumb_h)),
+                        );
+                        window.paint_quad(quad(
+                            thumb_bounds,
+                            Corners::all(px(2.)),
+                            v::c(0x3A3A42),
+                            Edges::default(),
+                            gpui::transparent_black(),
+                            BorderStyle::default(),
+                        ));
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+    }
+
+    fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.store.read(cx).sessions().len();
         div()
             .w_full()
             .flex()
@@ -505,103 +557,18 @@ impl AgentPanel {
             .child(
                 div()
                     .px(px(2.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(v::c(v::DIM))
-                            .child(format!("RUNNING ({count})")),
-                    )
-                    .when(kind.show_new(), |d| {
-                        d.child(
-                            div()
-                                .id("sessions-popover-new")
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(px(5.))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(v::c(v::PEACH))
-                                .hover(|s| s.bg(v::c(v::HOVER)))
-                                .cursor(CursorStyle::PointingHand)
-                                .child("+ New")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.launch_mock_agent(window, cx);
-                                })),
-                        )
-                    }),
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(v::c(v::DIM))
+                    .child(format!("RUNNING ({count})")),
             )
-            .child({
-                let scroll_for_canvas = scroll_handle.clone();
-                div()
-                    .relative()
-                    .w_full()
-                    .p(px(4.))
-                    .rounded(px(12.))
-                    .bg(v::c(v::SURFACE))
-                    .border_1()
-                    .border_color(v::c(v::BORDER))
-                    .child(
-                        div()
-                            .id(kind.scroll_id())
-                            .w_full()
-                            .max_h(px(kind.max_height()))
-                            .overflow_y_scroll()
-                            .track_scroll(scroll_handle)
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .children(rows),
-                    )
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, (), window, _| {
-                                let max_f = f32::from(scroll_for_canvas.max_offset().y);
-                                let vp_f = f32::from(bounds.size.height);
-                                if max_f <= 0.5 || vp_f <= 16.0 {
-                                    return;
-                                }
-                                let cur_f =
-                                    (-f32::from(scroll_for_canvas.offset().y)).clamp(0.0, max_f);
-                                let track_h = (vp_f - 12.0).max(12.0);
-                                let thumb_h =
-                                    (track_h * (vp_f / (max_f + vp_f))).clamp(20.0, track_h);
-                                let max_travel = (track_h - thumb_h).max(0.0);
-                                let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
-                                let thumb_bounds = Bounds::new(
-                                    gpui::point(
-                                        bounds.right() - px(6.),
-                                        bounds.top() + px(6. + top_off),
-                                    ),
-                                    size(px(3.5), px(thumb_h)),
-                                );
-                                window.paint_quad(quad(
-                                    thumb_bounds,
-                                    Corners::all(px(2.)),
-                                    v::c(0x3A3A42),
-                                    Edges::default(),
-                                    gpui::transparent_black(),
-                                    BorderStyle::default(),
-                                ));
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-            })
-    }
-
-    fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_sessions_section(
-            SessionListKind::Empty,
-            self.last_selected,
-            &self.empty_scroll,
-            cx,
-        )
+            .child(self.render_sessions_box(
+                SessionListKind::Empty,
+                self.last_selected,
+                &self.empty_scroll,
+                v::c(v::BORDER).into(),
+                cx,
+            ))
     }
 
     fn render_agent_card(
@@ -771,20 +738,17 @@ impl AgentPanel {
                     .child(
                         div()
                             .id("sessions-popover-card")
-                            .w(px(340.))
-                            .p(px(8.))
+                            .w(px(330.))
                             .rounded(px(12.))
-                            .bg(v::c(v::BG))
-                            .border_1()
-                            .border_color(v::c(0x303030))
                             .shadow_md()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                             .on_scroll(|_, _, cx| cx.stop_propagation())
-                            .child(self.render_sessions_section(
+                            .child(self.render_sessions_box(
                                 SessionListKind::Popover,
                                 self.active_session,
                                 &self.popover_scroll,
+                                v::c(0x303030).into(),
                                 cx,
                             )),
                     ),
