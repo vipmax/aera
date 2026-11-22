@@ -152,14 +152,21 @@ impl PanelView {
             .when(!self.show_back, |header| {
                 header.child(render_icon(content.icon(), 14.0, content.accent_color()))
             })
-            .child(
+            .child({
+                let hover_bg = theme.button_hover_bg();
                 div()
+                    .h(px(22.))
+                    .px(px(6.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.foreground)
                     .flex_shrink_0()
-                    .child(title),
-            )
+                    .when(self.show_back, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .child(title)
+            })
             .when_some(header_extra, gpui::ParentElement::child)
     }
 
