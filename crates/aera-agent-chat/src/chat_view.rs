@@ -1,16 +1,20 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::SessionId;
 use gpui::{
-    Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable as _,
-    FontWeight, Image, ImageFormat, IntoElement, KeyBinding, ListAlignment, ListOffset, ListState,
-    MouseButton, Pixels, Point, SharedString, Subscription, Window, WindowControlArea, actions,
-    anchored, deferred, div, list, prelude::*, px,
+    Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
+    Focusable as _, FontWeight, Image, ImageFormat, IntoElement, KeyBinding, ListAlignment,
+    ListOffset, ListState, MouseButton, Pixels, Point, SharedString, Subscription, Window,
+    WindowControlArea, actions, anchored, deferred, div, list, prelude::*, px,
 };
 
+use crate::acp_client::{
+    AcpCommand, AcpEvent, AcpLaunchConfig, PermissionOptionChoice, run_acp_connection,
+};
 use crate::acp_mock;
 use crate::chat_selection::SelectionMode;
 use crate::model::{AuthorRole, ChatSessionModel, ListOp};
@@ -52,6 +56,21 @@ pub(crate) struct ConfigMenuState {
     pub active_option_id: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct PendingPermission {
+    pub title: String,
+    pub options: Vec<PermissionOptionChoice>,
+    pub reply: async_channel::Sender<Option<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigOptionSelected {
+    pub option_id: String,
+    pub value: String,
+}
+
+impl EventEmitter<ConfigOptionSelected> for ChatView {}
+
 pub struct ChatView {
     pub model: ChatSessionModel,
     pub list_state: ListState,
@@ -77,17 +96,40 @@ pub struct ChatView {
     scrollbar_visible: bool,
     scrollbar_seq: u64,
     pub(crate) config_menu: Option<ConfigMenuState>,
+    saved_config_options: BTreeMap<String, String>,
     show_titlebar: bool,
+    is_top_aligned: bool,
+    pub is_connecting: bool,
+    pub connecting_tick: u8,
+    acp_cmd_tx: Option<async_channel::Sender<AcpCommand>>,
+    pending_permission: Option<PendingPermission>,
+    mock_stream_task: Option<gpui::Task<()>>,
+    _acp_tasks: Vec<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl ChatView {
+    pub fn can_send(&self, cx: &App) -> bool {
+        !self.model.is_streaming && !self.input_state.read(cx).value().trim().is_empty()
+    }
     pub fn input_focus_handle(&self, cx: &App) -> gpui::FocusHandle {
         self.input_state.focus_handle(cx)
     }
 
     pub fn with_titlebar(mut self, show: bool) -> Self {
         self.show_titlebar = show;
+        self
+    }
+
+    pub fn with_saved_config_options(mut self, saved: BTreeMap<String, String>) -> Self {
+        for opt in &mut self.model.config_options {
+            if let Some(val) = saved.get(&opt.id)
+                && opt.options.iter().any(|choice| choice.value == *val)
+            {
+                opt.current_value = val.clone();
+            }
+        }
+        self.saved_config_options = saved;
         self
     }
 
@@ -107,7 +149,7 @@ impl ChatView {
             });
         });
 
-        let input_state = cx.new(|cx| PromptInput::new("Ask anything… (Enter to send)", cx));
+        let input_state = cx.new(|cx| PromptInput::new("Ask anything…", cx));
 
         let sub_submit = cx.subscribe(&input_state, |this, _, _: &SubmitPrompt, cx| {
             this.submit_input(cx);
@@ -147,9 +189,230 @@ impl ChatView {
             scrollbar_visible: false,
             scrollbar_seq: 0,
             config_menu: None,
+            saved_config_options: BTreeMap::new(),
             show_titlebar: true,
+            is_top_aligned: false,
+            is_connecting: false,
+            connecting_tick: 0,
+            acp_cmd_tx: None,
+            pending_permission: None,
+            mock_stream_task: None,
+            _acp_tasks: Vec::new(),
             _subscriptions: vec![sub_submit, sub_input],
         }
+    }
+
+    pub fn new_acp(
+        config: AcpLaunchConfig,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut model = ChatSessionModel::default();
+        model.config_options.clear();
+        model.context_usage = None;
+        model.status_text = "Connecting…".to_string();
+
+        let list_state = ListState::new(1, ListAlignment::Top, px(400.)).measure_all();
+
+        let input_state = cx.new(|cx| PromptInput::new("Ask anything…", cx));
+        let sub_submit = cx.subscribe(&input_state, |this, _, _: &SubmitPrompt, cx| {
+            this.submit_input(cx);
+        });
+        let sub_input = cx.observe(&input_state, |_, _, cx| cx.notify());
+
+        let svg_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()));
+        let png_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
+
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
+
+        let bg_task = cx
+            .background_executor()
+            .spawn(run_acp_connection(config, cmd_rx, event_tx));
+
+        let ui_task = cx.spawn(async move |this, cx| {
+            while let Ok(event) = event_rx.recv().await {
+                let updated = this.update(cx, |view, cx| {
+                    view.handle_acp_event(event, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let tick_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(320))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if !view.is_connecting {
+                            return false;
+                        }
+                        view.connecting_tick = (view.connecting_tick + 1) % 4;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            model,
+            list_state,
+            follow_tail: true,
+            focus_handle: cx.focus_handle(),
+            input_state,
+            selection: None,
+            selection_mode: SelectionMode::Char,
+            is_selecting: false,
+            drag_pos: None,
+            autoscroll_active: false,
+            rendered_texts: Rc::new(RefCell::new(Vec::new())),
+            rendered_row_bounds: Rc::new(RefCell::new(Vec::new())),
+            last_render_sticky: StickyAvatarState {
+                active_turn_id: None,
+                active_role: AuthorRole::Agent,
+                is_sticking: false,
+                sticky_y: px(8.),
+            },
+            last_render_scrolled_up: false,
+            agent_avatar: png_img(AGENT_AVATAR_PNG),
+            user_avatar: png_img(USER_AVATAR_PNG),
+            chevron_right: svg_img(CHEVRON_RIGHT_SVG),
+            chevron_down: svg_img(CHEVRON_DOWN_SVG),
+            chevron_left: svg_img(CHEVRON_LEFT_SVG),
+            toast: None,
+            toast_seq: 0,
+            scrollbar_visible: false,
+            scrollbar_seq: 0,
+            config_menu: None,
+            saved_config_options: BTreeMap::new(),
+            show_titlebar: false,
+            is_top_aligned: true,
+            is_connecting: true,
+            connecting_tick: 0,
+            acp_cmd_tx: Some(cmd_tx),
+            pending_permission: None,
+            mock_stream_task: None,
+            _acp_tasks: vec![bg_task, ui_task, tick_task],
+            _subscriptions: vec![sub_submit, sub_input],
+        }
+    }
+
+    fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
+        match event {
+            AcpEvent::Connected {
+                session_id,
+                agent_name,
+                config_options,
+            } => {
+                self.is_connecting = false;
+                self.model.session_id = session_id;
+                self.model.config_options = config_options;
+                let overrides: Vec<(String, String)> = self
+                    .model
+                    .config_options
+                    .iter()
+                    .filter_map(|opt| {
+                        let saved = self.saved_config_options.get(&opt.id)?;
+                        if saved != &opt.current_value
+                            && opt.options.iter().any(|choice| choice.value == *saved)
+                        {
+                            Some((opt.id.clone(), saved.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for (option_id, value) in overrides {
+                    let _ = self.model.set_config_option(&option_id, value.clone());
+                    if let Some(tx) = &self.acp_cmd_tx {
+                        let _ = tx.try_send(AcpCommand::SetConfigOption {
+                            config_id: option_id,
+                            value,
+                        });
+                    }
+                }
+                let label = agent_name.unwrap_or_else(|| "ACP".to_string());
+                self.model.status_text = format!("Connected · {label}");
+            }
+            AcpEvent::Notification(notif) => {
+                self.is_connecting = false;
+                let ops = self.model.apply_acp_notification(notif);
+                self.apply_ops(ops);
+                if self.follow_tail {
+                    self.scroll_to_end();
+                }
+            }
+            AcpEvent::PermissionPrompt {
+                title,
+                options,
+                reply,
+            } => {
+                self.pending_permission = Some(PendingPermission {
+                    title,
+                    options,
+                    reply,
+                });
+            }
+            AcpEvent::ConfigOptionsUpdated(opts) => {
+                self.model.config_options = opts;
+            }
+            AcpEvent::TurnFinished { stop_reason } => {
+                let ops = self.model.finish_acp_turn(format!("Ready · {stop_reason}"));
+                self.apply_ops(ops);
+            }
+            AcpEvent::Error(err) => {
+                self.is_connecting = false;
+                let ops = self.model.push_system_error(&err);
+                self.apply_ops(ops);
+                if self.follow_tail {
+                    self.scroll_to_end();
+                }
+            }
+            AcpEvent::Disconnected => {
+                self.is_connecting = false;
+                let ops = self.model.finish_acp_turn("Disconnected");
+                self.apply_ops(ops);
+                self.acp_cmd_tx = None;
+                self.pending_permission = None;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn respond_permission(&mut self, option_id: Option<String>, cx: &mut Context<Self>) {
+        if let Some(perm) = self.pending_permission.take() {
+            let _ = perm.reply.try_send(option_id);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_turn(&mut self, cx: &mut Context<Self>) {
+        if let Some(tx) = &self.acp_cmd_tx {
+            let _ = tx.try_send(AcpCommand::Cancel);
+        }
+        self.mock_stream_task.take();
+        if self.model.is_streaming {
+            let ops = self.model.finish_acp_turn("Cancelled");
+            self.apply_ops(ops);
+            cx.notify();
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(tx) = self.acp_cmd_tx.take() {
+            let _ = tx.try_send(AcpCommand::Shutdown);
+        }
+        self.mock_stream_task = None;
+        self.pending_permission = None;
+        self._acp_tasks.clear();
     }
 
     pub fn toggle_config_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
@@ -204,7 +467,19 @@ impl ChatView {
     }
 
     fn select_config_option(&mut self, option_id: &str, value: String, cx: &mut Context<Self>) {
-        let _ = self.model.set_config_option(option_id, value);
+        let _ = self.model.set_config_option(option_id, value.clone());
+        self.saved_config_options
+            .insert(option_id.to_string(), value.clone());
+        if let Some(tx) = &self.acp_cmd_tx {
+            let _ = tx.try_send(AcpCommand::SetConfigOption {
+                config_id: option_id.to_string(),
+                value: value.clone(),
+            });
+        }
+        cx.emit(ConfigOptionSelected {
+            option_id: option_id.to_string(),
+            value,
+        });
         self.config_menu = None;
         cx.notify();
     }
@@ -372,6 +647,29 @@ impl ChatView {
     }
 
     pub fn sync_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
+        if self.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
+            let total = self.model.items.len() + 1;
+            let bottom_state =
+                ListState::new(total, ListAlignment::Bottom, px(400.)).measure_all();
+            let weak_scroll = cx.weak_entity();
+            bottom_state.set_scroll_handler(move |ev, _, cx| {
+                let _ = weak_scroll.update(cx, |this, _| {
+                    if !ev.is_scrolled || ev.visible_range.end < ev.count {
+                        this.follow_tail = !ev.is_scrolled;
+                    }
+                });
+            });
+            self.list_state = bottom_state;
+            self.is_top_aligned = false;
+            if self.follow_tail {
+                self.scroll_to_end();
+            }
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+            return;
+        }
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
         self.follow_tail = !scrolled_up;
@@ -513,7 +811,12 @@ impl ChatView {
         cx.notify();
 
         let sid = self.model.session_id.clone();
-        self.spawn_stream_task(sid, trimmed, seq, cx);
+        if let Some(tx) = &self.acp_cmd_tx {
+            let _ = tx.try_send(AcpCommand::SendPrompt(trimmed));
+        } else {
+            self.model.bump_mock_context_usage();
+            self.spawn_stream_task(sid, trimmed, seq, cx);
+        }
     }
 
     fn spawn_stream_task(
@@ -524,7 +827,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let steps = acp_mock::mock_stream_steps(sid, prompt, turn_seq);
-        cx.spawn(async move |this, cx| {
+        self.mock_stream_task = Some(cx.spawn(async move |this, cx| {
             for (delay, notif) in steps {
                 cx.background_executor().timer(delay).await;
                 let _ = this.update(cx, |view, cx| {
@@ -536,8 +839,7 @@ impl ChatView {
                     cx.notify();
                 });
             }
-        })
-        .detach();
+        }));
     }
 
     pub fn row_bounds(&self, ix: usize) -> Option<Bounds<Pixels>> {
@@ -884,6 +1186,104 @@ impl ChatView {
     }
 }
 
+impl ChatView {
+    fn render_permission_banner(
+        &self,
+        perm: &PendingPermission,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let title = SharedString::from(perm.title.clone());
+        div()
+            .w_full()
+            .px(px(14.))
+            .py(px(10.))
+            .bg(v::c(v::SURFACE))
+            .border_t_1()
+            .border_color(v::c(v::BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(v::c(v::FG))
+                            .child("Permission Required"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(v::c(v::MUTED))
+                            .truncate()
+                            .child(title),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(perm.options.iter().enumerate().map(|(ix, opt)| {
+                        let option_id = opt.option_id.clone();
+                        let label = SharedString::from(opt.name.clone());
+                        let bg = if opt.is_allow {
+                            v::c(v::PEACH)
+                        } else {
+                            v::c(v::CONTROL)
+                        };
+                        let fg = if opt.is_allow {
+                            v::c(v::BG)
+                        } else {
+                            v::c(v::FG)
+                        };
+                        div()
+                            .id(("perm-opt", ix))
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .bg(bg)
+                            .text_color(fg)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.respond_permission(Some(option_id.clone()), cx);
+                                }),
+                            )
+                            .child(label)
+                    }))
+                    .child(
+                        div()
+                            .id("perm-cancel")
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .bg(v::c(v::CONTROL))
+                            .text_color(v::c(v::MUTED))
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(v::c(v::HOVER)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.respond_permission(None, cx);
+                                }),
+                            )
+                            .child("Deny"),
+                    ),
+            )
+    }
+}
+
 impl Render for ChatView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let block_count = self.model.items.len();
@@ -915,13 +1315,21 @@ impl Render for ChatView {
         .min_h_0()
         .overflow_hidden();
 
+        let sticky_has_aura = sticky.is_sticking
+            && sticky.active_role == AuthorRole::Agent
+            && self.model.active_streaming_turn_id().is_some()
+            && sticky.active_turn_id == self.model.active_streaming_turn_id();
         let sticky_avatar_el = if sticky.is_sticking {
             Some(
                 div()
                     .absolute()
                     .left(px(18.))
                     .top(sticky.sticky_y)
-                    .child(self.render_avatar(&sticky.active_role)),
+                    .child(self.render_avatar_with_aura(
+                        &sticky.active_role,
+                        sticky_has_aura,
+                        "chat-sticky-aura",
+                    )),
             )
         } else {
             None
@@ -951,7 +1359,12 @@ impl Render for ChatView {
                     .on_action(cx.listener(Self::copy_selection))
                     .on_action(cx.listener(Self::clear_selection))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
-                    .on_scroll(cx.listener(|this, _, _, cx| this.flash_scrollbar(cx)))
+                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, window, cx| {
+                        if ev.delta.pixel_delta(window.line_height()).y > px(0.) {
+                            this.follow_tail = false;
+                        }
+                        this.flash_scrollbar(cx);
+                    }))
                     .relative()
                     .flex_1()
                     .min_w_0()
@@ -1041,5 +1454,8 @@ impl Render for ChatView {
                         d.child(self.render_config_popover(menu, cx))
                     }),
             )
+            .when_some(self.pending_permission.as_ref(), |d, perm| {
+                d.child(self.render_permission_banner(perm, cx))
+            })
     }
 }

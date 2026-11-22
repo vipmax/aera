@@ -13,6 +13,7 @@ use crate::content::PanelContent;
 use crate::icons::Icon;
 use crate::layout::{DIVIDER_WIDTH, Layout, PanelId};
 use crate::panel::{EventHandler, PanelEvent, PanelView};
+use crate::storage::{Database, default_db_path};
 use crate::theme::Theme;
 use crate::widgets::{ActionChip, IconButton};
 use crate::workspace::{Divider, Workspace};
@@ -98,7 +99,24 @@ pub struct AeraApp {
 
 impl AeraApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let agent_store = cx.new(AgentSessionStore::new);
+        let initial_settings = default_db_path()
+            .and_then(|path| Database::open(&path).ok())
+            .and_then(|db| db.load_agent_settings().ok())
+            .unwrap_or_default();
+
+        let agent_store = cx.new(|cx| {
+            AgentSessionStore::new_with_settings(
+                initial_settings,
+                |key, value| {
+                    if let Some(path) = default_db_path()
+                        && let Ok(mut db) = Database::open(&path)
+                    {
+                        let _ = db.save_agent_setting(key, value);
+                    }
+                },
+                cx,
+            )
+        });
         Self {
             focus_handle: cx.focus_handle(),
             workspace: Workspace::load_or_default(),
@@ -301,7 +319,7 @@ impl AeraApp {
                 if let Some(title) = agent.active_agent_title(cx) {
                     panel = panel.title(title);
                 }
-                if let Some(selector) = agent.render_header_selector(cx) {
+                if let Some(selector) = agent.render_header_selector(self.theme.accent.into(), cx) {
                     panel = panel.header_extra(selector);
                 }
             }

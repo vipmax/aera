@@ -1,10 +1,13 @@
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FontWeight, HighlightStyle, Image, ImageFormat,
-    MouseButton, StyledText, div, font, img, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, FontWeight, HighlightStyle,
+    Image, ImageFormat, MouseButton, StyledText, div, font, img, prelude::*, pulsating_between,
+    px,
 };
 
+use crate::aura::render_agent_aura;
 use crate::chat_view::{ChatView, StickyAvatarState};
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem};
 use crate::selection::{
@@ -15,19 +18,40 @@ use crate::theme_vesper as v;
 
 impl ChatView {
     pub fn render_avatar(&self, role: &AuthorRole) -> AnyElement {
+        self.render_avatar_with_aura(role, false, "avatar-static")
+    }
+
+    pub fn render_avatar_with_aura(
+        &self,
+        role: &AuthorRole,
+        show_aura: bool,
+        aura_id: impl Into<gpui::SharedString>,
+    ) -> AnyElement {
         let img_src = match role {
             AuthorRole::User => self.user_avatar.clone(),
             AuthorRole::Agent => self.agent_avatar.clone(),
         };
-        div()
-            .w(px(42.))
-            .h(px(42.))
+        let avatar_circle = div()
+            .w(px(46.))
+            .h(px(46.))
             .rounded_full()
             .overflow_hidden()
             .flex_shrink_0()
             .bg(v::c(v::SURFACE))
-            .child(img(img_src).w(px(42.)).h(px(42.)))
-            .into_any_element()
+            .child(img(img_src).w(px(46.)).h(px(46.)));
+
+        if show_aura && *role == AuthorRole::Agent {
+            div()
+                .relative()
+                .w(px(46.))
+                .h(px(46.))
+                .flex_shrink_0()
+                .child(render_agent_aura(aura_id, 46.0))
+                .child(avatar_circle)
+                .into_any_element()
+        } else {
+            avatar_circle.into_any_element()
+        }
     }
 
     fn render_chevron(&self, expanded: bool) -> AnyElement {
@@ -49,13 +73,13 @@ impl ChatView {
     ) -> AnyElement {
         let hide_inline_avatar = sticky.is_sticking && sticky.active_turn_id == Some(item.turn_id);
         let show_inline_avatar = item.is_first_in_turn && !hide_inline_avatar;
-        // Center the first line vertically against the 42px avatar (center at 21px).
+        // Center the first line vertically against the 46px avatar (center at 23px).
         let body_top_pad = if item.is_first_in_turn {
             match item.kind {
-                BlockKind::Heading => px(10.),
-                BlockKind::ToolGroup | BlockKind::ToolCall | BlockKind::Thought => px(9.),
-                BlockKind::Code | BlockKind::Plan => px(2.),
-                _ => px(11.),
+                BlockKind::Heading => px(12.),
+                BlockKind::ToolGroup | BlockKind::ToolCall | BlockKind::Thought => px(11.),
+                BlockKind::Code | BlockKind::Plan => px(4.),
+                _ => px(13.),
             }
         } else {
             px(0.)
@@ -80,12 +104,25 @@ impl ChatView {
             BlockKind::ToolCall => self.render_tool_call(idx, item, cx),
             BlockKind::Thought => self.render_thought(idx, item, cx),
             BlockKind::Plan => render_plan_block(item),
+            BlockKind::Loading => div()
+                .text_size(px(13.5))
+                .text_color(v::c(v::MUTED))
+                .child("Loading...")
+                .with_animation(
+                    ("agent-loading-pulse", item.id),
+                    Animation::new(Duration::from_millis(1200))
+                        .repeat_synced()
+                        .with_easing(pulsating_between(0.45, 0.92)),
+                    |el, alpha| el.opacity(alpha),
+                )
+                .into_any_element(),
         };
 
+        let show_aura = self.model.active_streaming_turn_id() == Some(item.turn_id)
+            && item.author == AuthorRole::Agent;
         let row_div = div()
             .w_full()
             .min_w_0()
-            .overflow_hidden()
             .relative()
             .when(idx == 0, |d| d.pt(px(14.)))
             .pb(bottom_pad)
@@ -94,19 +131,23 @@ impl ChatView {
                 div()
                     .relative()
                     .w_full()
-                    .when(item.is_first_in_turn, |d| d.min_h(px(42.)))
+                    .when(item.is_first_in_turn, |d| d.min_h(px(46.)))
                     .when(show_inline_avatar, |d| {
                         d.child(
                             div()
                                 .absolute()
                                 .left_0()
                                 .top_0()
-                                .child(self.render_avatar(&item.author)),
+                                .child(self.render_avatar_with_aura(
+                                    &item.author,
+                                    show_aura,
+                                    format!("chat-inline-aura-{}", item.turn_id),
+                                )),
                         )
                     })
                     .child(
                         div()
-                            .pl(px(50.))
+                            .pl(px(60.))
                             .pr(px(12.))
                             .pt(body_top_pad)
                             .flex()
@@ -424,22 +465,30 @@ impl ChatView {
             .into_any_element()
     }
 
-    pub fn render_composer_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let is_streaming = self.model.is_streaming;
-        let can_send = !is_streaming && !self.input_state.read(cx).value().trim().is_empty();
+    pub fn render_composer_row(&self, _cx: &mut Context<Self>) -> AnyElement {
         let row_idx = self.model.items.len();
+
+        let connecting_dots = match self.connecting_tick {
+            0 => "",
+            1 => ".",
+            2 => "..",
+            _ => "...",
+        };
+        let connecting_label = format!("Loading{connecting_dots}");
 
         let composer_div = div()
             .id("composer-row")
             .w_full()
             .px(px(18.))
-            .pt(px(2.))
+            .when(row_idx == 0, |d| d.pt(px(14.)))
             .pb(px(24.))
+            .flex()
+            .flex_col()
             .child(
                 div()
                     .relative()
                     .w_full()
-                    .min_h(px(42.))
+                    .min_h(px(46.))
                     .child(
                         div()
                             .absolute()
@@ -449,46 +498,46 @@ impl ChatView {
                     )
                     .child(
                         div()
-                            .pl(px(50.))
+                            .pl(px(54.))
                             .pr(px(12.))
-                            .pt(px(5.))
+                            .pt(px(7.))
                             .flex()
                             .items_center()
-                            .gap(px(8.))
-                            .child(div().flex_1().min_w_0().child(self.input_state.clone()))
-                            .when(can_send || is_streaming, |d| {
-                                d.child(
-                                    div()
-                                        .id("send-btn")
-                                        .w(px(26.))
-                                        .h(px(26.))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(if can_send {
-                                            v::c(v::PEACH)
-                                        } else {
-                                            v::c(v::CONTROL)
-                                        })
-                                        .when(can_send, |d| {
-                                            d.cursor_pointer().hover(|s| s.bg(v::c(0xFFD8B8)))
-                                        })
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(if can_send {
-                                            v::c(v::BG)
-                                        } else {
-                                            v::c(v::DIM)
-                                        })
-                                        .child(if is_streaming { "⋯" } else { "↑" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_input(cx);
-                                        })),
-                                )
-                            }),
+                            .child(div().flex_1().min_w_0().child(self.input_state.clone())),
                     ),
-            );
+            )
+            .when(row_idx == 0 || self.is_connecting, |d| {
+                let show_aura = self.is_connecting;
+                d.child(
+                    div()
+                        .mt(px(16.))
+                        .relative()
+                        .w_full()
+                        .min_h(px(46.))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .child(self.render_avatar_with_aura(
+                                    &AuthorRole::Agent,
+                                    show_aura,
+                                    "chat-connecting-aura",
+                                )),
+                        )
+                        .when(self.is_connecting, |d| {
+                            d.child(
+                                div()
+                                    .pl(px(60.))
+                                    .pr(px(12.))
+                                    .pt(px(13.))
+                                    .text_size(px(13.5))
+                                    .text_color(v::c(v::MUTED))
+                                    .child(connecting_label),
+                            )
+                        }),
+                )
+            });
         TrackRowBounds::new(row_idx, self.rendered_row_bounds.clone(), composer_div)
             .into_any_element()
     }

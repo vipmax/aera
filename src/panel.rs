@@ -174,6 +174,7 @@ impl PanelView {
                     .rounded(px(5.))
                     .flex()
                     .items_center()
+                    .gap_1()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.foreground)
@@ -209,6 +210,9 @@ impl PanelView {
                             )
                     })
                     .child(title)
+                    .when(show_back, |el| {
+                        el.child(render_icon(Icon::ChevronDown, 11.0, theme.gutter_foreground))
+                    })
             })
             .when_some(header_extra, gpui::ParentElement::child)
     }

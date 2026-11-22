@@ -4,8 +4,12 @@
 //! used by the chat view and its text input, then create a [`ChatView`] entity
 //! inside any window.
 
+pub mod acp_client;
 pub mod acp_mock;
+pub mod acp_profiles;
+pub mod acp_registry;
 pub mod agent_panel;
+pub mod aura;
 pub mod blocks_ui;
 pub mod chat_selection;
 pub mod chat_view;

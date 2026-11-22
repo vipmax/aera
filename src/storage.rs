@@ -1,5 +1,6 @@
 //! SQLite persistence in `~/aera/aera.db`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -64,6 +65,10 @@ impl Database {
                 visible INTEGER NOT NULL,
                 width   REAL NOT NULL,
                 content TEXT
+            );
+            CREATE TABLE IF NOT EXISTS agent_settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );",
         )?;
         Ok(Self { conn })
@@ -136,6 +141,34 @@ impl Database {
             }
         }
         tx.commit()
+    }
+
+    /// Loads all saved agent settings (`key -> value`).
+    pub fn load_agent_settings(&self) -> Result<BTreeMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM agent_settings")?;
+        let mut rows = stmt.query([])?;
+        let mut settings = BTreeMap::new();
+
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let value: String = row.get(1)?;
+            settings.insert(key, value);
+        }
+
+        Ok(settings)
+    }
+
+    /// Inserts or updates a single agent setting.
+    pub fn save_agent_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO agent_settings (key, value)
+             VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 }
 
@@ -212,5 +245,30 @@ mod tests {
         ];
         db.save_panels(&updated).expect("update");
         assert_eq!(db.load_panels().expect("reload"), Some(updated));
+    }
+
+    #[test]
+    fn saves_and_loads_agent_settings() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        assert!(db.load_agent_settings().expect("empty").is_empty());
+
+        db.save_agent_setting("profile:claude-acp", "claude-acp--work")
+            .expect("save profile");
+        db.save_agent_setting("config:claude-acp--work:model", "claude-sonnet-5.5")
+            .expect("save model");
+        db.save_agent_setting("config:claude-acp--work:model", "gemini-4-hydrogen")
+            .expect("overwrite model");
+
+        let loaded = db.load_agent_settings().expect("load");
+        assert_eq!(
+            loaded.get("profile:claude-acp").map(String::as_str),
+            Some("claude-acp--work")
+        );
+        assert_eq!(
+            loaded
+                .get("config:claude-acp--work:model")
+                .map(String::as_str),
+            Some("gemini-4-hydrogen")
+        );
     }
 }

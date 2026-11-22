@@ -22,6 +22,7 @@ pub enum BlockKind {
     ToolCall,
     Thought,
     Plan,
+    Loading,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +159,42 @@ pub enum ListOp {
     Reset(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub used: u64,
+    pub total: u64,
+}
+
+impl ContextUsage {
+    pub fn percentage(&self) -> u8 {
+        if self.total == 0 {
+            return 0;
+        }
+        ((self.used as f64 / self.total as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    }
+
+    pub fn format_tokens(value: u64) -> String {
+        if value >= 1_000_000 {
+            format!("{:.1}M", value as f64 / 1_000_000.0)
+        } else if value >= 1_000 {
+            format!("{:.1}k", value as f64 / 1_000.0)
+        } else {
+            value.to_string()
+        }
+    }
+
+    pub fn tooltip_text(&self) -> String {
+        format!(
+            "Context usage: {}% ({} / {} tokens)",
+            self.percentage(),
+            Self::format_tokens(self.used),
+            Self::format_tokens(self.total)
+        )
+    }
+}
+
 pub struct ChatSessionModel {
     pub items: Vec<ChatBlockItem>,
     pub is_streaming: bool,
@@ -175,6 +212,7 @@ pub struct ChatSessionModel {
     active_thought_idx: Option<usize>,
     active_thought_buf: String,
     active_plan_idx: Option<usize>,
+    loading_placeholder_idx: Option<usize>,
 
     next_group_id: i32,
     active_group_id: Option<i32>,
@@ -188,6 +226,7 @@ pub struct ChatSessionModel {
     pub stress_batch: usize,
     pub stream_seq: u32,
     pub config_options: Vec<SessionConfigOption>,
+    pub context_usage: Option<ContextUsage>,
 }
 
 impl Default for ChatSessionModel {
@@ -208,6 +247,7 @@ impl Default for ChatSessionModel {
             active_thought_idx: None,
             active_thought_buf: String::new(),
             active_plan_idx: None,
+            loading_placeholder_idx: None,
             next_group_id: 1,
             active_group_id: None,
             active_group_header_idx: None,
@@ -219,11 +259,26 @@ impl Default for ChatSessionModel {
             stress_batch: 3,
             stream_seq: 1,
             config_options: default_mock_config_options(),
+            context_usage: Some(ContextUsage {
+                used: 147_456,
+                total: 204_800,
+            }),
         }
     }
 }
 
 impl ChatSessionModel {
+    pub fn active_streaming_turn_id(&self) -> Option<i32> {
+        if !self.is_streaming {
+            return None;
+        }
+        self.items
+            .iter()
+            .rev()
+            .find(|item| item.author == AuthorRole::Agent)
+            .map(|item| item.turn_id)
+    }
+
     pub fn selected_model_label(&self) -> &str {
         self.config_options
             .iter()
@@ -295,8 +350,39 @@ impl ChatSessionModel {
         self.begin_turn(AuthorRole::Agent);
         self.is_streaming = true;
         self.status_text = "Streaming mock ACP v1…".to_string();
-        let _ = &mut ops;
+
+        let id = self.alloc_id();
+        let loading_item = ChatBlockItem {
+            id,
+            kind: BlockKind::Loading,
+            turn_id: self.current_turn_id,
+            group_id: 0,
+            author: AuthorRole::Agent,
+            is_first_in_turn: true,
+            is_last_in_turn: true,
+            markdown: String::new(),
+            raw_text: "Loading...".to_string(),
+            code_lang: String::new(),
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            plan_lines: Vec::new(),
+            expanded: false,
+        };
+        let loading_idx = self.push_block(loading_item, &mut ops);
+        self.loading_placeholder_idx = Some(loading_idx);
         (seq, ops)
+    }
+
+    pub fn bump_mock_context_usage(&mut self) {
+        let total = self.context_usage.map_or(204_800, |u| u.total.max(1));
+        let prev_pct = self.context_usage.map_or(68, |u| u.percentage());
+        let next_pct = prev_pct.saturating_add(4).min(95);
+        self.context_usage = Some(ContextUsage {
+            used: total * u64::from(next_pct) / 100,
+            total,
+        });
     }
 
     pub fn toggle_expanded(&mut self, idx: usize) -> Vec<ListOp> {
@@ -404,6 +490,40 @@ impl ChatSessionModel {
         self.pending_single_tool_cat = None;
     }
 
+    pub fn finish_acp_turn(&mut self, status_text: impl Into<String>) -> Vec<ListOp> {
+        let mut ops = Vec::new();
+        if let Some(loading_idx) = self.loading_placeholder_idx.take()
+            && self
+                .items
+                .get(loading_idx)
+                .is_some_and(|b| b.kind == BlockKind::Loading)
+        {
+            self.items.remove(loading_idx);
+            ops.push(ListOp::Splice {
+                range: loading_idx..loading_idx + 1,
+                count: 0,
+            });
+        }
+        self.is_streaming = false;
+        self.status_text = status_text.into();
+        self.reset_turn_streaming_state();
+        ops
+    }
+
+    pub fn push_system_error(&mut self, message: &str) -> Vec<ListOp> {
+        let mut ops = Vec::new();
+        self.begin_turn(AuthorRole::Agent);
+        self.clear_active_tool_group();
+        for block in split_markdown_blocks(&format!("**Error:** {message}")) {
+            let item = self.make_text_block(AuthorRole::Agent, block);
+            self.push_block(item, &mut ops);
+        }
+        self.is_streaming = false;
+        self.status_text = format!("Error: {message}");
+        self.reset_turn_streaming_state();
+        ops
+    }
+
     fn reset_turn_streaming_state(&mut self) {
         self.active_msg_key = None;
         self.active_msg_start_idx = None;
@@ -412,6 +532,7 @@ impl ChatSessionModel {
         self.active_thought_idx = None;
         self.active_thought_buf.clear();
         self.active_plan_idx = None;
+        self.loading_placeholder_idx = None;
         self.clear_active_tool_group();
     }
 
@@ -440,6 +561,20 @@ impl ChatSessionModel {
     }
 
     fn push_block(&mut self, mut item: ChatBlockItem, ops: &mut Vec<ListOp>) -> usize {
+        if item.kind != BlockKind::Loading
+            && let Some(loading_idx) = self.loading_placeholder_idx.take()
+            && self
+                .items
+                .get(loading_idx)
+                .is_some_and(|b| b.kind == BlockKind::Loading && b.turn_id == item.turn_id)
+        {
+            item.is_first_in_turn = true;
+            item.is_last_in_turn = true;
+            self.items[loading_idx] = item;
+            ops.push(ListOp::Remeasure(loading_idx..loading_idx + 1));
+            return loading_idx;
+        }
+
         let turn_id = item.turn_id;
         let has_turn_items = self
             .items
@@ -776,6 +911,14 @@ impl ChatSessionModel {
                 if all_done && self.is_streaming {
                     self.is_streaming = false;
                     self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
+                }
+            }
+            SessionUpdate::UsageUpdate(usage) => {
+                if usage.size > 0 {
+                    self.context_usage = Some(ContextUsage {
+                        used: usage.used,
+                        total: usage.size,
+                    });
                 }
             }
             _ => {}
