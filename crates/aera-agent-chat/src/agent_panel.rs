@@ -113,6 +113,39 @@ impl AgentSessionStore {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SessionListKind {
+    Empty,
+    Popover,
+}
+
+impl SessionListKind {
+    const fn row_prefix(self) -> &'static str {
+        match self {
+            Self::Empty => "running-agent-session",
+            Self::Popover => "popover-agent-session",
+        }
+    }
+
+    const fn scroll_id(self) -> &'static str {
+        match self {
+            Self::Empty => "running-agent-session-scroll",
+            Self::Popover => "popover-agent-session-scroll",
+        }
+    }
+
+    const fn max_height(self) -> f32 {
+        match self {
+            Self::Empty => 260.0,
+            Self::Popover => 340.0,
+        }
+    }
+
+    const fn show_new(self) -> bool {
+        matches!(self, Self::Popover)
+    }
+}
+
 struct SessionContextMenu {
     session_id: usize,
     short_id: SharedString,
@@ -371,14 +404,14 @@ impl AgentPanel {
 
     fn render_sessions_section(
         &self,
-        id_prefix: &'static str,
+        kind: SessionListKind,
         highlight_id: Option<usize>,
-        show_new: bool,
         scroll_handle: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let store = self.store.read(cx);
         let count = store.sessions().len();
+        let row_prefix = kind.row_prefix();
         let rows: Vec<_> = store
             .sessions()
             .iter()
@@ -399,7 +432,7 @@ impl AgentPanel {
                 let profile = session.profile;
 
                 div()
-                    .id((id_prefix, id))
+                    .id((row_prefix, id))
                     .w_full()
                     .px(px(10.))
                     .py(px(8.))
@@ -482,7 +515,7 @@ impl AgentPanel {
                             .text_color(v::c(v::DIM))
                             .child(format!("RUNNING ({count})")),
                     )
-                    .when(show_new, |d| {
+                    .when(kind.show_new(), |d| {
                         d.child(
                             div()
                                 .id("sessions-popover-new")
@@ -513,9 +546,9 @@ impl AgentPanel {
                     .border_color(v::c(v::BORDER))
                     .child(
                         div()
-                            .id(SharedString::from(format!("{id_prefix}-scroll")))
+                            .id(kind.scroll_id())
                             .w_full()
-                            .max_h(px(if show_new { 340.0 } else { 260.0 }))
+                            .max_h(px(kind.max_height()))
                             .overflow_y_scroll()
                             .track_scroll(scroll_handle)
                             .flex()
@@ -564,9 +597,8 @@ impl AgentPanel {
 
     fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_sessions_section(
-            "running-agent-session",
+            SessionListKind::Empty,
             self.last_selected,
-            false,
             &self.empty_scroll,
             cx,
         )
@@ -730,7 +762,7 @@ impl AgentPanel {
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| this.close_sessions_popover(cx)),
             )
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(deferred(
                 anchored()
                     .anchor(Anchor::TopLeft)
@@ -748,11 +780,10 @@ impl AgentPanel {
                             .shadow_md()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(self.render_sessions_section(
-                                "popover-agent-session",
+                                SessionListKind::Popover,
                                 self.active_session,
-                                true,
                                 &self.popover_scroll,
                                 cx,
                             )),
