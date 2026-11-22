@@ -2,12 +2,14 @@
 
 use std::rc::Rc;
 
+use aera_agent_chat::ChatView;
 use gpui::{
-    App, Context, CursorStyle, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
-    Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Render, Styled, Window, actions, div, px,
+    App, AppContext as _, Context, CursorStyle, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyBinding, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, Styled, Window, actions, div, px,
 };
 
+use crate::content::PanelContent;
 use crate::icons::Icon;
 use crate::layout::{DIVIDER_WIDTH, Layout, PanelId};
 use crate::panel::{EventHandler, PanelEvent, PanelView};
@@ -34,6 +36,7 @@ const TRAFFIC_LIGHTS_INSET: f32 = 80.0;
 
 /// Registers global key bindings, the menu bar and application-level actions.
 pub fn init(cx: &mut App) {
+    aera_agent_chat::init(cx);
     bind_keys(cx);
     set_menus(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -89,6 +92,7 @@ pub struct AeraApp {
     focus_handle: FocusHandle,
     workspace: Workspace,
     theme: &'static Theme,
+    agent_chat: Option<Entity<ChatView>>,
 }
 
 impl AeraApp {
@@ -97,6 +101,7 @@ impl AeraApp {
             focus_handle: cx.focus_handle(),
             workspace: Workspace::default(),
             theme: Theme::default_theme(),
+            agent_chat: None,
         }
     }
 
@@ -253,14 +258,21 @@ impl AeraApp {
             .flex_row()
             .overflow_hidden();
         for (position, &(id, frame)) in visible.iter().enumerate() {
-            row = row.child(PanelView::new(
+            let state = self.workspace.panel(id);
+            let mut panel = PanelView::new(
                 id,
-                self.workspace.panel(id),
+                state,
                 frame,
                 self.theme,
                 occupancy,
                 Rc::clone(&on_event),
-            ));
+            );
+            if state.content == Some(PanelContent::Agent)
+                && let Some(chat) = &self.agent_chat
+            {
+                panel = panel.body(chat.clone());
+            }
+            row = row.child(panel);
             if position + 1 < visible.len() {
                 row = row.child(self.render_divider(Divider::after(id, center_visible), cx));
             }
@@ -301,6 +313,11 @@ impl Focusable for AeraApp {
 
 impl Render for AeraApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.agent_chat.is_none() && self.workspace.occupancy().of(PanelContent::Agent).is_some()
+        {
+            self.agent_chat = Some(cx.new(|cx| ChatView::new(window, cx).with_titlebar(false)));
+        }
+
         let layout = self.workspace.layout(viewport_width(window));
         let body = if layout.is_empty() {
             self.render_empty_state(cx).into_any_element()

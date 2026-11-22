@@ -1,0 +1,791 @@
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui::{
+    App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId, FontWeight,
+    GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId, ListState, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout, Window, px,
+    quad, rgba, size,
+};
+
+use crate::model::{BlockKind, ChatBlockItem};
+use crate::theme_vesper as v;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextAnchor {
+    pub item_id: u64,
+    pub offset: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatSelection {
+    pub anchor: TextAnchor,
+    pub focus: TextAnchor,
+}
+
+#[derive(Clone)]
+pub struct RenderedTextBlock {
+    pub item_id: u64,
+    pub idx: usize,
+    pub plain: SharedString,
+    pub bounds: Bounds<Pixels>,
+    pub layout: TextLayout,
+}
+
+pub struct PrepaintReset {
+    registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
+    row_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
+    on_move: Option<Box<dyn FnMut(&MouseMoveEvent, &mut Window, &mut App) + 'static>>,
+    on_up: Option<Box<dyn FnMut(&MouseUpEvent, &mut Window, &mut App) + 'static>>,
+}
+
+impl PrepaintReset {
+    pub fn new(
+        registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
+        row_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
+        on_move: impl FnMut(&MouseMoveEvent, &mut Window, &mut App) + 'static,
+        on_up: impl FnMut(&MouseUpEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            registry,
+            row_bounds,
+            on_move: Some(Box::new(on_move)),
+            on_up: Some(Box::new(on_up)),
+        }
+    }
+}
+
+impl Element for PrepaintReset {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (window.request_layout(gpui::Style::default(), [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        self.registry.borrow_mut().clear();
+        self.row_bounds.borrow_mut().clear();
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        if let Some(mut on_move) = self.on_move.take() {
+            window.on_mouse_event::<MouseMoveEvent>(move |ev, phase, window, cx| {
+                if phase == DispatchPhase::Bubble {
+                    on_move(ev, window, cx);
+                }
+            });
+        }
+        if let Some(mut on_up) = self.on_up.take() {
+            window.on_mouse_event::<MouseUpEvent>(move |ev, phase, window, cx| {
+                if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                    on_up(ev, window, cx);
+                }
+            });
+        }
+    }
+}
+
+pub struct PostListSync {
+    list_state: ListState,
+    on_prepaint: Option<Box<dyn FnMut(&mut Window, &mut App) + 'static>>,
+}
+
+impl PostListSync {
+    pub fn new(
+        list_state: ListState,
+        on_prepaint: impl FnMut(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            list_state,
+            on_prepaint: Some(Box::new(on_prepaint)),
+        }
+    }
+}
+
+impl Element for PostListSync {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (window.request_layout(gpui::Style::default(), [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(mut f) = self.on_prepaint.take() {
+            f(window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let vp = self.list_state.viewport_bounds();
+        let max_y = self.list_state.max_offset_for_scrollbar().y;
+        let vp_h = vp.size.height;
+        if max_y > px(1.) && vp_h > px(14.) {
+            let count = self.list_state.item_count();
+            let cur_y = if self.list_state.logical_scroll_top().item_ix >= count {
+                max_y
+            } else {
+                (-self.list_state.scroll_px_offset_for_scrollbar().y).clamp(px(0.), max_y)
+            };
+            let max_f: f32 = max_y.into();
+            let vp_f: f32 = vp_h.into();
+            let cur_f: f32 = cur_y.into();
+            let track_h = (vp_f - 12.0).max(12.0);
+            let thumb_h = (track_h * (vp_f / (max_f + vp_f))).clamp(20.0, track_h);
+            let max_travel = (track_h - thumb_h).max(0.0);
+            let top_off = if max_f > 0.0 {
+                (cur_f / max_f).clamp(0.0, 1.0) * max_travel
+            } else {
+                0.0
+            };
+            let thumb_bounds = Bounds::new(
+                gpui::point(vp.right() - px(9.), vp.top() + px(6. + top_off)),
+                size(px(5.), px(thumb_h)),
+            );
+            window.paint_quad(quad(
+                thumb_bounds,
+                Corners::all(px(2.5)),
+                v::c(0x3A3A42),
+                Edges::default(),
+                gpui::transparent_black(),
+                BorderStyle::default(),
+            ));
+        }
+    }
+}
+
+pub struct TrackRowBounds<E> {
+    inner: E,
+    row_idx: usize,
+    row_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
+}
+
+impl<E> TrackRowBounds<E> {
+    pub fn new(
+        row_idx: usize,
+        row_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
+        inner: E,
+    ) -> Self {
+        Self {
+            inner,
+            row_idx,
+            row_bounds,
+        }
+    }
+}
+
+impl<E: Element> Element for TrackRowBounds<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = E::PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        self.inner.id()
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        self.inner.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.inner.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let state = self
+            .inner
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx);
+        self.row_bounds.borrow_mut().push((self.row_idx, bounds));
+        state
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.paint(
+            id,
+            inspector_id,
+            bounds,
+            request_layout,
+            prepaint,
+            window,
+            cx,
+        );
+    }
+}
+
+pub struct SelectableText {
+    inner: StyledText,
+    item_id: u64,
+    item_idx: usize,
+    plain: SharedString,
+    registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
+}
+
+impl SelectableText {
+    pub fn new(
+        inner: StyledText,
+        item_id: u64,
+        item_idx: usize,
+        plain: SharedString,
+        registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
+    ) -> Self {
+        Self {
+            inner,
+            item_id,
+            item_idx,
+            plain,
+            registry,
+        }
+    }
+}
+
+impl Element for SelectableText {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.inner.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.inner
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx);
+        self.registry.borrow_mut().push(RenderedTextBlock {
+            item_id: self.item_id,
+            idx: self.item_idx,
+            plain: self.plain.clone(),
+            bounds,
+            layout: self.inner.layout().clone(),
+        });
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.paint(
+            id,
+            inspector_id,
+            bounds,
+            request_layout,
+            prepaint,
+            window,
+            cx,
+        );
+    }
+}
+
+/// Parses inline markdown (`# ` headings, `**bold**`, `` `code` ``) into plain display
+/// text and non-overlapping highlight spans so layout offsets match extracted plain text 1:1.
+pub fn parse_markdown_inline(
+    src: &str,
+    base_color: Hsla,
+    bold_color: Hsla,
+) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let mut trimmed = src.trim_end();
+    for prefix in ["### ", "## ", "# "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            trimmed = rest;
+            break;
+        }
+    }
+
+    let mut plain = String::with_capacity(trimmed.len());
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"**") {
+            if let Some(end_rel) = trimmed[i + 2..].find("**") {
+                let inner = &trimmed[i + 2..i + 2 + end_rel];
+                let start = plain.len();
+                plain.push_str(inner);
+                let end = plain.len();
+                if start < end {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(bold_color),
+                            font_weight: Some(FontWeight::BOLD),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                i += 2 + end_rel + 2;
+                continue;
+            }
+        }
+        if bytes[i] == b'`' {
+            if let Some(end_rel) = trimmed[i + 1..].find('`') {
+                let inner = &trimmed[i + 1..i + 1 + end_rel];
+                let start = plain.len();
+                plain.push_str(inner);
+                let end = plain.len();
+                if start < end {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(v::c(v::MINT)),
+                            background_color: Some(v::c(v::CONTROL)),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                i += 1 + end_rel + 1;
+                continue;
+            }
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        plain.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if highlights.is_empty() && !plain.is_empty() {
+        highlights.push((
+            0..plain.len(),
+            HighlightStyle {
+                color: Some(base_color),
+                ..Default::default()
+            },
+        ));
+    }
+
+    (plain, highlights)
+}
+
+pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
+    match item.kind {
+        BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
+            let (plain, _) = parse_markdown_inline(&item.markdown, v::c(v::TEXT), v::c(v::FG));
+            Some(plain)
+        }
+        BlockKind::Code => Some(item.raw_text.clone()),
+        _ => None,
+    }
+}
+
+/// Merges a selection background range with existing non-overlapping highlights,
+/// producing strictly sorted, non-overlapping spans required by `StyledText::with_highlights`.
+pub fn merge_selection_highlights(
+    text_len: usize,
+    base: Vec<(Range<usize>, HighlightStyle)>,
+    sel: Option<Range<usize>>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let Some(sel) = sel.filter(|r| !r.is_empty() && r.start < text_len) else {
+        return base;
+    };
+    let sel_start = sel.start.min(text_len);
+    let sel_end = sel.end.min(text_len);
+    let sel_bg: Hsla = rgba(0xffc79940).into();
+
+    let mut pts = Vec::with_capacity(base.len() * 2 + 4);
+    pts.push(0);
+    pts.push(text_len);
+    pts.push(sel_start);
+    pts.push(sel_end);
+    for (r, _) in &base {
+        pts.push(r.start.min(text_len));
+        pts.push(r.end.min(text_len));
+    }
+    pts.sort_unstable();
+    pts.dedup();
+
+    let mut out = Vec::with_capacity(pts.len());
+    for win in pts.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        if a >= b {
+            continue;
+        }
+        let in_sel = a >= sel_start && b <= sel_end;
+        let base_style = base
+            .iter()
+            .find(|(r, _)| a >= r.start && b <= r.end)
+            .map(|(_, s)| s.clone());
+
+        match (base_style, in_sel) {
+            (Some(mut style), true) => {
+                style.background_color = Some(sel_bg);
+                out.push((a..b, style));
+            }
+            (Some(style), false) => out.push((a..b, style)),
+            (None, true) => out.push((
+                a..b,
+                HighlightStyle {
+                    background_color: Some(sel_bg),
+                    ..Default::default()
+                },
+            )),
+            (None, false) => {}
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedSelection {
+    pub start_ix: usize,
+    pub end_ix: usize,
+    pub start_offset: usize,
+    pub end_offset: usize,
+}
+
+impl ResolvedSelection {
+    pub fn range_for_index(&self, item_idx: usize, plain_len: usize) -> Option<Range<usize>> {
+        if item_idx < self.start_ix || item_idx > self.end_ix {
+            return None;
+        }
+        let s = if item_idx == self.start_ix {
+            self.start_offset.min(plain_len)
+        } else {
+            0
+        };
+        let e = if item_idx == self.end_ix {
+            self.end_offset.min(plain_len)
+        } else {
+            plain_len
+        };
+        (s < e).then_some(s..e)
+    }
+}
+
+impl ChatSelection {
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.focus
+    }
+
+    pub fn ordered(
+        &self,
+        items: &[ChatBlockItem],
+    ) -> Option<(usize, usize, TextAnchor, TextAnchor)> {
+        let mut a_ix = None;
+        let mut f_ix = None;
+        for (ix, item) in items.iter().enumerate() {
+            if item.id == self.anchor.item_id {
+                a_ix = Some(ix);
+            }
+            if item.id == self.focus.item_id {
+                f_ix = Some(ix);
+            }
+            if a_ix.is_some() && f_ix.is_some() {
+                break;
+            }
+        }
+        let (a_ix, f_ix) = (a_ix?, f_ix?);
+        if (a_ix, self.anchor.offset) <= (f_ix, self.focus.offset) {
+            Some((a_ix, f_ix, self.anchor, self.focus))
+        } else {
+            Some((f_ix, a_ix, self.focus, self.anchor))
+        }
+    }
+
+    pub fn resolve(&self, items: &[ChatBlockItem]) -> Option<ResolvedSelection> {
+        let (start_ix, end_ix, start, end) = self.ordered(items)?;
+        Some(ResolvedSelection {
+            start_ix,
+            end_ix,
+            start_offset: start.offset,
+            end_offset: end.offset,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn range_for_item(
+        &self,
+        item_idx: usize,
+        plain_len: usize,
+        items: &[ChatBlockItem],
+    ) -> Option<Range<usize>> {
+        self.resolve(items)?.range_for_index(item_idx, plain_len)
+    }
+
+    pub fn extract_text(&self, items: &[ChatBlockItem]) -> String {
+        let Some((start_ix, end_ix, start, end)) = self.ordered(items) else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        for ix in start_ix..=end_ix {
+            let Some(plain) = plain_text_for_item(&items[ix]) else {
+                continue;
+            };
+            let s = if ix == start_ix {
+                clamp_char_boundary(&plain, start.offset)
+            } else {
+                0
+            };
+            let e = if ix == end_ix {
+                clamp_char_boundary(&plain, end.offset)
+            } else {
+                plain.len()
+            };
+            if s < e {
+                parts.push(plain[s..e].to_string());
+            }
+        }
+        parts.join("\n")
+    }
+}
+
+pub fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+pub fn word_range_at(s: &str, raw_offset: usize) -> Range<usize> {
+    if s.is_empty() {
+        return 0..0;
+    }
+    let off = clamp_char_boundary(s, raw_offset).min(s.len());
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+
+    let probe = if off == s.len() {
+        s.char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
+    } else {
+        off
+    };
+    let Some(ch) = s[probe..].chars().next() else {
+        return off..off;
+    };
+    if !is_word(ch) {
+        let next = probe + ch.len_utf8();
+        return probe..next;
+    }
+
+    let start = s[..probe]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_word(*c))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let end = s[probe..]
+        .char_indices()
+        .find(|(_, c)| !is_word(*c))
+        .map(|(i, _)| probe + i)
+        .unwrap_or(s.len());
+    start..end
+}
+
+pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Option<TextAnchor> {
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&RenderedTextBlock> = blocks.iter().collect();
+    sorted.sort_by_key(|b| b.idx);
+
+    // Direct vertical hit inside or overlapping a block's band
+    for blk in &sorted {
+        if pos.y >= blk.bounds.top() && pos.y <= blk.bounds.bottom() {
+            let idx = match blk.layout.index_for_position(pos) {
+                Ok(i) | Err(i) => i,
+            };
+            return Some(TextAnchor {
+                item_id: blk.item_id,
+                offset: clamp_char_boundary(&blk.plain, idx),
+            });
+        }
+    }
+
+    // Above first visible text block -> start of first block; in gap -> start of next block
+    for blk in &sorted {
+        if pos.y < blk.bounds.top() {
+            return Some(TextAnchor {
+                item_id: blk.item_id,
+                offset: 0,
+            });
+        }
+    }
+
+    // Below last visible text block -> end of last block
+    let last = sorted.last().unwrap();
+    Some(TextAnchor {
+        item_id: last.item_id,
+        offset: last.plain.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ChatSessionModel;
+
+    #[test]
+    fn merges_selection_into_sorted_non_overlapping_ranges() {
+        let text = "Hello bold world";
+        let base = vec![(
+            6..10,
+            HighlightStyle {
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+        )];
+        let merged = merge_selection_highlights(text.len(), base, Some(3..8));
+        let mut cursor = 0;
+        for (r, _) in &merged {
+            assert!(r.start >= cursor && r.start < r.end && r.end <= text.len());
+            cursor = r.end;
+        }
+        assert_eq!(merged.len(), 3); // 3..6, 6..8 (bold+sel), 8..10 (bold)
+        assert!(merged[0].1.background_color.is_some());
+        assert!(merged[1].1.background_color.is_some());
+        assert_eq!(merged[1].1.font_weight, Some(FontWeight::BOLD));
+        assert!(merged[2].1.background_color.is_none());
+        assert_eq!(merged[2].1.font_weight, Some(FontWeight::BOLD));
+    }
+
+    #[test]
+    fn extracts_cross_block_selection_even_reversed() {
+        let mut model = ChatSessionModel::default();
+        model.load_initial_demo();
+        let text_indices: Vec<usize> = model
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| plain_text_for_item(b).map(|_| i))
+            .take(3)
+            .collect();
+        assert!(text_indices.len() >= 2);
+        let first_id = model.items[text_indices[0]].id;
+        let second_id = model.items[text_indices[1]].id;
+        let second_plain = plain_text_for_item(&model.items[text_indices[1]]).unwrap();
+
+        let sel = ChatSelection {
+            anchor: TextAnchor {
+                item_id: second_id,
+                offset: second_plain.len().min(6),
+            },
+            focus: TextAnchor {
+                item_id: first_id,
+                offset: 0,
+            },
+        };
+        let extracted = sel.extract_text(&model.items);
+        assert!(extracted.contains('\n'));
+        assert!(!extracted.is_empty());
+    }
+
+    #[test]
+    fn double_click_word_boundary_works_for_cyrillic_and_identifiers() {
+        let s = "Привет, gpui_list!";
+        let r1 = word_range_at(s, 4);
+        assert_eq!(&s[r1], "Привет");
+        let r2 = word_range_at(s, "Привет, g".len() + 3);
+        assert_eq!(&s[r2], "gpui_list");
+    }
+}

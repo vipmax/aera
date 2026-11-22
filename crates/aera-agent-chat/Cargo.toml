@@ -1,0 +1,18 @@
+[package]
+name = "aera-agent-chat"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Reusable GPUI agent chat component with markdown, selection and ACP support"
+publish = false
+
+[dependencies]
+gpui = { workspace = true }
+agent-client-protocol = { workspace = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"

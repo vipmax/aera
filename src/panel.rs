@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, CursorStyle, FontWeight, InteractiveElement, IntoElement, ParentElement, RenderOnce,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div, prelude::*, px,
-    uniform_list,
+    AnyElement, App, CursorStyle, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div,
+    prelude::*, px, uniform_list,
 };
 
 use crate::content::PanelContent;
@@ -48,6 +48,7 @@ pub struct PanelView {
     scroll_handle: UniformListScrollHandle,
     occupancy: Occupancy,
     on_event: EventHandler,
+    custom_body: Option<AnyElement>,
 }
 
 impl PanelView {
@@ -68,10 +69,17 @@ impl PanelView {
             scroll_handle: state.scroll_handle.clone(),
             occupancy,
             on_event,
+            custom_body: None,
         }
     }
 
-    fn render_header(&self, content: PanelContent) -> impl IntoElement {
+    /// Replaces the default placeholder list with a custom element.
+    pub fn body(mut self, body: impl IntoElement) -> Self {
+        self.custom_body = Some(body.into_any_element());
+        self
+    }
+
+    fn render_header(&self, content: PanelContent) -> impl IntoElement + use<> {
         let theme = self.theme;
         let id = self.id;
         let on_event = Rc::clone(&self.on_event);
@@ -188,13 +196,19 @@ impl RenderOnce for PanelView {
             ));
         };
 
-        container.child(self.render_header(content)).child(
+        let header = self.render_header(content);
+        let body = match self.custom_body {
+            Some(body) => body,
+            None => self.render_list().into_any_element(),
+        };
+
+        container.child(header).child(
             div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
-                .child(self.render_list()),
+                .child(body),
         )
     }
 }

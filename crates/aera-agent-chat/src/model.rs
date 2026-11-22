@@ -1,0 +1,857 @@
+use std::collections::HashMap;
+use std::ops::Range;
+
+use agent_client_protocol::v1::schema::{
+    ContentBlock, PlanEntryStatus, SessionId, SessionNotification, SessionUpdate, ToolCallContent,
+    ToolCallStatus, ToolCallUpdateFields, ToolKind,
+};
+
+use crate::acp_mock::{
+    initial_mock_notifications, stress_mock_notifications, stress_tools_notifications,
+    user_notification,
+};
+use crate::markdown::{ParsedBlockKind, split_markdown_blocks};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockKind {
+    Text,
+    Heading,
+    ListItem,
+    Code,
+    ToolGroup,
+    ToolCall,
+    Thought,
+    Plan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorRole {
+    User,
+    Agent,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlanLine {
+    pub mark: &'static str,
+    pub done: bool,
+    pub in_progress: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatBlockItem {
+    pub id: u64,
+    pub kind: BlockKind,
+    pub turn_id: i32,
+    pub group_id: i32,
+    pub author: AuthorRole,
+    pub is_first_in_turn: bool,
+    pub is_last_in_turn: bool,
+    pub markdown: String,
+    pub raw_text: String,
+    pub code_lang: String,
+    pub tool_id: String,
+    pub tool_title: String,
+    pub tool_status: String,
+    pub tool_detail: String,
+    pub plan_lines: Vec<PlanLine>,
+    pub expanded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ListOp {
+    Splice { range: Range<usize>, count: usize },
+    Remeasure(Range<usize>),
+    Reset(usize),
+}
+
+pub struct ChatSessionModel {
+    pub items: Vec<ChatBlockItem>,
+    pub is_streaming: bool,
+    pub status_text: String,
+
+    pub session_id: SessionId,
+    next_item_id: u64,
+    next_turn_id: i32,
+    current_turn_id: i32,
+    current_turn_role: Option<AuthorRole>,
+    active_msg_key: Option<String>,
+    active_msg_start_idx: Option<usize>,
+    active_msg_len: usize,
+    active_markdown_buf: String,
+    active_thought_idx: Option<usize>,
+    active_thought_buf: String,
+    active_plan_idx: Option<usize>,
+
+    next_group_id: i32,
+    active_group_id: Option<i32>,
+    active_group_header_idx: Option<usize>,
+    active_group_counts: Vec<(String, usize)>,
+    pending_single_tool_idx: Option<usize>,
+    pending_single_tool_cat: Option<String>,
+    collapsed_groups: HashMap<i32, Vec<ChatBlockItem>>,
+
+    tool_index_by_id: HashMap<String, usize>,
+    pub stress_batch: usize,
+    pub stream_seq: u32,
+}
+
+impl Default for ChatSessionModel {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            is_streaming: false,
+            status_text: "Mock ACP v1 · Ready".to_string(),
+            session_id: SessionId::new("acp-mock-session-1"),
+            next_item_id: 1,
+            next_turn_id: 1,
+            current_turn_id: 0,
+            current_turn_role: None,
+            active_msg_key: None,
+            active_msg_start_idx: None,
+            active_msg_len: 0,
+            active_markdown_buf: String::new(),
+            active_thought_idx: None,
+            active_thought_buf: String::new(),
+            active_plan_idx: None,
+            next_group_id: 1,
+            active_group_id: None,
+            active_group_header_idx: None,
+            active_group_counts: Vec::new(),
+            pending_single_tool_idx: None,
+            pending_single_tool_cat: None,
+            collapsed_groups: HashMap::new(),
+            tool_index_by_id: HashMap::new(),
+            stress_batch: 3,
+            stream_seq: 1,
+        }
+    }
+}
+
+impl ChatSessionModel {
+    pub fn load_initial_demo(&mut self) -> ListOp {
+        let notifs = initial_mock_notifications(&self.session_id);
+        for notif in notifs {
+            let _ = self.apply_acp_notification(notif);
+        }
+        self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
+        ListOp::Reset(self.items.len())
+    }
+
+    pub fn reset_demo(&mut self) -> ListOp {
+        self.items.clear();
+        self.next_turn_id = 1;
+        self.current_turn_id = 0;
+        self.current_turn_role = None;
+        self.reset_turn_streaming_state();
+        self.next_group_id = 1;
+        self.collapsed_groups.clear();
+        self.tool_index_by_id.clear();
+        self.stress_batch = 3;
+        self.load_initial_demo()
+    }
+
+    pub fn append_stress_history(&mut self) -> Vec<ListOp> {
+        self.stress_batch += 1;
+        let batch = stress_mock_notifications(&self.session_id, self.stress_batch);
+        let mut ops = Vec::new();
+        for notif in batch {
+            ops.extend(self.apply_acp_notification(notif));
+        }
+        self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
+        ops
+    }
+
+    pub fn append_stress_tools(&mut self, tool_count: usize) -> Vec<ListOp> {
+        self.stress_batch += 1;
+        let batch = stress_tools_notifications(&self.session_id, self.stress_batch, tool_count);
+        let mut ops = Vec::new();
+        for notif in batch {
+            ops.extend(self.apply_acp_notification(notif));
+        }
+        self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
+        ops
+    }
+
+    pub fn begin_user_and_agent_turn(&mut self, text: &str) -> (u32, Vec<ListOp>) {
+        self.stream_seq += 1;
+        let seq = self.stream_seq;
+        let user_notif = user_notification(&self.session_id, &format!("user-live-{seq}"), text);
+        let mut ops = self.apply_acp_notification(user_notif);
+        self.begin_turn(AuthorRole::Agent);
+        self.is_streaming = true;
+        self.status_text = "Streaming mock ACP v1…".to_string();
+        let _ = &mut ops;
+        (seq, ops)
+    }
+
+    pub fn toggle_expanded(&mut self, idx: usize) -> Vec<ListOp> {
+        let Some(mut item) = self.items.get(idx).cloned() else {
+            return Vec::new();
+        };
+
+        if item.kind == BlockKind::ToolGroup {
+            let gid = item.group_id;
+            if item.expanded {
+                let mut children = Vec::new();
+                let mut remove_end = idx + 1;
+                while let Some(next) = self.items.get(remove_end) {
+                    if next.kind == BlockKind::ToolCall && next.group_id == gid {
+                        remove_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let removed_count = remove_end - (idx + 1);
+                let mut last_was_last_in_turn = false;
+                if removed_count > 0 {
+                    children.extend(self.items.drain((idx + 1)..remove_end));
+                    if let Some(last) = children.last() {
+                        last_was_last_in_turn = last.is_last_in_turn;
+                    }
+                }
+                item.expanded = false;
+                if last_was_last_in_turn {
+                    item.is_last_in_turn = true;
+                }
+                self.items[idx] = item;
+                self.collapsed_groups.insert(gid, children);
+                self.rebuild_tool_and_group_indices();
+                self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
+                return vec![
+                    ListOp::Splice {
+                        range: (idx + 1)..remove_end,
+                        count: 0,
+                    },
+                    ListOp::Remeasure(idx..idx + 1),
+                ];
+            } else {
+                item.expanded = true;
+                let header_was_last = item.is_last_in_turn;
+                if header_was_last {
+                    item.is_last_in_turn = false;
+                }
+                self.items[idx] = item;
+                let mut inserted_count = 0;
+                if let Some(mut children) = self.collapsed_groups.remove(&gid) {
+                    let len = children.len();
+                    for (offset, child) in children.iter_mut().enumerate() {
+                        child.is_first_in_turn = false;
+                        child.is_last_in_turn = header_was_last && (offset + 1 == len);
+                    }
+                    inserted_count = len;
+                    self.items.splice((idx + 1)..(idx + 1), children);
+                }
+                self.rebuild_tool_and_group_indices();
+                self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
+                return vec![
+                    ListOp::Splice {
+                        range: (idx + 1)..(idx + 1),
+                        count: inserted_count,
+                    },
+                    ListOp::Remeasure(idx..idx + 1),
+                ];
+            }
+        }
+
+        item.expanded = !item.expanded;
+        self.items[idx] = item;
+        vec![ListOp::Remeasure(idx..idx + 1)]
+    }
+
+    pub fn next_turn_start_index(&self, turn_id: i32) -> Option<usize> {
+        // `items` are appended monotonically by `turn_id`, so binary search is O(log N).
+        let idx = self.items.partition_point(|b| b.turn_id <= turn_id);
+        self.items
+            .get(idx)
+            .filter(|b| b.is_first_in_turn)
+            .map(|_| idx)
+    }
+
+    pub fn turn_first_index(&self, turn_id: i32) -> Option<usize> {
+        let idx = self.items.partition_point(|b| b.turn_id < turn_id);
+        self.items
+            .get(idx)
+            .filter(|b| b.turn_id == turn_id && b.is_first_in_turn)
+            .map(|_| idx)
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_item_id;
+        self.next_item_id += 1;
+        id
+    }
+
+    fn clear_active_tool_group(&mut self) {
+        self.active_group_id = None;
+        self.active_group_header_idx = None;
+        self.active_group_counts.clear();
+        self.pending_single_tool_idx = None;
+        self.pending_single_tool_cat = None;
+    }
+
+    fn reset_turn_streaming_state(&mut self) {
+        self.active_msg_key = None;
+        self.active_msg_start_idx = None;
+        self.active_msg_len = 0;
+        self.active_markdown_buf.clear();
+        self.active_thought_idx = None;
+        self.active_thought_buf.clear();
+        self.active_plan_idx = None;
+        self.clear_active_tool_group();
+    }
+
+    fn begin_turn(&mut self, role: AuthorRole) {
+        if self.current_turn_id == 0 || self.current_turn_role.as_ref() != Some(&role) {
+            self.current_turn_id = self.next_turn_id;
+            self.next_turn_id += 1;
+            self.current_turn_role = Some(role);
+            self.reset_turn_streaming_state();
+        }
+    }
+
+    fn rebuild_tool_and_group_indices(&mut self) {
+        self.tool_index_by_id.clear();
+        let active_gid = self.active_group_id;
+        if active_gid.is_some() {
+            self.active_group_header_idx = None;
+        }
+        for (idx, item) in self.items.iter().enumerate() {
+            if item.kind == BlockKind::ToolCall && !item.tool_id.is_empty() {
+                self.tool_index_by_id.insert(item.tool_id.clone(), idx);
+            } else if item.kind == BlockKind::ToolGroup && Some(item.group_id) == active_gid {
+                self.active_group_header_idx = Some(idx);
+            }
+        }
+    }
+
+    fn push_block(&mut self, mut item: ChatBlockItem, ops: &mut Vec<ListOp>) -> usize {
+        let turn_id = item.turn_id;
+        let has_turn_items = self
+            .items
+            .last()
+            .is_some_and(|prev| prev.turn_id == turn_id);
+
+        item.is_first_in_turn = !has_turn_items;
+        item.is_last_in_turn = true;
+
+        if has_turn_items {
+            let prev_idx = self.items.len() - 1;
+            if let Some(prev) = self.items.get_mut(prev_idx) {
+                if prev.is_last_in_turn {
+                    prev.is_last_in_turn = false;
+                    ops.push(ListOp::Remeasure(prev_idx..prev_idx + 1));
+                }
+            }
+        }
+
+        let idx = self.items.len();
+        self.items.push(item);
+        ops.push(ListOp::Splice {
+            range: idx..idx,
+            count: 1,
+        });
+        idx
+    }
+
+    fn bump_group_count(&mut self, category: &str) {
+        if let Some((_, count)) = self
+            .active_group_counts
+            .iter_mut()
+            .find(|(cat, _)| cat == category)
+        {
+            *count += 1;
+        } else {
+            self.active_group_counts.push((category.to_string(), 1));
+        }
+    }
+
+    fn format_group_title(&self) -> String {
+        let parts: Vec<String> = self
+            .active_group_counts
+            .iter()
+            .map(|(cat, count)| format!("{count} {cat}"))
+            .collect();
+        format!("worked ({})", parts.join(", "))
+    }
+
+    pub fn apply_acp_notification(&mut self, notif: SessionNotification) -> Vec<ListOp> {
+        let mut ops = Vec::new();
+        match notif.update {
+            SessionUpdate::UserMessageChunk(chunk) => {
+                self.begin_turn(AuthorRole::User);
+                self.clear_active_tool_group();
+                let text = extract_text_from_block(&chunk.content);
+                for block in split_markdown_blocks(&text) {
+                    let item = self.make_text_block(AuthorRole::User, block);
+                    self.push_block(item, &mut ops);
+                }
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                self.begin_turn(AuthorRole::Agent);
+                self.clear_active_tool_group();
+                let text = extract_text_from_block(&chunk.content);
+                self.active_thought_buf.push_str(&text);
+                if let Some(idx) = self.active_thought_idx {
+                    if let Some(item) = self.items.get_mut(idx) {
+                        item.tool_detail = self.active_thought_buf.clone();
+                        item.raw_text = self.active_thought_buf.clone();
+                        ops.push(ListOp::Remeasure(idx..idx + 1));
+                    }
+                } else {
+                    let id = self.alloc_id();
+                    let item = ChatBlockItem {
+                        id,
+                        kind: BlockKind::Thought,
+                        turn_id: self.current_turn_id,
+                        group_id: 0,
+                        author: AuthorRole::Agent,
+                        is_first_in_turn: false,
+                        is_last_in_turn: true,
+                        markdown: String::new(),
+                        raw_text: self.active_thought_buf.clone(),
+                        code_lang: "Thought".to_string(),
+                        tool_id: String::new(),
+                        tool_title: "Thought Process".to_string(),
+                        tool_status: "completed".to_string(),
+                        tool_detail: self.active_thought_buf.clone(),
+                        plan_lines: Vec::new(),
+                        expanded: false,
+                    };
+                    let idx = self.push_block(item, &mut ops);
+                    self.active_thought_idx = Some(idx);
+                }
+            }
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                self.begin_turn(AuthorRole::Agent);
+                self.clear_active_tool_group();
+                let text = extract_text_from_block(&chunk.content);
+                let msg_key = chunk
+                    .message_id
+                    .as_ref()
+                    .map(|id| id.0.to_string())
+                    .unwrap_or_else(|| format!("turn-{}", self.current_turn_id));
+
+                if self.active_msg_key.as_deref() != Some(msg_key.as_str()) {
+                    self.active_msg_key = Some(msg_key);
+                    self.active_msg_start_idx = None;
+                    self.active_msg_len = 0;
+                    self.active_markdown_buf.clear();
+                }
+
+                self.active_markdown_buf.push_str(&text);
+                let parsed = split_markdown_blocks(&self.active_markdown_buf);
+                if parsed.is_empty() {
+                    return ops;
+                }
+
+                let start_idx = self.active_msg_start_idx.unwrap_or(self.items.len());
+                self.active_msg_start_idx = Some(start_idx);
+
+                let overlap = self.active_msg_len.min(parsed.len());
+                for (offset, block) in parsed.iter().enumerate().take(overlap) {
+                    let idx = start_idx + offset;
+                    let mut item = self.make_text_block(AuthorRole::Agent, block.clone());
+                    if let Some(existing) = self.items.get(idx) {
+                        item.id = existing.id;
+                        item.is_first_in_turn = existing.is_first_in_turn;
+                        item.is_last_in_turn =
+                            offset + 1 == parsed.len() && idx + 1 == self.items.len();
+                    }
+                    if idx < self.items.len() {
+                        self.items[idx] = item;
+                        ops.push(ListOp::Remeasure(idx..idx + 1));
+                    }
+                }
+
+                for block in parsed.iter().skip(overlap) {
+                    let item = self.make_text_block(AuthorRole::Agent, block.clone());
+                    self.push_block(item, &mut ops);
+                }
+                self.active_msg_len = parsed.len();
+            }
+            SessionUpdate::ToolCall(tc) => {
+                self.begin_turn(AuthorRole::Agent);
+                self.active_msg_key = None;
+                self.active_msg_start_idx = None;
+                self.active_msg_len = 0;
+                self.active_markdown_buf.clear();
+
+                let tool_id = tc.tool_call_id.0.to_string();
+                let badge = tool_kind_badge(tc.kind).to_string();
+                let cat = tool_kind_group_label(tc.kind).to_string();
+                let status = tool_status_str(tc.status).to_string();
+                let detail = format_tool_contents(&tc.content);
+                let id = self.alloc_id();
+
+                let mut new_item = ChatBlockItem {
+                    id,
+                    kind: BlockKind::ToolCall,
+                    turn_id: self.current_turn_id,
+                    group_id: 0,
+                    author: AuthorRole::Agent,
+                    is_first_in_turn: false,
+                    is_last_in_turn: true,
+                    markdown: String::new(),
+                    raw_text: format!("{} — {}\n{}", badge, tc.title, detail),
+                    code_lang: badge,
+                    tool_id: tool_id.clone(),
+                    tool_title: tc.title,
+                    tool_status: status,
+                    tool_detail: detail,
+                    plan_lines: Vec::new(),
+                    expanded: false,
+                };
+
+                if let Some(gid) = self.active_group_id {
+                    new_item.group_id = gid;
+                    self.bump_group_count(&cat);
+                    let updated_title = self.format_group_title();
+
+                    if let Some(header_idx) = self.active_group_header_idx {
+                        if let Some(header) = self.items.get_mut(header_idx) {
+                            header.tool_title = updated_title;
+                            ops.push(ListOp::Remeasure(header_idx..header_idx + 1));
+                        }
+                    }
+
+                    if let Some(collapsed) = self.collapsed_groups.get_mut(&gid) {
+                        collapsed.push(new_item);
+                    } else {
+                        let idx = self.push_block(new_item, &mut ops);
+                        self.tool_index_by_id.insert(tool_id, idx);
+                    }
+                } else if let (Some(first_idx), Some(first_cat)) = (
+                    self.pending_single_tool_idx.take(),
+                    self.pending_single_tool_cat.take(),
+                ) {
+                    let gid = self.next_group_id;
+                    self.next_group_id += 1;
+                    self.active_group_id = Some(gid);
+                    self.active_group_counts.clear();
+                    self.bump_group_count(&first_cat);
+                    self.bump_group_count(&cat);
+                    let group_title = self.format_group_title();
+
+                    let mut header_is_first_in_turn = false;
+                    if let Some(first_tc) = self.items.get_mut(first_idx) {
+                        header_is_first_in_turn = first_tc.is_first_in_turn;
+                        first_tc.is_first_in_turn = false;
+                        first_tc.group_id = gid;
+                    }
+
+                    let header_id = self.alloc_id();
+                    let header = ChatBlockItem {
+                        id: header_id,
+                        kind: BlockKind::ToolGroup,
+                        turn_id: self.current_turn_id,
+                        group_id: gid,
+                        author: AuthorRole::Agent,
+                        is_first_in_turn: header_is_first_in_turn,
+                        is_last_in_turn: false,
+                        markdown: String::new(),
+                        raw_text: group_title.clone(),
+                        code_lang: String::new(),
+                        tool_id: String::new(),
+                        tool_title: group_title,
+                        tool_status: String::new(),
+                        tool_detail: String::new(),
+                        plan_lines: Vec::new(),
+                        expanded: true,
+                    };
+                    self.items.insert(first_idx, header);
+                    ops.push(ListOp::Splice {
+                        range: first_idx..first_idx,
+                        count: 1,
+                    });
+                    ops.push(ListOp::Remeasure((first_idx + 1)..(first_idx + 2)));
+                    self.active_group_header_idx = Some(first_idx);
+
+                    new_item.group_id = gid;
+                    self.push_block(new_item, &mut ops);
+                    self.rebuild_tool_and_group_indices();
+                } else {
+                    let idx = self.push_block(new_item, &mut ops);
+                    self.tool_index_by_id.insert(tool_id, idx);
+                    self.pending_single_tool_idx = Some(idx);
+                    self.pending_single_tool_cat = Some(cat);
+                }
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                let tool_id = update.tool_call_id.0.to_string();
+                if let Some(&idx) = self.tool_index_by_id.get(&tool_id) {
+                    if let Some(item) = self.items.get_mut(idx) {
+                        apply_tool_update_fields(item, update.fields);
+                        ops.push(ListOp::Remeasure(idx..idx + 1));
+                        return ops;
+                    }
+                }
+                for children in self.collapsed_groups.values_mut() {
+                    if let Some(item) = children.iter_mut().find(|c| c.tool_id == tool_id) {
+                        apply_tool_update_fields(item, update.fields);
+                        break;
+                    }
+                }
+            }
+            SessionUpdate::Plan(plan) => {
+                self.begin_turn(AuthorRole::Agent);
+                self.clear_active_tool_group();
+                self.active_msg_key = None;
+                self.active_msg_start_idx = None;
+                self.active_msg_len = 0;
+                self.active_markdown_buf.clear();
+
+                let all_done = !plan.entries.is_empty()
+                    && plan
+                        .entries
+                        .iter()
+                        .all(|e| matches!(e.status, PlanEntryStatus::Completed));
+
+                let mut plan_lines = Vec::with_capacity(plan.entries.len());
+                let mut raw_lines = Vec::with_capacity(plan.entries.len());
+                for entry in &plan.entries {
+                    let (mark, done, in_progress) = match entry.status {
+                        PlanEntryStatus::Completed => ("✓", true, false),
+                        PlanEntryStatus::InProgress => ("◐", false, true),
+                        PlanEntryStatus::Pending => ("○", false, false),
+                        _ => ("○", false, false),
+                    };
+                    plan_lines.push(PlanLine {
+                        mark,
+                        done,
+                        in_progress,
+                        text: entry.content.clone(),
+                    });
+                    raw_lines.push(format!("{mark} {}", entry.content));
+                }
+
+                let raw = raw_lines.join("\n");
+                let status = if all_done { "completed" } else { "in_progress" };
+
+                if let Some(idx) = self.active_plan_idx {
+                    if let Some(item) = self.items.get_mut(idx) {
+                        item.plan_lines = plan_lines;
+                        item.raw_text = raw;
+                        item.tool_status = status.to_string();
+                        ops.push(ListOp::Remeasure(idx..idx + 1));
+                    }
+                } else {
+                    let id = self.alloc_id();
+                    let item = ChatBlockItem {
+                        id,
+                        kind: BlockKind::Plan,
+                        turn_id: self.current_turn_id,
+                        group_id: 0,
+                        author: AuthorRole::Agent,
+                        is_first_in_turn: false,
+                        is_last_in_turn: true,
+                        markdown: String::new(),
+                        raw_text: raw,
+                        code_lang: "Plan".to_string(),
+                        tool_id: String::new(),
+                        tool_title: "Execution Plan".to_string(),
+                        tool_status: status.to_string(),
+                        tool_detail: String::new(),
+                        plan_lines,
+                        expanded: true,
+                    };
+                    let idx = self.push_block(item, &mut ops);
+                    self.active_plan_idx = Some(idx);
+                }
+
+                if all_done && self.is_streaming {
+                    self.is_streaming = false;
+                    self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
+                }
+            }
+            _ => {}
+        }
+        ops
+    }
+
+    fn make_text_block(
+        &mut self,
+        role: AuthorRole,
+        block: crate::markdown::ParsedBlock,
+    ) -> ChatBlockItem {
+        let kind = match block.kind {
+            ParsedBlockKind::Heading => BlockKind::Heading,
+            ParsedBlockKind::Paragraph => BlockKind::Text,
+            ParsedBlockKind::ListItem => BlockKind::ListItem,
+            ParsedBlockKind::Code => BlockKind::Code,
+        };
+        let id = self.alloc_id();
+        ChatBlockItem {
+            id,
+            kind,
+            turn_id: self.current_turn_id,
+            group_id: 0,
+            author: role,
+            is_first_in_turn: false,
+            is_last_in_turn: true,
+            markdown: block.markdown,
+            raw_text: block.raw_text,
+            code_lang: block.code_lang,
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            plan_lines: Vec::new(),
+            expanded: false,
+        }
+    }
+}
+
+fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCallUpdateFields) {
+    if let Some(title) = fields.title {
+        item.tool_title = title;
+    }
+    if let Some(kind) = fields.kind {
+        item.code_lang = tool_kind_badge(kind).to_string();
+    }
+    if let Some(status) = fields.status {
+        item.tool_status = tool_status_str(status).to_string();
+    }
+    if let Some(contents) = fields.content {
+        item.tool_detail = format_tool_contents(&contents);
+        item.raw_text = format!(
+            "{} — {}\n{}",
+            item.code_lang, item.tool_title, item.tool_detail
+        );
+    }
+}
+
+fn extract_text_from_block(block: &ContentBlock) -> String {
+    match block {
+        ContentBlock::Text(t) => t.text.clone(),
+        ContentBlock::ResourceLink(r) => format!("[{}]({})", r.name, r.uri),
+        _ => String::new(),
+    }
+}
+
+fn tool_kind_badge(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Read => "Read",
+        ToolKind::Edit => "Edit",
+        ToolKind::Delete => "Delete",
+        ToolKind::Move => "Move",
+        ToolKind::Search => "Search",
+        ToolKind::Execute => "Run",
+        ToolKind::Think => "Think",
+        ToolKind::Fetch => "Fetch",
+        ToolKind::SwitchMode => "Mode",
+        ToolKind::Other => "Tool",
+        _ => "Tool",
+    }
+}
+
+fn tool_kind_group_label(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Execute => "shell",
+        ToolKind::Read => "read",
+        ToolKind::Edit => "edit",
+        ToolKind::Search => "search",
+        ToolKind::Fetch => "fetch",
+        _ => "tools",
+    }
+}
+
+fn tool_status_str(status: ToolCallStatus) -> &'static str {
+    match status {
+        ToolCallStatus::Pending => "pending",
+        ToolCallStatus::InProgress => "in_progress",
+        ToolCallStatus::Completed => "completed",
+        ToolCallStatus::Failed => "failed",
+        _ => "pending",
+    }
+}
+
+fn format_tool_contents(contents: &[ToolCallContent]) -> String {
+    let mut parts = Vec::new();
+    for c in contents {
+        match c {
+            ToolCallContent::Content(inner) => {
+                let text = extract_text_from_block(&inner.content);
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+            ToolCallContent::Diff(diff) => {
+                let mut block = format!("File: {}", diff.path.display());
+                if let Some(old) = &diff.old_text {
+                    for line in old.lines() {
+                        block.push_str("\n- ");
+                        block.push_str(line);
+                    }
+                }
+                for line in diff.new_text.lines() {
+                    block.push_str("\n+ ");
+                    block.push_str(line);
+                }
+                parts.push(block);
+            }
+            ToolCallContent::Terminal(term) => {
+                parts.push(format!("Terminal: {}", term.terminal_id));
+            }
+            ToolCallContent::Session(s) => {
+                parts.push(format!("Session: {}", s.session_id));
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_nine_shell_calls_and_collapses_cleanly() {
+        let mut model = ChatSessionModel::default();
+        model.load_initial_demo();
+        let group_idx = model
+            .items
+            .iter()
+            .position(|b| b.kind == BlockKind::ToolGroup && b.tool_title == "worked (9 shell)")
+            .expect("worked (9 shell) group should exist");
+        assert!(model.items[group_idx].is_first_in_turn);
+
+        let before = model.items.len();
+        let ops = model.toggle_expanded(group_idx);
+        assert_eq!(model.items.len(), before - 9);
+        assert!(!model.items[group_idx].expanded);
+        assert!(matches!(ops.first(), Some(ListOp::Splice { count: 0, .. })));
+
+        let ops = model.toggle_expanded(group_idx);
+        assert_eq!(model.items.len(), before);
+        assert!(model.items[group_idx].expanded);
+        assert!(matches!(ops.first(), Some(ListOp::Splice { count: 9, .. })));
+    }
+
+    #[test]
+    fn handles_1000_tool_calls_and_binary_search_turn_bounds() {
+        let mut model = ChatSessionModel::default();
+        model.load_initial_demo();
+        let before = model.items.len();
+        model.append_stress_tools(1000);
+        // 1 user block + 1 ToolGroup header + 1000 ToolCall blocks + 1 summary block
+        assert_eq!(model.items.len(), before + 1003);
+
+        let big_group_ix = model
+            .items
+            .iter()
+            .rposition(|b| b.kind == BlockKind::ToolGroup)
+            .expect("expected 1000-tool group");
+        let tid = model.items[big_group_ix].turn_id;
+        assert_eq!(model.turn_first_index(tid), Some(big_group_ix));
+        assert!(model.next_turn_start_index(tid).is_none());
+
+        model.toggle_expanded(big_group_ix);
+        assert_eq!(model.items.len(), before + 3);
+        assert_eq!(model.turn_first_index(tid), Some(big_group_ix));
+
+        model.toggle_expanded(big_group_ix);
+        assert_eq!(model.items.len(), before + 1003);
+    }
+}

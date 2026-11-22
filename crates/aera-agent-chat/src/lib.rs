@@ -1,0 +1,27 @@
+//! Embeddable GPUI agent chat view.
+//!
+//! Call [`init`] once during application startup to register the key bindings
+//! used by the chat view and its text input, then create a [`ChatView`] entity
+//! inside any window.
+
+pub mod acp_mock;
+pub mod blocks_ui;
+pub mod chat_selection;
+pub mod chat_view;
+pub mod markdown;
+pub mod model;
+pub mod selection;
+pub mod text_input;
+pub mod theme_vesper;
+#[cfg(test)]
+mod ui_tests;
+
+use gpui::App;
+
+pub use chat_view::ChatView;
+
+/// Registers the key bindings required by [`ChatView`] and [`TextInputState`].
+pub fn init(cx: &mut App) {
+    text_input::bind_keys(cx);
+    chat_view::bind_chat_keys(cx);
+}

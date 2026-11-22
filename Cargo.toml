@@ -1,18 +1,33 @@
-[package]
-name = "aera"
-version = "0.1.0"
+[workspace]
+resolver = "3"
+members = [".", "crates/*"]
+
+[workspace.package]
 edition = "2024"
 rust-version = "1.98"
-description = "A GPU-accelerated, panel-based workspace shell built on GPUI"
-publish = false
 
-[dependencies]
-# Pinned to an exact revision so builds are reproducible. Bump deliberately.
+[workspace.dependencies]
+# Pinned to an exact revision so builds are reproducible across all crates.
 gpui = { git = "https://github.com/zed-industries/zed", rev = "d31d1074a07b7bbaa43a52fef7847a00dd491baf" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d31d1074a07b7bbaa43a52fef7847a00dd491baf", features = [
     "runtime_shaders",
     "font-kit",
 ] }
+agent-client-protocol = "5.5.1"
+aera-agent-chat = { path = "crates/aera-agent-chat" }
+
+[package]
+name = "aera"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "A GPU-accelerated, panel-based workspace shell built on GPUI"
+publish = false
+
+[dependencies]
+gpui = { workspace = true }
+gpui_platform = { workspace = true }
+aera-agent-chat = { workspace = true }
 
 [lints.rust]
 unsafe_code = "forbid"

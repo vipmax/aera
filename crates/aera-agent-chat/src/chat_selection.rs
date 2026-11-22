@@ -1,0 +1,363 @@
+use std::time::Duration;
+
+use gpui::{ClipboardItem, Context, MouseDownEvent, MouseMoveEvent, Pixels, Point, Window, px};
+
+use crate::chat_view::{ChatView, ClearSelection, CopySelection};
+use crate::selection::{
+    ChatSelection, TextAnchor, hit_test_blocks, plain_text_for_item, word_range_at,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum SelectionMode {
+    Char,
+    Word {
+        base_start: TextAnchor,
+        base_end: TextAnchor,
+    },
+    Block {
+        base_item_id: u64,
+    },
+}
+
+impl ChatView {
+    pub fn copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let text = sel.extract_text(&self.model.items);
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.show_toast("Selection copied", cx);
+        }
+    }
+
+    pub fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selection.is_some() || self.is_selecting {
+            self.selection = None;
+            self.is_selecting = false;
+            self.drag_pos = None;
+            cx.notify();
+        }
+    }
+
+    pub fn on_chat_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        let hit = {
+            let blocks = self.rendered_texts.borrow();
+            hit_test_blocks(&blocks, ev.position)
+        };
+        let Some(hit) = hit else {
+            self.selection = None;
+            self.is_selecting = false;
+            cx.notify();
+            return;
+        };
+
+        if ev.click_count >= 3 {
+            let block_len = self
+                .model
+                .items
+                .iter()
+                .find(|b| b.id == hit.item_id)
+                .and_then(plain_text_for_item)
+                .map(|p| p.len())
+                .unwrap_or(hit.offset);
+            self.selection = Some(ChatSelection {
+                anchor: TextAnchor {
+                    item_id: hit.item_id,
+                    offset: 0,
+                },
+                focus: TextAnchor {
+                    item_id: hit.item_id,
+                    offset: block_len,
+                },
+            });
+            self.selection_mode = SelectionMode::Block {
+                base_item_id: hit.item_id,
+            };
+            self.is_selecting = true;
+            self.drag_pos = Some(ev.position);
+            cx.notify();
+            return;
+        }
+
+        if ev.click_count == 2 {
+            let word = self
+                .model
+                .items
+                .iter()
+                .find(|b| b.id == hit.item_id)
+                .and_then(plain_text_for_item)
+                .map(|p| word_range_at(&p, hit.offset))
+                .unwrap_or(hit.offset..hit.offset);
+            let base_start = TextAnchor {
+                item_id: hit.item_id,
+                offset: word.start,
+            };
+            let base_end = TextAnchor {
+                item_id: hit.item_id,
+                offset: word.end,
+            };
+            self.selection = Some(ChatSelection {
+                anchor: base_start,
+                focus: base_end,
+            });
+            self.selection_mode = SelectionMode::Word {
+                base_start,
+                base_end,
+            };
+            self.is_selecting = true;
+            self.drag_pos = Some(ev.position);
+            cx.notify();
+            return;
+        }
+
+        self.selection_mode = SelectionMode::Char;
+        if ev.modifiers.shift {
+            if let Some(sel) = &mut self.selection {
+                sel.focus = hit;
+            } else {
+                self.selection = Some(ChatSelection {
+                    anchor: hit,
+                    focus: hit,
+                });
+            }
+        } else {
+            self.selection = Some(ChatSelection {
+                anchor: hit,
+                focus: hit,
+            });
+        }
+        self.is_selecting = true;
+        self.drag_pos = Some(ev.position);
+        cx.notify();
+    }
+
+    fn anchor_ord(&self, a: TextAnchor) -> Option<(usize, usize)> {
+        self.model
+            .items
+            .iter()
+            .position(|b| b.id == a.item_id)
+            .map(|ix| (ix, a.offset))
+    }
+
+    fn autoscroll_delta(&self, pos: Point<Pixels>) -> Option<Pixels> {
+        let vp = self.list_state.viewport_bounds();
+        if vp.size.height <= px(1.) {
+            return None;
+        }
+        let edge_zone = px(20.);
+        let cur_y = self.current_scroll_y();
+        let max_y = self.list_state.max_offset_for_scrollbar().y;
+
+        if pos.y < vp.top() + edge_zone {
+            if cur_y <= px(0.5) {
+                return None;
+            }
+            let overshoot = (vp.top() + edge_zone) - pos.y;
+            let step = (overshoot * 0.45).clamp(px(3.), px(36.));
+            Some(-step.min(cur_y))
+        } else if pos.y > vp.bottom() - edge_zone {
+            let remaining = (max_y - cur_y).max(px(0.));
+            if remaining <= px(0.5) {
+                return None;
+            }
+            let overshoot = pos.y - (vp.bottom() - edge_zone);
+            let step = (overshoot * 0.45).clamp(px(3.), px(36.));
+            Some(step.min(remaining))
+        } else {
+            None
+        }
+    }
+
+    fn update_drag_selection(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let vp = self.list_state.viewport_bounds();
+        if let Some(delta) = self.autoscroll_delta(pos) {
+            let cur_y = self.current_scroll_y();
+            let max_y = self.list_state.max_offset_for_scrollbar().y;
+            let target_y = (cur_y + delta).clamp(px(0.), max_y);
+            self.list_state
+                .set_offset_from_scrollbar(Point::new(px(0.), -target_y));
+            self.follow_tail = if delta < px(0.) {
+                false
+            } else {
+                self.is_at_bottom()
+            };
+        }
+
+        let hit_pos = Point::new(
+            pos.x,
+            pos.y.clamp(
+                vp.top() + px(2.),
+                (vp.bottom() - px(2.)).max(vp.top() + px(2.)),
+            ),
+        );
+        let hit = {
+            let blocks = self.rendered_texts.borrow();
+            hit_test_blocks(&blocks, hit_pos)
+        };
+        let Some(hit) = hit else {
+            cx.notify();
+            return;
+        };
+
+        match self.selection_mode {
+            SelectionMode::Char => {
+                if let Some(sel) = &mut self.selection {
+                    sel.focus = hit;
+                }
+            }
+            SelectionMode::Word {
+                base_start,
+                base_end,
+            } => {
+                let word = self
+                    .model
+                    .items
+                    .iter()
+                    .find(|b| b.id == hit.item_id)
+                    .and_then(plain_text_for_item)
+                    .map(|p| word_range_at(&p, hit.offset))
+                    .unwrap_or(hit.offset..hit.offset);
+
+                if let (Some(h_ord), Some(s_ord), Some(e_ord)) = (
+                    self.anchor_ord(hit),
+                    self.anchor_ord(base_start),
+                    self.anchor_ord(base_end),
+                ) {
+                    if h_ord < s_ord {
+                        self.selection = Some(ChatSelection {
+                            anchor: base_end,
+                            focus: TextAnchor {
+                                item_id: hit.item_id,
+                                offset: word.start,
+                            },
+                        });
+                    } else if h_ord > e_ord {
+                        self.selection = Some(ChatSelection {
+                            anchor: base_start,
+                            focus: TextAnchor {
+                                item_id: hit.item_id,
+                                offset: word.end,
+                            },
+                        });
+                    } else {
+                        self.selection = Some(ChatSelection {
+                            anchor: base_start,
+                            focus: base_end,
+                        });
+                    }
+                }
+            }
+            SelectionMode::Block { base_item_id } => {
+                let base_ix = self.model.items.iter().position(|b| b.id == base_item_id);
+                let hit_ix = self.model.items.iter().position(|b| b.id == hit.item_id);
+                if let (Some(bi), Some(hi)) = (base_ix, hit_ix) {
+                    let base_len = plain_text_for_item(&self.model.items[bi])
+                        .map(|p| p.len())
+                        .unwrap_or(0);
+                    let hit_len = plain_text_for_item(&self.model.items[hi])
+                        .map(|p| p.len())
+                        .unwrap_or(0);
+                    if hi < bi {
+                        self.selection = Some(ChatSelection {
+                            anchor: TextAnchor {
+                                item_id: base_item_id,
+                                offset: base_len,
+                            },
+                            focus: TextAnchor {
+                                item_id: hit.item_id,
+                                offset: 0,
+                            },
+                        });
+                    } else {
+                        self.selection = Some(ChatSelection {
+                            anchor: TextAnchor {
+                                item_id: base_item_id,
+                                offset: 0,
+                            },
+                            focus: TextAnchor {
+                                item_id: hit.item_id,
+                                offset: hit_len,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn ensure_autoscroll_loop(&mut self, cx: &mut Context<Self>) {
+        if self.autoscroll_active {
+            return;
+        }
+        self.autoscroll_active = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_running = this
+                    .update(cx, |view, cx| {
+                        if !view.is_selecting {
+                            view.autoscroll_active = false;
+                            return false;
+                        }
+                        let Some(pos) = view.drag_pos else {
+                            view.autoscroll_active = false;
+                            return false;
+                        };
+                        if view.autoscroll_delta(pos).is_some() {
+                            view.update_drag_selection(pos, cx);
+                            true
+                        } else {
+                            view.autoscroll_active = false;
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn handle_global_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.is_selecting {
+            return;
+        }
+        if !ev.dragging() {
+            self.finish_selection(cx);
+            return;
+        }
+        self.drag_pos = Some(ev.position);
+        self.update_drag_selection(ev.position, cx);
+        if self.autoscroll_delta(ev.position).is_some() {
+            self.ensure_autoscroll_loop(cx);
+        }
+    }
+
+    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        self.is_selecting = false;
+        self.drag_pos = None;
+        if self.selection.as_ref().is_some_and(|s| s.is_empty()) {
+            self.selection = None;
+        }
+        cx.notify();
+    }
+
+    pub fn handle_global_mouse_up(&mut self, cx: &mut Context<Self>) {
+        if !self.is_selecting {
+            return;
+        }
+        self.finish_selection(cx);
+    }
+}

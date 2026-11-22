@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bgAgent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2D235A"/>
+      <stop offset="55%" stop-color="#6D28D9"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="visor" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#99FFE4"/>
+      <stop offset="100%" stop-color="#FFC799"/>
+    </linearGradient>
+  </defs>
+  <circle cx="32" cy="32" r="32" fill="url(#bgAgent)"/>
+  <circle cx="38" cy="21" r="14" fill="#A855F7" opacity="0.24"/>
+  <path d="M5.5 49.5 C12 43, 21 41, 32 41 C43 41, 52 43, 58.5 49.5 A32 32 0 0 1 5.5 49.5 Z" fill="#17133B" opacity="0.9"/>
+  <circle cx="32" cy="26" r="12" fill="#FDE6D8"/>
+  <path d="M20 25 C20 15, 25 11, 32.5 11 C40 11, 44 16, 44 24 C41 19.5, 36.5 17.5, 31 17.5 C25.5 17.5, 22 20.5, 20 25 Z" fill="#3B1D7A"/>
+  <rect x="22.5" y="22.5" width="8.5" height="5" rx="2.4" fill="#13102A" stroke="url(#visor)" stroke-width="1.6"/>
+  <rect x="33" y="22.5" width="8.5" height="5" rx="2.4" fill="#13102A" stroke="url(#visor)" stroke-width="1.6"/>
+  <line x1="31" y1="25" x2="33" y2="25" stroke="#99FFE4" stroke-width="1.5"/>
+</svg>
