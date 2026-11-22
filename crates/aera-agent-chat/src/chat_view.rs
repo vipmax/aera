@@ -705,8 +705,8 @@ impl Render for ChatView {
             .text_color(v::c(v::TEXT))
             .when(self.show_titlebar, |d| {
                 d.child(self.render_titlebar(block_count, is_streaming, cx))
+                    .child(self.render_subheader(is_streaming, status_text))
             })
-            .child(self.render_subheader(is_streaming, status_text))
             .child(
                 div()
                     .id("chat-viewport")
