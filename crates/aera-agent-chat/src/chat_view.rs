@@ -34,6 +34,9 @@ const CHEVRON_RIGHT_SVG: &[u8] = include_bytes!("../assets/icon_chevron.svg");
 const CHEVRON_DOWN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
   <path d="M3.5 6 L8 10.5 L12.5 6" fill="none" stroke="#7E7E88" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"##;
+const CHEVRON_LEFT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <path d="M10 3.5 L5.5 8 L10 12.5" fill="none" stroke="#7E7E88" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"##;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StickyAvatarState {
@@ -68,6 +71,7 @@ pub struct ChatView {
     pub user_avatar: Arc<Image>,
     pub chevron_right: Arc<Image>,
     pub chevron_down: Arc<Image>,
+    pub chevron_left: Arc<Image>,
     pub toast: Option<SharedString>,
     pub toast_seq: u64,
     pub(crate) config_menu: Option<ConfigMenuState>,
@@ -135,6 +139,7 @@ impl ChatView {
             user_avatar: png_img(USER_AVATAR_PNG),
             chevron_right: svg_img(CHEVRON_RIGHT_SVG),
             chevron_down: svg_img(CHEVRON_DOWN_SVG),
+            chevron_left: svg_img(CHEVRON_LEFT_SVG),
             toast: None,
             toast_seq: 0,
             config_menu: None,
@@ -253,7 +258,12 @@ impl ChatView {
                         .text_color(v::c(v::MUTED))
                         .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
                         .cursor(CursorStyle::PointingHand)
-                        .child("‹")
+                        .child(
+                            gpui::img(self.chevron_left.clone())
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0(),
+                        )
                         .child(opt_name)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.back_to_config_root(cx);
