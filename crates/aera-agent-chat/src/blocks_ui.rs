@@ -84,6 +84,8 @@ impl ChatView {
 
         let row_div = div()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .relative()
             .when(idx == 0, |d| d.pt(px(14.)))
             .pb(bottom_pad)
@@ -529,6 +531,8 @@ fn render_plan_block(item: &ChatBlockItem) -> AnyElement {
     let done = item.tool_status == "completed";
     div()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .rounded(px(10.))
         .bg(v::c(v::SURFACE))
         .border_1()
@@ -570,12 +574,20 @@ fn render_plan_block(item: &ChatBlockItem) -> AnyElement {
                 v::c(v::DIM)
             };
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_start()
                 .gap(px(8.))
                 .text_size(px(13.))
-                .child(div().text_color(color).child(line.mark))
-                .child(div().text_color(v::c(v::TEXT)).child(line.text.clone()))
+                .child(div().flex_shrink_0().text_color(color).child(line.mark))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(v::c(v::TEXT))
+                        .child(line.text.clone()),
+                )
         }))
         .into_any_element()
 }
@@ -583,6 +595,8 @@ fn render_plan_block(item: &ChatBlockItem) -> AnyElement {
 fn render_tool_detail(detail: &str) -> AnyElement {
     div()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .rounded(px(7.))
         .bg(v::c(v::SURFACE))
         .border_1()

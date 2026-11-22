@@ -575,6 +575,8 @@ impl ChatView {
     fn render_subheader(&self, is_streaming: bool, status_text: SharedString) -> AnyElement {
         div()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .h(px(36.))
             .px(px(18.))
             .bg(v::c(v::BG))
@@ -583,14 +585,26 @@ impl ChatView {
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(8.))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(div().text_size(px(16.)).text_color(v::c(v::DIM)).child("‹"))
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .text_size(px(16.))
+                            .text_color(v::c(v::DIM))
+                            .child("‹"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(v::c(v::FG))
@@ -598,6 +612,8 @@ impl ChatView {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(13.))
                             .text_color(v::c(v::MUTED))
                             .child("Rust SDK v5 · GPUI · Vesper"),
@@ -605,6 +621,7 @@ impl ChatView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -658,7 +675,9 @@ impl Render for ChatView {
             })
         })
         .size_full()
-        .min_h_0();
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden();
 
         let sticky_avatar_el = if sticky.is_sticking {
             Some(
@@ -677,6 +696,9 @@ impl Render for ChatView {
                 window.remove_window();
             })
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(v::c(v::BG))
@@ -695,6 +717,7 @@ impl Render for ChatView {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
                     .relative()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
                     .child({
