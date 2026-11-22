@@ -503,10 +503,17 @@ impl AgentPanel {
                     .bg(v::c(v::SURFACE))
                     .border_1()
                     .border_color(v::c(v::BORDER))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(rows),
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-scroll")))
+                            .w_full()
+                            .max_h(px(if show_new { 340.0 } else { 260.0 }))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .children(rows),
+                    ),
             )
     }
 
