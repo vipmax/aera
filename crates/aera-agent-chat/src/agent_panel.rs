@@ -7,9 +7,10 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Context, CursorStyle, Entity, FontWeight, Hsla, Image, ImageFormat,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Subscription, Window, div, font, img, prelude::*, px,
+    App, AppContext as _, ClipboardItem, Context, CursorStyle, Entity, FontWeight, Hsla, Image,
+    ImageFormat, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Render, SharedString, StatefulInteractiveElement, Subscription, Window,
+    anchored, deferred, div, font, img, prelude::*, px,
 };
 
 use crate::chat_view::ChatView;
@@ -109,12 +110,19 @@ impl AgentSessionStore {
     }
 }
 
+struct SessionContextMenu {
+    session_id: usize,
+    short_id: SharedString,
+    position: Point<Pixels>,
+}
+
 /// Per-panel view that switches between the "Choose an Agent" picker and
 /// whichever [`AgentSession`] is open in this panel.
 pub struct AgentPanel {
     store: Entity<AgentSessionStore>,
     active_session: Option<usize>,
     last_selected: Option<usize>,
+    context_menu: Option<SessionContextMenu>,
     agent_avatar: Arc<Image>,
     _store_sub: Subscription,
 }
@@ -134,6 +142,11 @@ impl AgentPanel {
             {
                 this.last_selected = store_ref.sessions().last().map(|s| s.id);
             }
+            if let Some(menu) = &this.context_menu
+                && store_ref.get(menu.session_id).is_none()
+            {
+                this.context_menu = None;
+            }
             cx.notify();
         });
 
@@ -141,6 +154,7 @@ impl AgentPanel {
             store,
             active_session: None,
             last_selected: None,
+            context_menu: None,
             agent_avatar: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 AGENT_AVATAR_PNG.to_vec(),
@@ -208,8 +222,30 @@ impl AgentPanel {
 
     /// Closes a running session in the shared store.
     pub fn close_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.store
             .update(cx, |store, cx| store.close_session(id, cx));
+    }
+
+    fn open_context_menu(
+        &mut self,
+        session_id: usize,
+        short_id: SharedString,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(SessionContextMenu {
+            session_id,
+            short_id,
+            position,
+        });
+        cx.notify();
+    }
+
+    fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn render_avatar_with_status(&self, dot_border: Hsla, streaming: bool) -> impl IntoElement {
@@ -264,6 +300,7 @@ impl AgentPanel {
                 let msg_count = session.message_count(cx);
                 let streaming = session.is_streaming(cx);
                 let short_id = session.short_id.clone();
+                let short_id_for_menu = short_id.clone();
                 let agent_name = session.agent_name;
                 let profile = session.profile;
 
@@ -282,6 +319,13 @@ impl AgentPanel {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_session(id, window, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(id, short_id_for_menu.clone(), ev.position, cx);
+                        }),
+                    )
                     .child(self.render_avatar_with_status(row_bg, streaming))
                     .child(
                         div()
@@ -322,25 +366,6 @@ impl AgentPanel {
                                     .child(div().font(font("Menlo")).child(short_id))
                                     .child(format!("{msg_count} blocks")),
                             ),
-                    )
-                    .child(
-                        div()
-                            .id(("close-agent-session", id))
-                            .w(px(22.))
-                            .h(px(22.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.))
-                            .text_color(v::c(v::DIM))
-                            .hover(|s| s.bg(v::c(v::CONTROL)).text_color(v::c(v::FG)))
-                            .cursor(CursorStyle::PointingHand)
-                            .child("×")
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_session(id, cx);
-                            })),
                     )
             })
             .collect();
@@ -438,9 +463,86 @@ impl AgentPanel {
             )
     }
 
+    fn render_context_menu(
+        &self,
+        menu: &SessionContextMenu,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let session_id = menu.session_id;
+        let short_id = menu.short_id.clone();
+        let position = menu.position;
+
+        div()
+            .id("agent-session-context-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.dismiss_context_menu(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| this.dismiss_context_menu(cx)),
+            )
+            .child(deferred(
+                anchored().position(position).child(
+                    div()
+                        .id("agent-session-context-menu")
+                        .w(px(168.))
+                        .p(px(4.))
+                        .rounded(px(8.))
+                        .bg(v::c(v::SURFACE))
+                        .border_1()
+                        .border_color(v::c(v::BORDER))
+                        .shadow_md()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .id("ctx-copy-session-id")
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .text_size(px(12.))
+                                .text_color(v::c(v::FG))
+                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                .cursor(CursorStyle::PointingHand)
+                                .child("Copy Session ID")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        short_id.to_string(),
+                                    ));
+                                    this.dismiss_context_menu(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-close-session")
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .text_size(px(12.))
+                                .text_color(v::c(v::RED))
+                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                .cursor(CursorStyle::PointingHand)
+                                .child("Close Session")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_session(session_id, cx);
+                                })),
+                        ),
+                ),
+            ))
+    }
+
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_sessions = !self.store.read(cx).sessions().is_empty();
         div()
+            .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -499,6 +601,9 @@ impl AgentPanel {
                             )),
                     ),
             )
+            .when_some(self.context_menu.as_ref(), |d, menu| {
+                d.child(self.render_context_menu(menu, cx))
+            })
     }
 }
 
