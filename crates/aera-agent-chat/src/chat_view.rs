@@ -323,6 +323,7 @@ impl ChatView {
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| this.close_config_menu(cx)),
             )
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(deferred(
                 anchored()
                     .anchor(Anchor::TopLeft)
@@ -340,6 +341,7 @@ impl ChatView {
                             .shadow_md()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .child(content),
                     ),
             ))

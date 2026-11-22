@@ -9,10 +9,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
-    FontWeight, Hsla, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    Subscription, Window, anchored, canvas, deferred, div, font, img, prelude::*, px,
+    Anchor, AnyElement, App, AppContext as _, BorderStyle, Bounds, ClipboardItem, Context, Corners,
+    CursorStyle, Edges, Entity, FontWeight, Hsla, Image, ImageFormat, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Subscription, Window, anchored, canvas, deferred,
+    div, font, img, prelude::*, px, quad, size,
 };
 
 use crate::chat_view::ChatView;
@@ -126,6 +127,8 @@ pub struct AgentPanel {
     last_selected: Option<usize>,
     context_menu: Option<SessionContextMenu>,
     sessions_popover: Option<Point<Pixels>>,
+    popover_scroll: ScrollHandle,
+    empty_scroll: ScrollHandle,
     selector_bounds: Rc<Cell<Bounds<Pixels>>>,
     agent_avatar: Arc<Image>,
     _store_sub: Subscription,
@@ -160,6 +163,8 @@ impl AgentPanel {
             last_selected: None,
             context_menu: None,
             sessions_popover: None,
+            popover_scroll: ScrollHandle::new(),
+            empty_scroll: ScrollHandle::new(),
             selector_bounds: Rc::new(Cell::new(Bounds::default())),
             agent_avatar: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
@@ -369,6 +374,7 @@ impl AgentPanel {
         id_prefix: &'static str,
         highlight_id: Option<usize>,
         show_new: bool,
+        scroll_handle: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let store = self.store.read(cx);
@@ -495,8 +501,10 @@ impl AgentPanel {
                         )
                     }),
             )
-            .child(
+            .child({
+                let scroll_for_canvas = scroll_handle.clone();
                 div()
+                    .relative()
                     .w_full()
                     .p(px(4.))
                     .rounded(px(12.))
@@ -509,16 +517,59 @@ impl AgentPanel {
                             .w_full()
                             .max_h(px(if show_new { 340.0 } else { 260.0 }))
                             .overflow_y_scroll()
+                            .track_scroll(scroll_handle)
                             .flex()
                             .flex_col()
                             .gap(px(2.))
                             .children(rows),
-                    ),
-            )
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, (), window, _| {
+                                let max_f = f32::from(scroll_for_canvas.max_offset().y);
+                                let vp_f = f32::from(bounds.size.height);
+                                if max_f <= 0.5 || vp_f <= 16.0 {
+                                    return;
+                                }
+                                let cur_f =
+                                    (-f32::from(scroll_for_canvas.offset().y)).clamp(0.0, max_f);
+                                let track_h = (vp_f - 12.0).max(12.0);
+                                let thumb_h =
+                                    (track_h * (vp_f / (max_f + vp_f))).clamp(20.0, track_h);
+                                let max_travel = (track_h - thumb_h).max(0.0);
+                                let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
+                                let thumb_bounds = Bounds::new(
+                                    gpui::point(
+                                        bounds.right() - px(6.),
+                                        bounds.top() + px(6. + top_off),
+                                    ),
+                                    size(px(3.5), px(thumb_h)),
+                                );
+                                window.paint_quad(quad(
+                                    thumb_bounds,
+                                    Corners::all(px(2.)),
+                                    v::c(0x3A3A42),
+                                    Edges::default(),
+                                    gpui::transparent_black(),
+                                    BorderStyle::default(),
+                                ));
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+            })
     }
 
     fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_sessions_section("running-agent-session", self.last_selected, false, cx)
+        self.render_sessions_section(
+            "running-agent-session",
+            self.last_selected,
+            false,
+            &self.empty_scroll,
+            cx,
+        )
     }
 
     fn render_agent_card(
@@ -679,6 +730,7 @@ impl AgentPanel {
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| this.close_sessions_popover(cx)),
             )
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(deferred(
                 anchored()
                     .anchor(Anchor::TopLeft)
@@ -696,10 +748,12 @@ impl AgentPanel {
                             .shadow_md()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .child(self.render_sessions_section(
                                 "popover-agent-session",
                                 self.active_session,
                                 true,
+                                &self.popover_scroll,
                                 cx,
                             )),
                     ),
