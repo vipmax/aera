@@ -205,8 +205,12 @@ impl AeraApp {
             Divider::Right => ("divider-right", "divider-right-group"),
         };
         let active = self.workspace.is_dragging_divider(divider);
-        let line_color = if active { accent } else { theme.header_border };
-        let line_width = if active { px(2.) } else { px(1.) };
+        let line_color = if active {
+            accent
+        } else {
+            theme.header_border.alpha(0.65)
+        };
+        let line_width = if active { px(1.5) } else { px(0.5) };
 
         div()
             .id(id)
@@ -224,7 +228,7 @@ impl AeraApp {
                     .w(line_width)
                     .h_full()
                     .bg(line_color)
-                    .group_hover(group, move |style| style.w(px(2.)).bg(accent)),
+                    .group_hover(group, move |style| style.w(px(1.5)).bg(accent)),
             )
             .on_mouse_down(
                 MouseButton::Left,
