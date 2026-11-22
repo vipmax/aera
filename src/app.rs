@@ -176,7 +176,7 @@ impl AeraApp {
             theme,
             cx.listener(move |this, _, _, cx| this.toggle_panel(id, cx)),
         )
-        .icon_size(18.0)
+        .icon_size(16.0)
         .frame(28.0, 26.0, 6.0)
     }
 
