@@ -8,17 +8,18 @@ use gpui::{
 };
 
 use crate::aura::render_agent_aura;
+use crate::avatar_settings::AvatarPopoverTab;
 use crate::chat_view::{ChatView, StickyAvatarState};
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem};
 use crate::selection::{
     ResolvedSelection, SelectableText, TrackRowBounds, merge_selection_highlights,
-    parse_markdown_inline,
+    parse_markdown_inline_with_links,
 };
 use crate::theme_vesper as v;
 
 impl ChatView {
-    pub fn render_avatar(&self, role: &AuthorRole) -> AnyElement {
-        self.render_avatar_with_aura(role, false, "avatar-static")
+    pub fn render_avatar(&self, role: &AuthorRole, cx: &mut Context<Self>) -> AnyElement {
+        self.render_avatar_with_aura(role, false, "avatar-static", cx)
     }
 
     pub fn render_avatar_with_aura(
@@ -26,27 +27,42 @@ impl ChatView {
         role: &AuthorRole,
         show_aura: bool,
         aura_id: impl Into<gpui::SharedString>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        let av = self.avatar_size;
+        let tab = match role {
+            AuthorRole::User => AvatarPopoverTab::UserAvatar,
+            AuthorRole::Agent => AvatarPopoverTab::AgentAvatar,
+        };
         let img_src = match role {
             AuthorRole::User => self.user_avatar.clone(),
             AuthorRole::Agent => self.agent_avatar.clone(),
         };
         let avatar_circle = div()
-            .w(px(46.))
-            .h(px(46.))
+            .w(px(av))
+            .h(px(av))
             .rounded_full()
             .overflow_hidden()
             .flex_shrink_0()
+            .cursor(gpui::CursorStyle::PointingHand)
             .bg(v::c(v::SURFACE))
-            .child(img(img_src).w(px(46.)).h(px(46.)));
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let anchor = gpui::Point::new(ev.position.x - px(24.), ev.position.y + px(18.));
+                    this.open_avatar_popover(tab, anchor, cx);
+                }),
+            )
+            .child(img(img_src).w(px(av)).h(px(av)).rounded_full());
 
         if show_aura && *role == AuthorRole::Agent {
             div()
                 .relative()
-                .w(px(46.))
-                .h(px(46.))
+                .w(px(av))
+                .h(px(av))
                 .flex_shrink_0()
-                .child(render_agent_aura(aura_id, 46.0))
+                .child(render_agent_aura(aura_id, av))
                 .child(avatar_circle)
                 .into_any_element()
         } else {
@@ -71,15 +87,20 @@ impl ChatView {
         resolved_sel: Option<ResolvedSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let av = self.avatar_size;
+        let text_pl = av + 14.0;
         let hide_inline_avatar = sticky.is_sticking && sticky.active_turn_id == Some(item.turn_id);
         let show_inline_avatar = item.is_first_in_turn && !hide_inline_avatar;
-        // Center the first line vertically against the 46px avatar (center at 23px).
+        // Center the first line vertically against the avatar (center at av / 2).
+        let text_top = (av * 0.5 - 10.25).max(0.0);
         let body_top_pad = if item.is_first_in_turn {
             match item.kind {
-                BlockKind::Heading => px(12.),
-                BlockKind::ToolGroup | BlockKind::ToolCall | BlockKind::Thought => px(11.),
-                BlockKind::Code | BlockKind::Plan => px(4.),
-                _ => px(13.),
+                BlockKind::Heading => px((av * 0.5 - 11.0).max(0.0)),
+                BlockKind::ToolGroup | BlockKind::ToolCall | BlockKind::Thought => {
+                    px((text_top - 2.0).max(0.0))
+                }
+                BlockKind::Code | BlockKind::Plan => px((text_top - 9.0).max(0.0)),
+                _ => px(text_top.round()),
             }
         } else {
             px(0.)
@@ -131,7 +152,7 @@ impl ChatView {
                 div()
                     .relative()
                     .w_full()
-                    .when(item.is_first_in_turn, |d| d.min_h(px(46.)))
+                    .when(item.is_first_in_turn, |d| d.min_h(px(av)))
                     .when(show_inline_avatar, |d| {
                         d.child(
                             div()
@@ -142,12 +163,13 @@ impl ChatView {
                                     &item.author,
                                     show_aura,
                                     format!("chat-inline-aura-{}", item.turn_id),
+                                    cx,
                                 )),
                         )
                     })
                     .child(
                         div()
-                            .pl(px(60.))
+                            .pl(px(text_pl))
                             .pr(px(12.))
                             .pt(body_top_pad)
                             .flex()
@@ -170,7 +192,8 @@ impl ChatView {
         } else {
             (px(13.5), px(20.5), FontWeight::NORMAL, v::c(v::TEXT))
         };
-        let (plain, base_hl) = parse_markdown_inline(&item.markdown, base_color, v::c(v::FG));
+        let (plain, base_hl, links) =
+            parse_markdown_inline_with_links(&item.markdown, base_color, v::c(v::FG));
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, plain.len()));
         let merged_hl = merge_selection_highlights(plain.len(), base_hl, sel_range);
         let styled = StyledText::new(plain.clone()).with_highlights(merged_hl);
@@ -179,6 +202,7 @@ impl ChatView {
             item.id,
             idx,
             plain.into(),
+            links,
             self.rendered_texts.clone(),
         );
         div()
@@ -221,6 +245,7 @@ impl ChatView {
             item.id,
             idx,
             raw.clone().into(),
+            Vec::new(),
             self.rendered_texts.clone(),
         );
         div()
@@ -335,7 +360,6 @@ impl ChatView {
                             .rounded(px(6.))
                             .px(px(2.))
                             .py(px(1.))
-                            .when(in_progress, |d| d.border_1().border_color(v::c(0x4A316E)))
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -384,11 +408,13 @@ impl ChatView {
                                                 .child("⋯"),
                                         )
                                     })
-                                    .child(self.render_chevron(expanded)),
+                                    .when(!item.tool_detail.is_empty(), |d| {
+                                        d.child(self.render_chevron(expanded))
+                                    }),
                             ),
                     )
                     .when(expanded && !item.tool_detail.is_empty(), |d| {
-                        d.child(render_tool_detail(&item.tool_detail))
+                        d.child(render_tool_detail(item.id, &item.tool_detail))
                     }),
             )
             .into_any_element()
@@ -465,8 +491,13 @@ impl ChatView {
             .into_any_element()
     }
 
-    pub fn render_composer_row(&self, _cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_composer_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let row_idx = self.model.items.len();
+        let av = self.avatar_size;
+        let text_pl = av + 14.0;
+        let composer_pl = text_pl - 6.0;
+        let composer_pt = (av * 0.5 - 16.0).max(0.0).round();
+        let loading_pt = (av * 0.5 - 10.0).max(0.0).round();
 
         let connecting_dots = match self.connecting_tick {
             0 => "",
@@ -488,19 +519,19 @@ impl ChatView {
                 div()
                     .relative()
                     .w_full()
-                    .min_h(px(46.))
+                    .min_h(px(av))
                     .child(
                         div()
                             .absolute()
                             .left_0()
                             .top_0()
-                            .child(self.render_avatar(&AuthorRole::User)),
+                            .child(self.render_avatar(&AuthorRole::User, cx)),
                     )
                     .child(
                         div()
-                            .pl(px(54.))
+                            .pl(px(composer_pl))
                             .pr(px(12.))
-                            .pt(px(7.))
+                            .pt(px(composer_pt))
                             .flex()
                             .items_center()
                             .child(div().flex_1().min_w_0().child(self.input_state.clone())),
@@ -513,7 +544,7 @@ impl ChatView {
                         .mt(px(16.))
                         .relative()
                         .w_full()
-                        .min_h(px(46.))
+                        .min_h(px(av))
                         .child(
                             div()
                                 .absolute()
@@ -523,14 +554,15 @@ impl ChatView {
                                     &AuthorRole::Agent,
                                     show_aura,
                                     "chat-connecting-aura",
+                                    cx,
                                 )),
                         )
                         .when(self.is_connecting, |d| {
                             d.child(
                                 div()
-                                    .pl(px(60.))
+                                    .pl(px(text_pl))
                                     .pr(px(12.))
-                                    .pt(px(13.))
+                                    .pt(px(loading_pt))
                                     .text_size(px(13.5))
                                     .text_color(v::c(v::MUTED))
                                     .child(connecting_label),
@@ -639,33 +671,53 @@ fn render_plan_block(item: &ChatBlockItem) -> AnyElement {
         .into_any_element()
 }
 
-fn render_tool_detail(detail: &str) -> AnyElement {
+fn render_tool_detail(id: u64, detail: &str) -> AnyElement {
+    const MAX_LINES: usize = 400;
+    let all_lines: Vec<&str> = detail.lines().collect();
+    let total = all_lines.len();
+    let truncated = total > MAX_LINES;
+    let visible = &all_lines[..total.min(MAX_LINES)];
+    let needs_scroll = (visible.len() as f32) * 17.0 + 12.0 > 320.0;
+
     div()
+        .id(("tc-detail", id))
         .w_full()
         .min_w_0()
-        .overflow_hidden()
+        .max_h(px(320.))
+        .overflow_scroll()
+        .when(needs_scroll, |d| {
+            d.on_scroll(|_, _, cx| cx.stop_propagation())
+        })
         .rounded(px(7.))
         .bg(v::c(v::SURFACE))
         .border_1()
         .border_color(v::c(v::BORDER))
-        .p(px(8.))
+        .p(px(10.))
         .font(font("Menlo"))
         .text_size(px(11.5))
-        .line_height(px(16.5))
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .children(detail.lines().map(|line| {
-            let color = if line.starts_with('+') && !line.starts_with("+++") {
-                v::c(v::MINT)
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                v::c(v::RED)
-            } else if line.starts_with("diff ") || line.starts_with("@@") {
-                v::c(v::PEACH)
-            } else {
-                v::c(v::TEXT)
-            };
-            div().text_color(color).child(line.to_string())
-        }))
+        .line_height(px(17.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .children(visible.iter().map(|line| {
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(v::c(v::TEXT))
+                        .child((*line).to_string())
+                }))
+                .when(truncated, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .pt(px(4.))
+                            .whitespace_nowrap()
+                            .text_color(v::c(v::DIM))
+                            .child(format!("… +{} more lines", total - MAX_LINES)),
+                    )
+                }),
+        )
         .into_any_element()
 }

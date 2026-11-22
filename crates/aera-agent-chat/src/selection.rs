@@ -5,8 +5,8 @@ use std::rc::Rc;
 use gpui::{
     App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId, FontWeight,
     GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId, ListState, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout, Window, px,
-    quad, rgba, size,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout,
+    UnderlineStyle, Window, px, quad, rgba, size,
 };
 
 use crate::model::{BlockKind, ChatBlockItem};
@@ -24,6 +24,12 @@ pub struct ChatSelection {
     pub focus: TextAnchor,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownLink {
+    pub range: Range<usize>,
+    pub url: String,
+}
+
 #[derive(Clone)]
 pub struct RenderedTextBlock {
     pub item_id: u64,
@@ -31,6 +37,7 @@ pub struct RenderedTextBlock {
     pub plain: SharedString,
     pub bounds: Bounds<Pixels>,
     pub layout: TextLayout,
+    pub links: Vec<MarkdownLink>,
 }
 
 pub struct PrepaintReset {
@@ -309,6 +316,7 @@ pub struct SelectableText {
     item_id: u64,
     item_idx: usize,
     plain: SharedString,
+    links: Vec<MarkdownLink>,
     registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
 }
 
@@ -318,6 +326,7 @@ impl SelectableText {
         item_id: u64,
         item_idx: usize,
         plain: SharedString,
+        links: Vec<MarkdownLink>,
         registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
     ) -> Self {
         Self {
@@ -325,6 +334,7 @@ impl SelectableText {
             item_id,
             item_idx,
             plain,
+            links,
             registry,
         }
     }
@@ -369,6 +379,7 @@ impl Element for SelectableText {
             plain: self.plain.clone(),
             bounds,
             layout: self.inner.layout().clone(),
+            links: std::mem::take(&mut self.links),
         });
     }
 
@@ -394,13 +405,26 @@ impl Element for SelectableText {
     }
 }
 
-/// Parses inline markdown (`# ` headings, `**bold**`, `` `code` ``) into plain display
-/// text and non-overlapping highlight spans so layout offsets match extracted plain text 1:1.
+/// Parses inline markdown (`# ` headings, `**bold**`, `` `code` ``, `[label](url)`) into plain
+/// display text, non-overlapping highlight spans, and link ranges so layout offsets match 1:1.
 pub fn parse_markdown_inline(
     src: &str,
     base_color: Hsla,
     bold_color: Hsla,
 ) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let (plain, highlights, _) = parse_markdown_inline_with_links(src, base_color, bold_color);
+    (plain, highlights)
+}
+
+pub fn parse_markdown_inline_with_links(
+    src: &str,
+    base_color: Hsla,
+    bold_color: Hsla,
+) -> (
+    String,
+    Vec<(Range<usize>, HighlightStyle)>,
+    Vec<MarkdownLink>,
+) {
     let mut trimmed = src.trim_end();
     for prefix in ["### ", "## ", "# "] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
@@ -411,10 +435,39 @@ pub fn parse_markdown_inline(
 
     let mut plain = String::with_capacity(trimmed.len());
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut links: Vec<MarkdownLink> = Vec::new();
     let bytes = trimmed.as_bytes();
     let mut i = 0;
 
     while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some((label, url, consumed)) = parse_markdown_link(&trimmed[i..])
+        {
+            let start = plain.len();
+            plain.push_str(label);
+            let end = plain.len();
+            if start < end {
+                let link_color = v::c(v::SEARCH_PILL_FG);
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        color: Some(link_color),
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(link_color),
+                            wavy: false,
+                        }),
+                        ..Default::default()
+                    },
+                ));
+                links.push(MarkdownLink {
+                    range: start..end,
+                    url: url.to_string(),
+                });
+            }
+            i += consumed;
+            continue;
+        }
         if bytes[i..].starts_with(b"**") {
             if let Some(end_rel) = trimmed[i + 2..].find("**") {
                 let inner = &trimmed[i + 2..i + 2 + end_rel];
@@ -470,7 +523,57 @@ pub fn parse_markdown_inline(
         ));
     }
 
-    (plain, highlights)
+    (plain, highlights, links)
+}
+
+fn parse_markdown_link(input: &str) -> Option<(&str, &str, usize)> {
+    let rest = input.strip_prefix('[')?;
+    let mut label_end = None;
+    let mut i = 0;
+    let bytes = rest.as_bytes();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' | b'[' => return None,
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b']' => {
+                label_end = Some(i);
+                break;
+            }
+            _ => i += 1,
+        }
+    }
+    let label_end = label_end?;
+    let raw_label = &rest[..label_end];
+    let after_bracket = &rest[label_end + 1..];
+    let url_start = after_bracket.strip_prefix('(')?;
+    let mut depth = 1usize;
+    let mut url_end = None;
+    for (idx, b) in url_start.bytes().enumerate() {
+        match b {
+            b'\n' | b'\r' | b' ' | b'\t' => return None,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    url_end = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let url_end = url_end?;
+    let url = &url_start[..url_end];
+    if url.is_empty() {
+        return None;
+    }
+    let consumed = 1 + label_end + 1 + 1 + url_end + 1;
+    let label = raw_label
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .or_else(|| raw_label.strip_prefix("**").and_then(|s| s.strip_suffix("**")))
+        .unwrap_or(raw_label);
+    Some((label, url, consumed))
 }
 
 pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
@@ -793,5 +896,17 @@ mod tests {
         assert_eq!(&s[r1], "Привет");
         let r2 = word_range_at(s, "Привет, g".len() + 3);
         assert_eq!(&s[r2], "gpui_list");
+    }
+
+    #[test]
+    fn parses_markdown_links_cleanly() {
+        let src = "- ([chat_selection.rs](file:///tmp/chat_selection.rs), [chat_view.rs](file:///tmp/chat_view.rs)):";
+        let (plain, _hl, links) = parse_markdown_inline_with_links(src, v::c(v::TEXT), v::c(v::FG));
+        assert_eq!(plain, "- (chat_selection.rs, chat_view.rs):");
+        assert_eq!(links.len(), 2);
+        assert_eq!(&plain[links[0].range.clone()], "chat_selection.rs");
+        assert_eq!(links[0].url, "file:///tmp/chat_selection.rs");
+        assert_eq!(&plain[links[1].range.clone()], "chat_view.rs");
+        assert_eq!(links[1].url, "file:///tmp/chat_view.rs");
     }
 }

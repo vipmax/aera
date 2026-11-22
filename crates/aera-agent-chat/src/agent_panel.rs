@@ -274,6 +274,106 @@ impl AgentSessionStore {
         self.installed_agents.iter().any(|a| a.id == agent_id)
     }
 
+    fn available_avatar_profiles(&self) -> Vec<(String, String)> {
+        let mut profiles: Vec<(String, String)> = self
+            .installed_agents
+            .iter()
+            .map(|a| {
+                let label = if a.is_default_profile() {
+                    a.name.clone()
+                } else {
+                    format!("{} ({})", a.name, a.profile_display_name())
+                };
+                (a.id.clone(), label)
+            })
+            .collect();
+        profiles.push(("mock".to_string(), "Mock Agent".to_string()));
+        profiles
+    }
+
+    fn saved_user_avatar_path(&self) -> Option<PathBuf> {
+        self.settings
+            .get("avatar:user:path")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn saved_agent_avatar_paths(&self) -> BTreeMap<String, PathBuf> {
+        self.settings
+            .iter()
+            .filter_map(|(k, v)| {
+                let agent_id = k.strip_prefix("avatar:agent:")?.strip_suffix(":path")?;
+                if v.is_empty() {
+                    None
+                } else {
+                    Some((agent_id.to_string(), PathBuf::from(v)))
+                }
+            })
+            .collect()
+    }
+
+    fn saved_avatar_size(&self) -> Option<f32> {
+        self.settings
+            .get("chat:avatar_size")
+            .and_then(|v| v.parse::<f32>().ok())
+    }
+
+    fn handle_chat_option_selected(
+        &mut self,
+        default_agent_id: &str,
+        ev: &ConfigOptionSelected,
+        cx: &mut Context<Self>,
+    ) {
+        if ev.option_id == "__avatar_size__" {
+            self.save_setting("chat:avatar_size".to_string(), ev.value.clone());
+            if let Ok(size) = ev.value.parse::<f32>() {
+                for sess in &self.sessions {
+                    sess.chat
+                        .update(cx, |chat, cx| chat.set_avatar_size(size, cx));
+                }
+            }
+            return;
+        }
+        if ev.option_id == "__avatar_user_path__" {
+            self.save_setting("avatar:user:path".to_string(), ev.value.clone());
+            let bytes = if ev.value.is_empty() {
+                ChatView::default_user_avatar_bytes().to_vec()
+            } else {
+                std::fs::read(&ev.value).unwrap_or_else(|_| ChatView::default_user_avatar_bytes().to_vec())
+            };
+            for sess in &self.sessions {
+                let b = bytes.clone();
+                sess.chat
+                    .update(cx, |chat, cx| chat.apply_custom_avatars(Some(b), None, cx));
+            }
+            return;
+        }
+        if let Some(target_id) = ev.option_id.strip_prefix("__avatar_agent_path__:") {
+            self.save_setting(format!("avatar:agent:{target_id}:path"), ev.value.clone());
+            let bytes = if ev.value.is_empty() {
+                ChatView::default_agent_avatar_bytes().to_vec()
+            } else {
+                std::fs::read(&ev.value).unwrap_or_else(|_| ChatView::default_agent_avatar_bytes().to_vec())
+            };
+            let new_paths = self.saved_agent_avatar_paths();
+            for sess in &self.sessions {
+                let b = bytes.clone();
+                let paths = new_paths.clone();
+                sess.chat.update(cx, |chat, cx| {
+                    chat.saved_agent_avatar_paths = paths;
+                    if chat.agent_id == target_id {
+                        chat.apply_custom_avatars(None, Some(b), cx);
+                    }
+                });
+            }
+            return;
+        }
+        self.save_setting(
+            format!("config:{default_agent_id}:{}", ev.option_id),
+            ev.value.clone(),
+        );
+    }
+
     /// Starts a new Mock Agent session and returns its id.
     pub fn launch_mock_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
         let id = self.next_id;
@@ -282,14 +382,26 @@ impl AgentSessionStore {
         let short_id =
             SharedString::from(format!("{:08x}", 0xE3C0_E920u32.wrapping_add(id as u32)));
         let saved_config = self.config_options_for("mock");
+        let profiles = self.available_avatar_profiles();
+        let user_path = self.saved_user_avatar_path();
+        let agent_paths = self.saved_agent_avatar_paths();
+        let avatar_size = self.saved_avatar_size();
         let chat = cx.new(|cx| {
             ChatView::new(window, cx)
                 .with_titlebar(false)
                 .with_saved_config_options(saved_config)
+                .with_avatar_settings(
+                    "mock".to_string(),
+                    "Mock Agent".to_string(),
+                    profiles,
+                    user_path,
+                    agent_paths,
+                    avatar_size,
+                )
         });
         let sub = cx.observe(&chat, |_, _, cx| cx.notify());
-        let sub_cfg = cx.subscribe(&chat, |store, _, ev: &ConfigOptionSelected, _| {
-            store.save_setting(format!("config:mock:{}", ev.option_id), ev.value.clone());
+        let sub_cfg = cx.subscribe(&chat, |store, _, ev: &ConfigOptionSelected, cx| {
+            store.handle_chat_option_selected("mock", ev, cx);
         });
 
         self.sessions.push(AgentSession {
@@ -321,18 +433,29 @@ impl AgentSessionStore {
             SharedString::from(format!("{:08x}", 0xA3C0_0000u32.wrapping_add(id as u32)));
         let launch_cfg = AcpLaunchConfig::from_installed(agent, cwd);
         let saved_config = self.config_options_for(&agent.id);
+        let profiles = self.available_avatar_profiles();
+        let user_path = self.saved_user_avatar_path();
+        let agent_paths = self.saved_agent_avatar_paths();
+        let avatar_size = self.saved_avatar_size();
+        let agent_id_str = agent.id.clone();
+        let agent_label_str = agent.name.clone();
         let chat = cx.new(|cx| {
             ChatView::new_acp(launch_cfg, window, cx)
                 .with_titlebar(false)
                 .with_saved_config_options(saved_config)
+                .with_avatar_settings(
+                    agent_id_str,
+                    agent_label_str,
+                    profiles,
+                    user_path,
+                    agent_paths,
+                    avatar_size,
+                )
         });
         let sub = cx.observe(&chat, |_, _, cx| cx.notify());
         let agent_id = agent.id.clone();
-        let sub_cfg = cx.subscribe(&chat, move |store, _, ev: &ConfigOptionSelected, _| {
-            store.save_setting(
-                format!("config:{agent_id}:{}", ev.option_id),
-                ev.value.clone(),
-            );
+        let sub_cfg = cx.subscribe(&chat, move |store, _, ev: &ConfigOptionSelected, cx| {
+            store.handle_chat_option_selected(&agent_id, ev, cx);
         });
 
         self.sessions.push(AgentSession {
@@ -1252,7 +1375,7 @@ impl AgentPanel {
                     .rounded_full()
                     .overflow_hidden()
                     .bg(v::c(v::SURFACE))
-                    .child(img(self.agent_avatar.clone()).w(px(48.)).h(px(48.))),
+                    .child(img(self.agent_avatar.clone()).w(px(48.)).h(px(48.)).rounded_full()),
             )
             .child(
                 div()
@@ -1481,7 +1604,7 @@ impl AgentPanel {
                     .overflow_hidden()
                     .flex_shrink_0()
                     .bg(v::c(v::CONTROL))
-                    .child(img(self.agent_avatar.clone()).w(px(46.)).h(px(46.))),
+                    .child(img(self.agent_avatar.clone()).w(px(46.)).h(px(46.)).rounded_full()),
             )
             .child(
                 div()
@@ -1674,7 +1797,7 @@ impl AgentPanel {
                     .overflow_hidden()
                     .flex_shrink_0()
                     .bg(v::c(v::CONTROL))
-                    .child(img(self.agent_avatar.clone()).w(px(46.)).h(px(46.))),
+                    .child(img(self.agent_avatar.clone()).w(px(46.)).h(px(46.)).rounded_full()),
             )
             .child(
                 div()

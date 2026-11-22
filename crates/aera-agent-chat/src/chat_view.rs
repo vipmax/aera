@@ -1,8 +1,14 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::avatar_settings::{
+    AvatarPopoverState, DEFAULT_AVATAR_SIZE, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE,
+    load_avatar_image_from_path,
+};
 
 use agent_client_protocol::v1::schema::SessionId;
 use gpui::{
@@ -88,11 +94,20 @@ pub struct ChatView {
     pub last_render_scrolled_up: bool,
     pub agent_avatar: Arc<Image>,
     pub user_avatar: Arc<Image>,
+    pub agent_avatar_bytes: Arc<Vec<u8>>,
+    pub user_avatar_bytes: Arc<Vec<u8>>,
+    pub avatar_size: f32,
+    pub agent_id: String,
+    pub agent_label: String,
+    pub available_agent_profiles: Vec<(String, String)>,
+    pub saved_agent_avatar_paths: BTreeMap<String, PathBuf>,
+    pub(crate) avatar_popover: Option<AvatarPopoverState>,
     pub chevron_right: Arc<Image>,
     pub chevron_down: Arc<Image>,
     pub chevron_left: Arc<Image>,
     pub toast: Option<SharedString>,
     pub toast_seq: u64,
+    pub(crate) last_escape_at: Option<Instant>,
     scrollbar_visible: bool,
     scrollbar_seq: u64,
     pub(crate) config_menu: Option<ConfigMenuState>,
@@ -118,6 +133,45 @@ impl ChatView {
 
     pub fn with_titlebar(mut self, show: bool) -> Self {
         self.show_titlebar = show;
+        self
+    }
+
+    pub fn default_user_avatar_bytes() -> &'static [u8] {
+        USER_AVATAR_PNG
+    }
+
+    pub fn default_agent_avatar_bytes() -> &'static [u8] {
+        AGENT_AVATAR_PNG
+    }
+
+    pub fn with_avatar_settings(
+        mut self,
+        agent_id: String,
+        agent_label: String,
+        available_agent_profiles: Vec<(String, String)>,
+        saved_user_path: Option<PathBuf>,
+        saved_agent_avatar_paths: BTreeMap<String, PathBuf>,
+        avatar_size: Option<f32>,
+    ) -> Self {
+        self.agent_id = agent_id.clone();
+        self.agent_label = agent_label;
+        self.available_agent_profiles = available_agent_profiles;
+        self.saved_agent_avatar_paths = saved_agent_avatar_paths.clone();
+        if let Some(size) = avatar_size {
+            self.avatar_size = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        }
+        if let Some(path) = saved_user_path
+            && let Some((bytes, img)) = load_avatar_image_from_path(&path)
+        {
+            self.user_avatar = img;
+            self.user_avatar_bytes = Arc::new(bytes);
+        }
+        if let Some(path) = saved_agent_avatar_paths.get(&agent_id)
+            && let Some((bytes, img)) = load_avatar_image_from_path(path)
+        {
+            self.agent_avatar = img;
+            self.agent_avatar_bytes = Arc::new(bytes);
+        }
         self
     }
 
@@ -181,11 +235,20 @@ impl ChatView {
             last_render_scrolled_up: false,
             agent_avatar: png_img(AGENT_AVATAR_PNG),
             user_avatar: png_img(USER_AVATAR_PNG),
+            agent_avatar_bytes: Arc::new(AGENT_AVATAR_PNG.to_vec()),
+            user_avatar_bytes: Arc::new(USER_AVATAR_PNG.to_vec()),
+            avatar_size: DEFAULT_AVATAR_SIZE,
+            agent_id: "mock".to_string(),
+            agent_label: "Mock Agent".to_string(),
+            available_agent_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],
+            saved_agent_avatar_paths: BTreeMap::new(),
+            avatar_popover: None,
             chevron_right: svg_img(CHEVRON_RIGHT_SVG),
             chevron_down: svg_img(CHEVRON_DOWN_SVG),
             chevron_left: svg_img(CHEVRON_LEFT_SVG),
             toast: None,
             toast_seq: 0,
+            last_escape_at: None,
             scrollbar_visible: false,
             scrollbar_seq: 0,
             config_menu: None,
@@ -284,11 +347,20 @@ impl ChatView {
             last_render_scrolled_up: false,
             agent_avatar: png_img(AGENT_AVATAR_PNG),
             user_avatar: png_img(USER_AVATAR_PNG),
+            agent_avatar_bytes: Arc::new(AGENT_AVATAR_PNG.to_vec()),
+            user_avatar_bytes: Arc::new(USER_AVATAR_PNG.to_vec()),
+            avatar_size: DEFAULT_AVATAR_SIZE,
+            agent_id: "mock".to_string(),
+            agent_label: "Mock Agent".to_string(),
+            available_agent_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],
+            saved_agent_avatar_paths: BTreeMap::new(),
+            avatar_popover: None,
             chevron_right: svg_img(CHEVRON_RIGHT_SVG),
             chevron_down: svg_img(CHEVRON_DOWN_SVG),
             chevron_left: svg_img(CHEVRON_LEFT_SVG),
             toast: None,
             toast_seq: 0,
+            last_escape_at: None,
             scrollbar_visible: false,
             scrollbar_seq: 0,
             config_menu: None,
@@ -395,6 +467,7 @@ impl ChatView {
     }
 
     pub fn cancel_turn(&mut self, cx: &mut Context<Self>) {
+        self.last_escape_at = None;
         if let Some(tx) = &self.acp_cmd_tx {
             let _ = tx.try_send(AcpCommand::Cancel);
         }
@@ -1329,6 +1402,7 @@ impl Render for ChatView {
                         &sticky.active_role,
                         sticky_has_aura,
                         "chat-sticky-aura",
+                        cx,
                     )),
             )
         } else {
@@ -1452,6 +1526,9 @@ impl Render for ChatView {
                     })
                     .when_some(self.config_menu.as_ref(), |d, menu| {
                         d.child(self.render_config_popover(menu, cx))
+                    })
+                    .when_some(self.avatar_popover.as_ref(), |d, pop| {
+                        d.child(self.render_avatar_popover(pop, cx))
                     }),
             )
             .when_some(self.pending_permission.as_ref(), |d, perm| {

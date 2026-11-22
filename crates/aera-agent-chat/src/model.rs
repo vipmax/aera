@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, PlanEntryStatus, SessionId, SessionNotification, SessionUpdate, ToolCallContent,
-    ToolCallStatus, ToolCallUpdateFields, ToolKind,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdateFields, ToolKind,
 };
 
 use crate::acp_mock::{
@@ -694,29 +694,38 @@ impl ChatSessionModel {
                     return ops;
                 }
 
-                let start_idx = self.active_msg_start_idx.unwrap_or(self.items.len());
-                self.active_msg_start_idx = Some(start_idx);
+                let mut start_idx = self.active_msg_start_idx;
+                let overlap = if start_idx.is_some() {
+                    self.active_msg_len.min(parsed.len())
+                } else {
+                    0
+                };
 
-                let overlap = self.active_msg_len.min(parsed.len());
-                for (offset, block) in parsed.iter().enumerate().take(overlap) {
-                    let idx = start_idx + offset;
-                    let mut item = self.make_text_block(AuthorRole::Agent, block.clone());
-                    if let Some(existing) = self.items.get(idx) {
-                        item.id = existing.id;
-                        item.is_first_in_turn = existing.is_first_in_turn;
-                        item.is_last_in_turn =
-                            offset + 1 == parsed.len() && idx + 1 == self.items.len();
-                    }
-                    if idx < self.items.len() {
-                        self.items[idx] = item;
-                        ops.push(ListOp::Remeasure(idx..idx + 1));
+                if let Some(base_idx) = start_idx {
+                    for (offset, block) in parsed.iter().enumerate().take(overlap) {
+                        let idx = base_idx + offset;
+                        let mut item = self.make_text_block(AuthorRole::Agent, block.clone());
+                        if let Some(existing) = self.items.get(idx) {
+                            item.id = existing.id;
+                            item.is_first_in_turn = existing.is_first_in_turn;
+                            item.is_last_in_turn =
+                                offset + 1 == parsed.len() && idx + 1 == self.items.len();
+                        }
+                        if idx < self.items.len() {
+                            self.items[idx] = item;
+                            ops.push(ListOp::Remeasure(idx..idx + 1));
+                        }
                     }
                 }
 
                 for block in parsed.iter().skip(overlap) {
                     let item = self.make_text_block(AuthorRole::Agent, block.clone());
-                    self.push_block(item, &mut ops);
+                    let pushed_idx = self.push_block(item, &mut ops);
+                    if start_idx.is_none() {
+                        start_idx = Some(pushed_idx);
+                    }
                 }
+                self.active_msg_start_idx = start_idx;
                 self.active_msg_len = parsed.len();
             }
             SessionUpdate::ToolCall(tc) => {
@@ -730,7 +739,12 @@ impl ChatSessionModel {
                 let badge = tool_kind_badge(tc.kind).to_string();
                 let cat = tool_kind_group_label(tc.kind).to_string();
                 let status = tool_status_str(tc.status).to_string();
-                let detail = format_tool_contents(&tc.content);
+                let detail = format_tool_detail(
+                    &tc.content,
+                    &tc.locations,
+                    tc.raw_input.as_ref(),
+                    tc.raw_output.as_ref(),
+                );
                 let id = self.alloc_id();
 
                 let mut new_item = ChatBlockItem {
@@ -969,8 +983,16 @@ fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCallUpdateFiel
     if let Some(status) = fields.status {
         item.tool_status = tool_status_str(status).to_string();
     }
-    if let Some(contents) = fields.content {
-        item.tool_detail = format_tool_contents(&contents);
+    let content_slice = fields.content.as_deref().unwrap_or(&[]);
+    let loc_slice = fields.locations.as_deref().unwrap_or(&[]);
+    let updated_detail = format_tool_detail(
+        content_slice,
+        loc_slice,
+        fields.raw_input.as_ref(),
+        fields.raw_output.as_ref(),
+    );
+    if !updated_detail.is_empty() {
+        item.tool_detail = updated_detail;
         item.raw_text = format!(
             "{} — {}\n{}",
             item.code_lang, item.tool_title, item.tool_detail
@@ -1059,6 +1081,75 @@ fn format_tool_contents(contents: &[ToolCallContent]) -> String {
     parts.join("\n\n")
 }
 
+fn format_json_value(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return String::new();
+            }
+            for key in [
+                "combinedOutput",
+                "output",
+                "stdout",
+                "stderr",
+                "formatted_output",
+                "content",
+                "text",
+                "result",
+                "error",
+                "message",
+                "commandLine",
+                "command",
+                "path",
+                "file_path",
+            ] {
+                if let Some(serde_json::Value::String(s)) = map.get(key)
+                    && !s.trim().is_empty()
+                {
+                    return s.trim().to_string();
+                }
+            }
+            serde_json::to_string_pretty(val).unwrap_or_default()
+        }
+        _ => serde_json::to_string_pretty(val).unwrap_or_default(),
+    }
+}
+
+fn format_tool_detail(
+    contents: &[ToolCallContent],
+    locations: &[ToolCallLocation],
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+) -> String {
+    let from_contents = format_tool_contents(contents);
+    if !from_contents.is_empty() {
+        return from_contents;
+    }
+
+    let mut sections = Vec::new();
+    if let Some(out) = raw_output.map(format_json_value).filter(|s| !s.is_empty()) {
+        sections.push(out);
+    }
+    if sections.is_empty()
+        && let Some(inp) = raw_input.map(format_json_value).filter(|s| !s.is_empty())
+    {
+        sections.push(inp);
+    }
+    if sections.is_empty() && !locations.is_empty() {
+        let locs: Vec<String> = locations
+            .iter()
+            .map(|l| match l.line {
+                Some(line) => format!("{}:{line}", l.path.display()),
+                None => l.path.display().to_string(),
+            })
+            .collect();
+        sections.push(locs.join("\n"));
+    }
+    sections.join("\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1127,6 +1218,44 @@ mod tests {
                 .find(|o| o.id == "reasoning_effort")
                 .map(SessionConfigOption::current_label),
             Some("Medium")
+        );
+    }
+
+    #[test]
+    fn streaming_chunks_replace_loading_placeholder_without_duplicating() {
+        use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, TextContent};
+
+        let mut model = ChatSessionModel::default();
+        model.begin_user_and_agent_turn("шево шево");
+
+        let make_chunk = |text: &str| {
+            SessionNotification::new(
+                agent_client_protocol::v1::schema::SessionId::new("s1"),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(text),
+                ))),
+            )
+        };
+
+        model.apply_acp_notification(make_chunk("Ты написал «два агента бро» — расска"));
+        model.apply_acp_notification(make_chunk("жи поподробнее:\n"));
+        model.apply_acp_notification(make_chunk("- Вариант 1\n- Вариант 2"));
+        model.finish_acp_turn("end_turn");
+
+        let agent_texts: Vec<&str> = model
+            .items
+            .iter()
+            .filter(|b| b.author == AuthorRole::Agent)
+            .map(|b| b.raw_text.as_str())
+            .collect();
+
+        assert_eq!(
+            agent_texts,
+            vec![
+                "Ты написал «два агента бро» — расскажи поподробнее:",
+                "• Вариант 1",
+                "• Вариант 2",
+            ]
         );
     }
 }

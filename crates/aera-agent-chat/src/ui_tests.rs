@@ -429,3 +429,34 @@ fn test_1000_tool_calls_scroll_and_collapse(cx: &mut TestAppContext) {
         assert_eq!(view.read(cx).model.items.len(), count - 1000);
     });
 }
+
+#[gpui::test]
+fn test_double_escape_stops_streaming_agent(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+    cx.update(|window, cx| {
+        let focus = view.read(cx).input_state.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("hello", cx);
+            });
+            v.submit_input(cx);
+        });
+        assert!(view.read(cx).model.is_streaming);
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.model.is_streaming, "escape must stop the agent");
+        assert_eq!(
+            v.toast.as_ref().map(|s| s.as_ref()),
+            Some("Agent stopped")
+        );
+    });
+}

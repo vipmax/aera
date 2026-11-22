@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -59,6 +60,9 @@ pub struct PromptInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    cursor_visible: bool,
+    last_activity_at: Instant,
+    _blink_task: gpui::Task<()>,
 }
 
 impl EventEmitter<SubmitPrompt> for PromptInput {}
@@ -71,6 +75,27 @@ impl Focusable for PromptInput {
 
 impl PromptInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        let _blink_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let alive = this
+                    .update(cx, |input, cx| {
+                        if input.last_activity_at.elapsed() >= Duration::from_millis(500) {
+                            input.cursor_visible = !input.cursor_visible;
+                            cx.notify();
+                        } else if !input.cursor_visible {
+                            input.cursor_visible = true;
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
@@ -81,7 +106,15 @@ impl PromptInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            cursor_visible: true,
+            last_activity_at: Instant::now(),
+            _blink_task,
         }
+    }
+
+    fn reset_cursor_blink(&mut self) {
+        self.cursor_visible = true;
+        self.last_activity_at = Instant::now();
     }
 
     pub fn value(&self) -> &str {
@@ -95,6 +128,7 @@ impl PromptInput {
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.reset_cursor_blink();
         cx.notify();
     }
 
@@ -109,6 +143,7 @@ impl PromptInput {
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.reset_cursor_blink();
         cx.notify();
     }
 
@@ -354,6 +389,7 @@ impl EntityInputHandler for PromptInput {
         self.selected_range = next_pos..next_pos;
         self.selection_reversed = false;
         self.marked_range.take();
+        self.reset_cursor_blink();
         cx.notify();
     }
 
@@ -584,10 +620,11 @@ impl Element for TextElement {
             cx,
         );
 
-        if focus_handle.is_focused(window) {
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
-            }
+        if focus_handle.is_focused(window)
+            && self.input.read(cx).cursor_visible
+            && let Some(cursor) = prepaint.cursor.take()
+        {
+            window.paint_quad(cursor);
         }
 
         self.input.update(cx, |input, _| {

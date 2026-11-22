@@ -32,12 +32,26 @@ impl ChatView {
     }
 
     pub fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+        if self.config_menu.is_some() {
+            self.last_escape_at = None;
+            self.close_config_menu(cx);
+            return;
+        }
         if self.selection.is_some() || self.is_selecting {
+            self.last_escape_at = None;
             self.selection = None;
             self.is_selecting = false;
             self.drag_pos = None;
             cx.notify();
+            return;
         }
+        if !self.model.is_streaming {
+            self.last_escape_at = None;
+            return;
+        }
+        self.last_escape_at = None;
+        self.cancel_turn(cx);
+        self.show_toast("Agent stopped", cx);
     }
 
     pub fn on_chat_mouse_down(
@@ -358,6 +372,27 @@ impl ChatView {
         if !self.is_selecting {
             return;
         }
+        let clicked_url = self.selection.and_then(|sel| {
+            if !sel.is_empty() {
+                return None;
+            }
+            let blocks = self.rendered_texts.borrow();
+            blocks.iter().find_map(|block| {
+                if block.item_id != sel.anchor.item_id {
+                    return None;
+                }
+                block
+                    .links
+                    .iter()
+                    .find(|link| link.range.contains(&sel.anchor.offset))
+                    .map(|link| link.url.clone())
+            })
+        });
         self.finish_selection(cx);
+        if let Some(url) = clicked_url
+            && !url.starts_with("file://")
+        {
+            cx.open_url(&url);
+        }
     }
 }

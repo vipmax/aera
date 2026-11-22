@@ -1,0 +1,1222 @@
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, Bounds, Context, CursorStyle, Image, ImageFormat, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Point, Pixels,
+    StatefulInteractiveElement, Styled, anchored, canvas, deferred, div, img, prelude::*, px,
+};
+use image::imageops::FilterType;
+
+use crate::chat_view::{ChatView, ConfigOptionSelected};
+use crate::theme_vesper as v;
+
+pub const DEFAULT_AVATAR_SIZE: f32 = 46.0;
+pub const MIN_AVATAR_SIZE: f32 = 24.0;
+pub const MAX_AVATAR_SIZE: f32 = 64.0;
+
+const CROP_BOX_PX: f32 = 180.0;
+const CROP_CIRCLE_PX: f32 = 160.0;
+const OUTPUT_AVATAR_PX: u32 = 256;
+const MIN_ZOOM: f32 = 1.0;
+const MAX_ZOOM: f32 = 3.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvatarPopoverTab {
+    UserAvatar,
+    AgentAvatar,
+    ChatSizes,
+}
+
+#[derive(Clone)]
+pub struct AvatarEditDraft {
+    pub bytes: Vec<u8>,
+    pub img_w: u32,
+    pub img_h: u32,
+    pub preview_image: Arc<Image>,
+    pub zoom: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub flipped: bool,
+    pub dirty: bool,
+    pub reset_to_default: bool,
+}
+
+impl AvatarEditDraft {
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        let (img_w, img_h, preview_image) = decode_dimensions_and_gpui_image(&bytes);
+        Self {
+            bytes,
+            img_w,
+            img_h,
+            preview_image,
+            zoom: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            flipped: false,
+            dirty: false,
+            reset_to_default: false,
+        }
+    }
+
+    pub fn clamp_offsets(&mut self) {
+        let (scaled_w, scaled_h) = self.scaled_preview_size();
+        let max_x = ((scaled_w - CROP_CIRCLE_PX) * 0.5).max(0.0);
+        let max_y = ((scaled_h - CROP_CIRCLE_PX) * 0.5).max(0.0);
+        self.offset_x = self.offset_x.clamp(-max_x, max_x);
+        self.offset_y = self.offset_y.clamp(-max_y, max_y);
+    }
+
+    pub fn scaled_preview_size(&self) -> (f32, f32) {
+        let w = self.img_w.max(1) as f32;
+        let h = self.img_h.max(1) as f32;
+        let base_scale = (CROP_CIRCLE_PX / w).max(CROP_CIRCLE_PX / h);
+        let scale = base_scale * self.zoom;
+        (w * scale, h * scale)
+    }
+
+    pub fn toggle_flip(&mut self) {
+        if let Ok(decoded) = image::load_from_memory(&self.bytes) {
+            let flipped_img = decoded.fliph();
+            let mut out = Vec::new();
+            if flipped_img
+                .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+                .is_ok()
+            {
+                self.preview_image = Arc::new(Image::from_bytes(ImageFormat::Png, out.clone()));
+                self.bytes = out;
+                self.flipped = !self.flipped;
+                self.offset_x = -self.offset_x;
+                self.dirty = true;
+                self.reset_to_default = false;
+            }
+        }
+    }
+}
+
+pub struct AvatarPopoverState {
+    pub anchor: Point<Pixels>,
+    pub active_tab: AvatarPopoverTab,
+    pub user_draft: AvatarEditDraft,
+    pub selected_agent_id: String,
+    pub agent_draft: AvatarEditDraft,
+    pub avatar_size: f32,
+    pub show_profile_menu: bool,
+    pub dragging_crop_last: Option<Point<Pixels>>,
+    pub dragging_zoom: bool,
+    pub dragging_size: bool,
+    pub zoom_track_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub size_track_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+}
+
+pub fn default_avatars_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("aera").join("avatars"))
+}
+
+pub fn avatar_file_name(key: &str) -> String {
+    let sanitized: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{sanitized}.png")
+}
+
+pub fn load_avatar_image_from_path(path: &Path) -> Option<(Vec<u8>, Arc<Image>)> {
+    let bytes = fs::read(path).ok()?;
+    let format = match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => ImageFormat::Jpeg,
+        Some("webp") => ImageFormat::Webp,
+        _ => ImageFormat::Png,
+    };
+    let img = Arc::new(Image::from_bytes(format, bytes.clone()));
+    Some((bytes, img))
+}
+
+fn decode_dimensions_and_gpui_image(bytes: &[u8]) -> (u32, u32, Arc<Image>) {
+    if let Ok(decoded) = image::load_from_memory(bytes) {
+        let w = decoded.width();
+        let h = decoded.height();
+        let mut png_bytes = Vec::new();
+        if decoded
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .is_ok()
+        {
+            return (
+                w,
+                h,
+                Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes)),
+            );
+        }
+    }
+    (
+        256,
+        256,
+        Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec())),
+    )
+}
+
+pub fn render_cropped_png(draft: &AvatarEditDraft) -> Result<Vec<u8>, String> {
+    let decoded =
+        image::load_from_memory(&draft.bytes).map_err(|e| format!("decode image: {e}"))?;
+    let src_w = decoded.width().max(1) as f32;
+    let src_h = decoded.height().max(1) as f32;
+
+    let base_scale = (CROP_CIRCLE_PX / src_w).max(CROP_CIRCLE_PX / src_h);
+    let scale = base_scale * draft.zoom;
+    let crop_size = (CROP_CIRCLE_PX / scale).min(src_w).min(src_h).max(1.0);
+    let center_x = src_w * 0.5 - draft.offset_x / scale;
+    let center_y = src_h * 0.5 - draft.offset_y / scale;
+
+    let x = (center_x - crop_size * 0.5)
+        .clamp(0.0, (src_w - crop_size).max(0.0))
+        .round() as u32;
+    let y = (center_y - crop_size * 0.5)
+        .clamp(0.0, (src_h - crop_size).max(0.0))
+        .round() as u32;
+    let side = crop_size.round().max(1.0) as u32;
+    let side_w = side.min(decoded.width().saturating_sub(x)).max(1);
+    let side_h = side.min(decoded.height().saturating_sub(y)).max(1);
+
+    let cropped = decoded.crop_imm(x, y, side_w, side_h);
+    let resized = cropped.resize_exact(OUTPUT_AVATAR_PX, OUTPUT_AVATAR_PX, FilterType::Lanczos3);
+
+    let mut out = Vec::new();
+    resized
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| format!("encode png: {e}"))?;
+    Ok(out)
+}
+
+impl ChatView {
+    pub fn open_avatar_popover(
+        &mut self,
+        tab: AvatarPopoverTab,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.config_menu = None;
+        let user_draft = AvatarEditDraft::from_bytes(self.user_avatar_bytes.as_ref().clone());
+        let agent_draft = AvatarEditDraft::from_bytes(self.agent_avatar_bytes.as_ref().clone());
+        self.avatar_popover = Some(AvatarPopoverState {
+            anchor,
+            active_tab: tab,
+            user_draft,
+            selected_agent_id: self.agent_id.clone(),
+            agent_draft,
+            avatar_size: self.avatar_size,
+            show_profile_menu: false,
+            dragging_crop_last: None,
+            dragging_zoom: false,
+            dragging_size: false,
+            zoom_track_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            size_track_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+        });
+        cx.notify();
+    }
+
+    pub fn close_avatar_popover(&mut self, cx: &mut Context<Self>) {
+        self.avatar_popover = None;
+        cx.notify();
+    }
+
+    pub fn set_avatar_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.avatar_size = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        cx.notify();
+    }
+
+    pub fn apply_custom_avatars(
+        &mut self,
+        user_bytes: Option<Vec<u8>>,
+        agent_bytes: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(bytes) = user_bytes {
+            self.user_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()));
+            self.user_avatar_bytes = Arc::new(bytes);
+        }
+        if let Some(bytes) = agent_bytes {
+            self.agent_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()));
+            self.agent_avatar_bytes = Arc::new(bytes);
+        }
+        cx.notify();
+    }
+
+    fn choose_avatar_image(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose Avatar Image".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let Ok(bytes) = fs::read(&path) else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if let Some(pop) = &mut view.avatar_popover {
+                    let mut draft = AvatarEditDraft::from_bytes(bytes);
+                    draft.dirty = true;
+                    match pop.active_tab {
+                        AvatarPopoverTab::UserAvatar => pop.user_draft = draft,
+                        AvatarPopoverTab::AgentAvatar => pop.agent_draft = draft,
+                        AvatarPopoverTab::ChatSizes => {}
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_avatar_popover(&mut self, cx: &mut Context<Self>) {
+        let Some(pop) = self.avatar_popover.take() else {
+            return;
+        };
+
+        // 1. Save avatar size
+        let size_rounded = pop.avatar_size.round().clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        self.avatar_size = size_rounded;
+        cx.emit(ConfigOptionSelected {
+            option_id: "__avatar_size__".to_string(),
+            value: format!("{}", size_rounded as u32),
+        });
+
+        // 2. Save user avatar if modified
+        if pop.user_draft.reset_to_default {
+            let default_bytes = Self::default_user_avatar_bytes().to_vec();
+            self.user_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, default_bytes.clone()));
+            self.user_avatar_bytes = Arc::new(default_bytes);
+            cx.emit(ConfigOptionSelected {
+                option_id: "__avatar_user_path__".to_string(),
+                value: String::new(),
+            });
+        } else if pop.user_draft.dirty
+            && let Ok(png) = render_cropped_png(&pop.user_draft)
+            && let Some(dir) = default_avatars_dir()
+        {
+            let _ = fs::create_dir_all(&dir);
+            let path = dir.join("user.png");
+            if fs::write(&path, &png).is_ok() {
+                self.user_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
+                self.user_avatar_bytes = Arc::new(png);
+                cx.emit(ConfigOptionSelected {
+                    option_id: "__avatar_user_path__".to_string(),
+                    value: path.to_string_lossy().into_owned(),
+                });
+            }
+        }
+
+        // 3. Save agent avatar if modified
+        let target_agent_id = pop.selected_agent_id.clone();
+        if pop.agent_draft.reset_to_default {
+            if target_agent_id == self.agent_id {
+                let default_bytes = Self::default_agent_avatar_bytes().to_vec();
+                self.agent_avatar =
+                    Arc::new(Image::from_bytes(ImageFormat::Png, default_bytes.clone()));
+                self.agent_avatar_bytes = Arc::new(default_bytes);
+            }
+            cx.emit(ConfigOptionSelected {
+                option_id: format!("__avatar_agent_path__:{target_agent_id}"),
+                value: String::new(),
+            });
+        } else if pop.agent_draft.dirty
+            && let Ok(png) = render_cropped_png(&pop.agent_draft)
+            && let Some(dir) = default_avatars_dir()
+        {
+            let _ = fs::create_dir_all(&dir);
+            let path = dir.join(avatar_file_name(&format!("agent_{target_agent_id}")));
+            if fs::write(&path, &png).is_ok() {
+                if target_agent_id == self.agent_id {
+                    self.agent_avatar =
+                        Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
+                    self.agent_avatar_bytes = Arc::new(png);
+                }
+                cx.emit(ConfigOptionSelected {
+                    option_id: format!("__avatar_agent_path__:{target_agent_id}"),
+                    value: path.to_string_lossy().into_owned(),
+                });
+            }
+        }
+
+        cx.notify();
+    }
+
+    pub(crate) fn render_avatar_popover(
+        &self,
+        pop: &AvatarPopoverState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active_tab = pop.active_tab;
+
+        let tab_btn = |id: &'static str, label: &'static str, tab: AvatarPopoverTab| {
+            let is_active = active_tab == tab;
+            div()
+                .id(id)
+                .flex_1()
+                .py(px(5.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .text_center()
+                .text_size(px(11.5))
+                .font_weight(if is_active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .bg(if is_active {
+                    v::c(v::PEACH)
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_color(if is_active {
+                    v::c(v::BG)
+                } else {
+                    v::c(v::MUTED)
+                })
+                .when(!is_active, |d| d.hover(|s| s.text_color(v::c(v::FG))))
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(p) = &mut this.avatar_popover {
+                        p.active_tab = tab;
+                        p.show_profile_menu = false;
+                        cx.notify();
+                    }
+                }))
+                .child(label)
+        };
+
+        let tabs_row = div()
+            .w_full()
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(v::c(v::CONTROL))
+            .border_1()
+            .border_color(v::c(v::BORDER))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(tab_btn(
+                "tab-user-avatar",
+                "User Avatar",
+                AvatarPopoverTab::UserAvatar,
+            ))
+            .child(tab_btn(
+                "tab-agent-avatar",
+                "Agent Avatar",
+                AvatarPopoverTab::AgentAvatar,
+            ))
+            .child(tab_btn(
+                "tab-chat-sizes",
+                "Chat Sizes",
+                AvatarPopoverTab::ChatSizes,
+            ));
+
+        let body: AnyElement = match active_tab {
+            AvatarPopoverTab::UserAvatar => {
+                self.render_avatar_crop_tab(&pop.user_draft, true, pop, cx)
+            }
+            AvatarPopoverTab::AgentAvatar => {
+                self.render_avatar_crop_tab(&pop.agent_draft, false, pop, cx)
+            }
+            AvatarPopoverTab::ChatSizes => self.render_chat_sizes_tab(pop, cx),
+        };
+
+        deferred(
+            div()
+                .id("avatar-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_avatar_popover(cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                    let Some(pop) = &mut this.avatar_popover else {
+                        return;
+                    };
+                    if let Some(last) = pop.dragging_crop_last {
+                        let dx: f32 = (ev.position.x - last.x).into();
+                        let dy: f32 = (ev.position.y - last.y).into();
+                        pop.dragging_crop_last = Some(ev.position);
+                        let draft = match pop.active_tab {
+                            AvatarPopoverTab::UserAvatar => &mut pop.user_draft,
+                            AvatarPopoverTab::AgentAvatar => &mut pop.agent_draft,
+                            AvatarPopoverTab::ChatSizes => return,
+                        };
+                        draft.offset_x += dx;
+                        draft.offset_y += dy;
+                        draft.clamp_offsets();
+                        draft.dirty = true;
+                        draft.reset_to_default = false;
+                        cx.notify();
+                    } else if pop.dragging_zoom {
+                        let b = pop.zoom_track_bounds.get();
+                        if b.size.width > px(1.) {
+                            let frac = ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
+                            let zoom = MIN_ZOOM + frac * (MAX_ZOOM - MIN_ZOOM);
+                            let draft = match pop.active_tab {
+                                AvatarPopoverTab::UserAvatar => &mut pop.user_draft,
+                                AvatarPopoverTab::AgentAvatar => &mut pop.agent_draft,
+                                AvatarPopoverTab::ChatSizes => return,
+                            };
+                            draft.zoom = zoom;
+                            draft.clamp_offsets();
+                            draft.dirty = true;
+                            draft.reset_to_default = false;
+                            cx.notify();
+                        }
+                    } else if pop.dragging_size {
+                        let b = pop.size_track_bounds.get();
+                        if b.size.width > px(1.) {
+                            let frac = ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
+                            pop.avatar_size =
+                                (MIN_AVATAR_SIZE + frac * (MAX_AVATAR_SIZE - MIN_AVATAR_SIZE))
+                                    .round();
+                            cx.notify();
+                        }
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        if let Some(pop) = &mut this.avatar_popover {
+                            pop.dragging_crop_last = None;
+                            pop.dragging_zoom = false;
+                            pop.dragging_size = false;
+                        }
+                    }),
+                )
+                .child(
+                    anchored()
+                        .position(pop.anchor)
+                        .snap_to_window_with_margin(px(12.))
+                        .child(
+                            div()
+                                .id("avatar-settings-popover")
+                                .w(px(300.))
+                                .p(px(12.))
+                                .rounded(px(12.))
+                                .bg(v::c(v::SURFACE))
+                                .border_1()
+                                .border_color(v::c(v::BORDER))
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .child(tabs_row)
+                                .child(body)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .pt(px(8.))
+                                        .border_t_1()
+                                        .border_color(v::c(v::BORDER))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .id("avatar-cancel-btn")
+                                                .px(px(12.))
+                                                .py(px(6.))
+                                                .rounded(px(7.))
+                                                .bg(v::c(v::CONTROL))
+                                                .border_1()
+                                                .border_color(v::c(v::BORDER))
+                                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .text_size(px(12.))
+                                                .text_color(v::c(v::FG))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.close_avatar_popover(cx);
+                                                }))
+                                                .child("Cancel"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("avatar-save-btn")
+                                                .px(px(14.))
+                                                .py(px(6.))
+                                                .rounded(px(7.))
+                                                .bg(v::c(v::PEACH))
+                                                .hover(|s| s.bg(v::c(0xFFD8B8)))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .text_size(px(12.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(v::c(v::BG))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_avatar_popover(cx);
+                                                }))
+                                                .child("Save Settings"),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_avatar_crop_tab(
+        &self,
+        draft: &AvatarEditDraft,
+        is_user: bool,
+        pop: &AvatarPopoverState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (scaled_w, scaled_h) = draft.scaled_preview_size();
+        let img_left = (CROP_BOX_PX - scaled_w) * 0.5 + draft.offset_x;
+        let img_top = (CROP_BOX_PX - scaled_h) * 0.5 + draft.offset_y;
+        let zoom_pct = (draft.zoom * 100.0).round() as u32;
+        let zoom_frac = ((draft.zoom - MIN_ZOOM) / (MAX_ZOOM - MIN_ZOOM)).clamp(0.0, 1.0);
+        let zoom_bounds_canvas = pop.zoom_track_bounds.clone();
+        let zoom_bounds_click = pop.zoom_track_bounds.clone();
+
+        let selected_label = self
+            .available_agent_profiles
+            .iter()
+            .find(|(id, _)| id == &pop.selected_agent_id)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| self.agent_label.clone());
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .when(!is_user && !self.available_agent_profiles.is_empty(), |d| {
+                d.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(v::c(v::MUTED))
+                                .child("Agent Profile:"),
+                        )
+                        .child(
+                            div()
+                                .id("avatar-profile-dropdown")
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(6.))
+                                .bg(v::c(v::CONTROL))
+                                .border_1()
+                                .border_color(v::c(v::BORDER))
+                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                .cursor(CursorStyle::PointingHand)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(p) = &mut this.avatar_popover {
+                                        p.show_profile_menu = !p.show_profile_menu;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(v::c(v::FG))
+                                        .truncate()
+                                        .child(selected_label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(v::c(v::MUTED))
+                                        .child("▾"),
+                                ),
+                        )
+                        .when(pop.show_profile_menu, |d| {
+                            let items: Vec<_> = self
+                                .available_agent_profiles
+                                .iter()
+                                .enumerate()
+                                .map(|(ix, (pid, plabel))| {
+                                    let pid_click = pid.clone();
+                                    let is_sel = pid == &pop.selected_agent_id;
+                                    div()
+                                        .id(("avatar-prof-item", ix))
+                                        .w_full()
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .rounded(px(5.))
+                                        .bg(if is_sel {
+                                            v::c(v::HOVER)
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(v::c(v::HOVER)))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .text_size(px(11.5))
+                                        .text_color(if is_sel {
+                                            v::c(v::PEACH)
+                                        } else {
+                                            v::c(v::FG)
+                                        })
+                                        .truncate()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let path = this
+                                                .saved_agent_avatar_paths
+                                                .get(&pid_click)
+                                                .cloned();
+                                            if let Some(p) = &mut this.avatar_popover {
+                                                p.selected_agent_id = pid_click.clone();
+                                                p.show_profile_menu = false;
+                                                let bytes = path
+                                                    .as_deref()
+                                                    .and_then(load_avatar_image_from_path)
+                                                    .map(|(b, _)| b)
+                                                    .unwrap_or_else(|| {
+                                                        Self::default_agent_avatar_bytes().to_vec()
+                                                    });
+                                                p.agent_draft = AvatarEditDraft::from_bytes(bytes);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(plabel.clone())
+                                })
+                                .collect();
+                            d.child(
+                                div()
+                                    .id("avatar-profile-menu")
+                                    .absolute()
+                                    .top(px(28.))
+                                    .right_0()
+                                    .w(px(190.))
+                                    .p(px(4.))
+                                    .rounded(px(8.))
+                                    .bg(v::c(v::BG))
+                                    .border_1()
+                                    .border_color(v::c(v::BORDER))
+                                    .shadow_lg()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .children(items),
+                            )
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .id("avatar-crop-box")
+                    .relative()
+                    .w(px(CROP_BOX_PX))
+                    .h(px(CROP_BOX_PX))
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .bg(v::c(v::CONTROL))
+                    .border_1()
+                    .border_color(v::c(v::BORDER))
+                    .cursor(CursorStyle::OpenHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                            if let Some(p) = &mut this.avatar_popover {
+                                p.dragging_crop_last = Some(ev.position);
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(img_left))
+                            .top(px(img_top))
+                            .w(px(scaled_w))
+                            .h(px(scaled_h))
+                            .child(
+                                img(draft.preview_image.clone())
+                                    .w(px(scaled_w))
+                                    .h(px(scaled_h)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px((CROP_BOX_PX - CROP_CIRCLE_PX) * 0.5))
+                            .top(px((CROP_BOX_PX - CROP_CIRCLE_PX) * 0.5))
+                            .w(px(CROP_CIRCLE_PX))
+                            .h(px(CROP_CIRCLE_PX))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(gpui::rgba(0xFFFFFFAA)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("zoom-out-btn")
+                            .w(px(20.))
+                            .text_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(14.))
+                            .text_color(v::c(v::MUTED))
+                            .hover(|s| s.text_color(v::c(v::FG)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &mut this.avatar_popover {
+                                    let d = if p.active_tab == AvatarPopoverTab::UserAvatar {
+                                        &mut p.user_draft
+                                    } else {
+                                        &mut p.agent_draft
+                                    };
+                                    d.zoom = (d.zoom - 0.15).clamp(MIN_ZOOM, MAX_ZOOM);
+                                    d.clamp_offsets();
+                                    d.dirty = true;
+                                    d.reset_to_default = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .id("zoom-slider-track")
+                            .relative()
+                            .flex_1()
+                            .h(px(18.))
+                            .flex()
+                            .items_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| zoom_bounds_canvas.set(bounds),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    let b = zoom_bounds_click.get();
+                                    if let Some(p) = &mut this.avatar_popover {
+                                        p.dragging_zoom = true;
+                                        if b.size.width > px(1.) {
+                                            let frac =
+                                                ((ev.position.x - b.origin.x) / b.size.width)
+                                                    .clamp(0.0, 1.0);
+                                            let d = if p.active_tab == AvatarPopoverTab::UserAvatar
+                                            {
+                                                &mut p.user_draft
+                                            } else {
+                                                &mut p.agent_draft
+                                            };
+                                            d.zoom = MIN_ZOOM + frac * (MAX_ZOOM - MIN_ZOOM);
+                                            d.clamp_offsets();
+                                            d.dirty = true;
+                                            d.reset_to_default = false;
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(v::c(v::CONTROL))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(zoom_frac))
+                                            .rounded_full()
+                                            .bg(v::c(v::PEACH)),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(-5.))
+                                            .left(gpui::relative(zoom_frac))
+                                            .ml(px(-7.))
+                                            .w(px(14.))
+                                            .h(px(14.))
+                                            .rounded_full()
+                                            .bg(v::c(v::FG))
+                                            .shadow_sm(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("zoom-in-btn")
+                            .w(px(20.))
+                            .text_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(14.))
+                            .text_color(v::c(v::MUTED))
+                            .hover(|s| s.text_color(v::c(v::FG)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &mut this.avatar_popover {
+                                    let d = if p.active_tab == AvatarPopoverTab::UserAvatar {
+                                        &mut p.user_draft
+                                    } else {
+                                        &mut p.agent_draft
+                                    };
+                                    d.zoom = (d.zoom + 0.15).clamp(MIN_ZOOM, MAX_ZOOM);
+                                    d.clamp_offsets();
+                                    d.dirty = true;
+                                    d.reset_to_default = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("+"),
+                    )
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .text_right()
+                            .text_size(px(11.))
+                            .text_color(v::c(v::MUTED))
+                            .child(format!("{zoom_pct}%")),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("choose-image-btn")
+                            .px(px(9.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .bg(v::c(v::CONTROL))
+                            .border_1()
+                            .border_color(v::c(v::BORDER))
+                            .hover(|s| s.bg(v::c(v::HOVER)))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(11.5))
+                            .text_color(v::c(v::FG))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choose_avatar_image(cx);
+                            }))
+                            .child("Choose Image…"),
+                    )
+                    .child(
+                        div()
+                            .id("flip-avatar-btn")
+                            .px(px(9.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .bg(v::c(v::CONTROL))
+                            .border_1()
+                            .border_color(v::c(v::BORDER))
+                            .hover(|s| s.bg(v::c(v::HOVER)))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(11.5))
+                            .text_color(v::c(v::FG))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &mut this.avatar_popover {
+                                    let d = if p.active_tab == AvatarPopoverTab::UserAvatar {
+                                        &mut p.user_draft
+                                    } else {
+                                        &mut p.agent_draft
+                                    };
+                                    d.toggle_flip();
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Flip"),
+                    )
+                    .child(
+                        div()
+                            .id("reset-avatar-btn")
+                            .px(px(6.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(11.5))
+                            .text_color(v::c(v::MUTED))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &mut this.avatar_popover {
+                                    if p.active_tab == AvatarPopoverTab::UserAvatar {
+                                        let mut d = AvatarEditDraft::from_bytes(
+                                            Self::default_user_avatar_bytes().to_vec(),
+                                        );
+                                        d.reset_to_default = true;
+                                        p.user_draft = d;
+                                    } else {
+                                        let mut d = AvatarEditDraft::from_bytes(
+                                            Self::default_agent_avatar_bytes().to_vec(),
+                                        );
+                                        d.reset_to_default = true;
+                                        p.agent_draft = d;
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Reset"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_chat_sizes_tab(
+        &self,
+        pop: &AvatarPopoverState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let size = pop.avatar_size.round().clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        let size_frac = ((size - MIN_AVATAR_SIZE) / (MAX_AVATAR_SIZE - MIN_AVATAR_SIZE)).clamp(0.0, 1.0);
+        let size_bounds_canvas = pop.size_track_bounds.clone();
+        let size_bounds_click = pop.size_track_bounds.clone();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(v::c(v::BG))
+                    .border_1()
+                    .border_color(v::c(v::BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(v::c(v::DIM))
+                            .child("LIVE CHAT PREVIEW"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .w(px(size))
+                                    .h(px(size))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .flex_shrink_0()
+                                    .child(
+                                        img(pop.user_draft.preview_image.clone())
+                                            .w(px(size))
+                                            .h(px(size))
+                                            .rounded_full(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(v::c(v::FG))
+                                    .child("User message appearance"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .w(px(size))
+                                    .h(px(size))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .flex_shrink_0()
+                                    .child(
+                                        img(pop.agent_draft.preview_image.clone())
+                                            .w(px(size))
+                                            .h(px(size))
+                                            .rounded_full(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(v::c(v::TEXT))
+                                    .truncate()
+                                    .child(format!("{} response", self.agent_label)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(v::c(v::MUTED))
+                            .child("Avatar Size:"),
+                    )
+                    .child(
+                        div()
+                            .id("size-slider-track")
+                            .relative()
+                            .flex_1()
+                            .h(px(18.))
+                            .flex()
+                            .items_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| size_bounds_canvas.set(bounds),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    let b = size_bounds_click.get();
+                                    if let Some(p) = &mut this.avatar_popover {
+                                        p.dragging_size = true;
+                                        if b.size.width > px(1.) {
+                                            let frac =
+                                                ((ev.position.x - b.origin.x) / b.size.width)
+                                                    .clamp(0.0, 1.0);
+                                            p.avatar_size = (MIN_AVATAR_SIZE
+                                                + frac * (MAX_AVATAR_SIZE - MIN_AVATAR_SIZE))
+                                                .round();
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(v::c(v::CONTROL))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(size_frac))
+                                            .rounded_full()
+                                            .bg(v::c(v::PEACH)),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(-5.))
+                                            .left(gpui::relative(size_frac))
+                                            .ml(px(-7.))
+                                            .w(px(14.))
+                                            .h(px(14.))
+                                            .rounded_full()
+                                            .bg(v::c(v::FG))
+                                            .shadow_sm(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(38.))
+                            .text_right()
+                            .text_size(px(11.5))
+                            .text_color(v::c(v::FG))
+                            .child(format!("{} px", size as u32)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("reset-size-btn")
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(11.))
+                            .text_color(v::c(v::MUTED))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &mut this.avatar_popover {
+                                    p.avatar_size = DEFAULT_AVATAR_SIZE;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(format!(
+                                "Reset size to default ({} px)",
+                                DEFAULT_AVATAR_SIZE as u32
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_and_flip_produce_256x256_png() {
+        let mut draft = AvatarEditDraft::from_bytes(ChatView::default_user_avatar_bytes().to_vec());
+        draft.zoom = 1.5;
+        draft.offset_x = 12.0;
+        draft.offset_y = -8.0;
+        draft.clamp_offsets();
+        draft.toggle_flip();
+        assert!(draft.flipped);
+        assert!(draft.dirty);
+
+        let png = render_cropped_png(&draft).expect("crop png");
+        let decoded = image::load_from_memory(&png).expect("decode cropped");
+        assert_eq!(decoded.width(), OUTPUT_AVATAR_PX);
+        assert_eq!(decoded.height(), OUTPUT_AVATAR_PX);
+    }
+}
