@@ -2,7 +2,36 @@
 name = "aera"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.98"
+description = "A GPU-accelerated, panel-based workspace shell built on GPUI"
+publish = false
 
 [dependencies]
-gpui = { git = "https://github.com/zed-industries/zed" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["runtime_shaders", "font-kit"] }
+# Pinned to an exact revision so builds are reproducible. Bump deliberately.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "d31d1074a07b7bbaa43a52fef7847a00dd491baf" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d31d1074a07b7bbaa43a52fef7847a00dd491baf", features = [
+    "runtime_shaders",
+    "font-kit",
+] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+# Pedantic lints that are pure noise for UI code.
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+# 0xRRGGBB colour literals are conventional and must stay six digits.
+unreadable_literal = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

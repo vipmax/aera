@@ -1,0 +1,110 @@
+//! What a panel can display.
+
+use gpui::{Rgba, rgb};
+
+use crate::icons::Icon;
+
+/// The kinds of content that can be assigned to a panel slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelContent {
+    Changes,
+    Files,
+    History,
+    Editor,
+    Agent,
+    Terminal,
+}
+
+impl PanelContent {
+    /// Every kind of content, in display order.
+    pub const ALL: [Self; 6] = [
+        Self::Changes,
+        Self::Files,
+        Self::History,
+        Self::Editor,
+        Self::Agent,
+        Self::Terminal,
+    ];
+
+    /// Number of content kinds.
+    pub const COUNT: usize = Self::ALL.len();
+
+    /// Position in [`Self::ALL`], usable as an array index.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Changes => "Changes",
+            Self::Files => "Files",
+            Self::History => "History",
+            Self::Editor => "Editor",
+            Self::Agent => "Agent",
+            Self::Terminal => "Terminal",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Changes => "Git modified files & diff status",
+            Self::Files => "Project file tree & workspace explorer",
+            Self::History => "Git commit history & visual graph",
+            Self::Editor => "Multi-buffer unified & split diff viewer",
+            Self::Agent => "AI coding sessions & chat",
+            Self::Terminal => "Integrated interactive shell terminal",
+        }
+    }
+
+    pub const fn icon(self) -> Icon {
+        match self {
+            Self::Changes => Icon::Changes,
+            Self::Files => Icon::Files,
+            Self::History => Icon::History,
+            Self::Editor => Icon::Editor,
+            Self::Agent => Icon::Agent,
+            Self::Terminal => Icon::Terminal,
+        }
+    }
+
+    pub fn accent_color(self) -> Rgba {
+        rgb(match self {
+            Self::Changes => 0xF97316,
+            Self::Files => 0x14B8A6,
+            Self::History => 0x6366F1,
+            Self::Editor => 0x3B82F6,
+            Self::Agent => 0xA855F7,
+            Self::Terminal => 0x22C55E,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn indices_match_display_order() {
+        for (position, content) in PanelContent::ALL.iter().enumerate() {
+            assert_eq!(content.index(), position);
+        }
+    }
+
+    #[test]
+    fn titles_are_unique_and_non_empty() {
+        let titles: HashSet<_> = PanelContent::ALL.iter().map(|c| c.title()).collect();
+        assert_eq!(titles.len(), PanelContent::COUNT);
+        assert!(titles.iter().all(|title| !title.is_empty()));
+    }
+
+    #[test]
+    fn every_content_has_a_description() {
+        assert!(
+            PanelContent::ALL
+                .iter()
+                .all(|c| !c.description().is_empty())
+        );
+    }
+}
