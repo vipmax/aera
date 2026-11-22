@@ -1,12 +1,15 @@
-//! Empty agent panel (running agents + agent picker) that switches into a
-//! live [`ChatView`] session when an agent is started or selected.
+//! Shared agent session store and per-panel [`AgentPanel`] view.
+//!
+//! Multiple [`AgentPanel`] instances (for example, in different workspace slots)
+//! can share one [`AgentSessionStore`], so each panel can independently view the
+//! picker or a different running chat session side-by-side.
 
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, CursorStyle, Entity, FontWeight, Hsla, Image, ImageFormat, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, font, img, prelude::*, px,
+    App, AppContext as _, Context, CursorStyle, Entity, FontWeight, Hsla, Image, ImageFormat,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Subscription, Window, div, font, img, prelude::*, px,
 };
 
 use crate::chat_view::ChatView;
@@ -15,7 +18,7 @@ use crate::theme_vesper as v;
 
 const AGENT_AVATAR_PNG: &[u8] = include_bytes!("../assets/avatar_agent.png");
 
-/// A running mock agent session shown in the agent panel.
+/// A running mock agent session shared across panels.
 pub struct AgentSession {
     pub id: usize,
     pub short_id: SharedString,
@@ -43,30 +46,113 @@ impl AgentSession {
     fn message_count(&self, cx: &App) -> usize {
         self.chat.read(cx).model.items.len()
     }
+
+    fn is_streaming(&self, cx: &App) -> bool {
+        self.chat.read(cx).model.is_streaming
+    }
 }
 
-/// Manages running agent sessions and switches between the "Choose an Agent"
-/// picker and the active [`ChatView`].
-pub struct AgentPanel {
+/// Owns all running agent sessions so multiple panels can share them.
+pub struct AgentSessionStore {
     sessions: Vec<AgentSession>,
-    active_session: Option<usize>,
-    last_selected: Option<usize>,
     next_id: usize,
-    agent_avatar: Arc<Image>,
+    _chat_subscriptions: Vec<(usize, Subscription)>,
 }
 
-impl AgentPanel {
+impl AgentSessionStore {
     pub fn new(_cx: &mut Context<Self>) -> Self {
         Self {
             sessions: Vec::new(),
+            next_id: 1,
+            _chat_subscriptions: Vec::new(),
+        }
+    }
+
+    pub fn sessions(&self) -> &[AgentSession] {
+        &self.sessions
+    }
+
+    pub fn get(&self, id: usize) -> Option<&AgentSession> {
+        self.sessions.iter().find(|session| session.id == id)
+    }
+
+    /// Starts a new Mock Agent session and returns its id.
+    pub fn launch_mock_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let short_id =
+            SharedString::from(format!("{:08x}", 0xE3C0_E920u32.wrapping_add(id as u32)));
+        let chat = cx.new(|cx| ChatView::new(window, cx).with_titlebar(false));
+        let sub = cx.observe(&chat, |_, _, cx| cx.notify());
+
+        self.sessions.push(AgentSession {
+            id,
+            short_id,
+            agent_name: "Mock Agent",
+            profile: "Default",
+            chat,
+        });
+        self._chat_subscriptions.push((id, sub));
+        cx.notify();
+        id
+    }
+
+    /// Stops and removes a running session by id.
+    pub fn close_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        let before = self.sessions.len();
+        self.sessions.retain(|s| s.id != id);
+        self._chat_subscriptions.retain(|(sid, _)| *sid != id);
+        if self.sessions.len() != before {
+            cx.notify();
+        }
+    }
+}
+
+/// Per-panel view that switches between the "Choose an Agent" picker and
+/// whichever [`AgentSession`] is open in this panel.
+pub struct AgentPanel {
+    store: Entity<AgentSessionStore>,
+    active_session: Option<usize>,
+    last_selected: Option<usize>,
+    agent_avatar: Arc<Image>,
+    _store_sub: Subscription,
+}
+
+impl AgentPanel {
+    /// Creates a panel backed by a shared [`AgentSessionStore`].
+    pub fn new(store: Entity<AgentSessionStore>, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&store, |this, store, cx| {
+            let store_ref = store.read(cx);
+            if let Some(id) = this.active_session
+                && store_ref.get(id).is_none()
+            {
+                this.active_session = None;
+            }
+            if let Some(id) = this.last_selected
+                && store_ref.get(id).is_none()
+            {
+                this.last_selected = store_ref.sessions().last().map(|s| s.id);
+            }
+            cx.notify();
+        });
+
+        Self {
+            store,
             active_session: None,
             last_selected: None,
-            next_id: 1,
             agent_avatar: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 AGENT_AVATAR_PNG.to_vec(),
             )),
+            _store_sub: sub,
         }
+    }
+
+    /// Convenience constructor for embedders that only need a single panel.
+    pub fn standalone(cx: &mut Context<Self>) -> Self {
+        let store = cx.new(AgentSessionStore::new);
+        Self::new(store, cx)
     }
 
     /// `true` when viewing a specific agent's chat session rather than the picker.
@@ -74,12 +160,17 @@ impl AgentPanel {
         self.active_session.is_some()
     }
 
+    /// Id of the session currently open in this panel, if any.
+    pub fn active_session_id(&self) -> Option<usize> {
+        self.active_session
+    }
+
     /// Name of the active session's agent, if a session is currently open.
-    pub fn active_agent_title(&self) -> Option<&'static str> {
+    pub fn active_agent_title(&self, cx: &App) -> Option<&'static str> {
         let id = self.active_session?;
-        self.sessions
-            .iter()
-            .find(|session| session.id == id)
+        self.store
+            .read(cx)
+            .get(id)
             .map(|session| session.agent_name)
     }
 
@@ -90,32 +181,23 @@ impl AgentPanel {
         }
     }
 
-    /// Starts a new Mock Agent session and navigates straight into it.
+    /// Starts a new Mock Agent session in the shared store and opens it here.
     pub fn launch_mock_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.next_id;
-        self.next_id += 1;
-
-        let short_id =
-            SharedString::from(format!("{:08x}", 0xE3C0_E920u32.wrapping_add(id as u32)));
-        let chat = cx.new(|cx| ChatView::new(window, cx).with_titlebar(false));
-        let focus = chat.read(cx).input_focus_handle(cx);
-        window.focus(&focus, cx);
-
-        self.sessions.push(AgentSession {
-            id,
-            short_id,
-            agent_name: "Mock Agent",
-            profile: "Default",
-            chat,
-        });
+        let id = self
+            .store
+            .update(cx, |store, cx| store.launch_mock_agent(window, cx));
+        if let Some(session) = self.store.read(cx).get(id) {
+            let focus = session.chat.read(cx).input_focus_handle(cx);
+            window.focus(&focus, cx);
+        }
         self.active_session = Some(id);
         self.last_selected = Some(id);
         cx.notify();
     }
 
-    /// Opens an existing running session by id.
+    /// Opens an existing running session in this panel.
     pub fn open_session(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
+        if let Some(session) = self.store.read(cx).get(id) {
             let focus = session.chat.read(cx).input_focus_handle(cx);
             window.focus(&focus, cx);
             self.active_session = Some(id);
@@ -124,19 +206,18 @@ impl AgentPanel {
         }
     }
 
-    /// Stops and removes a running session.
+    /// Closes a running session in the shared store.
     pub fn close_session(&mut self, id: usize, cx: &mut Context<Self>) {
-        self.sessions.retain(|s| s.id != id);
-        if self.active_session == Some(id) {
-            self.active_session = None;
-        }
-        if self.last_selected == Some(id) {
-            self.last_selected = self.sessions.last().map(|s| s.id);
-        }
-        cx.notify();
+        self.store
+            .update(cx, |store, cx| store.close_session(id, cx));
     }
 
-    fn render_avatar_with_status(&self, dot_border: Hsla) -> impl IntoElement {
+    fn render_avatar_with_status(&self, dot_border: Hsla, streaming: bool) -> impl IntoElement {
+        let dot_color = if streaming {
+            v::c(v::PEACH)
+        } else {
+            v::c(v::MINT)
+        };
         div()
             .relative()
             .w(px(48.))
@@ -159,101 +240,110 @@ impl AgentPanel {
                     .w(px(12.))
                     .h(px(12.))
                     .rounded_full()
-                    .bg(v::c(v::MINT))
+                    .bg(dot_color)
                     .border_2()
                     .border_color(dot_border),
             )
     }
 
     fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.sessions.len();
-        let rows = self.sessions.iter().map(|session| {
-            let id = session.id;
-            let selected = self.last_selected == Some(id);
-            let row_bg = if selected {
-                v::c(0x1C2229)
-            } else {
-                v::c(v::SURFACE)
-            };
-            let title = session.title(cx);
-            let msg_count = session.message_count(cx);
+        let store = self.store.read(cx);
+        let count = store.sessions().len();
+        let rows: Vec<_> = store
+            .sessions()
+            .iter()
+            .map(|session| {
+                let id = session.id;
+                let selected = self.last_selected == Some(id);
+                let row_bg = if selected {
+                    v::c(0x1C2229)
+                } else {
+                    v::c(v::SURFACE)
+                };
+                let title = session.title(cx);
+                let msg_count = session.message_count(cx);
+                let streaming = session.is_streaming(cx);
+                let short_id = session.short_id.clone();
+                let agent_name = session.agent_name;
+                let profile = session.profile;
 
-            div()
-                .id(("running-agent-session", id))
-                .w_full()
-                .px(px(10.))
-                .py(px(8.))
-                .rounded(px(8.))
-                .bg(row_bg)
-                .hover(|s| s.bg(v::c(v::HOVER)))
-                .cursor(CursorStyle::PointingHand)
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_session(id, window, cx);
-                }))
-                .child(self.render_avatar_with_status(row_bg))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(v::c(v::FG))
-                                .truncate()
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(px(11.))
-                                .child(div().text_color(v::c(v::MUTED)).child(session.agent_name))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(v::c(v::PEACH))
-                                        .child(session.profile),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .text_size(px(10.5))
-                                .text_color(v::c(v::DIM))
-                                .child(div().font(font("Menlo")).child(session.short_id.clone()))
-                                .child(format!("{msg_count} blocks")),
-                        ),
-                )
-                .child(
-                    div()
-                        .id(("close-agent-session", id))
-                        .w(px(22.))
-                        .h(px(22.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.))
-                        .text_color(v::c(v::DIM))
-                        .hover(|s| s.bg(v::c(v::CONTROL)).text_color(v::c(v::FG)))
-                        .cursor(CursorStyle::PointingHand)
-                        .child("×")
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.close_session(id, cx);
-                        })),
-                )
-        });
+                div()
+                    .id(("running-agent-session", id))
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(row_bg)
+                    .hover(|s| s.bg(v::c(v::HOVER)))
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_session(id, window, cx);
+                    }))
+                    .child(self.render_avatar_with_status(row_bg, streaming))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(v::c(v::FG))
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(11.))
+                                    .child(div().text_color(v::c(v::MUTED)).child(agent_name))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(v::c(v::PEACH))
+                                            .child(profile),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_size(px(10.5))
+                                    .text_color(v::c(v::DIM))
+                                    .child(div().font(font("Menlo")).child(short_id))
+                                    .child(format!("{msg_count} blocks")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("close-agent-session", id))
+                            .w(px(22.))
+                            .h(px(22.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.))
+                            .text_color(v::c(v::DIM))
+                            .hover(|s| s.bg(v::c(v::CONTROL)).text_color(v::c(v::FG)))
+                            .cursor(CursorStyle::PointingHand)
+                            .child("×")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_session(id, cx);
+                            })),
+                    )
+            })
+            .collect();
 
         div()
             .w_full()
@@ -349,6 +439,7 @@ impl AgentPanel {
     }
 
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_sessions = !self.store.read(cx).sessions().is_empty();
         div()
             .size_full()
             .min_w_0()
@@ -369,9 +460,7 @@ impl AgentPanel {
                     .flex_col()
                     .items_center()
                     .gap(px(18.))
-                    .when(!self.sessions.is_empty(), |d| {
-                        d.child(self.render_running_sessions(cx))
-                    })
+                    .when(has_sessions, |d| d.child(self.render_running_sessions(cx)))
                     .child(
                         div()
                             .w_full()
@@ -391,7 +480,9 @@ impl AgentPanel {
                                     .text_size(px(12.))
                                     .text_color(v::c(v::MUTED))
                                     .text_center()
-                                    .child("Select an AI agent to inspect diffs, write code, and run commands."),
+                                    .child(
+                                        "Select an AI agent to inspect diffs, write code, and run commands.",
+                                    ),
                             ),
                     )
                     .child(
@@ -414,10 +505,54 @@ impl AgentPanel {
 impl Render for AgentPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(id) = self.active_session
-            && let Some(session) = self.sessions.iter().find(|s| s.id == id)
+            && let Some(session) = self.store.read(cx).get(id)
         {
             return session.chat.clone().into_any_element();
         }
         self.render_empty(cx).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    #[gpui::test]
+    fn two_panels_on_one_store_can_open_different_sessions(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+
+        let store = cx.new(AgentSessionStore::new);
+        let (left_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+        let right_panel = window.update(|_, cx| cx.new(|cx| AgentPanel::new(store.clone(), cx)));
+
+        window.update(|window, cx| {
+            left_panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+            right_panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        });
+
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert_eq!(store.read(cx).sessions().len(), 2);
+            let left_id = left_panel.read(cx).active_session_id();
+            let right_id = right_panel.read(cx).active_session_id();
+            assert!(left_id.is_some());
+            assert!(right_id.is_some());
+            assert_ne!(left_id, right_id);
+
+            // Closing the left session resets only the left panel back to the picker.
+            let id_to_close = left_id.expect("left session id");
+            left_panel.update(cx, |panel, cx| panel.close_session(id_to_close, cx));
+        });
+
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert_eq!(store.read(cx).sessions().len(), 1);
+            assert!(!left_panel.read(cx).is_in_session());
+            assert!(right_panel.read(cx).is_in_session());
+        });
     }
 }

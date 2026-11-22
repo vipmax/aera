@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use aera_agent_chat::AgentPanel;
+use aera_agent_chat::{AgentPanel, AgentSessionStore};
 use gpui::{
     App, AppContext as _, Context, CursorStyle, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyBinding, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -92,16 +92,19 @@ pub struct AeraApp {
     focus_handle: FocusHandle,
     workspace: Workspace,
     theme: &'static Theme,
-    agent_panel: Option<Entity<AgentPanel>>,
+    agent_store: Entity<AgentSessionStore>,
+    agent_panels: [Option<Entity<AgentPanel>>; 3],
 }
 
 impl AeraApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let agent_store = cx.new(AgentSessionStore::new);
         Self {
             focus_handle: cx.focus_handle(),
             workspace: Workspace::default(),
             theme: Theme::default_theme(),
-            agent_panel: None,
+            agent_store,
+            agent_panels: [None, None, None],
         }
     }
 
@@ -123,7 +126,7 @@ impl AeraApp {
             PanelEvent::ClearContent(panel) => self.workspace.clear_content(panel),
             PanelEvent::Back(panel) => {
                 if self.workspace.panel(panel).content == Some(PanelContent::Agent)
-                    && let Some(agent_panel) = &self.agent_panel
+                    && let Some(agent_panel) = &self.agent_panels[panel.index()]
                 {
                     agent_panel.update(cx, AgentPanel::go_back);
                 }
@@ -275,13 +278,13 @@ impl AeraApp {
                 Rc::clone(&on_event),
             );
             if state.content == Some(PanelContent::Agent)
-                && let Some(agent_panel) = &self.agent_panel
+                && let Some(agent_panel) = &self.agent_panels[id.index()]
             {
                 let agent = agent_panel.read(cx);
                 panel = panel
                     .body(agent_panel.clone())
                     .with_back(agent.is_in_session());
-                if let Some(title) = agent.active_agent_title() {
+                if let Some(title) = agent.active_agent_title(cx) {
                     panel = panel.title(title);
                 }
             }
@@ -326,12 +329,15 @@ impl Focusable for AeraApp {
 
 impl Render for AeraApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.agent_panel.is_none()
-            && self.workspace.occupancy().of(PanelContent::Agent).is_some()
-        {
-            let entity = cx.new(AgentPanel::new);
-            cx.observe(&entity, |_, _, cx| cx.notify()).detach();
-            self.agent_panel = Some(entity);
+        for id in PanelId::ALL {
+            if self.workspace.panel(id).content == Some(PanelContent::Agent)
+                && self.agent_panels[id.index()].is_none()
+            {
+                let store = self.agent_store.clone();
+                let entity = cx.new(|cx| AgentPanel::new(store, cx));
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                self.agent_panels[id.index()] = Some(entity);
+            }
         }
 
         let layout = self.workspace.layout(viewport_width(window));

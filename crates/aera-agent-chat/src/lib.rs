@@ -19,7 +19,7 @@ mod ui_tests;
 
 use gpui::App;
 
-pub use agent_panel::AgentPanel;
+pub use agent_panel::{AgentPanel, AgentSessionStore};
 pub use chat_view::ChatView;
 
 /// Registers the key bindings required by [`ChatView`] and [`TextInputState`].
