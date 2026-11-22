@@ -72,6 +72,8 @@ dependencies = [
  "aera-agent-chat",
  "gpui",
  "gpui_platform",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

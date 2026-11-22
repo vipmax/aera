@@ -1,11 +1,13 @@
 //! What a panel can display.
 
 use gpui::{Rgba, rgb};
+use serde::{Deserialize, Serialize};
 
 use crate::icons::Icon;
 
 /// The kinds of content that can be assigned to a panel slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PanelContent {
     Changes,
     Files,

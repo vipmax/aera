@@ -101,7 +101,7 @@ impl AeraApp {
         let agent_store = cx.new(AgentSessionStore::new);
         Self {
             focus_handle: cx.focus_handle(),
-            workspace: Workspace::default(),
+            workspace: Workspace::load_or_default(),
             theme: Theme::default_theme(),
             agent_store,
             agent_panels: [None, None, None],
@@ -110,11 +110,13 @@ impl AeraApp {
 
     fn toggle_panel(&mut self, id: PanelId, cx: &mut Context<Self>) {
         self.workspace.toggle(id);
+        self.workspace.save();
         cx.notify();
     }
 
     fn show_all_panels(&mut self, cx: &mut Context<Self>) {
         self.workspace.show_all();
+        self.workspace.save();
         cx.notify();
     }
 
@@ -122,8 +124,12 @@ impl AeraApp {
         match event {
             PanelEvent::SelectContent { panel, content } => {
                 self.workspace.select_content(panel, content);
+                self.workspace.save();
             }
-            PanelEvent::ClearContent(panel) => self.workspace.clear_content(panel),
+            PanelEvent::ClearContent(panel) => {
+                self.workspace.clear_content(panel);
+                self.workspace.save();
+            }
             PanelEvent::Back(panel) => {
                 if self.workspace.panel(panel).content == Some(PanelContent::Agent)
                     && let Some(agent_panel) = &self.agent_panels[panel.index()]
@@ -171,6 +177,7 @@ impl AeraApp {
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
         if self.workspace.end_drag() {
+            self.workspace.save();
             cx.notify();
         }
     }

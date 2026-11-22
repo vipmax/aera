@@ -4,7 +4,11 @@
 //! This is plain data plus rules. It knows nothing about windows or
 //! rendering, so every behaviour here is covered by unit tests.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use gpui::UniformListScrollHandle;
+use serde::{Deserialize, Serialize};
 
 use crate::content::PanelContent;
 use crate::layout::{
@@ -202,6 +206,93 @@ impl Workspace {
     pub fn end_drag(&mut self) -> bool {
         self.drag.take().is_some()
     }
+
+    /// Loads the workspace state from the default user config path, falling
+    /// back to [`Workspace::default`] if the file does not exist or is invalid.
+    pub fn load_or_default() -> Self {
+        let Some(path) = default_state_path() else {
+            return Self::default();
+        };
+        Self::load_from(&path)
+    }
+
+    /// Persists the workspace state to the default user config path.
+    pub fn save(&self) {
+        if let Some(path) = default_state_path() {
+            let _ = self.save_to(&path);
+        }
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(saved) = serde_json::from_str::<SavedWorkspace>(&raw) else {
+            return Self::default();
+        };
+        Self::from_saved(saved)
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(&self.to_saved()).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(tmp, path)
+    }
+
+    fn to_saved(&self) -> SavedWorkspace {
+        SavedWorkspace {
+            panels: PanelId::ALL.map(|id| {
+                let panel = self.panel(id);
+                SavedPanel {
+                    visible: panel.visible,
+                    width: panel.width,
+                    content: panel.content,
+                }
+            }),
+        }
+    }
+
+    fn from_saved(saved: SavedWorkspace) -> Self {
+        let mut workspace = Self::default();
+        for (slot, saved_panel) in saved.panels.into_iter().enumerate() {
+            let width = if saved_panel.width.is_finite() {
+                saved_panel.width.max(MIN_SIDE_WIDTH)
+            } else {
+                DEFAULT_SIDE_WIDTH
+            };
+            workspace.panels[slot].visible = saved_panel.visible;
+            workspace.panels[slot].width = width;
+            workspace.panels[slot].content = saved_panel.content;
+        }
+        workspace
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedPanel {
+    visible: bool,
+    width: f32,
+    content: Option<PanelContent>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedWorkspace {
+    panels: [SavedPanel; 3],
+}
+
+fn default_state_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("aera")
+            .join("workspace.json"),
+    )
 }
 
 #[cfg(test)]
@@ -340,5 +431,80 @@ mod tests {
         assert!(workspace.is_dragging());
         assert!(workspace.end_drag());
         assert!(!workspace.is_dragging());
+    }
+
+    #[test]
+    fn saves_and_restores_panel_visibility_widths_and_content() {
+        let dir = std::env::temp_dir().join(format!("aera-ws-test-{}", std::process::id()));
+        let path = dir.join("workspace.json");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut workspace = Workspace::default();
+        workspace.toggle(PanelId::Center);
+        workspace.select_content(PanelId::Left, PanelContent::Files);
+        workspace.select_content(PanelId::Right, PanelContent::Agent);
+        workspace.panel_mut(PanelId::Left).width = 340.0;
+        workspace.panel_mut(PanelId::Right).width = 410.0;
+
+        workspace.save_to(&path).expect("save succeeds");
+        let loaded = Workspace::load_from(&path);
+
+        assert!(loaded.panel(PanelId::Left).visible);
+        assert!(!loaded.panel(PanelId::Center).visible);
+        assert!(loaded.panel(PanelId::Right).visible);
+        assert_eq!(loaded.panel(PanelId::Left).width, 340.0);
+        assert_eq!(loaded.panel(PanelId::Right).width, 410.0);
+        assert_eq!(
+            loaded.panel(PanelId::Left).content,
+            Some(PanelContent::Files)
+        );
+        assert_eq!(loaded.panel(PanelId::Center).content, None);
+        assert_eq!(
+            loaded.panel(PanelId::Right).content,
+            Some(PanelContent::Agent)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_saved_file_falls_back_to_default() {
+        let dir = std::env::temp_dir().join(format!("aera-ws-bad-{}", std::process::id()));
+        let path = dir.join("workspace.json");
+        let _ = fs::create_dir_all(&dir);
+        fs::write(&path, "{not valid json").expect("write");
+
+        let loaded = Workspace::load_from(&path);
+        assert!(loaded.panel(PanelId::Left).visible);
+        assert_eq!(loaded.panel(PanelId::Left).width, DEFAULT_SIDE_WIDTH);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_widths_are_clamped_to_minimum() {
+        let saved = SavedWorkspace {
+            panels: [
+                SavedPanel {
+                    visible: true,
+                    width: 12.0,
+                    content: None,
+                },
+                SavedPanel {
+                    visible: false,
+                    width: f32::NAN,
+                    content: None,
+                },
+                SavedPanel {
+                    visible: true,
+                    width: 320.0,
+                    content: None,
+                },
+            ],
+        };
+        let loaded = Workspace::from_saved(saved);
+        assert_eq!(loaded.panel(PanelId::Left).width, MIN_SIDE_WIDTH);
+        assert_eq!(loaded.panel(PanelId::Center).width, DEFAULT_SIDE_WIDTH);
+        assert_eq!(loaded.panel(PanelId::Right).width, 320.0);
     }
 }
