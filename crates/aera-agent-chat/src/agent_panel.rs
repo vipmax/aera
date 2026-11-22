@@ -139,25 +139,25 @@ impl AgentPanel {
     fn render_avatar_with_status(&self, dot_border: Hsla) -> impl IntoElement {
         div()
             .relative()
-            .w(px(36.))
-            .h(px(36.))
+            .w(px(48.))
+            .h(px(48.))
             .flex_shrink_0()
             .child(
                 div()
-                    .w(px(36.))
-                    .h(px(36.))
+                    .w(px(48.))
+                    .h(px(48.))
                     .rounded_full()
                     .overflow_hidden()
                     .bg(v::c(v::SURFACE))
-                    .child(img(self.agent_avatar.clone()).w(px(36.)).h(px(36.))),
+                    .child(img(self.agent_avatar.clone()).w(px(48.)).h(px(48.))),
             )
             .child(
                 div()
                     .absolute()
-                    .right(px(-1.))
-                    .bottom(px(-1.))
-                    .w(px(10.))
-                    .h(px(10.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .w(px(12.))
+                    .h(px(12.))
                     .rounded_full()
                     .bg(v::c(v::MINT))
                     .border_2()
@@ -309,13 +309,13 @@ impl AgentPanel {
             }))
             .child(
                 div()
-                    .w(px(36.))
-                    .h(px(36.))
+                    .w(px(46.))
+                    .h(px(46.))
                     .rounded_full()
                     .overflow_hidden()
                     .flex_shrink_0()
                     .bg(v::c(v::CONTROL))
-                    .child(img(self.agent_avatar.clone()).w(px(36.)).h(px(36.))),
+                    .child(img(self.agent_avatar.clone()).w(px(46.)).h(px(46.))),
             )
             .child(
                 div()

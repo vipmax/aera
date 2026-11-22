@@ -127,17 +127,15 @@ impl PanelView {
             )
             .when(self.show_back, |header| {
                 header.child(
-                    div().rounded(px(5.)).bg(theme.button_bg()).child(
-                        IconButton::new(
-                            "back",
-                            Icon::ChevronLeft,
-                            theme.foreground.alpha(0.8),
-                            theme,
-                            move |_, window, cx| on_back(&PanelEvent::Back(id), window, cx),
-                        )
-                        .icon_size(13.0)
-                        .frame(22.0, 22.0, 5.0),
-                    ),
+                    IconButton::new(
+                        "back",
+                        Icon::ChevronLeft,
+                        theme.gutter_foreground,
+                        theme,
+                        move |_, window, cx| on_back(&PanelEvent::Back(id), window, cx),
+                    )
+                    .icon_size(13.0)
+                    .frame(22.0, 22.0, 5.0),
                 )
             })
             .when(!self.show_back, |header| {
