@@ -79,4 +79,19 @@ mod tests {
             assert!(text.contains("<svg"), "{icon:?} is not an SVG");
         }
     }
+
+    #[test]
+    fn icons_are_tinted_by_the_text_color_only() {
+        for icon in ALL {
+            let text = std::str::from_utf8(icon.bytes()).expect("icons are UTF-8");
+            assert!(
+                !text.contains('#'),
+                "{icon:?} hard-codes a colour; use currentColor so the theme tint applies"
+            );
+            assert!(
+                text.contains("currentColor"),
+                "{icon:?} never uses currentColor"
+            );
+        }
+    }
 }
