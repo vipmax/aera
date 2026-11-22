@@ -7,6 +7,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, BorderStyle, Bounds, ClipboardItem, Context, Corners,
@@ -148,6 +149,22 @@ struct SessionContextMenu {
     position: Point<Pixels>,
 }
 
+struct AutoHideScrollbar {
+    handle: ScrollHandle,
+    visible: bool,
+    seq: u64,
+}
+
+impl AutoHideScrollbar {
+    fn new() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            visible: false,
+            seq: 0,
+        }
+    }
+}
+
 /// Per-panel view that switches between the "Choose an Agent" picker and
 /// whichever [`AgentSession`] is open in this panel.
 pub struct AgentPanel {
@@ -156,8 +173,8 @@ pub struct AgentPanel {
     last_selected: Option<usize>,
     context_menu: Option<SessionContextMenu>,
     sessions_popover: Option<Point<Pixels>>,
-    popover_scroll: ScrollHandle,
-    empty_scroll: ScrollHandle,
+    popover_scroll: AutoHideScrollbar,
+    empty_scroll: AutoHideScrollbar,
     selector_bounds: Rc<Cell<Bounds<Pixels>>>,
     agent_avatar: Arc<Image>,
     _store_sub: Subscription,
@@ -192,8 +209,8 @@ impl AgentPanel {
             last_selected: None,
             context_menu: None,
             sessions_popover: None,
-            popover_scroll: ScrollHandle::new(),
-            empty_scroll: ScrollHandle::new(),
+            popover_scroll: AutoHideScrollbar::new(),
+            empty_scroll: AutoHideScrollbar::new(),
             selector_bounds: Rc::new(Cell::new(Bounds::default())),
             agent_avatar: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
@@ -364,6 +381,34 @@ impl AgentPanel {
         }
     }
 
+    fn scrollbar_mut(&mut self, kind: SessionListKind) -> &mut AutoHideScrollbar {
+        match kind {
+            SessionListKind::Empty => &mut self.empty_scroll,
+            SessionListKind::Popover => &mut self.popover_scroll,
+        }
+    }
+
+    fn flash_scrollbar(&mut self, kind: SessionListKind, cx: &mut Context<Self>) {
+        let sb = self.scrollbar_mut(kind);
+        sb.visible = true;
+        sb.seq = sb.seq.wrapping_add(1);
+        let seq = sb.seq;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let sb = this.scrollbar_mut(kind);
+                if sb.seq == seq {
+                    sb.visible = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn render_avatar_with_status(&self, dot_border: Hsla, streaming: bool) -> impl IntoElement {
         let dot_color = if streaming {
             v::c(v::PEACH)
@@ -402,7 +447,7 @@ impl AgentPanel {
         &self,
         kind: SessionListKind,
         highlight_id: Option<usize>,
-        scroll_handle: &ScrollHandle,
+        scrollbar: &AutoHideScrollbar,
         border_color: gpui::Rgba,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -493,7 +538,8 @@ impl AgentPanel {
             })
             .collect();
 
-        let scroll_for_canvas = scroll_handle.clone();
+        let scroll_for_canvas = scrollbar.handle.clone();
+        let show_scrollbar = scrollbar.visible;
         div()
             .relative()
             .w_full()
@@ -508,43 +554,50 @@ impl AgentPanel {
                     .w_full()
                     .max_h(px(kind.max_height()))
                     .overflow_y_scroll()
-                    .track_scroll(scroll_handle)
+                    .track_scroll(&scrollbar.handle)
+                    .on_scroll(cx.listener(move |this, _, _, cx| this.flash_scrollbar(kind, cx)))
                     .flex()
                     .flex_col()
                     .gap(px(2.))
                     .children(rows),
             )
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, (), window, _| {
-                        let max_f = f32::from(scroll_for_canvas.max_offset().y);
-                        let vp_f = f32::from(bounds.size.height);
-                        if max_f <= 0.5 || vp_f <= 16.0 {
-                            return;
-                        }
-                        let cur_f = (-f32::from(scroll_for_canvas.offset().y)).clamp(0.0, max_f);
-                        let track_h = (vp_f - 12.0).max(12.0);
-                        let thumb_h = (track_h * (vp_f / (max_f + vp_f))).clamp(20.0, track_h);
-                        let max_travel = (track_h - thumb_h).max(0.0);
-                        let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
-                        let thumb_bounds = Bounds::new(
-                            gpui::point(bounds.right() - px(6.), bounds.top() + px(6. + top_off)),
-                            size(px(3.5), px(thumb_h)),
-                        );
-                        window.paint_quad(quad(
-                            thumb_bounds,
-                            Corners::all(px(2.)),
-                            v::c(0x3A3A42),
-                            Edges::default(),
-                            gpui::transparent_black(),
-                            BorderStyle::default(),
-                        ));
-                    },
+            .when(show_scrollbar, |el| {
+                el.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            let max_f = f32::from(scroll_for_canvas.max_offset().y);
+                            let vp_f = f32::from(bounds.size.height);
+                            if max_f <= 0.5 || vp_f <= 16.0 {
+                                return;
+                            }
+                            let cur_f =
+                                (-f32::from(scroll_for_canvas.offset().y)).clamp(0.0, max_f);
+                            let track_h = (vp_f - 12.0).max(12.0);
+                            let thumb_h = (track_h * (vp_f / (max_f + vp_f))).clamp(20.0, track_h);
+                            let max_travel = (track_h - thumb_h).max(0.0);
+                            let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
+                            let thumb_bounds = Bounds::new(
+                                gpui::point(
+                                    bounds.right() - px(6.),
+                                    bounds.top() + px(6. + top_off),
+                                ),
+                                size(px(3.5), px(thumb_h)),
+                            );
+                            window.paint_quad(quad(
+                                thumb_bounds,
+                                Corners::all(px(2.)),
+                                v::c(0x3A3A42),
+                                Edges::default(),
+                                gpui::transparent_black(),
+                                BorderStyle::default(),
+                            ));
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
                 )
-                .absolute()
-                .inset_0(),
-            )
+            })
     }
 
     fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {

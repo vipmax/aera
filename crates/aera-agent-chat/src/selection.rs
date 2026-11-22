@@ -120,16 +120,19 @@ impl Element for PrepaintReset {
 
 pub struct PostListSync {
     list_state: ListState,
+    show_scrollbar: bool,
     on_prepaint: Option<Box<dyn FnMut(&mut Window, &mut App) + 'static>>,
 }
 
 impl PostListSync {
     pub fn new(
         list_state: ListState,
+        show_scrollbar: bool,
         on_prepaint: impl FnMut(&mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
             list_state,
+            show_scrollbar,
             on_prepaint: Some(Box::new(on_prepaint)),
         }
     }
@@ -181,6 +184,9 @@ impl Element for PostListSync {
         window: &mut Window,
         _: &mut App,
     ) {
+        if !self.show_scrollbar {
+            return;
+        }
         let vp = self.list_state.viewport_bounds();
         let max_y = self.list_state.max_offset_for_scrollbar().y;
         let vp_h = vp.size.height;

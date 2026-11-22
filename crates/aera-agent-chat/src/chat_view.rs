@@ -74,6 +74,8 @@ pub struct ChatView {
     pub chevron_left: Arc<Image>,
     pub toast: Option<SharedString>,
     pub toast_seq: u64,
+    scrollbar_visible: bool,
+    scrollbar_seq: u64,
     pub(crate) config_menu: Option<ConfigMenuState>,
     show_titlebar: bool,
     _subscriptions: Vec<Subscription>,
@@ -142,6 +144,8 @@ impl ChatView {
             chevron_left: svg_img(CHEVRON_LEFT_SVG),
             toast: None,
             toast_seq: 0,
+            scrollbar_visible: false,
+            scrollbar_seq: 0,
             config_menu: None,
             show_titlebar: true,
             _subscriptions: vec![sub_submit, sub_input],
@@ -164,6 +168,25 @@ impl ChatView {
         if self.config_menu.take().is_some() {
             cx.notify();
         }
+    }
+
+    fn flash_scrollbar(&mut self, cx: &mut Context<Self>) {
+        self.scrollbar_visible = true;
+        self.scrollbar_seq = self.scrollbar_seq.wrapping_add(1);
+        let seq = self.scrollbar_seq;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.scrollbar_seq == seq {
+                    this.scrollbar_visible = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_config_submenu(&mut self, option_id: String, cx: &mut Context<Self>) {
@@ -928,6 +951,7 @@ impl Render for ChatView {
                     .on_action(cx.listener(Self::copy_selection))
                     .on_action(cx.listener(Self::clear_selection))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
+                    .on_scroll(cx.listener(|this, _, _, cx| this.flash_scrollbar(cx)))
                     .relative()
                     .flex_1()
                     .min_w_0()
@@ -952,10 +976,14 @@ impl Render for ChatView {
                     .child(chat_list)
                     .child({
                         let weak_sync = cx.weak_entity();
-                        PostListSync::new(self.list_state.clone(), move |_, cx| {
-                            let _ =
-                                weak_sync.update(cx, |this, cx| this.sync_after_list_prepaint(cx));
-                        })
+                        PostListSync::new(
+                            self.list_state.clone(),
+                            self.scrollbar_visible,
+                            move |_, cx| {
+                                let _ = weak_sync
+                                    .update(cx, |this, cx| this.sync_after_list_prepaint(cx));
+                            },
+                        )
                     })
                     .when_some(sticky_avatar_el, |d, avatar| d.child(avatar))
                     .when_some(self.toast.clone(), |d, msg| {
