@@ -182,7 +182,7 @@ impl ChatView {
     }
 
     fn render_config_popover(&self, menu: &ConfigMenuState, cx: &mut Context<Self>) -> AnyElement {
-        let anchor = Point::new(menu.anchor.x, menu.anchor.y + px(12.));
+        let anchor = menu.anchor;
         let content = if let Some(active_id) = &menu.active_option_id
             && let Some(opt) = self
                 .model
@@ -287,11 +287,10 @@ impl ChatView {
                         .cursor(CursorStyle::PointingHand)
                         .child(div().flex_1().min_w_0().truncate().child(row_text))
                         .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(13.))
-                                .text_color(v::c(v::DIM))
-                                .child("›"),
+                            gpui::img(self.chevron_right.clone())
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0(),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_config_submenu(opt_id.clone(), cx);

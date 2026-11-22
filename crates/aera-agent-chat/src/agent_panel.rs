@@ -4,13 +4,15 @@
 //! can share one [`AgentSessionStore`], so each panel can independently view the
 //! picker or a different running chat session side-by-side.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, CursorStyle, Entity, FontWeight,
-    Hsla, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Subscription,
-    Window, anchored, deferred, div, font, img, prelude::*, px,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
+    FontWeight, Hsla, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
+    Subscription, Window, anchored, canvas, deferred, div, font, img, prelude::*, px,
 };
 
 use crate::chat_view::ChatView;
@@ -123,6 +125,7 @@ pub struct AgentPanel {
     active_session: Option<usize>,
     last_selected: Option<usize>,
     context_menu: Option<SessionContextMenu>,
+    selector_bounds: Rc<Cell<Bounds<Pixels>>>,
     agent_avatar: Arc<Image>,
     _store_sub: Subscription,
 }
@@ -155,6 +158,7 @@ impl AgentPanel {
             active_session: None,
             last_selected: None,
             context_menu: None,
+            selector_bounds: Rc::new(Cell::new(Bounds::default())),
             agent_avatar: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 AGENT_AVATAR_PNG.to_vec(),
@@ -188,16 +192,21 @@ impl AgentPanel {
             .map(|session| session.agent_name)
     }
 
-    /// Renders the compact model/config selector pill for the panel header.
+    /// Renders the compact model/config selector button for the panel header.
     pub fn render_header_selector(&self, cx: &App) -> Option<AnyElement> {
         let id = self.active_session?;
         let session = self.store.read(cx).get(id)?;
         let chat = session.chat.clone();
-        let label = chat.read(cx).model.selected_model_label().to_string();
+        let chat_ref = chat.read(cx);
+        let label = chat_ref.model.selected_model_label().to_string();
+        let chevron = chat_ref.chevron_down.clone();
+        let bounds_for_canvas = Rc::clone(&self.selector_bounds);
+        let bounds_for_click = Rc::clone(&self.selector_bounds);
 
         Some(
             div()
                 .id(("header-model-selector", id))
+                .relative()
                 .h(px(22.))
                 .px(px(6.))
                 .rounded(px(5.))
@@ -208,12 +217,27 @@ impl AgentPanel {
                 .gap(px(4.))
                 .text_xs()
                 .text_color(v::c(v::MUTED))
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_for_canvas.set(bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .child(div().truncate().child(label))
-                .child(div().text_size(px(9.5)).text_color(v::c(v::DIM)).child("▾"))
+                .child(img(chevron).w(px(11.)).h(px(11.)).flex_shrink_0())
                 .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    let pos = ev.position;
-                    chat.update(cx, |chat, cx| chat.toggle_config_menu(pos, cx));
+                    let b = bounds_for_click.get();
+                    let anchor = if b.size.width > px(0.) {
+                        Point::new(b.origin.x, b.bottom() + px(4.))
+                    } else {
+                        Point::new(ev.position.x, ev.position.y + px(12.))
+                    };
+                    chat.update(cx, |chat, cx| chat.toggle_config_menu(anchor, cx));
                 })
                 .into_any_element(),
         )
