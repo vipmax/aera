@@ -6,6 +6,7 @@ mod empty_panel;
 mod icons;
 mod layout;
 mod panel;
+mod storage;
 mod theme;
 mod widgets;
 mod workspace;

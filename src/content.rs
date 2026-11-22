@@ -1,13 +1,11 @@
 //! What a panel can display.
 
 use gpui::{Rgba, rgb};
-use serde::{Deserialize, Serialize};
 
 use crate::icons::Icon;
 
 /// The kinds of content that can be assigned to a panel slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelContent {
     Changes,
     Files,
@@ -34,6 +32,31 @@ impl PanelContent {
     /// Position in [`Self::ALL`], usable as an array index.
     pub const fn index(self) -> usize {
         self as usize
+    }
+
+    /// Stable string key used when persisting panel state.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Changes => "changes",
+            Self::Files => "files",
+            Self::History => "history",
+            Self::Editor => "editor",
+            Self::Agent => "agent",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    /// Parses a key produced by [`Self::as_str`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "changes" => Some(Self::Changes),
+            "files" => Some(Self::Files),
+            "history" => Some(Self::History),
+            "editor" => Some(Self::Editor),
+            "agent" => Some(Self::Agent),
+            "terminal" => Some(Self::Terminal),
+            _ => None,
+        }
     }
 
     pub const fn title(self) -> &'static str {
