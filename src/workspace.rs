@@ -4,9 +4,11 @@
 //! This is plain data plus rules. It knows nothing about windows or
 //! rendering, so every behaviour here is covered by unit tests.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 
-use gpui::UniformListScrollHandle;
+use gpui::{Bounds, Pixels, UniformListScrollHandle};
 
 use crate::content::PanelContent;
 use crate::layout::{
@@ -23,6 +25,7 @@ pub struct PanelState {
     pub content: Option<PanelContent>,
     pub scroll_handle: UniformListScrollHandle,
     pub selected_index: Option<usize>,
+    pub header_title_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl Default for PanelState {
@@ -33,6 +36,7 @@ impl Default for PanelState {
             content: None,
             scroll_handle: UniformListScrollHandle::new(),
             selected_index: None,
+            header_title_bounds: Rc::new(Cell::new(Bounds::default())),
         }
     }
 }

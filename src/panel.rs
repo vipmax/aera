@@ -1,11 +1,13 @@
 //! A single workspace panel: either the content picker or a content view.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, CursorStyle, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
-    div, prelude::*, px, uniform_list,
+    AnyElement, App, Bounds, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, RenderOnce, SharedString,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, canvas, div, prelude::*,
+    px, uniform_list,
 };
 
 use crate::content::PanelContent;
@@ -30,6 +32,10 @@ pub enum PanelEvent {
     },
     ClearContent(PanelId),
     Back(PanelId),
+    TitleClick {
+        panel: PanelId,
+        anchor: Point<Pixels>,
+    },
     SelectItem {
         panel: PanelId,
         index: usize,
@@ -47,6 +53,7 @@ pub struct PanelView {
     content: Option<PanelContent>,
     selected: Option<usize>,
     scroll_handle: UniformListScrollHandle,
+    header_title_bounds: Rc<Cell<Bounds<Pixels>>>,
     occupancy: Occupancy,
     on_event: EventHandler,
     custom_body: Option<AnyElement>,
@@ -71,6 +78,7 @@ impl PanelView {
             content: state.content,
             selected: state.selected_index,
             scroll_handle: state.scroll_handle.clone(),
+            header_title_bounds: Rc::clone(&state.header_title_bounds),
             occupancy,
             on_event,
             custom_body: None,
@@ -154,7 +162,13 @@ impl PanelView {
             })
             .child({
                 let hover_bg = theme.button_hover_bg();
+                let show_back = self.show_back;
+                let bounds_for_canvas = Rc::clone(&self.header_title_bounds);
+                let bounds_for_click = Rc::clone(&self.header_title_bounds);
+                let on_title_click = Rc::clone(&self.on_event);
                 div()
+                    .id(("panel-title", id.index()))
+                    .relative()
                     .h(px(22.))
                     .px(px(6.))
                     .rounded(px(5.))
@@ -164,7 +178,36 @@ impl PanelView {
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.foreground)
                     .flex_shrink_0()
-                    .when(self.show_back, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .when(show_back, |el| {
+                        el.cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(hover_bg))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        bounds_for_canvas.set(bounds);
+                                    },
+                                    |_, (), _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |ev: &MouseDownEvent, window, cx| {
+                                    let b = bounds_for_click.get();
+                                    let anchor = if b.size.width > px(0.) {
+                                        Point::new(b.origin.x, b.bottom() + px(4.))
+                                    } else {
+                                        Point::new(ev.position.x, ev.position.y + px(12.))
+                                    };
+                                    on_title_click(
+                                        &PanelEvent::TitleClick { panel: id, anchor },
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )
+                    })
                     .child(title)
             })
             .when_some(header_extra, gpui::ParentElement::child)

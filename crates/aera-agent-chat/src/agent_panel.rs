@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
+    Anchor, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
     FontWeight, Hsla, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
     Subscription, Window, anchored, canvas, deferred, div, font, img, prelude::*, px,
@@ -125,6 +125,7 @@ pub struct AgentPanel {
     active_session: Option<usize>,
     last_selected: Option<usize>,
     context_menu: Option<SessionContextMenu>,
+    sessions_popover: Option<Point<Pixels>>,
     selector_bounds: Rc<Cell<Bounds<Pixels>>>,
     agent_avatar: Arc<Image>,
     _store_sub: Subscription,
@@ -158,6 +159,7 @@ impl AgentPanel {
             active_session: None,
             last_selected: None,
             context_menu: None,
+            sessions_popover: None,
             selector_bounds: Rc::new(Cell::new(Bounds::default())),
             agent_avatar: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
@@ -245,13 +247,37 @@ impl AgentPanel {
 
     /// Returns from the active chat session back to the empty agent panel.
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        self.sessions_popover = None;
         if self.active_session.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Toggles the quick-switch sessions popover anchored at `anchor`.
+    pub fn toggle_sessions_popover(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.sessions_popover.is_some() {
+            self.sessions_popover = None;
+        } else {
+            if let Some(id) = self.active_session
+                && let Some(session) = self.store.read(cx).get(id)
+            {
+                let chat = session.chat.clone();
+                chat.update(cx, |chat, cx| chat.close_config_menu(cx));
+            }
+            self.sessions_popover = Some(anchor);
+        }
+        cx.notify();
+    }
+
+    pub fn close_sessions_popover(&mut self, cx: &mut Context<Self>) {
+        if self.sessions_popover.take().is_some() {
             cx.notify();
         }
     }
 
     /// Starts a new Mock Agent session in the shared store and opens it here.
     pub fn launch_mock_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sessions_popover = None;
         let id = self
             .store
             .update(cx, |store, cx| store.launch_mock_agent(window, cx));
@@ -266,6 +292,7 @@ impl AgentPanel {
 
     /// Opens an existing running session in this panel.
     pub fn open_session(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.sessions_popover = None;
         if let Some(session) = self.store.read(cx).get(id) {
             let focus = session.chat.read(cx).input_focus_handle(cx);
             window.focus(&focus, cx);
@@ -337,7 +364,13 @@ impl AgentPanel {
             )
     }
 
-    fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sessions_section(
+        &self,
+        id_prefix: &'static str,
+        highlight_id: Option<usize>,
+        show_new: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let store = self.store.read(cx);
         let count = store.sessions().len();
         let rows: Vec<_> = store
@@ -345,7 +378,7 @@ impl AgentPanel {
             .iter()
             .map(|session| {
                 let id = session.id;
-                let selected = self.last_selected == Some(id);
+                let selected = highlight_id == Some(id);
                 let row_bg = if selected {
                     v::c(0x1C2229)
                 } else {
@@ -360,7 +393,7 @@ impl AgentPanel {
                 let profile = session.profile;
 
                 div()
-                    .id(("running-agent-session", id))
+                    .id((id_prefix, id))
                     .w_full()
                     .px(px(10.))
                     .py(px(8.))
@@ -433,10 +466,34 @@ impl AgentPanel {
             .child(
                 div()
                     .px(px(2.))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(v::c(v::DIM))
-                    .child(format!("RUNNING ({count})")),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(v::c(v::DIM))
+                            .child(format!("RUNNING ({count})")),
+                    )
+                    .when(show_new, |d| {
+                        d.child(
+                            div()
+                                .id("sessions-popover-new")
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(v::c(v::PEACH))
+                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                .cursor(CursorStyle::PointingHand)
+                                .child("+ New")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.launch_mock_agent(window, cx);
+                                })),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -451,6 +508,10 @@ impl AgentPanel {
                     .gap(px(2.))
                     .children(rows),
             )
+    }
+
+    fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_sessions_section("running-agent-session", self.last_selected, false, cx)
     }
 
     fn render_agent_card(
@@ -594,6 +655,50 @@ impl AgentPanel {
             ))
     }
 
+    fn render_sessions_popover(
+        &self,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("sessions-popover-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_sessions_popover(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| this.close_sessions_popover(cx)),
+            )
+            .child(deferred(
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .position(anchor)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id("sessions-popover-card")
+                            .w(px(340.))
+                            .p(px(8.))
+                            .rounded(px(12.))
+                            .bg(v::c(v::BG))
+                            .border_1()
+                            .border_color(v::c(0x303030))
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .child(self.render_sessions_section(
+                                "popover-agent-session",
+                                self.active_session,
+                                true,
+                                cx,
+                            )),
+                    ),
+            ))
+    }
+
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_sessions = !self.store.read(cx).sessions().is_empty();
         div()
@@ -667,7 +772,20 @@ impl Render for AgentPanel {
         if let Some(id) = self.active_session
             && let Some(session) = self.store.read(cx).get(id)
         {
-            return session.chat.clone().into_any_element();
+            return div()
+                .relative()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(session.chat.clone())
+                .when_some(self.sessions_popover, |d, anchor| {
+                    d.child(self.render_sessions_popover(anchor, cx))
+                })
+                .when_some(self.context_menu.as_ref(), |d, menu| {
+                    d.child(self.render_context_menu(menu, cx))
+                })
+                .into_any_element();
         }
         self.render_empty(cx).into_any_element()
     }

@@ -137,6 +137,13 @@ impl AeraApp {
                     agent_panel.update(cx, AgentPanel::go_back);
                 }
             }
+            PanelEvent::TitleClick { panel, anchor } => {
+                if self.workspace.panel(panel).content == Some(PanelContent::Agent)
+                    && let Some(agent_panel) = &self.agent_panels[panel.index()]
+                {
+                    agent_panel.update(cx, |agent, cx| agent.toggle_sessions_popover(anchor, cx));
+                }
+            }
             PanelEvent::SelectItem { panel, index } => self.workspace.select_item(panel, index),
         }
         cx.notify();
