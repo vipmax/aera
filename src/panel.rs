@@ -84,8 +84,6 @@ impl PanelView {
             .gap_1p5()
             .px_1p5()
             .bg(theme.panel_header_bg())
-            .border_b_1()
-            .border_color(theme.header_border)
             .child(
                 IconButton::new(
                     "close",
