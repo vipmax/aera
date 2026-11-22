@@ -194,8 +194,6 @@ impl AeraApp {
             .pl(px(TRAFFIC_LIGHTS_INSET))
             .pr_3()
             .bg(theme.toolbar_bg())
-            .border_b_1()
-            .border_color(theme.header_border)
             .child(div().flex().items_center().gap_0p5().children(buttons))
     }
 
