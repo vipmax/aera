@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use aera_agent_chat::ChatView;
+use aera_agent_chat::AgentPanel;
 use gpui::{
     App, AppContext as _, Context, CursorStyle, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyBinding, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -92,7 +92,7 @@ pub struct AeraApp {
     focus_handle: FocusHandle,
     workspace: Workspace,
     theme: &'static Theme,
-    agent_chat: Option<Entity<ChatView>>,
+    agent_panel: Option<Entity<AgentPanel>>,
 }
 
 impl AeraApp {
@@ -101,7 +101,7 @@ impl AeraApp {
             focus_handle: cx.focus_handle(),
             workspace: Workspace::default(),
             theme: Theme::default_theme(),
-            agent_chat: None,
+            agent_panel: None,
         }
     }
 
@@ -121,6 +121,13 @@ impl AeraApp {
                 self.workspace.select_content(panel, content);
             }
             PanelEvent::ClearContent(panel) => self.workspace.clear_content(panel),
+            PanelEvent::Back(panel) => {
+                if self.workspace.panel(panel).content == Some(PanelContent::Agent)
+                    && let Some(agent_panel) = &self.agent_panel
+                {
+                    agent_panel.update(cx, AgentPanel::go_back);
+                }
+            }
             PanelEvent::SelectItem { panel, index } => self.workspace.select_item(panel, index),
         }
         cx.notify();
@@ -268,9 +275,15 @@ impl AeraApp {
                 Rc::clone(&on_event),
             );
             if state.content == Some(PanelContent::Agent)
-                && let Some(chat) = &self.agent_chat
+                && let Some(agent_panel) = &self.agent_panel
             {
-                panel = panel.body(chat.clone());
+                let agent = agent_panel.read(cx);
+                panel = panel
+                    .body(agent_panel.clone())
+                    .with_back(agent.is_in_session());
+                if let Some(title) = agent.active_agent_title() {
+                    panel = panel.title(title);
+                }
             }
             row = row.child(panel);
             if position + 1 < visible.len() {
@@ -313,9 +326,12 @@ impl Focusable for AeraApp {
 
 impl Render for AeraApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.agent_chat.is_none() && self.workspace.occupancy().of(PanelContent::Agent).is_some()
+        if self.agent_panel.is_none()
+            && self.workspace.occupancy().of(PanelContent::Agent).is_some()
         {
-            self.agent_chat = Some(cx.new(|cx| ChatView::new(window, cx).with_titlebar(false)));
+            let entity = cx.new(AgentPanel::new);
+            cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+            self.agent_panel = Some(entity);
         }
 
         let layout = self.workspace.layout(viewport_width(window));

@@ -10,6 +10,7 @@ pub enum Icon {
     Editor,
     Agent,
     Terminal,
+    ChevronLeft,
     ChevronRight,
     Close,
     PanelLeftOpen,
@@ -30,6 +31,7 @@ impl Icon {
             Self::Editor => include_bytes!("../assets/icons/editor.svg"),
             Self::Agent => include_bytes!("../assets/icons/agent.svg"),
             Self::Terminal => include_bytes!("../assets/icons/terminal.svg"),
+            Self::ChevronLeft => include_bytes!("../assets/icons/chevron_left.svg"),
             Self::ChevronRight => include_bytes!("../assets/icons/chevron_right.svg"),
             Self::Close => include_bytes!("../assets/icons/close.svg"),
             Self::PanelLeftOpen => include_bytes!("../assets/icons/panel_left_open.svg"),
@@ -55,13 +57,14 @@ pub fn render_icon(icon: Icon, size: f32, color: Rgba) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 14] = [
+    const ALL: [Icon; 15] = [
         Icon::Changes,
         Icon::Files,
         Icon::History,
         Icon::Editor,
         Icon::Agent,
         Icon::Terminal,
+        Icon::ChevronLeft,
         Icon::ChevronRight,
         Icon::Close,
         Icon::PanelLeftOpen,

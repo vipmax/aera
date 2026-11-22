@@ -5,6 +5,7 @@
 //! inside any window.
 
 pub mod acp_mock;
+pub mod agent_panel;
 pub mod blocks_ui;
 pub mod chat_selection;
 pub mod chat_view;
@@ -18,6 +19,7 @@ mod ui_tests;
 
 use gpui::App;
 
+pub use agent_panel::AgentPanel;
 pub use chat_view::ChatView;
 
 /// Registers the key bindings required by [`ChatView`] and [`TextInputState`].

@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, CursorStyle, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div,
-    prelude::*, px, uniform_list,
+    RenderOnce, SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
+    div, prelude::*, px, uniform_list,
 };
 
 use crate::content::PanelContent;
@@ -29,6 +29,7 @@ pub enum PanelEvent {
         content: PanelContent,
     },
     ClearContent(PanelId),
+    Back(PanelId),
     SelectItem {
         panel: PanelId,
         index: usize,
@@ -49,6 +50,8 @@ pub struct PanelView {
     occupancy: Occupancy,
     on_event: EventHandler,
     custom_body: Option<AnyElement>,
+    show_back: bool,
+    title_override: Option<SharedString>,
 }
 
 impl PanelView {
@@ -70,6 +73,8 @@ impl PanelView {
             occupancy,
             on_event,
             custom_body: None,
+            show_back: false,
+            title_override: None,
         }
     }
 
@@ -79,10 +84,27 @@ impl PanelView {
         self
     }
 
+    /// Shows a back button (`<`) next to the panel's close button.
+    pub fn with_back(mut self, show: bool) -> Self {
+        self.show_back = show;
+        self
+    }
+
+    /// Overrides the panel header title.
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title_override = Some(title.into());
+        self
+    }
+
     fn render_header(&self, content: PanelContent) -> impl IntoElement + use<> {
         let theme = self.theme;
         let id = self.id;
         let on_event = Rc::clone(&self.on_event);
+        let on_back = Rc::clone(&self.on_event);
+        let title = self
+            .title_override
+            .clone()
+            .unwrap_or_else(|| content.title().into());
 
         div()
             .h(px(HEADER_HEIGHT))
@@ -103,13 +125,30 @@ impl PanelView {
                 .icon_size(12.0)
                 .frame(22.0, 22.0, 5.0),
             )
-            .child(render_icon(content.icon(), 14.0, content.accent_color()))
+            .when(self.show_back, |header| {
+                header.child(
+                    div().rounded(px(5.)).bg(theme.button_bg()).child(
+                        IconButton::new(
+                            "back",
+                            Icon::ChevronLeft,
+                            theme.foreground.alpha(0.8),
+                            theme,
+                            move |_, window, cx| on_back(&PanelEvent::Back(id), window, cx),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0),
+                    ),
+                )
+            })
+            .when(!self.show_back, |header| {
+                header.child(render_icon(content.icon(), 14.0, content.accent_color()))
+            })
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.foreground)
-                    .child(content.title()),
+                    .child(title),
             )
     }
 
