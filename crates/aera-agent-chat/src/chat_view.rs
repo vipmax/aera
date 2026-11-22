@@ -143,7 +143,7 @@ impl ChatView {
         }
     }
 
-    pub(crate) fn toggle_config_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+    pub fn toggle_config_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
         if self.config_menu.is_some() {
             self.config_menu = None;
         } else {
@@ -182,7 +182,7 @@ impl ChatView {
     }
 
     fn render_config_popover(&self, menu: &ConfigMenuState, cx: &mut Context<Self>) -> AnyElement {
-        let anchor = Point::new(menu.anchor.x, menu.anchor.y - px(14.));
+        let anchor = Point::new(menu.anchor.x, menu.anchor.y + px(12.));
         let content = if let Some(active_id) = &menu.active_option_id
             && let Some(opt) = self
                 .model
@@ -316,7 +316,7 @@ impl ChatView {
             )
             .child(deferred(
                 anchored()
-                    .anchor(Anchor::BottomLeft)
+                    .anchor(Anchor::TopLeft)
                     .position(anchor)
                     .snap_to_window_with_margin(px(8.))
                     .child(

@@ -294,6 +294,9 @@ impl AeraApp {
                 if let Some(title) = agent.active_agent_title(cx) {
                     panel = panel.title(title);
                 }
+                if let Some(selector) = agent.render_header_selector(cx) {
+                    panel = panel.header_extra(selector);
+                }
             }
             row = row.child(panel);
             if position + 1 < visible.len() {

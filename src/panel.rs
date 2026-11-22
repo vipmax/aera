@@ -50,6 +50,7 @@ pub struct PanelView {
     occupancy: Occupancy,
     on_event: EventHandler,
     custom_body: Option<AnyElement>,
+    header_extra: Option<AnyElement>,
     show_back: bool,
     title_override: Option<SharedString>,
 }
@@ -73,6 +74,7 @@ impl PanelView {
             occupancy,
             on_event,
             custom_body: None,
+            header_extra: None,
             show_back: false,
             title_override: None,
         }
@@ -81,6 +83,12 @@ impl PanelView {
     /// Replaces the default placeholder list with a custom element.
     pub fn body(mut self, body: impl IntoElement) -> Self {
         self.custom_body = Some(body.into_any_element());
+        self
+    }
+
+    /// Appends an extra element after the panel header title.
+    pub fn header_extra(mut self, extra: impl IntoElement) -> Self {
+        self.header_extra = Some(extra.into_any_element());
         self
     }
 
@@ -96,7 +104,7 @@ impl PanelView {
         self
     }
 
-    fn render_header(&self, content: PanelContent) -> impl IntoElement + use<> {
+    fn render_header(&mut self, content: PanelContent) -> impl IntoElement + use<> {
         let theme = self.theme;
         let id = self.id;
         let on_event = Rc::clone(&self.on_event);
@@ -105,10 +113,13 @@ impl PanelView {
             .title_override
             .clone()
             .unwrap_or_else(|| content.title().into());
+        let header_extra = self.header_extra.take();
 
         div()
             .h(px(HEADER_HEIGHT))
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap_1p5()
@@ -146,8 +157,10 @@ impl PanelView {
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.foreground)
+                    .flex_shrink_0()
                     .child(title),
             )
+            .when_some(header_extra, gpui::ParentElement::child)
     }
 
     fn render_list(&self) -> impl IntoElement {
@@ -206,7 +219,7 @@ impl PanelView {
 }
 
 impl RenderOnce for PanelView {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(mut self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let container = div()
             // Scopes the ids of everything inside to this panel.
             .id(("panel", self.id.index()))

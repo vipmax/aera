@@ -244,7 +244,6 @@ impl ChatView {
             .flex()
             .items_center()
             .gap(px(7.))
-            .hover(|s| s.bg(v::c(v::SURFACE)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_expanded(idx, cx);
@@ -296,7 +295,6 @@ impl ChatView {
                             .px(px(2.))
                             .py(px(1.))
                             .when(in_progress, |d| d.border_1().border_color(v::c(0x4A316E)))
-                            .when(!in_progress, |d| d.hover(|s| s.bg(v::c(v::SURFACE))))
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -431,7 +429,6 @@ impl ChatView {
         let can_send = !is_streaming && !self.input_state.read(cx).value().trim().is_empty();
         let row_idx = self.model.items.len();
 
-        let model_label = self.model.selected_model_label().to_string();
         let composer_div = div()
             .id("composer-row")
             .w_full()
@@ -456,85 +453,40 @@ impl ChatView {
                             .pr(px(12.))
                             .pt(px(5.))
                             .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(div().flex_1().min_w_0().child(self.input_state.clone()))
-                                    .when(can_send || is_streaming, |d| {
-                                        d.child(
-                                            div()
-                                                .id("send-btn")
-                                                .w(px(26.))
-                                                .h(px(26.))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(if can_send {
-                                                    v::c(v::PEACH)
-                                                } else {
-                                                    v::c(v::CONTROL)
-                                                })
-                                                .when(can_send, |d| {
-                                                    d.cursor_pointer()
-                                                        .hover(|s| s.bg(v::c(0xFFD8B8)))
-                                                })
-                                                .text_size(px(14.))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(if can_send {
-                                                    v::c(v::BG)
-                                                } else {
-                                                    v::c(v::DIM)
-                                                })
-                                                .child(if is_streaming { "⋯" } else { "↑" })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.submit_input(cx);
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div().flex().items_center().child(
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().child(self.input_state.clone()))
+                            .when(can_send || is_streaming, |d| {
+                                d.child(
                                     div()
-                                        .id("model-config-pill")
-                                        .h(px(24.))
-                                        .px(px(10.))
+                                        .id("send-btn")
+                                        .w(px(26.))
+                                        .h(px(26.))
                                         .rounded_full()
-                                        .bg(v::c(v::SURFACE))
-                                        .border_1()
-                                        .border_color(v::c(v::BORDER))
-                                        .hover(|s| {
-                                            s.bg(v::c(v::HOVER)).border_color(v::c(0x363636))
-                                        })
-                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.))
-                                        .text_size(px(11.5))
-                                        .text_color(v::c(v::FG))
-                                        .child(model_label)
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(v::c(v::DIM))
-                                                .child("▾"),
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(
-                                                |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_config_menu(ev.position, cx);
-                                                },
-                                            ),
-                                        ),
-                                ),
-                            ),
+                                        .justify_center()
+                                        .bg(if can_send {
+                                            v::c(v::PEACH)
+                                        } else {
+                                            v::c(v::CONTROL)
+                                        })
+                                        .when(can_send, |d| {
+                                            d.cursor_pointer().hover(|s| s.bg(v::c(0xFFD8B8)))
+                                        })
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if can_send {
+                                            v::c(v::BG)
+                                        } else {
+                                            v::c(v::DIM)
+                                        })
+                                        .child(if is_streaming { "⋯" } else { "↑" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_input(cx);
+                                        })),
+                                )
+                            }),
                     ),
             );
         TrackRowBounds::new(row_idx, self.rendered_row_bounds.clone(), composer_div)

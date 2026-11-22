@@ -7,10 +7,10 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, CursorStyle, Entity, FontWeight, Hsla, Image,
-    ImageFormat, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, Render, SharedString, StatefulInteractiveElement, Subscription, Window,
-    anchored, deferred, div, font, img, prelude::*, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, CursorStyle, Entity, FontWeight,
+    Hsla, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Subscription,
+    Window, anchored, deferred, div, font, img, prelude::*, px,
 };
 
 use crate::chat_view::ChatView;
@@ -186,6 +186,40 @@ impl AgentPanel {
             .read(cx)
             .get(id)
             .map(|session| session.agent_name)
+    }
+
+    /// Renders the compact model/config selector pill for the panel header.
+    pub fn render_header_selector(&self, cx: &App) -> Option<AnyElement> {
+        let id = self.active_session?;
+        let session = self.store.read(cx).get(id)?;
+        let chat = session.chat.clone();
+        let label = chat.read(cx).model.selected_model_label().to_string();
+
+        Some(
+            div()
+                .id(("header-model-selector", id))
+                .h(px(20.))
+                .px(px(8.))
+                .rounded_full()
+                .bg(v::c(v::SURFACE))
+                .border_1()
+                .border_color(v::c(v::BORDER))
+                .hover(|s| s.bg(v::c(v::HOVER)).border_color(v::c(0x363636)))
+                .cursor(CursorStyle::PointingHand)
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(11.))
+                .text_color(v::c(v::MUTED))
+                .child(div().truncate().child(label))
+                .child(div().text_size(px(9.5)).text_color(v::c(v::DIM)).child("▾"))
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let pos = ev.position;
+                    chat.update(cx, |chat, cx| chat.toggle_config_menu(pos, cx));
+                })
+                .into_any_element(),
+        )
     }
 
     /// Returns from the active chat session back to the empty agent panel.
