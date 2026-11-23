@@ -1,0 +1,950 @@
+//! Git commit history reader, search, and topological graph layout engine.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Number of graph lane colors in the palette.
+pub const GRAPH_PALETTE_SIZE: usize = 8;
+
+/// Default batch size per page of git log commits.
+pub const HISTORY_BATCH_SIZE: usize = 150;
+
+/// Type of Git reference attached to a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GitRefType {
+    Head,
+    LocalBranch,
+    Tag,
+    RemoteBranch,
+}
+
+impl GitRefType {
+    pub const fn is_tag(self) -> bool {
+        matches!(self, Self::Tag)
+    }
+}
+
+/// Represents a Git reference (branch, tag, HEAD) pointing to a commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitRef {
+    pub name: String,
+    pub short_name: String,
+    pub ref_type: GitRefType,
+}
+
+/// Represents a Git commit with its topology and metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitCommit {
+    pub hash: String,
+    pub short_hash: String,
+    pub parent_hashes: Vec<String>,
+    pub author_name: String,
+    pub author_email: String,
+    pub timestamp: i64,
+    pub formatted_date: String,
+    pub summary: String,
+    pub body: String,
+    pub refs: Vec<GitRef>,
+    pub files_changed: usize,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+impl GitCommit {
+    pub fn is_merge_commit(&self) -> bool {
+        self.parent_hashes.len() > 1
+    }
+}
+
+/// Represents a file modified in a commit, with additions and deletions stats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitFileChange {
+    pub path: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+}
+
+impl CommitFileChange {
+    pub fn file_name(&self) -> &str {
+        self.path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.path)
+    }
+
+    pub fn directory_path(&self) -> &str {
+        match self.path.rsplit_once('/') {
+            Some((dir, _)) if !dir.is_empty() && dir != "." => dir,
+            _ => "",
+        }
+    }
+}
+
+/// A visual connection line or curve between lanes in a graph row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphSegment {
+    pub from_lane: usize,
+    pub to_lane: usize,
+    pub color_index: usize,
+    pub is_dashed: bool,
+}
+
+/// A vertical track passing straight through a row on a specific lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassThroughTrack {
+    pub lane: usize,
+    pub color_index: usize,
+}
+
+/// Layout information for a single row in the Git Graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphRow {
+    pub id: String,
+    pub row: usize,
+    pub commit: Option<GitCommit>,
+    pub is_working_changes: bool,
+    pub is_merge_commit: bool,
+    pub node_lane: usize,
+    pub node_color_index: usize,
+    pub pass_through_tracks: Vec<PassThroughTrack>,
+    pub inbound_segments: Vec<GraphSegment>,
+    pub outbound_segments: Vec<GraphSegment>,
+    pub total_lanes: usize,
+}
+
+/// Generates graph rows with node positions, pass-through lines, and curves.
+///
+/// Mirrors `GitGraphLayoutEngine.buildLayout` from `anydiff-swift`.
+pub fn build_graph_layout(commits: &[GitCommit], include_working_changes: bool) -> Vec<GraphRow> {
+    if commits.is_empty() && !include_working_changes {
+        return Vec::new();
+    }
+
+    let mut rows = Vec::with_capacity(commits.len() + usize::from(include_working_changes));
+
+    let mut remaining_hashes: HashSet<&str> = commits.iter().map(|c| c.hash.as_str()).collect();
+    let mut lanes: Vec<Option<String>> = Vec::new();
+    let mut current_row_idx = 0usize;
+
+    // 1. Optional Working Changes top node (connected via dashed line to HEAD commit)
+    if include_working_changes {
+        let working_color = 0usize;
+        let head_lane = 0usize;
+        if let Some(first) = commits.first() {
+            lanes.push(Some(first.hash.clone()));
+        }
+
+        let outbound = vec![GraphSegment {
+            from_lane: head_lane,
+            to_lane: head_lane,
+            color_index: working_color,
+            is_dashed: true,
+        }];
+
+        rows.push(GraphRow {
+            id: "working-changes".to_string(),
+            row: current_row_idx,
+            commit: None,
+            is_working_changes: true,
+            is_merge_commit: false,
+            node_lane: head_lane,
+            node_color_index: working_color,
+            pass_through_tracks: Vec::new(),
+            inbound_segments: Vec::new(),
+            outbound_segments: outbound,
+            total_lanes: 1,
+        });
+        current_row_idx += 1;
+    }
+
+    // 2. Process all commits in topological order
+    for commit in commits {
+        let commit_hash = commit.hash.as_str();
+        remaining_hashes.remove(commit_hash);
+
+        let mut matching_lanes = Vec::new();
+        for (idx, expected) in lanes.iter().enumerate() {
+            if expected.as_deref() == Some(commit_hash) {
+                matching_lanes.push(idx);
+            }
+        }
+
+        let node_lane = if let Some(&primary) = matching_lanes.iter().min() {
+            primary
+        } else if let Some(free_idx) = lanes.iter().position(Option::is_none) {
+            lanes[free_idx] = Some(commit.hash.clone());
+            free_idx
+        } else {
+            lanes.push(Some(commit.hash.clone()));
+            lanes.len() - 1
+        };
+
+        let node_color = node_lane % GRAPH_PALETTE_SIZE;
+
+        // Inbound segments: incoming line from previous row
+        let mut inbound = Vec::new();
+        let is_first_commit_under_working_changes = include_working_changes && current_row_idx == 1;
+        if matching_lanes.contains(&node_lane) || is_first_commit_under_working_changes {
+            inbound.push(GraphSegment {
+                from_lane: node_lane,
+                to_lane: node_lane,
+                color_index: node_color,
+                is_dashed: is_first_commit_under_working_changes,
+            });
+        }
+
+        for &other_lane in &matching_lanes {
+            if other_lane != node_lane {
+                inbound.push(GraphSegment {
+                    from_lane: other_lane,
+                    to_lane: node_lane,
+                    color_index: other_lane % GRAPH_PALETTE_SIZE,
+                    is_dashed: false,
+                });
+                lanes[other_lane] = None;
+            }
+        }
+
+        // Pass-through tracks: active lanes not belonging to this commit
+        let mut pass_through = Vec::new();
+        for (idx, expected) in lanes.iter().enumerate() {
+            if idx != node_lane && !matching_lanes.contains(&idx) && expected.is_some() {
+                pass_through.push(PassThroughTrack {
+                    lane: idx,
+                    color_index: idx % GRAPH_PALETTE_SIZE,
+                });
+            }
+        }
+
+        // Outbound segments: connecting this commit down to its reachable parent(s)
+        let mut outbound = Vec::new();
+        let reachable_parents: Vec<&str> = commit
+            .parent_hashes
+            .iter()
+            .map(String::as_str)
+            .filter(|p| remaining_hashes.contains(p))
+            .collect();
+        let is_merge = commit.is_merge_commit();
+
+        if reachable_parents.is_empty() {
+            lanes[node_lane] = None;
+        } else if reachable_parents.len() == 1 {
+            let p0 = reachable_parents[0];
+            if let Some(existing_parent_lane) =
+                lanes.iter().position(|e| e.as_deref() == Some(p0))
+            {
+                if existing_parent_lane < node_lane {
+                    outbound.push(GraphSegment {
+                        from_lane: node_lane,
+                        to_lane: existing_parent_lane,
+                        color_index: node_color,
+                        is_dashed: false,
+                    });
+                    lanes[node_lane] = None;
+                } else if existing_parent_lane == node_lane {
+                    outbound.push(GraphSegment {
+                        from_lane: node_lane,
+                        to_lane: node_lane,
+                        color_index: node_color,
+                        is_dashed: false,
+                    });
+                } else {
+                    lanes[node_lane] = Some(p0.to_string());
+                    outbound.push(GraphSegment {
+                        from_lane: node_lane,
+                        to_lane: node_lane,
+                        color_index: node_color,
+                        is_dashed: false,
+                    });
+                }
+            } else {
+                lanes[node_lane] = Some(p0.to_string());
+                outbound.push(GraphSegment {
+                    from_lane: node_lane,
+                    to_lane: node_lane,
+                    color_index: node_color,
+                    is_dashed: false,
+                });
+            }
+        } else {
+            let p0 = reachable_parents[0];
+            lanes[node_lane] = Some(p0.to_string());
+            outbound.push(GraphSegment {
+                from_lane: node_lane,
+                to_lane: node_lane,
+                color_index: node_color,
+                is_dashed: false,
+            });
+
+            for &pi in &reachable_parents[1..] {
+                if let Some(existing_parent_lane) =
+                    lanes.iter().position(|e| e.as_deref() == Some(pi))
+                {
+                    outbound.push(GraphSegment {
+                        from_lane: node_lane,
+                        to_lane: existing_parent_lane,
+                        color_index: existing_parent_lane % GRAPH_PALETTE_SIZE,
+                        is_dashed: false,
+                    });
+                } else {
+                    let branch_lane = if let Some(free_idx) = lanes.iter().position(Option::is_none)
+                    {
+                        lanes[free_idx] = Some(pi.to_string());
+                        free_idx
+                    } else {
+                        lanes.push(Some(pi.to_string()));
+                        lanes.len() - 1
+                    };
+                    outbound.push(GraphSegment {
+                        from_lane: node_lane,
+                        to_lane: branch_lane,
+                        color_index: branch_lane % GRAPH_PALETTE_SIZE,
+                        is_dashed: false,
+                    });
+                }
+            }
+        }
+
+        // Compact trailing None lanes
+        while matches!(lanes.last(), Some(None)) {
+            lanes.pop();
+        }
+
+        let mut max_active_lane = node_lane;
+        for s in &inbound {
+            max_active_lane = max_active_lane.max(s.from_lane).max(s.to_lane);
+        }
+        for s in &outbound {
+            max_active_lane = max_active_lane.max(s.from_lane).max(s.to_lane);
+        }
+        for t in &pass_through {
+            max_active_lane = max_active_lane.max(t.lane);
+        }
+
+        pass_through.sort_by_key(|t| t.lane);
+
+        rows.push(GraphRow {
+            id: commit.hash.clone(),
+            row: current_row_idx,
+            commit: Some(commit.clone()),
+            is_working_changes: false,
+            is_merge_commit: is_merge,
+            node_lane,
+            node_color_index: node_color,
+            pass_through_tracks: pass_through,
+            inbound_segments: inbound,
+            outbound_segments: outbound,
+            total_lanes: (max_active_lane + 1).max(1),
+        });
+        current_row_idx += 1;
+    }
+
+    rows
+}
+
+const LOG_FORMAT: &str = "--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ad%x1f%s%x1f%b%x1f";
+const DATE_FORMAT: &str = "--date=format:%-d %b %Y, %H:%M";
+
+/// Reads Git commits with topology and metadata from `repo_root`.
+pub fn read_commits(repo_root: &Path, limit: usize, skip: usize) -> Vec<GitCommit> {
+    let refs_by_hash = fetch_refs_by_commit_hash(repo_root);
+    let limit_str = limit.to_string();
+    let skip_str = skip.to_string();
+
+    let output = Command::new("git")
+        .args([
+            "log",
+            "-n",
+            &limit_str,
+            "--skip",
+            &skip_str,
+            "--shortstat",
+            DATE_FORMAT,
+            LOG_FORMAT,
+        ])
+        .current_dir(repo_root)
+        .output();
+
+    let Ok(out) = output else {
+        return Vec::new();
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return Vec::new();
+    }
+    parse_log_bytes(&out.stdout, &refs_by_hash)
+}
+
+/// Reads a single Git commit by hash or ref.
+pub fn read_single_commit(
+    repo_root: &Path,
+    hash: &str,
+    include_shortstat: bool,
+) -> Option<GitCommit> {
+    if hash.trim().is_empty() {
+        return None;
+    }
+    let refs_by_hash = fetch_refs_by_commit_hash(repo_root);
+    let mut args = vec!["log", "-n", "1", DATE_FORMAT, LOG_FORMAT];
+    if include_shortstat {
+        args.push("--shortstat");
+    }
+    args.push(hash);
+
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    parse_log_bytes(&out.stdout, &refs_by_hash).into_iter().next()
+}
+
+/// Fast search of Git commits across history by commit message.
+pub fn search_commits_git(repo_root: &Path, query: &str, limit: usize) -> Vec<GitCommit> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    let refs_by_hash = fetch_refs_by_commit_hash(repo_root);
+    let limit_str = limit.to_string();
+    let grep_arg = format!("--grep={query}");
+
+    let output = Command::new("git")
+        .args([
+            "log",
+            "-n",
+            &limit_str,
+            &grep_arg,
+            "-i",
+            "--shortstat",
+            DATE_FORMAT,
+            LOG_FORMAT,
+        ])
+        .current_dir(repo_root)
+        .output();
+
+    let Ok(out) = output else {
+        return Vec::new();
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return Vec::new();
+    }
+    parse_log_bytes(&out.stdout, &refs_by_hash)
+}
+
+/// Computes filtered `GraphRow`s for a search query, optionally falling back to git lookup.
+pub fn calculate_graph_rows_with_search(
+    commits: &[GitCommit],
+    query: &str,
+    repo_root: Option<&Path>,
+) -> Vec<GraphRow> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return build_graph_layout(commits, true);
+    }
+
+    // Clean query in case user pasted a GitHub commit URL
+    let clean_query = trimmed
+        .rsplit_once("/commit/")
+        .map(|(_, tail)| {
+            tail.split(['/', '?', '#'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(trimmed)
+        })
+        .unwrap_or(trimmed);
+
+    let clean_lower = clean_query.to_ascii_lowercase();
+    let mut filtered: Vec<GitCommit> = commits
+        .iter()
+        .filter(|commit| {
+            commit.summary.to_ascii_lowercase().contains(&clean_lower)
+                || commit
+                    .author_name
+                    .to_ascii_lowercase()
+                    .contains(&clean_lower)
+                || commit
+                    .short_hash
+                    .to_ascii_lowercase()
+                    .contains(&clean_lower)
+                || commit.hash.to_ascii_lowercase().contains(&clean_lower)
+        })
+        .cloned()
+        .collect();
+
+    if let Some(dir) = repo_root {
+        if clean_query.len() >= 6 {
+            let is_hex = clean_query.chars().all(|c| c.is_ascii_hexdigit());
+            if is_hex {
+                if let Some(single) = read_single_commit(dir, clean_query, true)
+                    && !filtered.iter().any(|c| c.hash == single.hash)
+                {
+                    filtered.insert(0, single);
+                }
+            } else if filtered.is_empty() {
+                if let Some(single) = read_single_commit(dir, clean_query, true) {
+                    filtered = vec![single];
+                } else {
+                    for res in search_commits_git(dir, clean_query, 30) {
+                        if !filtered.iter().any(|c| c.hash == res.hash) {
+                            filtered.push(res);
+                        }
+                    }
+                }
+            }
+        } else if filtered.is_empty() && clean_query.len() >= 3 {
+            filtered = search_commits_git(dir, clean_query, 30);
+        }
+    }
+
+    build_graph_layout(&filtered, false)
+}
+
+/// Reads the list of files changed in a commit with additions and deletions stats.
+pub fn read_commit_files(repo_root: &Path, hash: &str) -> Vec<CommitFileChange> {
+    if hash.trim().is_empty() {
+        return Vec::new();
+    }
+    let output = Command::new("git")
+        .args([
+            "diff-tree",
+            "--no-commit-id",
+            "-r",
+            "--numstat",
+            "--root",
+            "-m",
+            "--first-parent",
+            hash,
+        ])
+        .current_dir(repo_root)
+        .output();
+
+    let Ok(out) = output else {
+        return Vec::new();
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return Vec::new();
+    }
+
+    parse_commit_files_numstat(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn parse_commit_files_numstat(text: &str) -> Vec<CommitFileChange> {
+    let mut results = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(adds_str) = parts.next() else {
+            continue;
+        };
+        let Some(dels_str) = parts.next() else {
+            continue;
+        };
+        let Some(file_path) = parts.next() else {
+            continue;
+        };
+        let is_binary = adds_str == "-" && dels_str == "-";
+        let additions = adds_str.trim().parse::<usize>().unwrap_or(0);
+        let deletions = dels_str.trim().parse::<usize>().unwrap_or(0);
+        results.push(CommitFileChange {
+            path: file_path.to_string(),
+            additions,
+            deletions,
+            is_binary,
+        });
+    }
+    results
+}
+
+/// Fetches all branch and tag references grouped by commit hash.
+pub fn fetch_refs_by_commit_hash(repo_root: &Path) -> HashMap<String, Vec<GitRef>> {
+    let mut result: HashMap<String, Vec<GitRef>> = HashMap::new();
+
+    let current_head_ref = Command::new("git")
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let output = Command::new("git")
+        .args([
+            "for-each-ref",
+            "--format=%(objectname)%x1f%(refname:short)%x1f%(refname)",
+            "refs/heads/",
+            "refs/remotes/",
+            "refs/tags/",
+        ])
+        .current_dir(repo_root)
+        .output();
+
+    let Ok(out) = output else {
+        return result;
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return result;
+    }
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\x1f');
+        let Some(hash) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(short_name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(full_name) = parts.next().map(str::trim) else {
+            continue;
+        };
+        // Skip symbolic HEAD pointer like origin/HEAD
+        if full_name.ends_with("/HEAD") {
+            continue;
+        }
+
+        let ref_type = if full_name.starts_with("refs/tags/") {
+            GitRefType::Tag
+        } else if full_name.starts_with("refs/remotes/") {
+            GitRefType::RemoteBranch
+        } else if current_head_ref.as_deref() == Some(short_name) {
+            GitRefType::Head
+        } else {
+            GitRefType::LocalBranch
+        };
+
+        result
+            .entry(hash.to_string())
+            .or_default()
+            .push(GitRef {
+                name: full_name.to_string(),
+                short_name: short_name.to_string(),
+                ref_type,
+            });
+    }
+
+    for refs in result.values_mut() {
+        refs.sort_by_key(|r| r.ref_type);
+    }
+
+    result
+}
+
+/// Parses raw `git log` bytes formatted with `0x1e` record separator and `0x1f` field separator.
+pub fn parse_log_bytes(
+    data: &[u8],
+    refs_by_hash: &HashMap<String, Vec<GitRef>>,
+) -> Vec<GitCommit> {
+    let mut commits = Vec::new();
+    for record in data.split(|&b| b == 0x1e) {
+        if record.is_empty() {
+            continue;
+        }
+        if let Some(commit) = parse_commit_record(record, refs_by_hash) {
+            commits.push(commit);
+        }
+    }
+    commits
+}
+
+fn parse_commit_record(
+    record: &[u8],
+    refs_by_hash: &HashMap<String, Vec<GitRef>>,
+) -> Option<GitCommit> {
+    let fields: Vec<String> = record
+        .split(|&b| b == 0x1f)
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect();
+
+    // Expected fields:
+    // 0: hash, 1: shortHash, 2: parentHashes, 3: authorName, 4: authorEmail,
+    // 5: timestamp, 6: formattedDate, 7: summary, 8: body, 9: shortstat
+    if fields.len() < 8 {
+        return None;
+    }
+
+    let hash = fields[0].trim().to_string();
+    if hash.is_empty() {
+        return None;
+    }
+
+    let short_hash_raw = fields[1].trim();
+    let short_hash = if short_hash_raw.is_empty() {
+        hash.chars().take(7).collect()
+    } else {
+        short_hash_raw.to_string()
+    };
+
+    let parent_hashes: Vec<String> = fields[2]
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect();
+
+    let author_name = fields[3].clone();
+    let author_email = fields[4].clone();
+    let timestamp = fields[5].trim().parse::<i64>().unwrap_or(0);
+    let formatted_date = fields[6].trim().to_string();
+
+    let summary_raw = fields[7].trim_end_matches(['\r', '\n']);
+    let summary = if summary_raw.is_empty() {
+        "(no commit message)".to_string()
+    } else {
+        summary_raw.to_string()
+    };
+
+    let body = fields
+        .get(8)
+        .map(|b| b.trim_matches(['\r', '\n']).to_string())
+        .unwrap_or_default();
+
+    let (files_changed, additions, deletions) = fields
+        .get(9)
+        .map_or((0, 0, 0), |s| parse_shortstat(s));
+
+    let refs = refs_by_hash.get(&hash).cloned().unwrap_or_default();
+
+    Some(GitCommit {
+        hash,
+        short_hash,
+        parent_hashes,
+        author_name,
+        author_email,
+        timestamp,
+        formatted_date,
+        summary,
+        body,
+        refs,
+        files_changed,
+        additions,
+        deletions,
+    })
+}
+
+fn parse_shortstat(text: &str) -> (usize, usize, usize) {
+    let mut files = 0usize;
+    let mut adds = 0usize;
+    let mut dels = 0usize;
+
+    for part in text.split(',') {
+        let trimmed = part.trim();
+        if trimmed.contains("file") {
+            if let Some(num) = trimmed.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                files = num;
+            }
+        } else if trimmed.contains("insertion") {
+            if let Some(num) = trimmed.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                adds = num;
+            }
+        } else if trimmed.contains("deletion")
+            && let Some(num) = trimmed.split_whitespace().next().and_then(|s| s.parse().ok())
+        {
+            dels = num;
+        }
+    }
+
+    (files, adds, dels)
+}
+
+/// Current Unix epoch seconds.
+pub fn now_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Formats relative age like `"just now"`, `"5m ago"`, `"3h ago"`, `"4d ago"`, or `"MMM d, yyyy"`.
+pub fn format_relative_date(timestamp: i64, formatted_date: &str, now_secs: i64) -> String {
+    let seconds = now_secs.saturating_sub(timestamp);
+    if seconds < 60 {
+        "just now".to_string()
+    } else if seconds < 3600 {
+        let mins = (seconds / 60).max(1);
+        format!("{mins}m ago")
+    } else if seconds < 86_400 {
+        let hours = seconds / 3600;
+        format!("{hours}h ago")
+    } else if seconds < 86_400 * 30 {
+        let days = seconds / 86_400;
+        format!("{days}d ago")
+    } else {
+        short_calendar_date(formatted_date)
+    }
+}
+
+/// Formats `"d MMM yyyy, HH:mm (rel)"` for the Commit Details popover.
+pub fn format_popover_date(timestamp: i64, formatted_date: &str, now_secs: i64) -> String {
+    let seconds = now_secs.saturating_sub(timestamp);
+    let rel = if seconds < 60 {
+        "just now".to_string()
+    } else if seconds < 3600 {
+        let mins = (seconds / 60).max(1);
+        format!("{mins}m ago")
+    } else if seconds < 86_400 {
+        let hours = seconds / 3600;
+        format!("{hours}h ago")
+    } else {
+        let days = seconds / 86_400;
+        format!("{days}d ago")
+    };
+    if formatted_date.is_empty() {
+        rel
+    } else {
+        format!("{formatted_date} ({rel})")
+    }
+}
+
+/// Converts `"23 Nov 2026, 16:33"` -> `"Nov 23, 2026"`.
+fn short_calendar_date(formatted_date: &str) -> String {
+    let date_part = formatted_date
+        .split(',')
+        .next()
+        .map(str::trim)
+        .unwrap_or("");
+    let mut parts = date_part.split_whitespace();
+    if let (Some(day), Some(month), Some(year)) = (parts.next(), parts.next(), parts.next()) {
+        format!("{month} {day}, {year}")
+    } else {
+        formatted_date.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_commit(hash: &str, parents: &[&str], summary: &str) -> GitCommit {
+        GitCommit {
+            hash: hash.to_string(),
+            short_hash: hash.chars().take(7).collect(),
+            parent_hashes: parents.iter().map(|s| (*s).to_string()).collect(),
+            author_name: "vipmax".to_string(),
+            author_email: "vipmax@example.com".to_string(),
+            timestamp: 1_700_000_000,
+            formatted_date: "14 Nov 2023, 22:13".to_string(),
+            summary: summary.to_string(),
+            body: String::new(),
+            refs: Vec::new(),
+            files_changed: 3,
+            additions: 10,
+            deletions: 2,
+        }
+    }
+
+    #[test]
+    fn parses_git_log_records_with_shortstat_and_body() {
+        let raw = b"\x1eaaaaaaa1111111\x1faaaaaaa\x1fbbbbbbb1111111\x1fMax\x1fmax@test.dev\x1f1700000000\x1f14 Nov 2023, 22:13\x1ffeat: add history\x1fDetailed body\nline 2\x1f\n 6 files changed, 1597 insertions(+), 75 deletions(-)\n\x1ebbbbbbb1111111\x1fbbbbbbb\x1f\x1fMax\x1fmax@test.dev\x1f1699900000\x1f13 Nov 2023, 18:26\x1finitial commit\x1f\x1f\n 1 file changed, 10 insertions(+)\n";
+        let mut refs = HashMap::new();
+        refs.insert(
+            "aaaaaaa1111111".to_string(),
+            vec![GitRef {
+                name: "refs/heads/main".to_string(),
+                short_name: "main".to_string(),
+                ref_type: GitRefType::Head,
+            }],
+        );
+
+        let commits = parse_log_bytes(raw, &refs);
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].short_hash, "aaaaaaa");
+        assert_eq!(commits[0].summary, "feat: add history");
+        assert_eq!(commits[0].body, "Detailed body\nline 2");
+        assert_eq!(commits[0].files_changed, 6);
+        assert_eq!(commits[0].additions, 1597);
+        assert_eq!(commits[0].deletions, 75);
+        assert_eq!(commits[0].refs.len(), 1);
+        assert_eq!(commits[0].refs[0].ref_type, GitRefType::Head);
+
+        assert_eq!(commits[1].parent_hashes.len(), 0);
+        assert_eq!(commits[1].files_changed, 1);
+        assert_eq!(commits[1].additions, 10);
+        assert_eq!(commits[1].deletions, 0);
+    }
+
+    #[test]
+    fn graph_layout_places_working_changes_and_linear_commits() {
+        let commits = vec![
+            make_commit("c3", &["c2"], "third"),
+            make_commit("c2", &["c1"], "second"),
+            make_commit("c1", &[], "first"),
+        ];
+        let rows = build_graph_layout(&commits, true);
+        assert_eq!(rows.len(), 4);
+
+        assert!(rows[0].is_working_changes);
+        assert_eq!(rows[0].node_lane, 0);
+        assert_eq!(rows[0].outbound_segments.len(), 1);
+        assert!(rows[0].outbound_segments[0].is_dashed);
+
+        assert_eq!(rows[1].id, "c3");
+        assert_eq!(rows[1].node_lane, 0);
+        assert!(rows[1].inbound_segments[0].is_dashed);
+        assert!(!rows[1].outbound_segments[0].is_dashed);
+
+        assert_eq!(rows[3].id, "c1");
+        assert_eq!(rows[3].outbound_segments, []);
+    }
+
+    #[test]
+    fn graph_layout_handles_branch_and_merge() {
+        // c4 (merge c3, c2) -> c3 -> c1; c2 -> c1
+        let commits = vec![
+            make_commit("c4", &["c3", "c2"], "merge"),
+            make_commit("c3", &["c1"], "main"),
+            make_commit("c2", &["c1"], "side"),
+            make_commit("c1", &[], "root"),
+        ];
+        let rows = build_graph_layout(&commits, false);
+        assert_eq!(rows.len(), 4);
+
+        // Merge commit sits on lane 0 and spawns lane 1 for c2
+        assert!(rows[0].is_merge_commit);
+        assert_eq!(rows[0].node_lane, 0);
+        assert_eq!(rows[0].outbound_segments.len(), 2);
+        assert_eq!(rows[0].outbound_segments[1].to_lane, 1);
+
+        // c3 on lane 0 has pass-through track on lane 1
+        assert_eq!(rows[1].node_lane, 0);
+        assert_eq!(rows[1].pass_through_tracks.len(), 1);
+        assert_eq!(rows[1].pass_through_tracks[0].lane, 1);
+
+        // c2 on lane 1 curves back to lane 0 where c1 is expected
+        assert_eq!(rows[2].node_lane, 1);
+        assert_eq!(rows[2].outbound_segments.len(), 1);
+        assert_eq!(rows[2].outbound_segments[0].from_lane, 1);
+        assert_eq!(rows[2].outbound_segments[0].to_lane, 0);
+
+        // c1 on lane 0
+        assert_eq!(rows[3].node_lane, 0);
+    }
+
+    #[test]
+    fn formats_relative_dates() {
+        let now = 1_700_000_000;
+        assert_eq!(format_relative_date(now - 20, "x", now), "just now");
+        assert_eq!(format_relative_date(now - 300, "x", now), "5m ago");
+        assert_eq!(format_relative_date(now - 7200, "x", now), "2h ago");
+        assert_eq!(format_relative_date(now - 86_400 * 4, "x", now), "4d ago");
+        assert_eq!(
+            format_relative_date(now - 86_400 * 45, "23 Nov 2026, 16:33", now),
+            "Nov 23, 2026"
+        );
+    }
+
+    #[test]
+    fn parses_numstat_files() {
+        let raw = "12\t3\tsrc/app.rs\n-\t-\tassets/logo.png\n";
+        let files = parse_commit_files_numstat(raw);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].file_name(), "app.rs");
+        assert_eq!(files[0].directory_path(), "src");
+        assert_eq!(files[0].additions, 12);
+        assert_eq!(files[0].deletions, 3);
+        assert!(!files[0].is_binary);
+        assert!(files[1].is_binary);
+    }
+}
