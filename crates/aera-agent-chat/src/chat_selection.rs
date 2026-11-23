@@ -4,7 +4,8 @@ use gpui::{ClipboardItem, Context, MouseDownEvent, MouseMoveEvent, Pixels, Point
 
 use crate::chat_view::{ChatView, ClearSelection, CopySelection};
 use crate::selection::{
-    ChatSelection, TextAnchor, hit_test_blocks, plain_text_for_item, word_range_at,
+    ChatSelection, TextAnchor, hit_test_blocks, hit_test_direct, plain_text_for_item,
+    word_range_at,
 };
 
 #[derive(Clone, Copy)]
@@ -61,7 +62,11 @@ impl ChatView {
         window.focus(&self.focus_handle, cx);
         let hit = {
             let blocks = self.rendered_texts.borrow();
-            hit_test_blocks(&blocks, ev.position)
+            if ev.click_count >= 2 {
+                hit_test_direct(&blocks, ev.position)
+            } else {
+                hit_test_blocks(&blocks, ev.position)
+            }
         };
         let Some(hit) = hit else {
             self.selection = None;

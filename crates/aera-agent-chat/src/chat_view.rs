@@ -83,6 +83,13 @@ pub struct ConfigMenuOpened;
 
 impl EventEmitter<ConfigMenuOpened> for ChatView {}
 
+#[derive(Clone, Debug)]
+pub struct ReviewDiffsRequested {
+    pub diffs: Vec<crate::model::ToolDiff>,
+}
+
+impl EventEmitter<ReviewDiffsRequested> for ChatView {}
+
 pub struct ChatView {
     pub model: ChatSessionModel,
     pub list_state: ListState,
@@ -124,6 +131,7 @@ pub struct ChatView {
     pub(crate) tool_mb_theme: Arc<aera_multibuffer::MultiBufferTheme>,
     show_titlebar: bool,
     is_top_aligned: bool,
+    scroll_handler_attached: bool,
     pub is_connecting: bool,
     pub connecting_tick: u8,
     pending_replay_clear: bool,
@@ -137,10 +145,13 @@ pub struct ChatView {
 
 fn tool_multibuffer_theme() -> aera_multibuffer::MultiBufferTheme {
     let mut theme = aera_multibuffer::MultiBufferTheme::vesper();
-    theme.bg_editor = gpui::rgb(v::SURFACE);
+    theme.bg_editor = gpui::rgb(v::BG);
     theme.bg_file_header = gpui::rgb(v::CONTROL);
     theme.bg_hunk_header = gpui::rgb(v::SURFACE);
     theme.border = gpui::rgb(v::BORDER);
+    theme.font_size = 12.0;
+    theme.gutter_font_size = 11.0;
+    theme.line_height = 19.0;
     theme
 }
 
@@ -168,6 +179,7 @@ impl ChatView {
             let total = self.model.items.len() + 1;
             self.list_state = ListState::new(total, ListAlignment::Bottom, px(400.)).measure_all();
             self.is_top_aligned = false;
+            self.scroll_handler_attached = false;
         }
         self
     }
@@ -285,6 +297,7 @@ impl ChatView {
             tool_mb_theme: Arc::new(tool_multibuffer_theme()),
             show_titlebar: true,
             is_top_aligned: false,
+            scroll_handler_attached: false,
             is_connecting: false,
             connecting_tick: 0,
             pending_replay_clear: false,
@@ -403,6 +416,7 @@ impl ChatView {
             tool_mb_theme: Arc::new(tool_multibuffer_theme()),
             show_titlebar: false,
             is_top_aligned: true,
+            scroll_handler_attached: false,
             is_connecting: true,
             connecting_tick: 0,
             pending_replay_clear: is_resuming,
@@ -455,10 +469,12 @@ impl ChatView {
                 if !self.replay_buffer.is_empty() {
                     let was_scrolled_up = !self.is_at_bottom();
                     let saved_top = was_scrolled_up.then(|| self.list_state.logical_scroll_top());
+                    let (exp_groups, exp_tools) = self.model.expanded_state_snapshot();
                     let _ = self.model.clear_for_replay();
                     for notif in std::mem::take(&mut self.replay_buffer) {
                         let _ = self.model.apply_acp_notification(notif);
                     }
+                    let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
                     let count = self.model.items.len();
                     self.apply_ops(vec![ListOp::Reset(count)]);
                     if let Some(mut top) = saved_top {
@@ -810,13 +826,25 @@ impl ChatView {
             .into_any_element()
     }
 
+    fn attach_scroll_handler(&mut self, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        self.list_state.set_scroll_handler(move |_, _, cx| {
+            let _ = weak.update(cx, |this, cx| this.flash_scrollbar(cx));
+        });
+        self.scroll_handler_attached = true;
+    }
+
     pub fn sync_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
+        if !self.scroll_handler_attached {
+            self.attach_scroll_handler(cx);
+        }
         if self.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
             let total = self.model.items.len() + 1;
             let bottom_state =
                 ListState::new(total, ListAlignment::Bottom, px(400.)).measure_all();
             self.list_state = bottom_state;
             self.is_top_aligned = false;
+            self.attach_scroll_handler(cx);
             self.scroll_to_end();
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
@@ -831,6 +859,7 @@ impl ChatView {
             let total = self.model.items.len() + 1;
             self.list_state = ListState::new(total, ListAlignment::Top, px(400.)).measure_all();
             self.is_top_aligned = true;
+            self.attach_scroll_handler(cx);
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
@@ -923,11 +952,26 @@ impl ChatView {
     }
 
     pub fn toggle_expanded(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let was_at_bottom = self.is_at_bottom();
+        let list_count = self.model.items.len() + 1;
+        let top = self.list_state.logical_scroll_top();
+        let anchor = if top.item_ix >= list_count {
+            let vp = self.list_state.viewport_bounds();
+            self.rendered_row_bounds
+                .borrow()
+                .iter()
+                .min_by_key(|(ix, _)| *ix)
+                .map(|&(first_ix, b)| ListOffset {
+                    item_ix: first_ix,
+                    offset_in_item: (vp.origin.y - b.origin.y).max(px(0.)),
+                })
+        } else {
+            None
+        };
+
         let ops = self.model.toggle_expanded(idx);
         self.apply_ops(ops);
-        if was_at_bottom {
-            self.scroll_to_end();
+        if let Some(offset) = anchor {
+            self.list_state.scroll_to(offset);
         }
         cx.notify();
     }
@@ -1564,9 +1608,6 @@ impl Render for ChatView {
                     .on_action(cx.listener(Self::copy_selection))
                     .on_action(cx.listener(Self::clear_selection))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
-                    .on_scroll(cx.listener(|this, _, _, cx| {
-                        this.flash_scrollbar(cx);
-                    }))
                     .relative()
                     .flex_1()
                     .min_w_0()

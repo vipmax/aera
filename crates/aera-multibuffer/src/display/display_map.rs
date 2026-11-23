@@ -71,6 +71,15 @@ impl DisplayMap {
         }
     }
 
+    pub fn new_headless(multi_buffer: MultiBuffer) -> Self {
+        let multi_buffer = Arc::new(multi_buffer);
+        let locations = Self::build_locations_inner(&multi_buffer, false);
+        Self {
+            multi_buffer,
+            excerpt_locations: Arc::new(locations),
+        }
+    }
+
     pub fn total_display_lines(&self) -> usize {
         self.excerpt_locations
             .last()
@@ -85,6 +94,13 @@ impl DisplayMap {
 
     /// Rebuilds the prefix-sum virtual range index across excerpts in `O(Excerpts)`.
     pub fn build_locations(multi_buffer: &MultiBuffer) -> Vec<ExcerptSliceRange> {
+        Self::build_locations_inner(multi_buffer, true)
+    }
+
+    fn build_locations_inner(
+        multi_buffer: &MultiBuffer,
+        show_headers: bool,
+    ) -> Vec<ExcerptSliceRange> {
         let mut locations = Vec::with_capacity(multi_buffer.excerpts.len());
         let mut running_display_idx = 0;
         let mut running_mb_row = 0;
@@ -116,7 +132,7 @@ impl DisplayMap {
                     .saturating_sub(excerpt.buffer_range.end)
             };
 
-            let has_header = is_first_excerpt_of_file;
+            let has_header = show_headers && is_first_excerpt_of_file;
             let has_top_gap = false;
             let has_bottom_gap = !excerpt.is_collapsed && !is_last_excerpt_of_file;
 

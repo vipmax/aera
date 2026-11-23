@@ -147,6 +147,13 @@ enum ScrollbarKind {
     ProjectPopover,
 }
 
+struct ReviewState {
+    view: Entity<MultiBufferView>,
+    file_count: usize,
+    additions: usize,
+    deletions: usize,
+}
+
 pub struct AeraApp {
     focus_handle: FocusHandle,
     workspace: Workspace,
@@ -173,6 +180,7 @@ pub struct AeraApp {
     display_map: Arc<DisplayMap>,
     multibuffer_theme: Arc<MultiBufferTheme>,
     editor_panels: [Option<Entity<MultiBufferView>>; 3],
+    review_state: Option<ReviewState>,
     changes_search_open: bool,
     changes_search_input: Entity<PromptInput>,
     changes_scrollbar_visible: bool,
@@ -185,10 +193,12 @@ pub struct AeraApp {
     recent_projects_scrollbar_seq: usize,
     _repo_watcher: Option<RepoWatcher>,
     _watcher_task: Option<gpui::Task<()>>,
+    _window_bounds_sub: gpui::Subscription,
+    window_bounds_task: Option<gpui::Task<()>>,
 }
 
 impl AeraApp {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut gpui::Window, cx: &mut Context<Self>) -> Self {
         let db = default_db_path().and_then(|path| Database::open(&path).ok());
         let initial_settings = db
             .as_ref()
@@ -239,10 +249,10 @@ impl AeraApp {
             });
             store.set_session_persistence(
                 SessionPersistenceCallbacks {
-                    load: Arc::new(|cwd| {
+                    load: Arc::new(|cwds| {
                         default_db_path()
                             .and_then(|p| Database::open(&p).ok())
-                            .and_then(|db| db.load_agent_sessions(cwd).ok())
+                            .and_then(|db| db.load_agent_sessions(cwds).ok())
                             .unwrap_or_default()
                     }),
                     save: Arc::new(|session: &SavedAgentSession| {
@@ -264,6 +274,13 @@ impl AeraApp {
             );
             store
         });
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::ReviewDiffsRequested, cx| {
+                this.open_review_diffs(&ev.diffs, cx);
+            },
+        )
+        .detach();
 
         let repo_root = project_path
             .as_deref()
@@ -342,6 +359,29 @@ impl AeraApp {
         })
         .detach();
 
+        let _window_bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            if window.is_fullscreen() {
+                return;
+            }
+            let b = window.bounds();
+            let saved = crate::storage::SavedWindowBounds {
+                x: f32::from(b.origin.x),
+                y: f32::from(b.origin.y),
+                width: f32::from(b.size.width),
+                height: f32::from(b.size.height),
+            };
+            this.window_bounds_task = Some(cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                if let Some(path) = default_db_path()
+                    && let Ok(mut db) = Database::open(&path)
+                {
+                    let _ = db.save_window_bounds(saved);
+                }
+            }));
+        });
+
         Self {
             focus_handle: cx.focus_handle(),
             workspace: Workspace::load_or_default(),
@@ -368,6 +408,7 @@ impl AeraApp {
             display_map,
             multibuffer_theme,
             editor_panels: [None, None, None],
+            review_state: None,
             changes_search_open: false,
             changes_search_input,
             changes_scrollbar_visible: false,
@@ -380,6 +421,8 @@ impl AeraApp {
             recent_projects_scrollbar_seq: 0,
             _repo_watcher: repo_watcher,
             _watcher_task: watcher_task,
+            _window_bounds_sub,
+            window_bounds_task: None,
         }
     }
 
@@ -1087,7 +1130,7 @@ impl AeraApp {
         .frame(22.0, 22.0, 5.0)
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, left_inset: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let buttons = PanelId::ALL.map(|id| self.render_panel_button(id, cx));
         let project_name = self.current_project_name();
@@ -1108,7 +1151,7 @@ impl AeraApp {
             .items_center()
             .justify_start()
             .gap_2()
-            .pl(px(TRAFFIC_LIGHTS_INSET))
+            .pl(px(left_inset))
             .pr_3()
             .bg(theme.toolbar_bg())
             .on_mouse_down(
@@ -1121,88 +1164,94 @@ impl AeraApp {
             .child(div().flex().items_center().gap(px(1.0)).children(buttons))
             .child(
                 div()
-                    .id("toolbar-project-picker")
-                    .h(px(26.0))
-                    .px(px(8.0))
-                    .rounded(px(7.0))
-                    .when(self.project_popover_open, |s| s.bg(theme.button_hover_bg()))
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.bg(theme.button_hover_bg()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.toggle_project_popover(window, cx);
-                        }),
-                    )
-                    .child(crate::icons::render_icon(
-                        Icon::Files,
-                        13.0,
-                        theme.gutter_active_foreground,
-                    ))
+                    .gap(px(2.0))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme.foreground)
-                            .max_w(px(220.0))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(project_name),
+                            .id("toolbar-project-picker")
+                            .h(px(26.0))
+                            .px(px(6.0))
+                            .rounded(px(7.0))
+                            .when(self.project_popover_open, |s| s.bg(theme.button_hover_bg()))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(theme.button_hover_bg()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_project_popover(window, cx);
+                                }),
+                            )
+                            .child(crate::icons::render_icon(
+                                Icon::Files,
+                                13.0,
+                                theme.gutter_active_foreground,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.foreground)
+                                    .max_w(px(220.0))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(project_name),
+                            )
+                            .child(crate::icons::render_icon(
+                                Icon::ChevronDown,
+                                10.0,
+                                theme.gutter_foreground,
+                            )),
                     )
-                    .child(crate::icons::render_icon(
-                        Icon::ChevronDown,
-                        10.0,
-                        theme.gutter_foreground,
-                    )),
-            )
-            .when(has_branch, |toolbar| {
-                toolbar.child(
-                    div()
-                        .id("toolbar-branch-picker")
-                        .h(px(26.0))
-                        .px(px(8.0))
-                        .rounded(px(7.0))
-                        .when(self.branch_popover_open, |s| s.bg(theme.button_hover_bg()))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .cursor(CursorStyle::PointingHand)
-                        .hover(|s| s.bg(theme.button_hover_bg()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_branch_popover(window, cx);
-                            }),
-                        )
-                        .child(crate::icons::render_icon(
-                            Icon::GitBranch,
-                            13.0,
-                            theme.gutter_active_foreground,
-                        ))
-                        .child(
+                    .when(has_branch, |group| {
+                        group.child(
                             div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme.foreground)
-                                .max_w(px(220.0))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(branch_label),
+                                .id("toolbar-branch-picker")
+                                .h(px(26.0))
+                                .px(px(6.0))
+                                .rounded(px(7.0))
+                                .when(self.branch_popover_open, |s| s.bg(theme.button_hover_bg()))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(|s| s.bg(theme.button_hover_bg()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_branch_popover(window, cx);
+                                    }),
+                                )
+                                .child(crate::icons::render_icon(
+                                    Icon::GitBranch,
+                                    13.0,
+                                    theme.gutter_active_foreground,
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(theme.foreground)
+                                        .max_w(px(220.0))
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(branch_label),
+                                )
+                                .child(crate::icons::render_icon(
+                                    Icon::ChevronDown,
+                                    10.0,
+                                    theme.gutter_foreground,
+                                )),
                         )
-                        .child(crate::icons::render_icon(
-                            Icon::ChevronDown,
-                            10.0,
-                            theme.gutter_foreground,
-                        )),
-                )
-            })
+                    }),
+            )
     }
 
     fn render_divider(&self, divider: Divider, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1289,11 +1338,19 @@ impl AeraApp {
             } else if state.content == Some(PanelContent::Editor)
                 && let Some(editor_panel) = &self.editor_panels[id.index()]
             {
-                panel = panel
-                    .title("Uncommitted")
-                    .hide_icon(true)
-                    .header_extra(self.render_editor_header_extra(id, editor_panel, cx))
-                    .body(editor_panel.clone());
+                if let Some(review) = &self.review_state {
+                    panel = panel
+                        .title("Review")
+                        .hide_icon(true)
+                        .header_extra(self.render_review_header_extra(id, review, cx))
+                        .body(review.view.clone());
+                } else {
+                    panel = panel
+                        .title("Uncommitted")
+                        .hide_icon(true)
+                        .header_extra(self.render_editor_header_extra(id, editor_panel, cx))
+                        .body(editor_panel.clone());
+                }
             } else if state.content == Some(PanelContent::Changes) {
                 panel = panel
                     .title("CHANGES")
@@ -1312,6 +1369,170 @@ impl AeraApp {
             }
         }
         row
+    }
+
+    fn open_review_diffs(
+        &mut self,
+        diffs: &[aera_agent_chat::ToolDiff],
+        cx: &mut Context<Self>,
+    ) {
+        if diffs.is_empty() {
+            return;
+        }
+        let (dm, additions, deletions) = aera_agent_chat::build_review_display_map(diffs);
+        let theme = self.multibuffer_theme.clone();
+        let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx));
+        self.review_state = Some(ReviewState {
+            view,
+            file_count: diffs.len(),
+            additions,
+            deletions,
+        });
+
+        let existing_editor = PanelId::ALL
+            .into_iter()
+            .find(|&id| self.workspace.panel(id).content == Some(PanelContent::Editor));
+
+        if let Some(id) = existing_editor {
+            if !self.workspace.panel(id).visible {
+                self.workspace.toggle(id);
+                self.workspace.save();
+            }
+        } else {
+            let target = if self.workspace.panel(PanelId::Right).content.is_none() {
+                PanelId::Right
+            } else if self.workspace.panel(PanelId::Center).content.is_none() {
+                PanelId::Center
+            } else {
+                PanelId::Right
+            };
+            self.workspace.select_content(target, PanelContent::Editor);
+            if !self.workspace.panel(target).visible {
+                self.workspace.toggle(target);
+            }
+            self.workspace.save();
+        }
+        cx.notify();
+    }
+
+    fn render_review_header_extra(
+        &self,
+        panel_id: PanelId,
+        review: &ReviewState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let all_collapsed = review.view.read(cx).are_all_collapsed();
+        let collapse_btn_color = if all_collapsed {
+            self.theme.accent
+        } else {
+            self.theme.gutter_foreground
+        };
+        let changes_label = if review.file_count == 1 {
+            "1 change".to_string()
+        } else {
+            format!("{} changes", review.file_count)
+        };
+        let review_view = review.view.clone();
+        let theme = self.theme;
+        let additions = review.additions;
+        let deletions = review.deletions;
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.gutter_foreground)
+                            .whitespace_nowrap()
+                            .child(changes_label),
+                    )
+                    .child(
+                        div()
+                            .id(("close-review-pill", panel_id.index()))
+                            .h(px(20.0))
+                            .px(px(7.0))
+                            .rounded(px(999.0))
+                            .bg(theme.button_bg())
+                            .border_1()
+                            .border_color(theme.card_border())
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(theme.button_hover_bg()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.review_state = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.gutter_foreground)
+                                    .child("Read-Only"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.gutter_foreground)
+                                    .child("×"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        IconButton::new(
+                            ("collapse-all-review", panel_id.index()),
+                            Icon::ChevronsUpDown,
+                            collapse_btn_color,
+                            theme,
+                            move |_, _, cx| {
+                                review_view.update(cx, MultiBufferView::toggle_collapse_all);
+                            },
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0),
+                    )
+                    .when(additions > 0 || deletions > 0, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .when(additions > 0, |stats| {
+                                    stats.child(
+                                        div()
+                                            .text_color(gpui::rgb(0x99ffe4))
+                                            .child(format!("+{additions}")),
+                                    )
+                                })
+                                .when(deletions > 0, |stats| {
+                                    stats.child(
+                                        div()
+                                            .text_color(gpui::rgb(0xff8080))
+                                            .child(format!("-{deletions}")),
+                                    )
+                                }),
+                        )
+                    }),
+            )
     }
 
     fn render_editor_header_extra(
@@ -1472,6 +1693,7 @@ impl AeraApp {
                         el.child(
                             div()
                                 .pl_1()
+                                .pr(px(8.0))
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
@@ -1704,6 +1926,7 @@ impl AeraApp {
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
+                                                        .pr(px(8.0))
                                                         .flex()
                                                         .items_center()
                                                         .gap_1p5()
@@ -1796,7 +2019,7 @@ impl AeraApp {
             .into_any_element()
     }
 
-    fn render_branch_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_branch_popover(&self, left_inset: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let border_color = theme.gutter_foreground.alpha(0.24);
         let query = self
@@ -1851,7 +2074,7 @@ impl AeraApp {
                     .id("branch-popover-card")
                     .absolute()
                     .top(px(2.0))
-                    .left(px(TRAFFIC_LIGHTS_INSET + 170.0))
+                    .left(px(left_inset + 170.0))
                     .w(px(360.0))
                     .p(px(10.0))
                     .rounded(px(10.0))
@@ -2374,7 +2597,7 @@ impl AeraApp {
             )
     }
 
-    fn render_project_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_project_popover(&self, left_inset: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let border_color = theme.gutter_foreground.alpha(0.24);
         let current_path_str = self
@@ -2401,7 +2624,7 @@ impl AeraApp {
                     .id("project-popover-card")
                     .absolute()
                     .top(px(2.0))
-                    .left(px(TRAFFIC_LIGHTS_INSET + 76.0))
+                    .left(px(left_inset + 76.0))
                     .w(px(368.0))
                     .p(px(10.0))
                     .rounded(px(10.0))
@@ -2765,6 +2988,12 @@ impl Render for AeraApp {
             self.render_panels(&layout, cx).into_any_element()
         };
 
+        let toolbar_left_inset = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            TRAFFIC_LIGHTS_INSET
+        } else {
+            12.0
+        };
+
         div()
             .id("aera-root")
             .relative()
@@ -2802,13 +3031,13 @@ impl Render for AeraApp {
             .flex_col()
             .bg(self.theme.panel_bg())
             .text_color(self.theme.foreground)
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar(toolbar_left_inset, cx))
             .child(body)
             .when(self.project_popover_open, |root| {
-                root.child(self.render_project_popover(cx))
+                root.child(self.render_project_popover(toolbar_left_inset, cx))
             })
             .when(self.branch_popover_open, |root| {
-                root.child(self.render_branch_popover(cx))
+                root.child(self.render_branch_popover(toolbar_left_inset, cx))
             })
     }
 }

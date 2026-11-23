@@ -6,27 +6,10 @@ use std::path::{Path, PathBuf};
 
 use aera_agent_chat::SavedAgentSession;
 use rusqlite::{Connection, Result, params};
+use serde::{Deserialize, Serialize};
 
 use crate::content::PanelContent;
-use crate::layout::{DEFAULT_SIDE_WIDTH, MIN_SIDE_WIDTH, PanelId};
-
-/// Persisted snapshot of one panel slot.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SavedPanel {
-    pub visible: bool,
-    pub width: f32,
-    pub content: Option<PanelContent>,
-}
-
-impl Default for SavedPanel {
-    fn default() -> Self {
-        Self {
-            visible: true,
-            width: DEFAULT_SIDE_WIDTH,
-            content: None,
-        }
-    }
-}
+use crate::layout::{DEFAULT_SIDE_WIDTH, MIN_SIDE_WIDTH};
 
 /// Default location of the SQLite database (`~/aera/aera.db`).
 pub fn default_db_path() -> Option<PathBuf> {
@@ -61,19 +44,9 @@ impl Database {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS workspace_panels (
-                slot    INTEGER PRIMARY KEY CHECK (slot IN (0, 1, 2)),
-                visible INTEGER NOT NULL,
-                width   REAL NOT NULL,
-                content TEXT
-            );
-            CREATE TABLE IF NOT EXISTS agent_settings (
+            "CREATE TABLE IF NOT EXISTS agent_settings (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS recent_projects (
-                path     TEXT PRIMARY KEY,
-                position INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS app_state (
                 key   TEXT PRIMARY KEY,
@@ -98,73 +71,69 @@ impl Database {
         Ok(Self { conn })
     }
 
-    /// Loads saved panel states. Returns `None` if no rows have been saved yet.
-    pub fn load_panels(&self) -> Result<Option<[SavedPanel; 3]>> {
+    fn load_app_state(&self, key: &str) -> Result<Option<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT slot, visible, width, content FROM workspace_panels")?;
-        let mut rows = stmt.query([])?;
+            .prepare("SELECT value FROM app_state WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn save_app_state(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_state (key, value)
+             VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Loads saved panel states from `app_state`. Returns `None` if not saved yet.
+    pub fn load_panels(&self) -> Result<Option<[SavedPanel; 3]>> {
+        let Some(raw) = self.load_app_state("workspace_panels")? else {
+            return Ok(None);
+        };
+        let Ok(stored) = serde_json::from_str::<Vec<StoredPanel>>(&raw) else {
+            return Ok(None);
+        };
+        if stored.is_empty() {
+            return Ok(None);
+        }
 
         let mut panels = [SavedPanel::default(); 3];
-        let mut found = false;
-
-        while let Some(row) = rows.next()? {
-            let slot: i64 = row.get(0)?;
-            let Ok(ix) = usize::try_from(slot) else {
-                continue;
-            };
-            let Some(target) = panels.get_mut(ix) else {
-                continue;
-            };
-            let visible: i64 = row.get(1)?;
-            let width_f64: f64 = row.get(2)?;
-            let content_key: Option<String> = row.get(3)?;
-
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "panel widths are small pixel values well within f32 range"
-            )]
-            let width = width_f64 as f32;
-            let clamped_width = if width.is_finite() {
-                width.max(MIN_SIDE_WIDTH)
+        for (target, item) in panels.iter_mut().zip(stored) {
+            let clamped_width = if item.width.is_finite() {
+                item.width.max(MIN_SIDE_WIDTH)
             } else {
                 DEFAULT_SIDE_WIDTH
             };
-
             *target = SavedPanel {
-                visible: visible != 0,
+                visible: item.visible,
                 width: clamped_width,
-                content: content_key.as_deref().and_then(PanelContent::from_key),
+                content: item.content.as_deref().and_then(PanelContent::from_key),
             };
-            found = true;
         }
-
-        Ok(found.then_some(panels))
+        Ok(Some(panels))
     }
 
-    /// Persists all three panel slots atomically.
+    /// Persists all three panel slots atomically into `app_state`.
     pub fn save_panels(&mut self, panels: &[SavedPanel; 3]) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO workspace_panels (slot, visible, width, content)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(slot) DO UPDATE SET
-                     visible = excluded.visible,
-                     width   = excluded.width,
-                     content = excluded.content",
-            )?;
-            for id in PanelId::ALL {
-                let ix = id.index();
-                let panel = &panels[ix];
-                let slot = i64::from(u8::try_from(ix).unwrap_or(0));
-                let visible = i64::from(panel.visible);
-                let width = f64::from(panel.width);
-                let content = panel.content.map(PanelContent::as_str);
-                stmt.execute(params![slot, visible, width, content])?;
-            }
-        }
-        tx.commit()
+        let stored: Vec<StoredPanel> = panels
+            .iter()
+            .map(|p| StoredPanel {
+                visible: p.visible,
+                width: p.width,
+                content: p.content.map(|c| c.as_str().to_string()),
+            })
+            .collect();
+        let json = serde_json::to_string(&stored)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.save_app_state("workspace_panels", &json)
     }
 
     /// Loads all saved agent settings (`key -> value`).
@@ -195,102 +164,77 @@ impl Database {
         Ok(())
     }
 
-    /// Loads ordered recent project paths.
+    /// Loads ordered recent project paths from `app_state`.
     pub fn load_recent_projects(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path FROM recent_projects ORDER BY position ASC")?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(row.get(0)?);
-        }
-        Ok(out)
+        let Some(raw) = self.load_app_state("recent_projects")? else {
+            return Ok(Vec::new());
+        };
+        Ok(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default())
     }
 
-    /// Replaces the saved recent project list in order.
+    /// Replaces the saved recent project list in `app_state`.
     pub fn save_recent_projects(&mut self, paths: &[String]) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM recent_projects", [])?;
-        {
-            let mut stmt =
-                tx.prepare("INSERT INTO recent_projects (path, position) VALUES (?1, ?2)")?;
-            for (ix, path) in paths.iter().enumerate() {
-                stmt.execute(params![path, i64::try_from(ix).unwrap_or(i64::MAX)])?;
-            }
-        }
-        tx.commit()
+        let json = serde_json::to_string(paths)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.save_app_state("recent_projects", &json)
     }
 
     /// Loads the last opened project path, if any.
     pub fn load_current_project(&self) -> Result<Option<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT value FROM app_state WHERE key = 'current_project'")?;
-        let mut rows = stmt.query([])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some(row.get(0)?))
-        } else {
-            Ok(None)
-        }
+        self.load_app_state("current_project")
     }
 
     /// Persists the currently opened project path.
     pub fn save_current_project(&mut self, path: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO app_state (key, value)
-             VALUES ('current_project', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![path],
-        )?;
-        Ok(())
+        self.save_app_state("current_project", path)
+    }
+
+    /// Loads saved window bounds (`x, y, width, height`) from `app_state`.
+    pub fn load_window_bounds(&self) -> Result<Option<SavedWindowBounds>> {
+        let Some(raw) = self.load_app_state("window_bounds")? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<SavedWindowBounds>(&raw).ok())
+    }
+
+    /// Persists window bounds into `app_state`.
+    pub fn save_window_bounds(&mut self, bounds: SavedWindowBounds) -> Result<()> {
+        let json = serde_json::to_string(&bounds)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.save_app_state("window_bounds", &json)
     }
 
     /// Loads saved agent sessions ordered by most recently updated first.
-    /// When `cwd` is `Some`, filters to sessions belonging to that directory.
-    pub fn load_agent_sessions(&self, cwd: Option<&str>) -> Result<Vec<SavedAgentSession>> {
-        let map_row = |row: &rusqlite::Row<'_>| -> Result<SavedAgentSession> {
+    /// When `cwds` is non-empty, filters to sessions whose `cwd` matches any entry in `cwds`.
+    pub fn load_agent_sessions(&self, cwds: &[String]) -> Result<Vec<SavedAgentSession>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, agent_id, agent_name, profile, cwd, title,
+                    message_count, prompt_count, items_json, created_at, updated_at
+             FROM agent_sessions
+             ORDER BY updated_at DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut sessions = Vec::new();
+        while let Some(row) = rows.next()? {
+            let cwd: String = row.get(4)?;
+            if !cwds.is_empty() && !cwds.iter().any(|c| c == &cwd) {
+                continue;
+            }
             let msg_count: i64 = row.get(6)?;
             let prompt_count: i64 = row.get(7)?;
-            Ok(SavedAgentSession {
+            sessions.push(SavedAgentSession {
                 id: row.get(0)?,
                 agent_id: row.get(1)?,
                 agent_name: row.get(2)?,
                 profile: row.get(3)?,
-                cwd: row.get(4)?,
+                cwd,
                 title: row.get(5)?,
                 message_count: usize::try_from(msg_count).unwrap_or(0),
                 prompt_count: usize::try_from(prompt_count).unwrap_or(0),
                 items_json: row.get(8)?,
                 created_at: row.get(9)?,
                 updated_at: row.get(10)?,
-            })
-        };
-
-        let mut sessions = Vec::new();
-        if let Some(dir) = cwd {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, agent_id, agent_name, profile, cwd, title,
-                        message_count, prompt_count, items_json, created_at, updated_at
-                 FROM agent_sessions
-                 WHERE cwd = ?1
-                 ORDER BY updated_at DESC",
-            )?;
-            let mut rows = stmt.query(params![dir])?;
-            while let Some(row) = rows.next()? {
-                sessions.push(map_row(row)?);
-            }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, agent_id, agent_name, profile, cwd, title,
-                        message_count, prompt_count, items_json, created_at, updated_at
-                 FROM agent_sessions
-                 ORDER BY updated_at DESC",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                sessions.push(map_row(row)?);
-            }
+            });
         }
         Ok(sessions)
     }
@@ -336,6 +280,40 @@ impl Database {
             .execute("DELETE FROM agent_sessions WHERE id = ?1", params![id])?;
         Ok(())
     }
+}
+
+/// Persisted window geometry (`x, y, width, height`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindowBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Persisted snapshot of one panel slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SavedPanel {
+    pub visible: bool,
+    pub width: f32,
+    pub content: Option<PanelContent>,
+}
+
+impl Default for SavedPanel {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            width: DEFAULT_SIDE_WIDTH,
+            content: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredPanel {
+    visible: bool,
+    width: f32,
+    content: Option<String>,
 }
 
 #[cfg(test)]
@@ -389,8 +367,8 @@ mod tests {
         let mut db = Database::open_in_memory().expect("in-memory db");
         db.conn
             .execute(
-                "INSERT INTO workspace_panels (slot, visible, width, content) VALUES (0, 1, 10.0, 'unknown_module')",
-                [],
+                "INSERT INTO app_state (key, value) VALUES ('workspace_panels', ?1)",
+                params![r#"[{"visible":true,"width":10.0,"content":"unknown_module"}]"#],
             )
             .expect("insert");
 
@@ -471,14 +449,16 @@ mod tests {
         db.upsert_agent_session(&s1).expect("insert s1");
         db.upsert_agent_session(&s2).expect("insert s2");
 
-        let repo_a = db.load_agent_sessions(Some("/tmp/repo-a")).expect("load a");
+        let repo_a = db
+            .load_agent_sessions(&["/tmp/repo-a".to_string()])
+            .expect("load a");
         assert_eq!(repo_a, vec![s1.clone()]);
 
-        let all = db.load_agent_sessions(None).expect("load all");
+        let all = db.load_agent_sessions(&[]).expect("load all");
         assert_eq!(all, vec![s2.clone(), s1]);
 
         db.delete_agent_session("sess-2").expect("delete s2");
-        let after_del = db.load_agent_sessions(None).expect("after del");
+        let after_del = db.load_agent_sessions(&[]).expect("after del");
         assert_eq!(after_del.len(), 1);
     }
 }

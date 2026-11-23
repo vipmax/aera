@@ -279,16 +279,6 @@ pub fn default_aera_dir() -> PathBuf {
     }
 }
 
-pub fn default_registry_cache_path() -> PathBuf {
-    default_aera_dir()
-        .join("acp-registry")
-        .join("registry.json")
-}
-
-pub fn default_installed_agents_path() -> PathBuf {
-    default_aera_dir().join("acp-agents.json")
-}
-
 pub fn default_bin_dir() -> PathBuf {
     default_aera_dir().join("bin")
 }
@@ -335,28 +325,6 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-pub fn load_cached_registry(cache_path: &Path) -> Vec<ACPRegistryAgentEntry> {
-    let Ok(bytes) = fs::read(cache_path) else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<ACPRegistryIndex>(&bytes)
-        .map(|idx| idx.agents)
-        .unwrap_or_default()
-}
-
-fn is_cache_fresh(cache_path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(cache_path) else {
-        return false;
-    };
-    let Ok(modified) = meta.modified() else {
-        return false;
-    };
-    let Ok(elapsed) = SystemTime::now().duration_since(modified) else {
-        return false;
-    };
-    elapsed < REFRESH_THROTTLE
-}
-
 static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 pub fn tokio_runtime() -> &'static tokio::runtime::Runtime {
@@ -392,13 +360,21 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
 }
 
+pub fn is_cache_fresh(fetched_at_secs: u64) -> bool {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now.saturating_sub(fetched_at_secs) < REFRESH_THROTTLE.as_secs()
+}
+
 pub async fn fetch_registry(
     registry_url: &str,
-    cache_path: &Path,
+    cached: Vec<ACPRegistryAgentEntry>,
+    cache_fresh: bool,
     force_refresh: bool,
 ) -> Result<Vec<ACPRegistryAgentEntry>, String> {
-    let cached = load_cached_registry(cache_path);
-    if !force_refresh && !cached.is_empty() && is_cache_fresh(cache_path) {
+    if !force_refresh && !cached.is_empty() && cache_fresh {
         return Ok(cached);
     }
 
@@ -425,10 +401,6 @@ pub async fn fetch_registry(
                 .map_err(|e| format!("Failed to read ACP registry response: {e}"))?;
             let index: ACPRegistryIndex = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("Failed to parse ACP registry JSON: {e}"))?;
-            if let Some(parent) = cache_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            let _ = tokio::fs::write(cache_path, &bytes).await;
             Ok(index.agents)
         }
         Err(err) => {
@@ -440,57 +412,20 @@ pub async fn fetch_registry(
     }
 }
 
-pub fn load_installed_agents(path: &Path) -> Vec<InstalledAgent> {
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<Vec<InstalledAgent>>(&bytes).unwrap_or_default()
-}
-
-pub fn save_installed_agents(path: &Path, agents: &[InstalledAgent]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
-    }
-    let json = serde_json::to_vec_pretty(agents)
-        .map_err(|e| format!("Failed to serialize installed agents: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
-}
-
-pub fn upsert_installed_agent(path: &Path, agent: InstalledAgent) -> Result<Vec<InstalledAgent>, String> {
-    let mut agents = load_installed_agents(path);
-    if let Some(existing) = agents.iter_mut().find(|a| a.id == agent.id) {
-        *existing = agent;
-    } else {
-        agents.push(agent);
-    }
-    save_installed_agents(path, &agents)?;
-    Ok(agents)
-}
-
-pub fn remove_installed_agent(
-    installed_path: &Path,
-    bin_dir: &Path,
-    agent_id: &str,
-) -> Result<Vec<InstalledAgent>, String> {
-    let mut agents = load_installed_agents(installed_path);
-    agents.retain(|a| a.id != agent_id);
-    save_installed_agents(installed_path, &agents)?;
+pub fn remove_agent_bin(bin_dir: &Path, agent_id: &str) {
     let agent_root = bin_dir.join(sanitize_segment(agent_id));
     if agent_root.exists() {
         let _ = fs::remove_dir_all(&agent_root);
     }
-    Ok(agents)
 }
 
-pub async fn install_registry_agent(
+pub async fn install_agent(
     entry: &ACPRegistryAgentEntry,
     base_bin_dir: &Path,
-    installed_path: &Path,
     progress_tx: Option<async_channel::Sender<f32>>,
 ) -> Result<InstalledAgent, String> {
-    let installed = if let Some(target) = entry.current_platform_binary_target() {
-        let exe_path = download_and_install_binary(
+    if let Some(target) = entry.current_platform_binary_target() {
+        let exe_path = install_binary(
             base_bin_dir,
             &entry.id,
             &entry.version,
@@ -498,25 +433,22 @@ pub async fn install_registry_agent(
             progress_tx,
         )
         .await?;
-        entry.to_installed_agent(Some(&exe_path))
+        Ok(entry.to_installed_agent(Some(&exe_path)))
     } else if entry.distribution.npx.is_some() {
         if let Some(tx) = &progress_tx {
             let _ = tx.try_send(1.0);
         }
-        entry.to_installed_agent(None)
+        Ok(entry.to_installed_agent(None))
     } else {
-        return Err(format!(
+        Err(format!(
             "Agent '{}' is not supported on {}",
             entry.name,
             ACPRegistryAgentEntry::current_platform_key()
-        ));
-    };
-
-    upsert_installed_agent(installed_path, installed.clone())?;
-    Ok(installed)
+        ))
+    }
 }
 
-pub async fn download_and_install_binary(
+pub async fn install_binary(
     base_bin_dir: &Path,
     agent_id: &str,
     version: &str,
@@ -768,34 +700,5 @@ mod tests {
         let installed_claude = claude.to_installed_agent(Some(Path::new("/tmp/claude-acp")));
         assert_eq!(installed_claude.command, "/tmp/claude-acp");
         assert!(!installed_claude.is_npx);
-    }
-
-    #[test]
-    fn saves_and_loads_installed_agents_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("aera-reg-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("acp-agents.json");
-
-        let agent = InstalledAgent {
-            id: "test-agent".to_string(),
-            name: "Test Agent".to_string(),
-            version: "1.0.0".to_string(),
-            description: "Test".to_string(),
-            provider: "Aera".to_string(),
-            command: "npx".to_string(),
-            args: vec!["-y".to_string(), "test-pkg".to_string()],
-            env: BTreeMap::new(),
-            is_npx: true,
-            profile: None,
-        };
-
-        upsert_installed_agent(&path, agent.clone()).expect("upsert");
-        let loaded = load_installed_agents(&path);
-        assert_eq!(loaded, vec![agent]);
-
-        let after_remove = remove_installed_agent(&path, &dir.join("bin"), "test-agent").expect("remove");
-        assert!(after_remove.is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

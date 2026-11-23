@@ -8,11 +8,9 @@ use crate::acp_client::AcpLaunchConfig;
 use crate::acp_profiles::base_profiles_dir;
 use crate::acp_registry::{
     ACPRegistryAgentEntry, DEFAULT_REGISTRY_URL, InstalledAgent, default_bin_dir,
-    default_installed_agents_path, default_registry_cache_path, fetch_registry,
-    install_registry_agent, load_cached_registry, load_installed_agents, remove_installed_agent,
-    run_on_tokio, save_installed_agents, upsert_installed_agent,
+    fetch_registry, install_agent, is_cache_fresh, remove_agent_bin, run_on_tokio,
 };
-use crate::chat_view::{ChatView, ConfigMenuOpened, ConfigOptionSelected};
+use crate::chat_view::{ChatView, ConfigMenuOpened, ConfigOptionSelected, ReviewDiffsRequested};
 use crate::model::AuthorRole;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +30,7 @@ pub struct SavedAgentSession {
 
 #[derive(Clone)]
 pub struct SessionPersistenceCallbacks {
-    pub load: Arc<dyn Fn(Option<&str>) -> Vec<SavedAgentSession> + Send + Sync>,
+    pub load: Arc<dyn Fn(&[String]) -> Vec<SavedAgentSession> + Send + Sync>,
     pub save: Arc<dyn Fn(&SavedAgentSession) + Send + Sync>,
     pub delete: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -86,12 +84,17 @@ impl AgentSession {
         SharedString::from(format!("{} #{}", self.agent_name, self.id))
     }
 
-    pub(super) fn message_count(&self, cx: &App) -> usize {
-        self.chat.read(cx).model.items.len()
+    pub(super) fn msg_and_tool_counts(&self, cx: &App) -> (usize, usize) {
+        self.chat.read(cx).model.counts()
     }
 
     pub(super) fn is_streaming(&self, cx: &App) -> bool {
         self.chat.read(cx).model.is_streaming
+    }
+
+    pub(super) fn connecting_tick(&self, cx: &App) -> Option<u8> {
+        let chat = self.chat.read(cx);
+        chat.is_connecting.then_some(chat.connecting_tick)
     }
 
     pub(super) fn display_short_id(&self, cx: &App) -> SharedString {
@@ -128,6 +131,15 @@ pub struct AgentGroup {
     pub selected: InstalledAgent,
 }
 
+const ACP_INSTALLED_AGENTS_KEY: &str = "acp_installed_agents";
+const ACP_REGISTRY_CACHE_KEY: &str = "acp_registry_cache";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RegistryCache {
+    fetched_at: u64,
+    agents: Vec<ACPRegistryAgentEntry>,
+}
+
 /// Owns all running agent sessions, installed ACP agents, and registry state.
 pub struct AgentSessionStore {
     sessions: Vec<AgentSession>,
@@ -145,6 +157,7 @@ pub struct AgentSessionStore {
     pub(super) work_in: Option<WorkInTarget>,
     on_create_worktree: Option<Arc<dyn Fn(&Path) -> Result<WorktreeOption, String> + Send + Sync>>,
     registry_agents: Vec<ACPRegistryAgentEntry>,
+    registry_fetched_at: u64,
     pub(super) registry_loading: bool,
     pub(super) registry_error: Option<String>,
     pub(super) installing_agent_id: Option<String>,
@@ -154,6 +167,7 @@ pub struct AgentSessionStore {
 }
 
 impl EventEmitter<ConfigMenuOpened> for AgentSessionStore {}
+impl EventEmitter<ReviewDiffsRequested> for AgentSessionStore {}
 
 impl AgentSessionStore {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -173,8 +187,17 @@ impl AgentSessionStore {
         on_save_setting: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
         _cx: &mut Context<Self>,
     ) -> Self {
-        let installed_agents = load_installed_agents(&default_installed_agents_path());
-        let registry_agents = load_cached_registry(&default_registry_cache_path());
+        let installed_agents = settings
+            .get(ACP_INSTALLED_AGENTS_KEY)
+            .and_then(|raw| serde_json::from_str::<Vec<InstalledAgent>>(raw).ok())
+            .unwrap_or_default();
+
+        let (registry_agents, registry_fetched_at) = settings
+            .get(ACP_REGISTRY_CACHE_KEY)
+            .and_then(|raw| serde_json::from_str::<RegistryCache>(raw).ok())
+            .map(|p| (p.agents, p.fetched_at))
+            .unwrap_or_default();
+
         let selected_profiles = settings
             .iter()
             .filter_map(|(key, value)| {
@@ -198,6 +221,7 @@ impl AgentSessionStore {
             work_in: None,
             on_create_worktree: None,
             registry_agents,
+            registry_fetched_at,
             registry_loading: false,
             registry_error: None,
             installing_agent_id: None,
@@ -211,6 +235,25 @@ impl AgentSessionStore {
         self.settings.insert(key.clone(), value.clone());
         if let Some(cb) = &self.on_save_setting {
             cb(&key, &value);
+        }
+    }
+
+    fn save_agents(&mut self) {
+        if self.on_save_setting.is_some()
+            && let Ok(json) = serde_json::to_string(&self.installed_agents)
+        {
+            self.save_setting(ACP_INSTALLED_AGENTS_KEY.to_string(), json);
+        }
+    }
+
+    fn save_registry(&mut self) {
+        if self.on_save_setting.is_some()
+            && let Ok(json) = serde_json::to_string(&RegistryCache {
+                fetched_at: self.registry_fetched_at,
+                agents: self.registry_agents.clone(),
+            })
+        {
+            self.save_setting(ACP_REGISTRY_CACHE_KEY.to_string(), json);
         }
     }
 
@@ -251,14 +294,28 @@ impl AgentSessionStore {
         self.reload_saved_sessions(cx);
     }
 
+    fn project_cwds(&self) -> Vec<String> {
+        let mut cwds = Vec::new();
+        if let Some(ref cwd) = self.default_cwd {
+            cwds.push(cwd.to_string_lossy().to_string());
+        }
+        for wt in &self.worktrees {
+            let s = wt.path.to_string_lossy().to_string();
+            if !cwds.contains(&s) {
+                cwds.push(s);
+            }
+        }
+        cwds
+    }
+
     pub fn reload_saved_sessions(&mut self, cx: &mut Context<Self>) {
         if let Some(cb) = &self.session_persistence {
-            let cwd_filter = if self.show_all_projects_sessions {
-                None
+            let cwds = if self.show_all_projects_sessions {
+                Vec::new()
             } else {
-                self.default_cwd.as_deref().and_then(|p| p.to_str())
+                self.project_cwds()
             };
-            self.saved_sessions = (cb.load)(cwd_filter);
+            self.saved_sessions = (cb.load)(&cwds);
             cx.notify();
         }
     }
@@ -293,7 +350,7 @@ impl AgentSessionStore {
             )
         };
 
-        if msg_count == 0 || is_streaming {
+        if msg_count == 0 {
             return;
         }
 
@@ -308,7 +365,9 @@ impl AgentSessionStore {
             } else if sess.agent.is_none() && sess.persistent_id.is_none() {
                 sess.persistent_id = Some(format!("mock-{}", sess.short_id));
             }
-            sess.persistent_id.is_some() && msg_count != sess.last_persisted_count
+            let first_save = sess.last_persisted_count == 0;
+            let finished_update = !is_streaming && msg_count != sess.last_persisted_count;
+            sess.persistent_id.is_some() && (first_save || finished_update)
         };
 
         if needs_persist {
@@ -370,12 +429,11 @@ impl AgentSessionStore {
             (cb.save)(&record);
         }
 
-        let current_cwd = self
-            .default_cwd
-            .as_deref()
-            .and_then(|p| p.to_str())
-            .unwrap_or("");
-        if self.show_all_projects_sessions || current_cwd.is_empty() || record.cwd == current_cwd {
+        let project_cwds = self.project_cwds();
+        if self.show_all_projects_sessions
+            || project_cwds.is_empty()
+            || project_cwds.iter().any(|c| c == &record.cwd)
+        {
             self.saved_sessions.retain(|s| s.id != record.id);
             self.saved_sessions.insert(0, record);
         }
@@ -425,6 +483,27 @@ impl AgentSessionStore {
 
     pub fn worktrees(&self) -> &[WorktreeOption] {
         &self.worktrees
+    }
+
+    pub(super) fn session_location_label(&self, session: &AgentSession) -> Option<String> {
+        let folder = session
+            .cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())?;
+        if let Some(wt) = self
+            .worktrees
+            .iter()
+            .find(|w| w.path == session.cwd && !w.is_main)
+        {
+            if wt.branch != folder {
+                Some(format!("{folder} ({})", wt.branch))
+            } else {
+                Some(format!("⎇ {folder}"))
+            }
+        } else {
+            Some(folder.to_string())
+        }
     }
 
     pub fn repo_name(&self) -> &str {
@@ -549,13 +628,10 @@ impl AgentSessionStore {
         if trimmed.is_empty() {
             return;
         }
-        let mut next = self.installed_agents.clone();
-        if let Some(target) = next.iter_mut().find(|a| a.id == agent_id) {
+        if let Some(target) = self.installed_agents.iter_mut().find(|a| a.id == agent_id) {
             target.profile = Some(trimmed.to_string());
-            if save_installed_agents(&default_installed_agents_path(), &next).is_ok() {
-                self.installed_agents = next;
-                cx.notify();
-            }
+            self.save_agents();
+            cx.notify();
         }
     }
 
@@ -702,6 +778,9 @@ impl AgentSessionStore {
         let sub_menu = cx.subscribe(&chat, |_, _, _: &ConfigMenuOpened, cx| {
             cx.emit(ConfigMenuOpened);
         });
+        let sub_review = cx.subscribe(&chat, |_, _, ev: &ReviewDiffsRequested, cx| {
+            cx.emit(ev.clone());
+        });
 
         let cwd = self.default_cwd.clone().unwrap_or_default();
         self.sessions.push(AgentSession {
@@ -719,6 +798,7 @@ impl AgentSessionStore {
         self._chat_subscriptions.push((id, sub));
         self._chat_subscriptions.push((id, sub_cfg));
         self._chat_subscriptions.push((id, sub_menu));
+        self._chat_subscriptions.push((id, sub_review));
         cx.notify();
         id
     }
@@ -768,6 +848,9 @@ impl AgentSessionStore {
         let sub_menu = cx.subscribe(&chat, |_, _, _: &ConfigMenuOpened, cx| {
             cx.emit(ConfigMenuOpened);
         });
+        let sub_review = cx.subscribe(&chat, |_, _, ev: &ReviewDiffsRequested, cx| {
+            cx.emit(ev.clone());
+        });
 
         self.sessions.push(AgentSession {
             id,
@@ -784,6 +867,7 @@ impl AgentSessionStore {
         self._chat_subscriptions.push((id, sub));
         self._chat_subscriptions.push((id, sub_cfg));
         self._chat_subscriptions.push((id, sub_menu));
+        self._chat_subscriptions.push((id, sub_review));
         cx.notify();
         id
     }
@@ -887,6 +971,9 @@ impl AgentSessionStore {
         let sub_menu = cx.subscribe(&chat, |_, _, _: &ConfigMenuOpened, cx| {
             cx.emit(ConfigMenuOpened);
         });
+        let sub_review = cx.subscribe(&chat, |_, _, ev: &ReviewDiffsRequested, cx| {
+            cx.emit(ev.clone());
+        });
 
         self.sessions.push(AgentSession {
             id,
@@ -903,6 +990,7 @@ impl AgentSessionStore {
         self._chat_subscriptions.push((id, sub));
         self._chat_subscriptions.push((id, sub_cfg));
         self._chat_subscriptions.push((id, sub_menu));
+        self._chat_subscriptions.push((id, sub_review));
         cx.notify();
         id
     }
@@ -931,10 +1019,12 @@ impl AgentSessionStore {
         self.registry_error = None;
         cx.notify();
 
-        let cache_path = default_registry_cache_path();
+        let cached = self.registry_agents.clone();
+        let cache_fresh = self.registry_fetched_at > 0 && is_cache_fresh(self.registry_fetched_at);
         cx.spawn(async move |this, cx| {
             let result = run_on_tokio(async move {
-                fetch_registry(DEFAULT_REGISTRY_URL, &cache_path, force_refresh).await
+                fetch_registry(DEFAULT_REGISTRY_URL, cached, cache_fresh, force_refresh)
+                    .await
             })
             .await;
 
@@ -943,7 +1033,9 @@ impl AgentSessionStore {
                 match result {
                     Ok(agents) => {
                         store.registry_agents = agents;
+                        store.registry_fetched_at = u64::try_from(unix_now_secs()).unwrap_or(0);
                         store.registry_error = None;
+                        store.save_registry();
                     }
                     Err(err) => {
                         store.registry_error = Some(err);
@@ -984,10 +1076,9 @@ impl AgentSessionStore {
         });
 
         let bin_dir = default_bin_dir();
-        let installed_path = default_installed_agents_path();
         let main_task = cx.spawn(async move |this, cx| {
             let result = run_on_tokio(async move {
-                install_registry_agent(&entry, &bin_dir, &installed_path, Some(prog_tx)).await
+                install_agent(&entry, &bin_dir, Some(prog_tx)).await
             })
             .await;
 
@@ -996,9 +1087,17 @@ impl AgentSessionStore {
                 store.install_progress = 0.0;
                 store.install_tasks.clear();
                 match result {
-                    Ok(_) => {
-                        store.installed_agents =
-                            load_installed_agents(&default_installed_agents_path());
+                    Ok(installed) => {
+                        if let Some(existing) = store
+                            .installed_agents
+                            .iter_mut()
+                            .find(|a| a.id == installed.id)
+                        {
+                            *existing = installed;
+                        } else {
+                            store.installed_agents.push(installed);
+                        }
+                        store.save_agents();
                         store.registry_error = None;
                     }
                     Err(err) => {
@@ -1029,8 +1128,16 @@ impl AgentSessionStore {
         let existing_ids: Vec<String> = self.installed_agents.iter().map(|a| a.id.clone()).collect();
         let new_agent = base_agent.duplicating_with_profile(profile_name, &existing_ids);
         let root_id = new_agent.root_agent_id();
-        let updated = upsert_installed_agent(&default_installed_agents_path(), new_agent.clone())?;
-        self.installed_agents = updated;
+        if let Some(existing) = self
+            .installed_agents
+            .iter_mut()
+            .find(|a| a.id == new_agent.id)
+        {
+            *existing = new_agent.clone();
+        } else {
+            self.installed_agents.push(new_agent.clone());
+        }
+        self.save_agents();
         self.selected_profiles.insert(root_id, new_agent.id.clone());
         cx.notify();
         Ok(new_agent)
@@ -1055,21 +1162,12 @@ impl AgentSessionStore {
                 .any(|a| a.id != agent_id && a.root_agent_id() == *root)
         });
 
-        if remaining_with_same_root {
-            let mut next = self.installed_agents.clone();
-            next.retain(|a| a.id != agent_id);
-            if save_installed_agents(&default_installed_agents_path(), &next).is_ok() {
-                self.installed_agents = next;
-                cx.notify();
-            }
-        } else if let Ok(updated) = remove_installed_agent(
-            &default_installed_agents_path(),
-            &default_bin_dir(),
-            agent_id,
-        ) {
-            self.installed_agents = updated;
-            cx.notify();
+        self.installed_agents.retain(|a| a.id != agent_id);
+        if !remaining_with_same_root {
+            remove_agent_bin(&default_bin_dir(), agent_id);
         }
+        self.save_agents();
+        cx.notify();
     }
 }
 

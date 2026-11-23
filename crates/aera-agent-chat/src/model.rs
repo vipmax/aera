@@ -136,6 +136,14 @@ pub fn default_mock_config_options() -> Vec<SessionConfigOption> {
     ]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDiff {
+    pub path: String,
+    #[serde(default)]
+    pub old_text: Option<String>,
+    pub new_text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatBlockItem {
     pub id: u64,
@@ -152,6 +160,8 @@ pub struct ChatBlockItem {
     pub tool_title: String,
     pub tool_status: String,
     pub tool_detail: String,
+    #[serde(default)]
+    pub tool_diffs: Vec<ToolDiff>,
     pub plan_lines: Vec<PlanLine>,
     #[serde(skip)]
     pub image: Option<Arc<gpui::Image>>,
@@ -311,6 +321,28 @@ impl ChatSessionModel {
         ListOp::Reset(self.items.len())
     }
 
+    pub fn counts(&self) -> (usize, usize) {
+        let mut msgs = 0usize;
+        let mut last_turn_id = None;
+        let mut tools = 0usize;
+        for item in &self.items {
+            if item.kind == BlockKind::Loading {
+                continue;
+            }
+            if last_turn_id != Some(item.turn_id) {
+                msgs += 1;
+                last_turn_id = Some(item.turn_id);
+            }
+            if item.kind == BlockKind::ToolCall {
+                tools += 1;
+            }
+        }
+        for children in self.collapsed_groups.values() {
+            tools += children.len();
+        }
+        (msgs, tools)
+    }
+
     pub fn active_streaming_turn_id(&self) -> Option<i32> {
         if !self.is_streaming {
             return None;
@@ -348,6 +380,62 @@ impl ChatSessionModel {
         }
         self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
         ListOp::Reset(self.items.len())
+    }
+
+    pub fn expanded_state_snapshot(&self) -> (Vec<i32>, Vec<String>) {
+        let mut groups = Vec::new();
+        let mut tools = Vec::new();
+        for item in &self.items {
+            if item.kind == BlockKind::ToolGroup && item.expanded {
+                groups.push(item.group_id);
+            } else if item.kind == BlockKind::ToolCall && item.expanded && !item.tool_id.is_empty()
+            {
+                tools.push(item.tool_id.clone());
+            }
+        }
+        for children in self.collapsed_groups.values() {
+            for item in children {
+                if item.expanded && !item.tool_id.is_empty() {
+                    tools.push(item.tool_id.clone());
+                }
+            }
+        }
+        (groups, tools)
+    }
+
+    pub fn restore_expanded_state(&mut self, groups: &[i32], tools: &[String]) -> Vec<ListOp> {
+        let mut ops = Vec::new();
+        if !groups.is_empty() {
+            let mut idx = 0;
+            while idx < self.items.len() {
+                if self.items[idx].kind == BlockKind::ToolGroup
+                    && !self.items[idx].expanded
+                    && groups.contains(&self.items[idx].group_id)
+                {
+                    ops.extend(self.toggle_expanded(idx));
+                }
+                idx += 1;
+            }
+        }
+        if !tools.is_empty() {
+            for (idx, item) in self.items.iter_mut().enumerate() {
+                if item.kind == BlockKind::ToolCall
+                    && !item.expanded
+                    && tools.iter().any(|id| id == &item.tool_id)
+                {
+                    item.expanded = true;
+                    ops.push(ListOp::Remeasure(idx..idx + 1));
+                }
+            }
+            for children in self.collapsed_groups.values_mut() {
+                for item in children.iter_mut() {
+                    if tools.iter().any(|id| id == &item.tool_id) {
+                        item.expanded = true;
+                    }
+                }
+            }
+        }
+        ops
     }
 
     pub fn clear_for_replay(&mut self) -> ListOp {
@@ -429,6 +517,7 @@ impl ChatSessionModel {
                         tool_title: String::new(),
                         tool_status: String::new(),
                         tool_detail: String::new(),
+            tool_diffs: Vec::new(),
                         plan_lines: Vec::new(),
                         image: None,
                         image_size: None,
@@ -453,6 +542,7 @@ impl ChatSessionModel {
                         tool_title: String::new(),
                         tool_status: String::new(),
                         tool_detail: String::new(),
+            tool_diffs: Vec::new(),
                         plan_lines: Vec::new(),
                         image: Some(img.gpui_image.clone()),
                         image_size: Some((img.width, img.height)),
@@ -483,6 +573,7 @@ impl ChatSessionModel {
             tool_title: String::new(),
             tool_status: String::new(),
             tool_detail: String::new(),
+            tool_diffs: Vec::new(),
             plan_lines: Vec::new(),
             image: None,
             image_size: None,
@@ -780,6 +871,7 @@ impl ChatSessionModel {
                         tool_title: "Thought Process".to_string(),
                         tool_status: "completed".to_string(),
                         tool_detail: self.active_thought_buf.clone(),
+                        tool_diffs: Vec::new(),
                         plan_lines: Vec::new(),
                         image: None,
                         image_size: None,
@@ -863,6 +955,11 @@ impl ChatSessionModel {
                     tc.raw_input.as_ref(),
                     tc.raw_output.as_ref(),
                 );
+                let tool_diffs = extract_tool_diffs(
+                    &tc.content,
+                    &tc.locations,
+                    tc.raw_input.as_ref(),
+                );
                 let id = self.alloc_id();
 
                 let mut new_item = ChatBlockItem {
@@ -880,6 +977,7 @@ impl ChatSessionModel {
                     tool_title: tc.title,
                     tool_status: status,
                     tool_detail: detail,
+                    tool_diffs,
                     plan_lines: Vec::new(),
                     image: None,
                     image_size: None,
@@ -928,6 +1026,7 @@ impl ChatSessionModel {
                         tool_title: group_title,
                         tool_status: String::new(),
                         tool_detail: String::new(),
+            tool_diffs: Vec::new(),
                         plan_lines: Vec::new(),
                         image: None,
                         image_size: None,
@@ -1015,6 +1114,7 @@ impl ChatSessionModel {
                         tool_title: "Execution Plan".to_string(),
                         tool_status: status.to_string(),
                         tool_detail: String::new(),
+            tool_diffs: Vec::new(),
                         plan_lines,
                         image: None,
                         image_size: None,
@@ -1069,6 +1169,7 @@ impl ChatSessionModel {
             tool_title: String::new(),
             tool_status: String::new(),
             tool_detail: String::new(),
+            tool_diffs: Vec::new(),
             plan_lines: Vec::new(),
             image: None,
             image_size: None,
@@ -1095,6 +1196,10 @@ fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCallUpdateFiel
         fields.raw_input.as_ref(),
         fields.raw_output.as_ref(),
     );
+    let updated_diffs = extract_tool_diffs(content_slice, loc_slice, fields.raw_input.as_ref());
+    if !updated_diffs.is_empty() {
+        item.tool_diffs = updated_diffs;
+    }
     if !updated_detail.is_empty() {
         item.tool_detail = updated_detail;
         item.raw_text = format!(
@@ -1102,6 +1207,119 @@ fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCallUpdateFiel
             item.code_lang, item.tool_title, item.tool_detail
         );
     }
+}
+
+fn first_json_str(map: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| map.get(*k).and_then(|v| v.as_str()))
+        .map(str::to_string)
+}
+
+fn extract_tool_diffs(
+    contents: &[ToolCallContent],
+    locations: &[ToolCallLocation],
+    raw_input: Option<&serde_json::Value>,
+) -> Vec<ToolDiff> {
+    let mut diffs: Vec<ToolDiff> = contents
+        .iter()
+        .filter_map(|c| match c {
+            ToolCallContent::Diff(diff) => Some(ToolDiff {
+                path: diff.path.to_string_lossy().to_string(),
+                old_text: diff.old_text.clone(),
+                new_text: diff.new_text.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
+    if !diffs.is_empty() {
+        return diffs;
+    }
+
+    let Some(serde_json::Value::Object(map)) = raw_input else {
+        return diffs;
+    };
+    let path = first_json_str(
+        map,
+        &[
+            "TargetFile",
+            "file_path",
+            "path",
+            "file",
+            "filename",
+            "AbsolutePath",
+        ],
+    )
+    .or_else(|| {
+        locations
+            .first()
+            .map(|l| l.path.to_string_lossy().to_string())
+    })
+    .unwrap_or_default();
+
+    if let Some(chunks) = map.get("ReplacementChunks").and_then(|v| v.as_array()) {
+        for chunk in chunks {
+            if let Some(cmap) = chunk.as_object() {
+                let old_text = first_json_str(cmap, &["TargetContent", "target_content", "old_string"]);
+                if let Some(new_text) =
+                    first_json_str(cmap, &["ReplacementContent", "replacement_content", "new_string"])
+                {
+                    diffs.push(ToolDiff {
+                        path: path.clone(),
+                        old_text,
+                        new_text,
+                    });
+                }
+            }
+        }
+        if !diffs.is_empty() {
+            return diffs;
+        }
+    }
+
+    let old_text = first_json_str(
+        map,
+        &[
+            "old_content",
+            "oldContent",
+            "oldText",
+            "old_text",
+            "TargetContent",
+            "target_content",
+            "old_string",
+            "old_str",
+            "original_text",
+            "original",
+            "before",
+        ],
+    );
+    let new_text = first_json_str(
+        map,
+        &[
+            "new_content",
+            "newContent",
+            "newText",
+            "new_text",
+            "ReplacementContent",
+            "replacement_content",
+            "CodeContent",
+            "new_string",
+            "new_str",
+            "replacement",
+            "content",
+            "text",
+        ],
+    );
+
+    if let Some(new_text) = new_text
+        && (old_text.is_some() || !path.is_empty())
+    {
+        diffs.push(ToolDiff {
+            path,
+            old_text,
+            new_text,
+        });
+    }
+    diffs
 }
 
 fn extract_text_from_block(block: &ContentBlock) -> String {

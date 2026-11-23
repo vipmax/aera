@@ -144,6 +144,7 @@ pub struct MultiBufferView {
     pub is_hovering_scrollbar: bool,
     pub scrollbar_drag_offset_y: f64,
     pub last_scroll_activity: Option<Instant>,
+    pub last_scroll_x_activity: Option<Instant>,
 
     pub selection: Option<Selection>,
     pub is_selecting: bool,
@@ -192,6 +193,7 @@ impl MultiBufferView {
             is_hovering_scrollbar: false,
             scrollbar_drag_offset_y: 0.0,
             last_scroll_activity: None,
+            last_scroll_x_activity: None,
             selection: None,
             is_selecting: false,
             selection_mode: SelectionMode::Char,

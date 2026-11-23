@@ -4,7 +4,7 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, FontWeight, HighlightStyle,
     Image, ImageFormat, MouseButton, StyledText, div, font, img, prelude::*, pulsating_between,
-    px,
+    px, rgb,
 };
 
 use crate::aura::render_agent_aura_with_fade;
@@ -16,8 +16,8 @@ pub enum AuraState {
     Fading,
 }
 use crate::avatar_settings::AvatarPopoverTab;
-use crate::chat_view::{ChatView, StickyAvatarState};
-use crate::model::{AuthorRole, BlockKind, ChatBlockItem};
+use crate::chat_view::{ChatView, ReviewDiffsRequested, StickyAvatarState};
+use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
 use crate::selection::{
     ResolvedSelection, SelectableText, TrackRowBounds, parse_markdown_inline_with_links,
 };
@@ -338,16 +338,15 @@ impl ChatView {
             .id(("tg", item.id))
             .w_full()
             .h(px(22.))
-            .px(px(2.))
             .rounded(px(6.))
             .flex()
             .items_center()
-            .gap(px(7.))
+            .gap(px(5.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_expanded(idx, cx);
             }))
-            .child(self.render_chevron(expanded))
+            .child(div().ml(px(-3.)).child(self.render_chevron(expanded)))
             .child(
                 div()
                     .font(font("Menlo"))
@@ -375,6 +374,18 @@ impl ChatView {
             _ => (v::RUN_PILL_BG, v::RUN_PILL_FG),
         };
         let pill_icon = tool_pill_icon(&item.code_lang);
+        let has_diffs = !item.tool_diffs.is_empty();
+        let has_body = has_diffs || !item.tool_detail.is_empty();
+        let (added_lines, deleted_lines) = if has_diffs {
+            diff_stats(&item.tool_diffs)
+        } else {
+            (0, 0)
+        };
+        let header_title = if has_diffs {
+            diff_header_label(&item.tool_diffs, &item.tool_title)
+        } else {
+            item.tool_title.clone()
+        };
 
         div()
             .id(("tc", item.id))
@@ -402,19 +413,27 @@ impl ChatView {
                             }))
                             .child(
                                 div()
+                                    .w(px(68.))
                                     .h(px(19.))
                                     .px(px(6.))
+                                    .flex_shrink_0()
                                     .rounded(px(5.))
                                     .bg(v::c(badge_bg))
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .child(img(pill_icon).w(px(11.)).h(px(11.)))
+                                    .child(img(pill_icon).w(px(11.)).h(px(11.)).flex_shrink_0())
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(v::c(badge_fg))
+                                            .truncate()
                                             .child(item.code_lang.clone()),
                                     ),
                             )
@@ -424,15 +443,60 @@ impl ChatView {
                                     .min_w_0()
                                     .font(font("Menlo"))
                                     .text_size(px(12.))
-                                    .text_color(v::c(v::MUTED))
+                                    .when(has_diffs, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .text_color(v::c(if has_diffs { v::FG } else { v::MUTED }))
                                     .truncate()
-                                    .child(item.tool_title.clone()),
+                                    .child(header_title),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.))
+                                    .gap(px(8.))
+                                    .when(added_lines > 0 || deleted_lines > 0, |d| {
+                                        let diffs_for_review = item.tool_diffs.clone();
+                                        d.child(
+                                            div()
+                                                .id(("tc-review", item.id))
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.emit(ReviewDiffsRequested {
+                                                        diffs: diffs_for_review.clone(),
+                                                    });
+                                                }))
+                                                .when(added_lines > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .font(font("Menlo"))
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0x4ade80))
+                                                            .child(format!("+{added_lines}")),
+                                                    )
+                                                })
+                                                .when(deleted_lines > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .font(font("Menlo"))
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0xf87171))
+                                                            .child(format!("-{deleted_lines}")),
+                                                    )
+                                                }),
+                                        )
+                                    })
                                     .when(in_progress, |d| {
                                         d.child(
                                             div()
@@ -441,12 +505,12 @@ impl ChatView {
                                                 .child("⋯"),
                                         )
                                     })
-                                    .when(!item.tool_detail.is_empty(), |d| {
+                                    .when(has_body, |d| {
                                         d.child(self.render_chevron(expanded))
                                     }),
                             ),
                     )
-                    .when(expanded && !item.tool_detail.is_empty(), |d| {
+                    .when(expanded && has_body, |d| {
                         d.child(self.render_tool_multibuffer(item, cx))
                     }),
             )
@@ -735,47 +799,333 @@ fn render_plan_block(item: &ChatBlockItem) -> AnyElement {
 
 impl ChatView {
     fn render_tool_multibuffer(&self, item: &ChatBlockItem, cx: &mut Context<Self>) -> AnyElement {
-        let detail_len = item.tool_detail.len();
+        let has_diffs = !item.tool_diffs.is_empty();
+        let detail = if has_diffs {
+            String::new()
+        } else if item.code_lang == "Run" && !item.tool_title.trim().is_empty() {
+            let cmd = item.tool_title.trim();
+            let body = item.tool_detail.trim();
+            let prefixed_cmd = format!("$ {cmd}");
+            if body.is_empty() || body == cmd || body == prefixed_cmd {
+                prefixed_cmd
+            } else if let Some(rest) = body
+                .strip_prefix(&prefixed_cmd)
+                .or_else(|| body.strip_prefix(cmd))
+                .map(str::trim_start)
+                .filter(|r| !r.is_empty())
+            {
+                format!("{prefixed_cmd}\n{rest}")
+            } else {
+                format!("{prefixed_cmd}\n{body}")
+            }
+        } else {
+            item.tool_detail.clone()
+        };
+        let cache_key_len = if has_diffs {
+            item.tool_diffs
+                .iter()
+                .map(|d| d.path.len() + d.old_text.as_deref().map_or(0, str::len) + d.new_text.len())
+                .sum::<usize>()
+                + 1
+        } else {
+            detail.len()
+        };
         let file_label = extract_file_label(&item.tool_title, &item.code_lang);
 
         let mut cache = self.tool_multibuffers.borrow_mut();
         let (view, total_display_lines) = if let Some((cached_len, entity)) = cache.get_mut(&item.id)
         {
-            if *cached_len != detail_len {
-                let dm = build_tool_display_map(&file_label, &item.tool_detail);
+            if *cached_len != cache_key_len {
+                let dm = if has_diffs {
+                    build_tool_diff_display_map(&item.tool_diffs)
+                } else {
+                    build_tool_display_map(&file_label, &detail)
+                };
                 let lines = dm.total_display_lines();
                 entity.update(cx, |v, cx| v.set_display_map(dm, cx));
-                *cached_len = detail_len;
+                *cached_len = cache_key_len;
                 (entity.clone(), lines)
             } else {
                 let lines = entity.read(cx).display_map.total_display_lines();
                 (entity.clone(), lines)
             }
         } else {
-            let dm = build_tool_display_map(&file_label, &item.tool_detail);
+            let dm = if has_diffs {
+                build_tool_diff_display_map(&item.tool_diffs)
+            } else {
+                build_tool_display_map(&file_label, &detail)
+            };
             let lines = dm.total_display_lines();
             let theme = self.tool_mb_theme.clone();
             let entity = cx.new(|cx| aera_multibuffer::MultiBufferView::new(dm, theme, cx));
-            cache.insert(item.id, (detail_len, entity.clone()));
+            cache.insert(item.id, (cache_key_len, entity.clone()));
             (entity, lines)
         };
 
-        let height = (total_display_lines as f32 * aera_multibuffer::element::LINE_HEIGHT)
-            .clamp(44.0, 320.0);
+        let line_h = self.tool_mb_theme.line_height;
+        let height = (total_display_lines as f32 * line_h).clamp(line_h, 320.0);
 
         div()
             .id(("tc-mb", item.id))
             .w_full()
             .h(px(height))
-            .rounded(px(7.))
-            .bg(v::c(v::SURFACE))
-            .border_1()
-            .border_color(v::c(v::BORDER))
+            .bg(v::c(v::BG))
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(view)
             .into_any_element()
     }
+}
+
+fn diff_header_label(diffs: &[ToolDiff], fallback: &str) -> String {
+    let first = diffs
+        .first()
+        .and_then(|d| std::path::Path::new(&d.path).file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty());
+    match (first, diffs.len()) {
+        (Some(name), 1) => name,
+        (Some(name), n) => format!("{name} (+{})", n - 1),
+        _ => fallback.to_string(),
+    }
+}
+
+fn diff_stats(diffs: &[ToolDiff]) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+    for d in diffs {
+        let (_, a, del) = compute_diff_hunk(d.old_text.as_deref(), &d.new_text);
+        added += a;
+        deleted += del;
+    }
+    (added, deleted)
+}
+
+fn split_lines(s: &str) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    s.lines().collect()
+}
+
+fn compute_diff_hunk(
+    old_text: Option<&str>,
+    new_text: &str,
+) -> (aera_multibuffer::DiffHunk, usize, usize) {
+    use aera_multibuffer::{DiffHunk, DiffLine, DiffLineKind};
+
+    let new_lines = split_lines(new_text);
+    let Some(old_str) = old_text else {
+        let lines: Vec<DiffLine> = new_lines
+            .iter()
+            .enumerate()
+            .map(|(i, t)| DiffLine {
+                kind: DiffLineKind::Added,
+                text: (*t).to_string(),
+                old_lineno: None,
+                new_lineno: Some(i + 1),
+            })
+            .collect();
+        let added = lines.len();
+        return (
+            DiffHunk {
+                old_range: 1..1,
+                new_range: 1..(added + 1),
+                lines,
+            },
+            added,
+            0,
+        );
+    };
+
+    let old_lines = split_lines(old_str);
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix < (old_lines.len() - prefix)
+        && suffix < (new_lines.len() - prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let ctx = 3usize;
+    let ctx_start = prefix.saturating_sub(ctx);
+    let old_mid_end = old_lines.len() - suffix;
+    let new_mid_end = new_lines.len() - suffix;
+    let ctx_end_old = (old_mid_end + ctx).min(old_lines.len());
+
+    let mut lines = Vec::new();
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+
+    for (i, &t) in old_lines[ctx_start..prefix].iter().enumerate() {
+        let ln = ctx_start + i + 1;
+        lines.push(DiffLine {
+            kind: DiffLineKind::Unchanged,
+            text: t.to_string(),
+            old_lineno: Some(ln),
+            new_lineno: Some(ln),
+        });
+    }
+
+    let old_mid = &old_lines[prefix..old_mid_end];
+    let new_mid = &new_lines[prefix..new_mid_end];
+
+    if old_mid.len() * new_mid.len() <= 250_000 {
+        let m = old_mid.len();
+        let n = new_mid.len();
+        let mut dp = vec![0u32; (m + 1) * (n + 1)];
+        let w = n + 1;
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * w + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * w + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * w + j].max(dp[i * w + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Unchanged,
+                    text: old_mid[i].to_string(),
+                    old_lineno: Some(prefix + i + 1),
+                    new_lineno: Some(prefix + j + 1),
+                });
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * w + j] >= dp[i * w + (j + 1)] {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    text: old_mid[i].to_string(),
+                    old_lineno: Some(prefix + i + 1),
+                    new_lineno: None,
+                });
+                deleted += 1;
+                i += 1;
+            } else {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: new_mid[j].to_string(),
+                    old_lineno: None,
+                    new_lineno: Some(prefix + j + 1),
+                });
+                added += 1;
+                j += 1;
+            }
+        }
+        while i < m {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Deleted,
+                text: old_mid[i].to_string(),
+                old_lineno: Some(prefix + i + 1),
+                new_lineno: None,
+            });
+            deleted += 1;
+            i += 1;
+        }
+        while j < n {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Added,
+                text: new_mid[j].to_string(),
+                old_lineno: None,
+                new_lineno: Some(prefix + j + 1),
+            });
+            added += 1;
+            j += 1;
+        }
+    } else {
+        for (i, &t) in old_mid.iter().enumerate() {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Deleted,
+                text: t.to_string(),
+                old_lineno: Some(prefix + i + 1),
+                new_lineno: None,
+            });
+            deleted += 1;
+        }
+        for (j, &t) in new_mid.iter().enumerate() {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Added,
+                text: t.to_string(),
+                old_lineno: None,
+                new_lineno: Some(prefix + j + 1),
+            });
+            added += 1;
+        }
+    }
+
+    let suffix_ctx = ctx_end_old - old_mid_end;
+    for k in 0..suffix_ctx {
+        lines.push(DiffLine {
+            kind: DiffLineKind::Unchanged,
+            text: old_lines[old_mid_end + k].to_string(),
+            old_lineno: Some(old_mid_end + k + 1),
+            new_lineno: Some(new_mid_end + k + 1),
+        });
+    }
+
+    let hunk = DiffHunk {
+        old_range: (ctx_start + 1)..(ctx_end_old + 1),
+        new_range: (ctx_start + 1)..(new_mid_end + suffix_ctx + 1),
+        lines,
+    };
+    (hunk, added, deleted)
+}
+
+fn build_diff_multibuffer(diffs: &[ToolDiff]) -> (aera_multibuffer::MultiBuffer, usize, usize) {
+    let mut mb = aera_multibuffer::MultiBuffer::new();
+    let mut total_added = 0usize;
+    let mut total_deleted = 0usize;
+    for diff in diffs {
+        let (hunk, added, deleted) = compute_diff_hunk(diff.old_text.as_deref(), &diff.new_text);
+        total_added += added;
+        total_deleted += deleted;
+        let line_count = hunk.lines.len();
+        if line_count == 0 {
+            continue;
+        }
+        let text: String = hunk
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut buf = aera_multibuffer::Buffer::from_text(&diff.path, &text);
+        buf.total_additions = added;
+        buf.total_deletions = deleted;
+        let buf_id = mb.add_buffer(buf);
+        mb.add_excerpt(aera_multibuffer::Excerpt::new(
+            buf_id,
+            &diff.path,
+            aera_multibuffer::FileDiffStatus::Modified,
+            0..line_count,
+            Some(hunk),
+            true,
+        ));
+    }
+    (mb, total_added, total_deleted)
+}
+
+fn build_tool_diff_display_map(diffs: &[ToolDiff]) -> Arc<aera_multibuffer::DisplayMap> {
+    let (mb, _, _) = build_diff_multibuffer(diffs);
+    Arc::new(aera_multibuffer::DisplayMap::new_headless(mb))
+}
+
+pub fn build_review_display_map(
+    diffs: &[ToolDiff],
+) -> (Arc<aera_multibuffer::DisplayMap>, usize, usize) {
+    let (mb, added, deleted) = build_diff_multibuffer(diffs);
+    (Arc::new(aera_multibuffer::DisplayMap::new(mb)), added, deleted)
 }
 
 fn extract_file_label(tool_title: &str, code_lang: &str) -> String {
@@ -813,5 +1163,5 @@ fn build_tool_display_map(
             true,
         ));
     }
-    Arc::new(aera_multibuffer::DisplayMap::new(mb))
+    Arc::new(aera_multibuffer::DisplayMap::new_headless(mb))
 }

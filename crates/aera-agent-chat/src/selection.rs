@@ -222,7 +222,7 @@ impl Element for PostListSync {
             window.paint_quad(quad(
                 thumb_bounds,
                 Corners::all(px(2.5)),
-                v::c(0x3A3A42),
+                gpui::hsla(0.0, 0.0, 0.75, 0.30),
                 Edges::default(),
                 gpui::transparent_black(),
                 BorderStyle::default(),
@@ -345,7 +345,7 @@ impl SelectableText {
 
 /// Paints selection background quads behind `StyledText` using its already-shaped
 /// `TextLayout` so selection boundaries never split `TextRun`s or alter line wrapping.
-fn paint_selection_background(
+fn paint_selection(
     layout: &TextLayout,
     bounds: Bounds<Pixels>,
     sel: &Range<usize>,
@@ -474,7 +474,7 @@ impl Element for SelectableText {
             cx,
         );
         if let Some(sel) = self.sel_range.as_ref().filter(|r| !r.is_empty()) {
-            paint_selection_background(self.inner.layout(), bounds, sel, window);
+            paint_selection(self.inner.layout(), bounds, sel, window);
         }
     }
 }
@@ -968,6 +968,24 @@ pub fn word_range_at(s: &str, raw_offset: usize) -> Range<usize> {
         .map(|(i, _)| probe + i)
         .unwrap_or(s.len());
     start..end
+}
+
+/// Strict hit-test for double/triple clicks: only matches when `pos` lands
+/// directly on a text block's rendered text, never falling back to a neighboring block.
+pub fn hit_test_direct(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Option<TextAnchor> {
+    let mut sorted: Vec<&RenderedTextBlock> = blocks.iter().collect();
+    sorted.sort_by_key(|b| b.idx);
+    for blk in &sorted {
+        if blk.bounds.contains(&pos)
+            && let Ok(idx) = blk.layout.index_for_position(pos)
+        {
+            return Some(TextAnchor {
+                item_id: blk.item_id,
+                offset: clamp_char_boundary(&blk.plain, idx),
+            });
+        }
+    }
+    None
 }
 
 pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Option<TextAnchor> {

@@ -27,7 +27,9 @@ use gpui::App;
 pub use agent_panel::{
     AgentPanel, AgentSessionStore, SavedAgentSession, SessionPersistenceCallbacks,
 };
-pub use chat_view::ChatView;
+pub use blocks_ui::build_review_display_map;
+pub use chat_view::{ChatView, ReviewDiffsRequested};
+pub use model::ToolDiff;
 
 /// Registers the key bindings required by [`ChatView`] and [`TextInputState`].
 pub fn init(cx: &mut App) {

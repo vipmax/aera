@@ -76,6 +76,8 @@ dependencies = [
  "gpui_platform",
  "notify",
  "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

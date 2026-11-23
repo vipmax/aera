@@ -35,6 +35,10 @@ pub struct MultiBufferTheme {
     pub syn_property: Rgba,
     pub syn_operator: Rgba,
     pub syn_punctuation: Rgba,
+
+    pub font_size: f32,
+    pub gutter_font_size: f32,
+    pub line_height: f32,
 }
 
 impl Default for MultiBufferTheme {
@@ -79,6 +83,10 @@ impl MultiBufferTheme {
             syn_property: rgb(0xa5fcb6),
             syn_operator: rgb(0xa0a0a0),
             syn_punctuation: rgb(0xa0a0a0),
+
+            font_size: 13.0,
+            gutter_font_size: 12.0,
+            line_height: 22.0,
         }
     }
 
@@ -117,6 +125,10 @@ impl MultiBufferTheme {
             syn_property: rgb(0xbcd6f5),
             syn_operator: rgb(0x8ac2e0),
             syn_punctuation: rgb(0xb8c2d6),
+
+            font_size: 13.0,
+            gutter_font_size: 12.0,
+            line_height: 22.0,
         }
     }
 }

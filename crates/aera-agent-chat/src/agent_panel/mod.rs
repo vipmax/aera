@@ -830,8 +830,10 @@ impl AgentPanel {
         session_id: usize,
         dot_border: Hsla,
         streaming: bool,
+        connecting: bool,
     ) -> impl IntoElement {
-        let dot_color = if streaming {
+        let active = streaming || connecting;
+        let dot_color = if active {
             v::c(v::PEACH)
         } else {
             v::c(v::MINT)
@@ -841,7 +843,7 @@ impl AgentPanel {
             .w(px(48.))
             .h(px(48.))
             .flex_shrink_0()
-            .when(streaming, |d| {
+            .when(active, |d| {
                 d.child(render_agent_aura(format!("session-aura-{session_id}"), 48.0))
             })
             .child(
@@ -889,12 +891,15 @@ impl AgentPanel {
                     v::c(v::SURFACE)
                 };
                 let title = session.title(cx);
-                let msg_count = session.message_count(cx);
+                let (msgs, tools) = session.msg_and_tool_counts(cx);
                 let streaming = session.is_streaming(cx);
+                let connecting_tick = session.connecting_tick(cx);
+                let is_connecting = connecting_tick.is_some();
                 let short_id = session.display_short_id(cx);
                 let short_id_for_menu = short_id.clone();
                 let agent_name = session.agent_name.clone();
                 let profile = session.profile.clone();
+                let location_label = store.session_location_label(session);
 
                 div()
                     .id((row_prefix, id))
@@ -918,7 +923,12 @@ impl AgentPanel {
                             this.open_context_menu(id, short_id_for_menu.clone(), ev.position, cx);
                         }),
                     )
-                    .child(self.render_avatar_with_status(id, row_bg, streaming))
+                    .child(self.render_avatar_with_status(
+                        id,
+                        row_bg,
+                        streaming,
+                        is_connecting,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -943,10 +953,21 @@ impl AgentPanel {
                                     .child(div().text_color(v::c(v::MUTED)).child(agent_name))
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(v::c(v::PEACH))
                                             .child(profile),
-                                    ),
+                                    )
+                                    .when_some(location_label, |d, loc| {
+                                        d.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_color(v::c(v::DIM))
+                                                .truncate()
+                                                .child(loc),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -956,7 +977,26 @@ impl AgentPanel {
                                     .text_size(px(10.5))
                                     .text_color(v::c(v::DIM))
                                     .child(div().font(font("Menlo")).child(short_id))
-                                    .child(format!("{msg_count} blocks")),
+                                    .child(format!("{msgs} msgs {tools} tools"))
+                                    .when_some(connecting_tick, |d, tick| {
+                                        let label = match tick % 3 {
+                                            0 => "Connecting.",
+                                            1 => "Connecting..",
+                                            _ => "Connecting...",
+                                        };
+                                        d.child(
+                                            div()
+                                                .text_color(v::c(v::PEACH))
+                                                .child(label),
+                                        )
+                                    })
+                                    .when(connecting_tick.is_none() && streaming, |d| {
+                                        d.child(
+                                            div()
+                                                .text_color(v::c(v::PEACH))
+                                                .child("Working…"),
+                                        )
+                                    }),
                             ),
                     )
             })
@@ -1030,7 +1070,6 @@ impl AgentPanel {
             .bg(v::c(v::SURFACE))
             .border_1()
             .border_color(v::c(v::BORDER))
-            .hover(|s| s.bg(v::c(v::HOVER)).border_color(v::c(0x363636)))
             .cursor(CursorStyle::PointingHand)
             .flex()
             .items_center()
@@ -1109,7 +1148,6 @@ impl AgentPanel {
             .bg(v::c(v::SURFACE))
             .border_1()
             .border_color(v::c(v::BORDER))
-            .hover(|s| s.bg(v::c(v::HOVER)).border_color(v::c(0x363636)))
             .cursor(CursorStyle::PointingHand)
             .flex()
             .items_center()
@@ -1677,9 +1715,6 @@ impl AgentPanel {
                             .px(px(12.))
                             .py(px(10.))
                             .rounded(px(10.))
-                            .bg(v::c(v::CONTROL))
-                            .border_1()
-                            .border_color(v::c(v::BORDER))
                             .hover(|s| s.bg(v::c(v::HOVER)))
                             .cursor(CursorStyle::PointingHand)
                             .flex()
@@ -1866,7 +1901,7 @@ fn render_scrollbar_overlay(scroll_for_canvas: ScrollHandle) -> impl IntoElement
             window.paint_quad(quad(
                 thumb_bounds,
                 Corners::all(px(2.)),
-                v::c(0x3A3A42),
+                gpui::hsla(0.0, 0.0, 0.75, 0.30),
                 Edges::default(),
                 gpui::transparent_black(),
                 BorderStyle::default(),

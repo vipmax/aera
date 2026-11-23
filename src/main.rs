@@ -29,7 +29,23 @@ fn main() {
     application().run(|cx: &mut App| {
         app::init(cx);
 
-        let bounds = Bounds::centered(None, size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1)), cx);
+        let saved_bounds = storage::default_db_path()
+            .and_then(|p| storage::Database::open(&p).ok())
+            .and_then(|db| db.load_window_bounds().ok())
+            .flatten()
+            .filter(|b| {
+                b.x.is_finite()
+                    && b.y.is_finite()
+                    && b.width.is_finite()
+                    && b.height.is_finite()
+            });
+        let bounds = match saved_bounds {
+            Some(b) => Bounds::new(
+                point(px(b.x), px(b.y)),
+                size(px(b.width.max(WINDOW_MIN_SIZE.0)), px(b.height.max(WINDOW_MIN_SIZE.1))),
+            ),
+            None => Bounds::centered(None, size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1)), cx),
+        };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(WINDOW_MIN_SIZE.0), px(WINDOW_MIN_SIZE.1))),
@@ -45,7 +61,7 @@ fn main() {
         };
 
         cx.open_window(options, |window, cx| {
-            let view = cx.new(AeraApp::new);
+            let view = cx.new(|cx| AeraApp::new(window, cx));
             window.focus(&view.focus_handle(cx), cx);
             view
         })
