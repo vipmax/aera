@@ -7,7 +7,14 @@ use gpui::{
     px,
 };
 
-use crate::aura::render_agent_aura;
+use crate::aura::render_agent_aura_with_fade;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuraState {
+    Hidden,
+    Active,
+    Fading,
+}
 use crate::avatar_settings::AvatarPopoverTab;
 use crate::chat_view::{ChatView, StickyAvatarState};
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem};
@@ -19,13 +26,13 @@ use crate::theme_vesper as v;
 
 impl ChatView {
     pub fn render_avatar(&self, role: &AuthorRole, cx: &mut Context<Self>) -> AnyElement {
-        self.render_avatar_with_aura(role, false, "avatar-static", cx)
+        self.render_avatar_with_aura(role, AuraState::Hidden, "avatar-static", cx)
     }
 
     pub fn render_avatar_with_aura(
         &self,
         role: &AuthorRole,
-        show_aura: bool,
+        aura_state: AuraState,
         aura_id: impl Into<gpui::SharedString>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -56,13 +63,17 @@ impl ChatView {
             )
             .child(img(img_src).w(px(av)).h(px(av)).rounded_full());
 
-        if show_aura && *role == AuthorRole::Agent {
+        if aura_state != AuraState::Hidden && *role == AuthorRole::Agent {
             div()
                 .relative()
                 .w(px(av))
                 .h(px(av))
                 .flex_shrink_0()
-                .child(render_agent_aura(aura_id, av))
+                .child(render_agent_aura_with_fade(
+                    aura_id,
+                    av,
+                    aura_state == AuraState::Fading,
+                ))
                 .child(avatar_circle)
                 .into_any_element()
         } else {
@@ -106,11 +117,28 @@ impl ChatView {
             px(0.)
         };
 
+        let next_item = self.model.items.get(idx + 1);
+        let next_is_same_turn = next_item.is_some_and(|next| next.turn_id == item.turn_id);
+        let next_is_tool = next_is_same_turn
+            && next_item.is_some_and(|next| {
+                matches!(next.kind, BlockKind::ToolCall | BlockKind::ToolGroup)
+            });
+        let enforce_avatar_min_h = item.is_first_in_turn
+            && (!next_is_same_turn || item.kind != BlockKind::ToolGroup || !item.expanded);
+
         let bottom_pad = if item.is_last_in_turn {
             px(16.)
         } else {
             match item.kind {
-                BlockKind::ToolCall | BlockKind::ToolGroup => px(1.),
+                BlockKind::ToolCall | BlockKind::ToolGroup => {
+                    if next_is_tool {
+                        px(2.)
+                    } else if enforce_avatar_min_h && item.kind == BlockKind::ToolGroup {
+                        px(0.)
+                    } else {
+                        px(10.)
+                    }
+                }
                 BlockKind::Code | BlockKind::Plan => px(8.),
                 _ => px(6.),
             }
@@ -140,8 +168,14 @@ impl ChatView {
                 .into_any_element(),
         };
 
-        let show_aura = self.model.active_streaming_turn_id() == Some(item.turn_id)
-            && item.author == AuthorRole::Agent;
+        let active_turn = self.model.active_streaming_turn_id();
+        let aura_state = if item.author == AuthorRole::Agent && active_turn == Some(item.turn_id) {
+            AuraState::Active
+        } else if item.author == AuthorRole::Agent && self.fading_aura_turn == Some(item.turn_id) {
+            AuraState::Fading
+        } else {
+            AuraState::Hidden
+        };
         let row_div = div()
             .w_full()
             .min_w_0()
@@ -153,7 +187,7 @@ impl ChatView {
                 div()
                     .relative()
                     .w_full()
-                    .when(item.is_first_in_turn, |d| d.min_h(px(av)))
+                    .when(enforce_avatar_min_h, |d| d.min_h(px(av)))
                     .when(show_inline_avatar, |d| {
                         d.child(
                             div()
@@ -162,7 +196,7 @@ impl ChatView {
                                 .top_0()
                                 .child(self.render_avatar_with_aura(
                                     &item.author,
-                                    show_aura,
+                                    aura_state,
                                     format!("chat-inline-aura-{}", item.turn_id),
                                     cx,
                                 )),
@@ -415,7 +449,7 @@ impl ChatView {
                             ),
                     )
                     .when(expanded && !item.tool_detail.is_empty(), |d| {
-                        d.child(render_tool_detail(item.id, &item.tool_detail))
+                        d.child(self.render_tool_multibuffer(item, cx))
                     }),
             )
             .into_any_element()
@@ -539,10 +573,14 @@ impl ChatView {
                     ),
             )
             .when(row_idx == 0 || self.is_connecting, |d| {
-                let show_aura = self.is_connecting;
+                let aura_state = if self.is_connecting {
+                    AuraState::Active
+                } else {
+                    AuraState::Hidden
+                };
                 d.child(
                     div()
-                        .mt(px(10.))
+                        .mt(px(16.))
                         .relative()
                         .w_full()
                         .min_h(px(av))
@@ -553,7 +591,7 @@ impl ChatView {
                                 .top_0()
                                 .child(self.render_avatar_with_aura(
                                     &AuthorRole::Agent,
-                                    show_aura,
+                                    aura_state,
                                     "chat-connecting-aura",
                                     cx,
                                 )),
@@ -697,53 +735,85 @@ fn render_plan_block(item: &ChatBlockItem) -> AnyElement {
         .into_any_element()
 }
 
-fn render_tool_detail(id: u64, detail: &str) -> AnyElement {
-    const MAX_LINES: usize = 400;
-    let all_lines: Vec<&str> = detail.lines().collect();
-    let total = all_lines.len();
-    let truncated = total > MAX_LINES;
-    let visible = &all_lines[..total.min(MAX_LINES)];
-    let needs_scroll = (visible.len() as f32) * 17.0 + 12.0 > 320.0;
+impl ChatView {
+    fn render_tool_multibuffer(&self, item: &ChatBlockItem, cx: &mut Context<Self>) -> AnyElement {
+        let detail_len = item.tool_detail.len();
+        let file_label = extract_file_label(&item.tool_title, &item.code_lang);
 
-    div()
-        .id(("tc-detail", id))
-        .w_full()
-        .min_w_0()
-        .max_h(px(320.))
-        .overflow_scroll()
-        .when(needs_scroll, |d| {
-            d.on_scroll(|_, _, cx| cx.stop_propagation())
-        })
-        .rounded(px(7.))
-        .bg(v::c(v::SURFACE))
-        .border_1()
-        .border_color(v::c(v::BORDER))
-        .p(px(10.))
-        .font(font("Menlo"))
-        .text_size(px(11.5))
-        .line_height(px(17.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .children(visible.iter().map(|line| {
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_color(v::c(v::TEXT))
-                        .child((*line).to_string())
-                }))
-                .when(truncated, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .pt(px(4.))
-                            .whitespace_nowrap()
-                            .text_color(v::c(v::DIM))
-                            .child(format!("… +{} more lines", total - MAX_LINES)),
-                    )
-                }),
-        )
-        .into_any_element()
+        let mut cache = self.tool_multibuffers.borrow_mut();
+        let (view, total_display_lines) = if let Some((cached_len, entity)) = cache.get_mut(&item.id)
+        {
+            if *cached_len != detail_len {
+                let dm = build_tool_display_map(&file_label, &item.tool_detail);
+                let lines = dm.total_display_lines();
+                entity.update(cx, |v, cx| v.set_display_map(dm, cx));
+                *cached_len = detail_len;
+                (entity.clone(), lines)
+            } else {
+                let lines = entity.read(cx).display_map.total_display_lines();
+                (entity.clone(), lines)
+            }
+        } else {
+            let dm = build_tool_display_map(&file_label, &item.tool_detail);
+            let lines = dm.total_display_lines();
+            let theme = self.tool_mb_theme.clone();
+            let entity = cx.new(|cx| aera_multibuffer::MultiBufferView::new(dm, theme, cx));
+            cache.insert(item.id, (detail_len, entity.clone()));
+            (entity, lines)
+        };
+
+        let height = (total_display_lines as f32 * aera_multibuffer::element::LINE_HEIGHT)
+            .clamp(44.0, 320.0);
+
+        div()
+            .id(("tc-mb", item.id))
+            .w_full()
+            .h(px(height))
+            .rounded(px(7.))
+            .bg(v::c(v::SURFACE))
+            .border_1()
+            .border_color(v::c(v::BORDER))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(view)
+            .into_any_element()
+    }
+}
+
+fn extract_file_label(tool_title: &str, code_lang: &str) -> String {
+    let trimmed = tool_title.trim();
+    for token in trimmed.split_whitespace().rev() {
+        let clean = token.trim_matches(|c| c == '`' || c == '\'' || c == '"' || c == ',');
+        if clean.contains('.') || clean.contains('/') {
+            return clean.to_string();
+        }
+    }
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else if code_lang == "Run" {
+        "output.sh".to_string()
+    } else {
+        "output.txt".to_string()
+    }
+}
+
+fn build_tool_display_map(
+    file_label: &str,
+    detail: &str,
+) -> Arc<aera_multibuffer::DisplayMap> {
+    let mut mb = aera_multibuffer::MultiBuffer::new();
+    let buf = aera_multibuffer::Buffer::from_text(file_label, detail);
+    let line_count = buf.line_count();
+    let buf_id = mb.add_buffer(buf);
+    if line_count > 0 {
+        mb.add_excerpt(aera_multibuffer::Excerpt::new(
+            buf_id,
+            file_label,
+            aera_multibuffer::FileDiffStatus::Modified,
+            0..line_count,
+            None,
+            true,
+        ));
+    }
+    Arc::new(aera_multibuffer::DisplayMap::new(mb))
 }

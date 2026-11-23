@@ -69,6 +69,14 @@ impl Database {
             CREATE TABLE IF NOT EXISTS agent_settings (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS recent_projects (
+                path     TEXT PRIMARY KEY,
+                position INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS app_state (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );",
         )?;
         Ok(Self { conn })
@@ -167,6 +175,57 @@ impl Database {
              VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Loads ordered recent project paths.
+    pub fn load_recent_projects(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM recent_projects ORDER BY position ASC")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row.get(0)?);
+        }
+        Ok(out)
+    }
+
+    /// Replaces the saved recent project list in order.
+    pub fn save_recent_projects(&mut self, paths: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM recent_projects", [])?;
+        {
+            let mut stmt =
+                tx.prepare("INSERT INTO recent_projects (path, position) VALUES (?1, ?2)")?;
+            for (ix, path) in paths.iter().enumerate() {
+                stmt.execute(params![path, i64::try_from(ix).unwrap_or(i64::MAX)])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Loads the last opened project path, if any.
+    pub fn load_current_project(&self) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM app_state WHERE key = 'current_project'")?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Persists the currently opened project path.
+    pub fn save_current_project(&mut self, path: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_state (key, value)
+             VALUES ('current_project', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![path],
         )?;
         Ok(())
     }

@@ -3,9 +3,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId, FontWeight,
-    GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId, ListState, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout,
+    App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId, FontStyle,
+    FontWeight, GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId, ListState,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout,
     UnderlineStyle, Window, px, quad, rgba, size,
 };
 
@@ -436,12 +436,94 @@ pub fn parse_markdown_inline_with_links(
     let mut plain = String::with_capacity(trimmed.len());
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut links: Vec<MarkdownLink> = Vec::new();
-    let bytes = trimmed.as_bytes();
+    parse_inline_span(
+        trimmed,
+        bold_color,
+        false,
+        false,
+        &mut plain,
+        &mut highlights,
+        &mut links,
+    );
+
+    if highlights.is_empty() && !plain.is_empty() {
+        highlights.push((
+            0..plain.len(),
+            HighlightStyle {
+                color: Some(base_color),
+                ..Default::default()
+            },
+        ));
+    }
+
+    (plain, highlights, links)
+}
+
+fn find_closing_single_star(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
     let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            if bytes[i..].starts_with(b"**") {
+                i += 2;
+                continue;
+            }
+            if !s[..i].ends_with(char::is_whitespace) {
+                return Some(i);
+            }
+        }
+        let ch = s[i..].chars().next()?;
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn fill_span_gaps(
+    start: usize,
+    end: usize,
+    prev_hl_len: usize,
+    style: HighlightStyle,
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+) {
+    if start >= end {
+        return;
+    }
+    if highlights.len() == prev_hl_len {
+        highlights.push((start..end, style));
+        return;
+    }
+    let mut cursor = start;
+    let mut extra = Vec::new();
+    for (range, _) in &highlights[prev_hl_len..] {
+        if cursor < range.start {
+            extra.push((cursor..range.start, style));
+        }
+        cursor = cursor.max(range.end);
+    }
+    if cursor < end {
+        extra.push((cursor..end, style));
+    }
+    highlights.extend(extra);
+    highlights[prev_hl_len..].sort_by_key(|(r, _)| r.start);
+}
+
+fn parse_inline_span(
+    src: &str,
+    bold_color: Hsla,
+    bold: bool,
+    italic: bool,
+    plain: &mut String,
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    links: &mut Vec<MarkdownLink>,
+) {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let font_weight = bold.then_some(FontWeight::BOLD);
+    let font_style = italic.then_some(FontStyle::Italic);
 
     while i < bytes.len() {
         if bytes[i] == b'['
-            && let Some((label, url, consumed)) = parse_markdown_link(&trimmed[i..])
+            && let Some((label, url, consumed)) = parse_markdown_link(&src[i..])
         {
             let start = plain.len();
             plain.push_str(label);
@@ -452,6 +534,8 @@ pub fn parse_markdown_inline_with_links(
                     start..end,
                     HighlightStyle {
                         color: Some(link_color),
+                        font_weight,
+                        font_style,
                         underline: Some(UnderlineStyle {
                             thickness: px(1.),
                             color: Some(link_color),
@@ -468,62 +552,83 @@ pub fn parse_markdown_inline_with_links(
             i += consumed;
             continue;
         }
-        if bytes[i..].starts_with(b"**") {
-            if let Some(end_rel) = trimmed[i + 2..].find("**") {
-                let inner = &trimmed[i + 2..i + 2 + end_rel];
-                let start = plain.len();
-                plain.push_str(inner);
-                let end = plain.len();
-                if start < end {
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            color: Some(bold_color),
-                            font_weight: Some(FontWeight::BOLD),
-                            ..Default::default()
-                        },
-                    ));
-                }
-                i += 2 + end_rel + 2;
-                continue;
-            }
+        if bytes[i..].starts_with(b"**")
+            && !bold
+            && let Some(end_rel) = src[i + 2..].find("**")
+        {
+            let inner = &src[i + 2..i + 2 + end_rel];
+            let start = plain.len();
+            let prev_hl_len = highlights.len();
+            parse_inline_span(inner, bold_color, true, italic, plain, highlights, links);
+            let end = plain.len();
+            fill_span_gaps(
+                start,
+                end,
+                prev_hl_len,
+                HighlightStyle {
+                    color: Some(bold_color),
+                    font_weight: Some(FontWeight::BOLD),
+                    font_style,
+                    ..Default::default()
+                },
+                highlights,
+            );
+            i += 2 + end_rel + 2;
+            continue;
         }
-        if bytes[i] == b'`' {
-            if let Some(end_rel) = trimmed[i + 1..].find('`') {
-                let inner = &trimmed[i + 1..i + 1 + end_rel];
-                let start = plain.len();
-                plain.push_str(inner);
-                let end = plain.len();
-                if start < end {
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            color: Some(v::c(v::MINT)),
-                            background_color: Some(v::c(v::CONTROL)),
-                            ..Default::default()
-                        },
-                    ));
-                }
-                i += 1 + end_rel + 1;
-                continue;
-            }
+        if bytes[i] == b'*'
+            && !italic
+            && !bytes[i..].starts_with(b"**")
+            && !src[i + 1..].is_empty()
+            && !src[i + 1..].starts_with(char::is_whitespace)
+            && let Some(end_rel) = find_closing_single_star(&src[i + 1..])
+        {
+            let inner = &src[i + 1..i + 1 + end_rel];
+            let start = plain.len();
+            let prev_hl_len = highlights.len();
+            parse_inline_span(inner, bold_color, bold, true, plain, highlights, links);
+            let end = plain.len();
+            fill_span_gaps(
+                start,
+                end,
+                prev_hl_len,
+                HighlightStyle {
+                    color: bold.then_some(bold_color),
+                    font_weight,
+                    font_style: Some(FontStyle::Italic),
+                    ..Default::default()
+                },
+                highlights,
+            );
+            i += 1 + end_rel + 1;
+            continue;
         }
-        let ch = trimmed[i..].chars().next().unwrap();
+        if bytes[i] == b'`'
+            && let Some(end_rel) = src[i + 1..].find('`')
+        {
+            let inner = &src[i + 1..i + 1 + end_rel];
+            let start = plain.len();
+            plain.push_str(inner);
+            let end = plain.len();
+            if start < end {
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        color: Some(v::c(v::MINT)),
+                        background_color: Some(v::c(v::CONTROL)),
+                        font_weight,
+                        font_style,
+                        ..Default::default()
+                    },
+                ));
+            }
+            i += 1 + end_rel + 1;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
         plain.push(ch);
         i += ch.len_utf8();
     }
-
-    if highlights.is_empty() && !plain.is_empty() {
-        highlights.push((
-            0..plain.len(),
-            HighlightStyle {
-                color: Some(base_color),
-                ..Default::default()
-            },
-        ));
-    }
-
-    (plain, highlights, links)
 }
 
 fn parse_markdown_link(input: &str) -> Option<(&str, &str, usize)> {
@@ -908,5 +1013,15 @@ mod tests {
         assert_eq!(links[0].url, "file:///tmp/chat_selection.rs");
         assert_eq!(&plain[links[1].range.clone()], "chat_view.rs");
         assert_eq!(links[1].url, "file:///tmp/chat_view.rs");
+    }
+
+    #[test]
+    fn parses_nested_bold_italic_code_and_links() {
+        let src = "- **`agent_panel.rs`**: **[src/git.rs](file:///tmp/git.rs):** *hi `x`*";
+        let (plain, _hl, links) = parse_markdown_inline_with_links(src, v::c(v::TEXT), v::c(v::FG));
+        assert_eq!(plain, "- agent_panel.rs: src/git.rs: hi x");
+        assert_eq!(links.len(), 1);
+        assert_eq!(&plain[links[0].range.clone()], "src/git.rs");
+        assert_eq!(links[0].url, "file:///tmp/git.rs");
     }
 }

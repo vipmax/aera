@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,6 +116,19 @@ impl AgentSession {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeOption {
+    pub path: PathBuf,
+    pub branch: String,
+    pub is_main: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkInTarget {
+    Existing(PathBuf),
+    NewWorktree,
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentGroup {
     pub root_id: String,
@@ -132,6 +145,11 @@ pub struct AgentSessionStore {
     selected_profiles: BTreeMap<String, String>,
     settings: BTreeMap<String, String>,
     on_save_setting: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+    repo_name: String,
+    default_cwd: Option<PathBuf>,
+    worktrees: Vec<WorktreeOption>,
+    work_in: Option<WorkInTarget>,
+    on_create_worktree: Option<Arc<dyn Fn(&Path) -> Result<WorktreeOption, String> + Send + Sync>>,
     registry_agents: Vec<ACPRegistryAgentEntry>,
     registry_loading: bool,
     registry_error: Option<String>,
@@ -175,6 +193,11 @@ impl AgentSessionStore {
             selected_profiles,
             settings,
             on_save_setting,
+            repo_name: String::new(),
+            default_cwd: None,
+            worktrees: Vec::new(),
+            work_in: None,
+            on_create_worktree: None,
             registry_agents,
             registry_loading: false,
             registry_error: None,
@@ -205,6 +228,109 @@ impl AgentSessionStore {
 
     pub fn sessions(&self) -> &[AgentSession] {
         &self.sessions
+    }
+
+    pub fn set_project_worktrees(
+        &mut self,
+        repo_name: String,
+        default_cwd: Option<PathBuf>,
+        worktrees: Vec<WorktreeOption>,
+        cx: &mut Context<Self>,
+    ) {
+        self.repo_name = repo_name;
+        self.default_cwd = default_cwd.clone();
+        self.worktrees = worktrees;
+        if let Some(WorkInTarget::Existing(ref p)) = self.work_in
+            && !self.worktrees.iter().any(|w| &w.path == p)
+        {
+            self.work_in = default_cwd.map(WorkInTarget::Existing);
+        } else if self.work_in.is_none()
+            && let Some(cwd) = default_cwd
+        {
+            self.work_in = Some(WorkInTarget::Existing(cwd));
+        }
+        cx.notify();
+    }
+
+    pub fn set_worktree_creator(
+        &mut self,
+        cb: impl Fn(&Path) -> Result<WorktreeOption, String> + Send + Sync + 'static,
+    ) {
+        self.on_create_worktree = Some(Arc::new(cb));
+    }
+
+    pub fn set_work_in(&mut self, target: Option<WorkInTarget>, cx: &mut Context<Self>) {
+        self.work_in = target;
+        cx.notify();
+    }
+
+    pub fn work_in_target(&self) -> Option<&WorkInTarget> {
+        self.work_in.as_ref()
+    }
+
+    pub fn worktrees(&self) -> &[WorktreeOption] {
+        &self.worktrees
+    }
+
+    pub fn repo_name(&self) -> &str {
+        &self.repo_name
+    }
+
+    pub fn work_in_label(&self) -> String {
+        match &self.work_in {
+            Some(WorkInTarget::NewWorktree) => "New worktree".to_string(),
+            Some(WorkInTarget::Existing(p)) => self
+                .worktrees
+                .iter()
+                .find(|w| w.path == *p)
+                .map(|w| w.branch.clone())
+                .or_else(|| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "HEAD".to_string()),
+            None => self
+                .worktrees
+                .first()
+                .map(|w| w.branch.clone())
+                .unwrap_or_else(|| {
+                    if self.repo_name.is_empty() {
+                        "current".to_string()
+                    } else {
+                        self.repo_name.clone()
+                    }
+                }),
+        }
+    }
+
+    pub fn resolve_launch_cwd(&mut self, cx: &mut Context<Self>) -> PathBuf {
+        let fallback = self
+            .default_cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+        match &self.work_in {
+            Some(WorkInTarget::NewWorktree) => {
+                let base = self
+                    .worktrees
+                    .iter()
+                    .find(|w| w.is_main)
+                    .map(|w| w.path.clone())
+                    .unwrap_or_else(|| fallback.clone());
+                if let Some(ref creator) = self.on_create_worktree
+                    && let Ok(created) = creator(&base)
+                {
+                    let path = created.path.clone();
+                    self.worktrees.push(created);
+                    self.work_in = Some(WorkInTarget::Existing(path.clone()));
+                    cx.notify();
+                    return path;
+                }
+                fallback
+            }
+            Some(WorkInTarget::Existing(p)) if p.is_dir() => p.clone(),
+            _ => fallback,
+        }
     }
 
     pub fn get(&self, id: usize) -> Option<&AgentSession> {
@@ -731,6 +857,9 @@ pub struct AgentPanel {
     registry_search: Entity<PromptInput>,
     profile_menu: Option<ProfileMenuState>,
     profile_name_input: Entity<PromptInput>,
+    work_in_menu: Option<Point<Pixels>>,
+    work_in_filter: Entity<PromptInput>,
+    work_in_scroll: AutoHideScrollbar,
     selector_bounds: Rc<Cell<Bounds<Pixels>>>,
     agent_avatar: Arc<Image>,
     search_icon: Arc<Image>,
@@ -742,6 +871,7 @@ pub struct AgentPanel {
     arrow_up_icon: Arc<Image>,
     _search_sub: Subscription,
     _profile_sub: Subscription,
+    _work_in_sub: Subscription,
     _store_sub: Subscription,
 }
 
@@ -777,6 +907,9 @@ impl AgentPanel {
             this.submit_new_profile(cx);
         });
 
+        let work_in_filter = cx.new(|cx| PromptInput::new("Filter worktrees…", cx));
+        let work_in_sub = cx.observe(&work_in_filter, |_, _, cx| cx.notify());
+
         Self {
             store,
             self_handle: cx.weak_entity(),
@@ -792,6 +925,9 @@ impl AgentPanel {
             registry_search,
             profile_menu: None,
             profile_name_input,
+            work_in_menu: None,
+            work_in_filter,
+            work_in_scroll: AutoHideScrollbar::new(),
             selector_bounds: Rc::new(Cell::new(Bounds::default())),
             agent_avatar: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
@@ -818,6 +954,7 @@ impl AgentPanel {
             )),
             _search_sub: search_sub,
             _profile_sub: profile_sub,
+            _work_in_sub: work_in_sub,
             _store_sub: sub,
         }
     }
@@ -1155,11 +1292,12 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         self.sessions_popover = None;
+        self.work_in_menu = None;
         self.show_registry = false;
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let id = self
-            .store
-            .update(cx, |store, cx| store.launch_acp_agent(agent, cwd, window, cx));
+        let id = self.store.update(cx, |store, cx| {
+            let cwd = store.resolve_launch_cwd(cx);
+            store.launch_acp_agent(agent, cwd, window, cx)
+        });
         if let Some(session) = self.store.read(cx).get(id) {
             let focus = session.chat.read(cx).input_focus_handle(cx);
             window.focus(&focus, cx);
@@ -1624,10 +1762,11 @@ impl AgentPanel {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .gap(px(6.))
+                    .items_start()
+                    .gap(px(4.))
                     .child(
                         div()
+                            .w_full()
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(v::c(v::FG))
@@ -1636,6 +1775,7 @@ impl AgentPanel {
                     )
                     .child(
                         div()
+                            .w_full()
                             .text_size(px(11.5))
                             .text_color(v::c(v::MUTED))
                             .truncate()
@@ -1783,6 +1923,13 @@ impl AgentPanel {
         let pill_bounds = Rc::new(Cell::new(Bounds::default()));
         let pill_bounds_canvas = Rc::clone(&pill_bounds);
         let pill_bounds_click = Rc::clone(&pill_bounds);
+        let work_bounds = Rc::new(Cell::new(Bounds::default()));
+        let work_bounds_canvas = Rc::clone(&work_bounds);
+        let work_bounds_click = Rc::clone(&work_bounds);
+        let store_ref = self.store.read(cx);
+        let has_worktrees = !store_ref.worktrees().is_empty();
+        let is_new_worktree = matches!(store_ref.work_in_target(), Some(WorkInTarget::NewWorktree));
+        let work_in_label = SharedString::from(format!("Work in: {}", store_ref.work_in_label()));
 
         div()
             .id(("installed-agent-card", ix))
@@ -1817,10 +1964,11 @@ impl AgentPanel {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .gap(px(6.))
+                    .items_start()
+                    .gap(px(4.))
                     .child(
                         div()
+                            .w_full()
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(v::c(v::FG))
@@ -1829,45 +1977,130 @@ impl AgentPanel {
                     )
                     .child(
                         div()
-                            .id(("agent-profile-pill", ix))
-                            .relative()
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded(px(6.))
-                            .hover(|s| s.bg(v::c(0x2A2A2A)).text_color(v::c(v::FG)))
-                            .cursor(CursorStyle::PointingHand)
+                            .w_full()
+                            .min_w_0()
+                            .ml(px(-6.))
                             .flex()
+                            .flex_row()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(5.))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(v::c(v::MUTED))
+                            .gap_x(px(4.))
+                            .gap_y(px(2.))
                             .child(
-                                canvas(
-                                    move |bounds, _, _| {
-                                        pill_bounds_canvas.set(bounds);
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
+                                div()
+                                    .id(("agent-profile-pill", ix))
+                                    .relative()
+                                    .px(px(6.))
+                                    .py(px(2.5))
+                                    .rounded(px(6.))
+                                    .hover(|s| s.bg(v::c(0x2A2A2A)).text_color(v::c(v::FG)))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(v::c(v::MUTED))
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                pill_bounds_canvas.set(bounds);
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, ev: &gpui::ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            let b = pill_bounds_click.get();
+                                            let anchor = if b.size.width > px(0.) {
+                                                Point::new(b.origin.x, b.bottom() + px(4.))
+                                            } else {
+                                                Point::new(
+                                                    ev.position().x,
+                                                    ev.position().y + px(10.),
+                                                )
+                                            };
+                                            this.open_profile_menu(
+                                                root_id_for_pill.clone(),
+                                                anchor,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(img(self.person_icon.clone()).w(px(12.)).h(px(12.)))
+                                    .child(profile_label)
+                                    .child(
+                                        img(self.chevron_down_icon.clone()).w(px(10.)).h(px(10.)),
+                                    ),
                             )
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                let b = pill_bounds_click.get();
-                                let anchor = if b.size.width > px(0.) {
-                                    Point::new(b.origin.x, b.bottom() + px(4.))
-                                } else {
-                                    Point::new(ev.position().x, ev.position().y + px(10.))
-                                };
-                                this.open_profile_menu(root_id_for_pill.clone(), anchor, cx);
-                            }))
-                            .child(img(self.person_icon.clone()).w(px(12.)).h(px(12.)))
-                            .child(profile_label)
-                            .child(img(self.chevron_down_icon.clone()).w(px(10.)).h(px(10.))),
+                            .when(has_worktrees, |row| {
+                                row.child(
+                                    div()
+                                        .id(("agent-work-in-pill", ix))
+                                        .relative()
+                                        .px(px(6.))
+                                        .py(px(2.5))
+                                        .rounded(px(6.))
+                                        .when(is_new_worktree, |d| {
+                                            d.bg(v::c(v::PEACH).opacity(0.12))
+                                        })
+                                        .hover(|s| s.bg(v::c(0x2A2A2A)).text_color(v::c(v::FG)))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_new_worktree {
+                                            v::c(v::PEACH)
+                                        } else {
+                                            v::c(v::MUTED)
+                                        })
+                                        .child(
+                                            canvas(
+                                                move |bounds, _, _| {
+                                                    work_bounds_canvas.set(bounds);
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, ev: &gpui::ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                let b = work_bounds_click.get();
+                                                let anchor = if b.size.width > px(0.) {
+                                                    Point::new(
+                                                        (b.center().x - px(138.)).max(px(8.)),
+                                                        b.bottom() + px(6.),
+                                                    )
+                                                } else {
+                                                    Point::new(
+                                                        (ev.position().x - px(138.)).max(px(8.)),
+                                                        ev.position().y + px(10.),
+                                                    )
+                                                };
+                                                this.open_work_in_menu(anchor, window, cx);
+                                            },
+                                        ))
+                                        .child(work_in_label)
+                                        .child(
+                                            img(self.chevron_down_icon.clone())
+                                                .w(px(10.))
+                                                .h(px(10.)),
+                                        ),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -1877,6 +2110,341 @@ impl AgentPanel {
                     .text_color(v::c(v::DIM))
                     .child("›"),
             )
+    }
+
+    fn flash_work_in_scrollbar(&mut self, cx: &mut Context<Self>) {
+        self.work_in_scroll.visible = true;
+        self.work_in_scroll.seq = self.work_in_scroll.seq.wrapping_add(1);
+        let seq = self.work_in_scroll.seq;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.work_in_scroll.seq == seq {
+                    this.work_in_scroll.visible = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_work_in_menu(
+        &mut self,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.profile_menu = None;
+        self.context_menu = None;
+        self.work_in_menu = Some(anchor);
+        self.work_in_filter
+            .update(cx, |input, cx| input.set_value("", cx));
+        if self.store.read(cx).worktrees().len() > 5 {
+            let focus = self.work_in_filter.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_work_in_menu(&self, anchor: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store.read(cx);
+        let repo_name = if store.repo_name().is_empty() {
+            "Project".to_string()
+        } else {
+            store.repo_name().to_string()
+        };
+        let query = self
+            .work_in_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let all_worktrees = store.worktrees().to_vec();
+        let show_filter = all_worktrees.len() > 5;
+        let filtered: Vec<WorktreeOption> = all_worktrees
+            .into_iter()
+            .filter(|w| {
+                query.is_empty()
+                    || w.branch.to_ascii_lowercase().contains(&query)
+                    || w.path.to_string_lossy().to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+        let current_target = store.work_in_target().cloned();
+        let is_new_selected = matches!(current_target, Some(WorkInTarget::NewWorktree));
+        let home = std::env::var("HOME").ok();
+
+        div()
+            .id("work-in-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.work_in_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(deferred(
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .position(anchor)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id("work-in-menu-card")
+                            .w(px(276.))
+                            .p(px(6.))
+                            .rounded(px(10.))
+                            .bg(v::c(0x181818))
+                            .border_1()
+                            .border_color(v::c(0x303030))
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .pt(px(2.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(v::c(v::MUTED))
+                                    .truncate()
+                                    .child(repo_name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(v::c(v::DIM))
+                                    .child("Work in"),
+                            ),
+                    )
+                    .when(show_filter, |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .h(px(28.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .bg(v::c(v::CONTROL))
+                                .border_1()
+                                .border_color(v::c(v::BORDER))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(img(self.search_icon.clone()).w(px(11.)).h(px(11.)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(self.work_in_filter.clone()),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(
+                                div()
+                                    .id("work-in-scroll")
+                                    .w_full()
+                                    .max_h(px(176.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.work_in_scroll.handle)
+                                    .on_scroll(cx.listener(|this, _, _, cx| {
+                                        this.flash_work_in_scrollbar(cx);
+                                    }))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .children(filtered.into_iter().enumerate().map(|(ix, wt)| {
+                                        let is_selected = matches!(
+                                            &current_target,
+                                            Some(WorkInTarget::Existing(p)) if *p == wt.path
+                                        );
+                                        let raw_path = wt.path.to_string_lossy().to_string();
+                                        let display_path = if let Some(ref h) = home
+                                            && let Some(rest) = raw_path.strip_prefix(h)
+                                        {
+                                            format!("~{rest}")
+                                        } else {
+                                            raw_path
+                                        };
+                                        let wt_path = wt.path.clone();
+
+                                        div()
+                                            .id(("work-in-row", ix))
+                                            .w_full()
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .rounded(px(6.))
+                                            .when(is_selected, |d| d.bg(v::c(v::CONTROL)))
+                                            .hover(|s| s.bg(v::c(v::HOVER)))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let path = wt_path.clone();
+                                                this.store.update(cx, |store, cx| {
+                                                    store.set_work_in(
+                                                        Some(WorkInTarget::Existing(path)),
+                                                        cx,
+                                                    );
+                                                });
+                                                this.work_in_menu = None;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.))
+                                                            .font_weight(if is_selected {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(v::c(v::FG))
+                                                            .truncate()
+                                                            .child(wt.branch),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.))
+                                                            .text_color(v::c(v::DIM))
+                                                            .truncate()
+                                                            .child(display_path),
+                                                    ),
+                                            )
+                                            .when(is_selected, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(v::c(v::PEACH))
+                                                        .child("✓"),
+                                                )
+                                            })
+                                    })),
+                            )
+                            .when(self.work_in_scroll.visible, |el| {
+                                let scroll_for_canvas = self.work_in_scroll.handle.clone();
+                                el.child(
+                                    canvas(
+                                        |_, _, _| {},
+                                        move |bounds, (), window, _| {
+                                            let max_f =
+                                                f32::from(scroll_for_canvas.max_offset().y);
+                                            let vp_f = f32::from(bounds.size.height);
+                                            if max_f <= 0.5 || vp_f <= 16.0 {
+                                                return;
+                                            }
+                                            let cur_f = (-f32::from(scroll_for_canvas.offset().y))
+                                                .clamp(0.0, max_f);
+                                            let track_h = (vp_f - 8.0).max(12.0);
+                                            let thumb_h = (track_h * (vp_f / (max_f + vp_f)))
+                                                .clamp(24.0, track_h);
+                                            let max_travel = (track_h - thumb_h).max(0.0);
+                                            let top_off =
+                                                (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
+                                            let thumb_bounds = gpui::Bounds::new(
+                                                gpui::point(
+                                                    bounds.right() - px(5.0),
+                                                    bounds.top() + px(4.0 + top_off),
+                                                ),
+                                                gpui::size(px(3.5), px(thumb_h)),
+                                            );
+                                            window.paint_quad(gpui::quad(
+                                                thumb_bounds,
+                                                gpui::Corners::all(px(1.75)),
+                                                gpui::hsla(0.0, 0.0, 0.75, 0.35),
+                                                gpui::Edges::default(),
+                                                gpui::transparent_black(),
+                                                gpui::BorderStyle::default(),
+                                            ));
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                            }),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(v::c(v::BORDER)))
+                    .child(
+                        div()
+                            .id("work-in-new-worktree")
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(7.))
+                            .bg(if is_new_selected {
+                                v::c(v::PEACH).opacity(0.12)
+                            } else {
+                                v::c(v::CONTROL)
+                            })
+                            .hover(|s| s.bg(v::c(v::HOVER)))
+                            .cursor(CursorStyle::PointingHand)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |store, cx| {
+                                    store.set_work_in(Some(WorkInTarget::NewWorktree), cx);
+                                });
+                                this.work_in_menu = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(v::c(v::FG))
+                                            .child("Work in a New Worktree"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(v::c(v::MUTED))
+                                            .child("Keeps your checkout untouched"),
+                                    ),
+                            )
+                            .when(is_new_selected, |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(v::c(v::PEACH))
+                                        .child("✓"),
+                                )
+                            }),
+                    ),
+                    ),
+            ))
     }
 
     fn render_profile_menu(
@@ -2056,7 +2624,7 @@ impl AgentPanel {
                                             .id("profile-menu-new")
                                             .w_full()
                                             .px(px(8.))
-                                            .py(px(5.))
+                                            .py(px(4.))
                                             .rounded(px(6.))
                                             .hover(|s| s.bg(v::c(v::HOVER)))
                                             .cursor(CursorStyle::PointingHand)
@@ -2687,6 +3255,9 @@ impl AgentPanel {
             })
             .when_some(self.profile_menu.as_ref(), |d, menu| {
                 d.child(self.render_profile_menu(menu, cx))
+            })
+            .when_some(self.work_in_menu, |d, anchor| {
+                d.child(self.render_work_in_menu(anchor, cx))
             })
     }
 }

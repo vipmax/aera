@@ -141,7 +141,17 @@ fn scaled_bounds(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
 
 /// Renders an animated, dual-layer rotating conic aura positioned around an avatar of `avatar_size`.
 pub fn render_agent_aura(id_prefix: impl Into<SharedString>, avatar_size: f32) -> AnyElement {
+    render_agent_aura_with_fade(id_prefix, avatar_size, false)
+}
+
+/// Renders the agent aura, optionally fading opacity smoothly to 0 when `fading` is true.
+pub fn render_agent_aura_with_fade(
+    id_prefix: impl Into<SharedString>,
+    avatar_size: f32,
+    fading: bool,
+) -> AnyElement {
     let prefix = id_prefix.into();
+    let fade_id: SharedString = format!("{prefix}-fadeout").into();
     let pad = aura_padding(avatar_size);
     let aura_size = avatar_size + pad * 2.0;
 
@@ -209,7 +219,7 @@ pub fn render_agent_aura(id_prefix: impl Into<SharedString>, avatar_size: f32) -
             },
         );
 
-    div()
+    let aura = div()
         .absolute()
         .left(px(-pad))
         .top(px(-pad))
@@ -233,6 +243,18 @@ pub fn render_agent_aura(id_prefix: impl Into<SharedString>, avatar_size: f32) -
                     .h(px(s))
                     .opacity(alpha)
             },
-        )
-        .into_any_element()
+        );
+
+    if fading {
+        div()
+            .absolute()
+            .inset_0()
+            .child(aura)
+            .with_animation(fade_id, Animation::new(Duration::from_millis(450)), |el, t| {
+                el.opacity((1.0 - t).max(0.0))
+            })
+            .into_any_element()
+    } else {
+        aura.into_any_element()
+    }
 }

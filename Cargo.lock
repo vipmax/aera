@@ -82,6 +82,7 @@ dependencies = [
 name = "aera-agent-chat"
 version = "0.1.0"
 dependencies = [
+ "aera-multibuffer",
  "agent-client-protocol",
  "async-channel",
  "flate2",

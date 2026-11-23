@@ -24,9 +24,9 @@ pub use multibuffer::{
 };
 pub use syntax::{HighlightSpan, SyntaxHighlighter, TokenType};
 pub use theme::MultiBufferTheme;
-pub use view::MultiBufferView;
+pub use view::{DisplayPoint, MultiBufferView, Selection};
 
 /// Registers key bindings and global resources required by [`MultiBufferView`].
-pub fn init(_cx: &mut App) {
-    // Reserved for future navigation / copy / edit key bindings.
+pub fn init(cx: &mut App) {
+    view::bind_keys(cx);
 }

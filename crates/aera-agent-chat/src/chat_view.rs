@@ -22,6 +22,7 @@ use crate::acp_client::{
     AcpCommand, AcpEvent, AcpLaunchConfig, PermissionOptionChoice, run_acp_connection,
 };
 use crate::acp_mock;
+use crate::blocks_ui::AuraState;
 use crate::chat_selection::SelectionMode;
 use crate::model::{AuthorRole, ChatSessionModel, ListOp};
 use crate::selection::{ChatSelection, PostListSync, PrepaintReset, RenderedTextBlock};
@@ -109,8 +110,13 @@ pub struct ChatView {
     pub(crate) last_escape_at: Option<Instant>,
     scrollbar_visible: bool,
     scrollbar_seq: u64,
+    pub fading_aura_turn: Option<i32>,
+    fading_aura_seq: usize,
     pub(crate) config_menu: Option<ConfigMenuState>,
     saved_config_options: BTreeMap<String, String>,
+    pub(crate) tool_multibuffers:
+        RefCell<BTreeMap<u64, (usize, Entity<aera_multibuffer::MultiBufferView>)>>,
+    pub(crate) tool_mb_theme: Arc<aera_multibuffer::MultiBufferTheme>,
     show_titlebar: bool,
     is_top_aligned: bool,
     pub is_connecting: bool,
@@ -120,6 +126,15 @@ pub struct ChatView {
     mock_stream_task: Option<gpui::Task<()>>,
     _acp_tasks: Vec<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+fn tool_multibuffer_theme() -> aera_multibuffer::MultiBufferTheme {
+    let mut theme = aera_multibuffer::MultiBufferTheme::vesper();
+    theme.bg_editor = gpui::rgb(v::SURFACE);
+    theme.bg_file_header = gpui::rgb(v::CONTROL);
+    theme.bg_hunk_header = gpui::rgb(v::SURFACE);
+    theme.border = gpui::rgb(v::BORDER);
+    theme
 }
 
 impl ChatView {
@@ -242,8 +257,12 @@ impl ChatView {
             last_escape_at: None,
             scrollbar_visible: false,
             scrollbar_seq: 0,
+            fading_aura_turn: None,
+            fading_aura_seq: 0,
             config_menu: None,
             saved_config_options: BTreeMap::new(),
+            tool_multibuffers: RefCell::new(BTreeMap::new()),
+            tool_mb_theme: Arc::new(tool_multibuffer_theme()),
             show_titlebar: true,
             is_top_aligned: false,
             is_connecting: false,
@@ -353,8 +372,12 @@ impl ChatView {
             last_escape_at: None,
             scrollbar_visible: false,
             scrollbar_seq: 0,
+            fading_aura_turn: None,
+            fading_aura_seq: 0,
             config_menu: None,
             saved_config_options: BTreeMap::new(),
+            tool_multibuffers: RefCell::new(BTreeMap::new()),
+            tool_mb_theme: Arc::new(tool_multibuffer_theme()),
             show_titlebar: false,
             is_top_aligned: true,
             is_connecting: true,
@@ -424,18 +447,24 @@ impl ChatView {
                 self.model.config_options = opts;
             }
             AcpEvent::TurnFinished { stop_reason } => {
+                let prev_turn = self.model.active_streaming_turn_id();
                 let ops = self.model.finish_acp_turn(format!("Ready · {stop_reason}"));
                 self.apply_ops(ops);
+                self.start_aura_fade_if_needed(prev_turn, cx);
             }
             AcpEvent::Error(err) => {
+                let prev_turn = self.model.active_streaming_turn_id();
                 self.is_connecting = false;
                 let ops = self.model.push_system_error(&err);
                 self.apply_ops(ops);
+                self.start_aura_fade_if_needed(prev_turn, cx);
             }
             AcpEvent::Disconnected => {
+                let prev_turn = self.model.active_streaming_turn_id();
                 self.is_connecting = false;
                 let ops = self.model.finish_acp_turn("Disconnected");
                 self.apply_ops(ops);
+                self.start_aura_fade_if_needed(prev_turn, cx);
                 self.acp_cmd_tx = None;
                 self.pending_permission = None;
             }
@@ -457,8 +486,10 @@ impl ChatView {
         }
         self.mock_stream_task.take();
         if self.model.is_streaming {
+            let prev_turn = self.model.active_streaming_turn_id();
             let ops = self.model.finish_acp_turn("Cancelled");
             self.apply_ops(ops);
+            self.start_aura_fade_if_needed(prev_turn, cx);
             cx.notify();
         }
     }
@@ -488,6 +519,34 @@ impl ChatView {
         if self.config_menu.take().is_some() {
             cx.notify();
         }
+    }
+
+    fn start_aura_fade_if_needed(
+        &mut self,
+        prev_active_turn: Option<i32>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(turn_id) = prev_active_turn else {
+            return;
+        };
+        if self.model.active_streaming_turn_id().is_some() {
+            return;
+        }
+        self.fading_aura_turn = Some(turn_id);
+        self.fading_aura_seq = self.fading_aura_seq.wrapping_add(1);
+        let seq = self.fading_aura_seq;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(460))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.fading_aura_seq == seq {
+                    this.fading_aura_turn = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn flash_scrollbar(&mut self, cx: &mut Context<Self>) {
@@ -717,6 +776,19 @@ impl ChatView {
             });
             return;
         }
+        if !self.is_top_aligned
+            && self.list_state.viewport_bounds().size.height > px(1.)
+            && self.list_state.max_offset_for_scrollbar().y <= px(0.)
+        {
+            let total = self.model.items.len() + 1;
+            self.list_state = ListState::new(total, ListAlignment::Top, px(400.)).measure_all();
+            self.is_top_aligned = true;
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+            return;
+        }
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
 
@@ -733,8 +805,14 @@ impl ChatView {
             match op {
                 ListOp::Splice { range, count } => self.list_state.splice(range, count),
                 ListOp::Remeasure(range) => {
+                    let prev_top = self.list_state.logical_scroll_top();
+                    let was_scrolled_up = prev_top.item_ix < self.list_state.item_count();
+                    let touches_top = was_scrolled_up && range.contains(&prev_top.item_ix);
                     let count = range.len();
                     self.list_state.splice(range, count);
+                    if touches_top {
+                        self.list_state.scroll_to(prev_top);
+                    }
                 }
                 ListOp::Reset(count) => self.list_state.reset(count + 1),
             }
@@ -893,8 +971,10 @@ impl ChatView {
             for (delay, notif) in steps {
                 cx.background_executor().timer(delay).await;
                 let _ = this.update(cx, |view, cx| {
+                    let prev_turn = view.model.active_streaming_turn_id();
                     let ops = view.model.apply_acp_notification(notif);
                     view.apply_ops(ops);
+                    view.start_aura_fade_if_needed(prev_turn, cx);
                     cx.notify();
                 });
             }
@@ -1374,10 +1454,21 @@ impl Render for ChatView {
         .min_h_0()
         .overflow_hidden();
 
-        let sticky_has_aura = sticky.is_sticking
-            && sticky.active_role == AuthorRole::Agent
-            && self.model.active_streaming_turn_id().is_some()
-            && sticky.active_turn_id == self.model.active_streaming_turn_id();
+        let sticky_aura_state = if sticky.is_sticking && sticky.active_role == AuthorRole::Agent {
+            if self.model.active_streaming_turn_id().is_some()
+                && sticky.active_turn_id == self.model.active_streaming_turn_id()
+            {
+                AuraState::Active
+            } else if self.fading_aura_turn.is_some()
+                && sticky.active_turn_id == self.fading_aura_turn
+            {
+                AuraState::Fading
+            } else {
+                AuraState::Hidden
+            }
+        } else {
+            AuraState::Hidden
+        };
         let sticky_avatar_el = if sticky.is_sticking {
             Some(
                 div()
@@ -1386,7 +1477,7 @@ impl Render for ChatView {
                     .top(sticky.sticky_y)
                     .child(self.render_avatar_with_aura(
                         &sticky.active_role,
-                        sticky_has_aura,
+                        sticky_aura_state,
                         "chat-sticky-aura",
                         cx,
                     )),

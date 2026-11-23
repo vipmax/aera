@@ -1,4 +1,4 @@
-use gpui::{Rgba, rgb};
+use gpui::{Rgba, rgb, rgba};
 
 /// Color palette used to render [`crate::MultiBufferView`].
 #[derive(Clone, Debug)]
@@ -9,6 +9,8 @@ pub struct MultiBufferTheme {
     pub bg_line_added: Rgba,
     pub bg_line_deleted: Rgba,
     pub border: Rgba,
+    pub cursor: Rgba,
+    pub selection_bg: Rgba,
 
     pub fg_primary: Rgba,
     pub fg_secondary: Rgba,
@@ -51,6 +53,8 @@ impl MultiBufferTheme {
             bg_line_added: rgb(0x192e26),
             bg_line_deleted: rgb(0x342121),
             border: rgb(0x282828),
+            cursor: rgb(0xffc799),
+            selection_bg: rgba(0x273747bf),
 
             fg_primary: rgb(0xffffff),
             fg_secondary: rgb(0xb2b2b2),
@@ -87,6 +91,8 @@ impl MultiBufferTheme {
             bg_line_added: rgb(0x233a2a),
             bg_line_deleted: rgb(0x412227),
             border: rgb(0x373534),
+            cursor: rgb(0xebedf5),
+            selection_bg: rgba(0x3d7ae048),
 
             fg_primary: rgb(0xebedf5),
             fg_secondary: rgb(0xa0a2aa),

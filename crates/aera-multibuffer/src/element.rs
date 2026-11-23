@@ -2,7 +2,9 @@ use crate::display::{DisplayMap, ResolvedDisplayLine};
 use crate::multibuffer::{DiffLineKind, FileDiffStatus};
 use crate::syntax::{SyntaxHighlighter, TokenType};
 use crate::theme::MultiBufferTheme;
-use crate::view::MultiBufferView;
+use crate::view::{
+    DisplayPoint, MultiBufferView, Selection, SelectionMode, clamp_char_boundary, word_range_at,
+};
 use gpui::{
     App, Bounds, DispatchPhase, Element, Entity, GlobalElementId, Hitbox, HitboxBehavior,
     InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -194,6 +196,7 @@ impl Element for MultiBufferElement {
 
         // Clamp scroll if content shrank (e.g. after collapsing a file)
         self.view.update(cx, |this, _| {
+            this.last_viewport_height = viewport_h;
             if this.target_scroll_y > max_scroll {
                 this.target_scroll_y = max_scroll;
             }
@@ -202,9 +205,12 @@ impl Element for MultiBufferElement {
             }
         });
 
-        // 0. Header click -> toggle collapse (normal headers & sticky header)
+        // 0. Header click -> toggle collapse (normal headers & sticky header),
+        //    and code click -> place cursor / start selection
         let view_click = self.view.clone();
         let click_dm = self.display_map.clone();
+        let click_theme = self.theme.clone();
+        let click_cache = self.cache.clone();
         let click_hitbox = hitbox.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble
@@ -267,7 +273,189 @@ impl Element for MultiBufferElement {
                         this.toggle_collapse(target_excerpt, cx);
                     });
                     cx.stop_propagation();
+                    return;
                 }
+            }
+
+            // Not a header: focus and place cursor / start selection on nearest code line
+            let pt = {
+                let mut cache_ref = click_cache.borrow_mut();
+                hit_test_code_position(
+                    event.position,
+                    bounds,
+                    current_scroll,
+                    &click_dm,
+                    &mut cache_ref,
+                    &click_theme,
+                    window,
+                    true,
+                )
+            };
+
+            view_click.update(cx, |this, cx| {
+                window.focus(&this.focus_handle, cx);
+                this.goal_char_col = None;
+
+                if let Some(pt) = pt {
+                    let line_text = this.code_line_text(pt.row).unwrap_or("");
+                    if event.modifiers.shift {
+                        let anchor = this.selection.map_or(pt, |s| s.anchor);
+                        this.selection = Some(Selection { anchor, head: pt });
+                        this.selection_mode = SelectionMode::Char;
+                    } else if event.click_count >= 3 {
+                        this.selection = Some(Selection {
+                            anchor: DisplayPoint::new(pt.row, 0),
+                            head: DisplayPoint::new(pt.row, line_text.len()),
+                        });
+                        this.selection_mode = SelectionMode::Line { base_row: pt.row };
+                    } else if event.click_count == 2 {
+                        let word = word_range_at(line_text, pt.col);
+                        let base_start = DisplayPoint::new(pt.row, word.start);
+                        let base_end = DisplayPoint::new(pt.row, word.end);
+                        this.selection = Some(Selection {
+                            anchor: base_start,
+                            head: base_end,
+                        });
+                        this.selection_mode = SelectionMode::Word {
+                            base_start,
+                            base_end,
+                        };
+                    } else {
+                        this.selection = Some(Selection::caret(pt));
+                        this.selection_mode = SelectionMode::Char;
+                    }
+                    this.is_selecting = true;
+                }
+                cx.notify();
+                cx.stop_propagation();
+            });
+        });
+
+        // 0b. Selection drag (MouseMove) & release (MouseUp)
+        let view_sel_move = self.view.clone();
+        let move_dm = self.display_map.clone();
+        let move_theme = self.theme.clone();
+        let move_cache = self.cache.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let (is_selecting, current_scroll, anchor_row, mode) = {
+                let v = view_sel_move.read(cx);
+                (
+                    v.is_selecting,
+                    v.current_scroll_y,
+                    v.selection.map_or(0, |s| s.anchor.row),
+                    v.selection_mode,
+                )
+            };
+            if !is_selecting {
+                return;
+            }
+            if !event.dragging() {
+                view_sel_move.update(cx, |this, cx| {
+                    this.is_selecting = false;
+                    cx.notify();
+                });
+                return;
+            }
+
+            let rel_y = f32::from(event.position.y - bounds.origin.y);
+            let raw_line = ((current_scroll + f64::from(rel_y)) / f64::from(LINE_HEIGHT))
+                .floor()
+                .max(0.0) as usize;
+            let prefer_down = raw_line >= anchor_row;
+
+            let pt = {
+                let mut cache_ref = move_cache.borrow_mut();
+                hit_test_code_position(
+                    event.position,
+                    bounds,
+                    current_scroll,
+                    &move_dm,
+                    &mut cache_ref,
+                    &move_theme,
+                    window,
+                    prefer_down,
+                )
+            };
+
+            if let Some(pt) = pt {
+                view_sel_move.update(cx, |this, cx| {
+                    let line_text = this.code_line_text(pt.row).unwrap_or("");
+                    let next_sel = match mode {
+                        SelectionMode::Char => Selection {
+                            anchor: this.selection.map_or(pt, |s| s.anchor),
+                            head: pt,
+                        },
+                        SelectionMode::Word {
+                            base_start,
+                            base_end,
+                        } => {
+                            let word = word_range_at(line_text, pt.col);
+                            let w_start = DisplayPoint::new(pt.row, word.start);
+                            let w_end = DisplayPoint::new(pt.row, word.end);
+                            if pt < base_start {
+                                Selection {
+                                    anchor: base_end,
+                                    head: w_start,
+                                }
+                            } else {
+                                Selection {
+                                    anchor: base_start,
+                                    head: w_end,
+                                }
+                            }
+                        }
+                        SelectionMode::Line { base_row } => {
+                            let base_len = this.code_line_text(base_row).map_or(0, str::len);
+                            if pt.row < base_row {
+                                Selection {
+                                    anchor: DisplayPoint::new(base_row, base_len),
+                                    head: DisplayPoint::new(pt.row, 0),
+                                }
+                            } else {
+                                Selection {
+                                    anchor: DisplayPoint::new(base_row, 0),
+                                    head: DisplayPoint::new(pt.row, line_text.len()),
+                                }
+                            }
+                        }
+                    };
+                    this.selection = Some(next_sel);
+                    this.goal_char_col = None;
+
+                    // Gentle auto-scroll when dragging above or below viewport
+                    if event.position.y < bounds.origin.y {
+                        let overscroll = f64::from(f32::from(bounds.origin.y - event.position.y));
+                        let next_scroll = (this.current_scroll_y - overscroll.min(24.0)).max(0.0);
+                        this.current_scroll_y = next_scroll;
+                        this.target_scroll_y = next_scroll;
+                    } else if event.position.y > bounds.origin.y + bounds.size.height {
+                        let overscroll = f64::from(f32::from(
+                            event.position.y - (bounds.origin.y + bounds.size.height),
+                        ));
+                        let next_scroll =
+                            (this.current_scroll_y + overscroll.min(24.0)).min(max_scroll);
+                        this.current_scroll_y = next_scroll;
+                        this.target_scroll_y = next_scroll;
+                    }
+
+                    cx.notify();
+                    cx.stop_propagation();
+                });
+            }
+        });
+
+        let view_sel_up = self.view.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+            if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                view_sel_up.update(cx, |this, cx| {
+                    if this.is_selecting {
+                        this.is_selecting = false;
+                        cx.notify();
+                    }
+                });
             }
         });
 
@@ -473,6 +661,10 @@ impl Element for MultiBufferElement {
 
         let code_font = font(CODE_FONT);
         let version = self.display_map.multi_buffer.version;
+        let (selection, is_focused) = {
+            let v = self.view.read(cx);
+            (v.selection, v.focus_handle.is_focused(window))
+        };
         let mut cache_ref = self.cache.borrow_mut();
 
         // 5. Render visible lines with cache lookup
@@ -570,54 +762,8 @@ impl Element for MultiBufferElement {
                             None,
                         );
 
-                        let mut runs = Vec::new();
-                        if text.is_empty() {
-                            runs.push(TextRun {
-                                len: 0,
-                                font: code_font.clone(),
-                                color: theme.fg_primary.into(),
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            });
-                        } else {
-                            let spans = SyntaxHighlighter::tokenize(text, language);
-                            for span in spans {
-                                if span.range.is_empty() {
-                                    continue;
-                                }
-                                let token_color = match span.token_type {
-                                    TokenType::Keyword => theme.syn_keyword,
-                                    TokenType::Type => theme.syn_type,
-                                    TokenType::Function => theme.syn_function,
-                                    TokenType::String => theme.syn_string,
-                                    TokenType::Number => theme.syn_number,
-                                    TokenType::Comment => theme.syn_comment,
-                                    TokenType::Property => theme.syn_property,
-                                    TokenType::Operator => theme.syn_operator,
-                                    TokenType::Punctuation => theme.syn_punctuation,
-                                    TokenType::Plain => theme.fg_primary,
-                                };
-                                runs.push(TextRun {
-                                    len: span.range.len(),
-                                    font: match span.token_type {
-                                        TokenType::Keyword => code_font.clone().bold(),
-                                        _ => code_font.clone(),
-                                    },
-                                    color: token_color.into(),
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                });
-                            }
-                        }
-
-                        let text_shaped = window.text_system().shape_line(
-                            SharedString::from(text.to_string()),
-                            px(13.0),
-                            &runs,
-                            None,
-                        );
+                        let text_shaped =
+                            shape_code_text(text, language, &code_font, theme, window);
 
                         CachedLine::Code {
                             bg,
@@ -701,6 +847,34 @@ impl Element for MultiBufferElement {
                             );
                             window.paint_quad(fill(ind_bounds, *ind_color));
                         }
+                        let text_origin_x = row_bounds.origin.x + px(GUTTER_WIDTH + 6.0);
+                        if let Some(sel) = selection
+                            && !sel.is_empty()
+                        {
+                            let (start, end) = sel.range();
+                            if line_idx >= start.row && line_idx <= end.row {
+                                let x_start = if line_idx == start.row {
+                                    text_origin_x + text.x_for_index(start.col)
+                                } else {
+                                    text_origin_x
+                                };
+                                let x_end = if line_idx == end.row {
+                                    text_origin_x + text.x_for_index(end.col)
+                                } else {
+                                    text_origin_x + text.width + px(6.0)
+                                };
+                                let max_x = row_bounds.origin.x + row_bounds.size.width;
+                                let clamped_start = x_start.min(max_x);
+                                let clamped_end = x_end.min(max_x);
+                                if clamped_end > clamped_start {
+                                    let sel_bounds = Bounds::new(
+                                        point(clamped_start, exact_top),
+                                        size(clamped_end - clamped_start, line_h),
+                                    );
+                                    window.paint_quad(fill(sel_bounds, theme.selection_bg));
+                                }
+                            }
+                        }
                         if let Some(gutter_shaped) = gutter {
                             let _ = gutter_shaped.paint(
                                 point(row_bounds.origin.x + px(6.0), exact_top),
@@ -712,13 +886,24 @@ impl Element for MultiBufferElement {
                             );
                         }
                         let _ = text.paint(
-                            point(row_bounds.origin.x + px(GUTTER_WIDTH + 6.0), exact_top),
+                            point(text_origin_x, exact_top),
                             line_h,
                             TextAlign::Left,
                             None,
                             window,
                             cx,
                         );
+                        if is_focused
+                            && let Some(sel) = selection
+                            && sel.head.row == line_idx
+                        {
+                            let cursor_x = text_origin_x + text.x_for_index(sel.head.col);
+                            let cursor_bounds = Bounds::new(
+                                point(cursor_x, exact_top + px(2.0)),
+                                size(px(2.0), line_h - px(4.0)),
+                            );
+                            window.paint_quad(fill(cursor_bounds, theme.cursor));
+                        }
                     }
                 }
             }
@@ -970,4 +1155,137 @@ fn paint_chevron(center: Point<Pixels>, is_collapsed: bool, color: gpui::Hsla, w
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_test_code_position(
+    pos: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    current_scroll: f64,
+    display_map: &DisplayMap,
+    cache: &mut ShapeCache,
+    theme: &MultiBufferTheme,
+    window: &mut Window,
+    prefer_down: bool,
+) -> Option<DisplayPoint> {
+    let total_lines = display_map.total_display_lines();
+    if total_lines == 0 {
+        return None;
+    }
+
+    let rel_y = f32::from(pos.y - bounds.origin.y);
+    let raw_line = ((current_scroll + f64::from(rel_y)) / f64::from(LINE_HEIGHT))
+        .floor()
+        .max(0.0) as usize;
+    let clamped = raw_line.min(total_lines - 1);
+
+    let code_row = find_nearest_code_line(display_map, clamped, prefer_down)?;
+    let ResolvedDisplayLine::Code { text, language, .. } =
+        display_map.resolve_display_line(code_row)?
+    else {
+        return None;
+    };
+
+    let rel_x = (pos.x - (bounds.origin.x + px(GUTTER_WIDTH + 6.0))).max(px(0.0));
+    let version = display_map.multi_buffer.version;
+
+    let col = if let Some(CachedLine::Code { text: shaped, .. }) = cache.get(code_row, version) {
+        shaped.closest_index_for_x(rel_x)
+    } else {
+        let code_font = font(CODE_FONT);
+        let shaped = shape_code_text(text, language, &code_font, theme, window);
+        shaped.closest_index_for_x(rel_x)
+    };
+
+    Some(DisplayPoint::new(
+        code_row,
+        clamp_char_boundary(text, col),
+    ))
+}
+
+fn find_nearest_code_line(
+    display_map: &DisplayMap,
+    row: usize,
+    prefer_down: bool,
+) -> Option<usize> {
+    let total = display_map.total_display_lines();
+    if total == 0 {
+        return None;
+    }
+    let clamped = row.min(total - 1);
+    let is_code = |idx: usize| {
+        matches!(
+            display_map.resolve_display_line(idx),
+            Some(ResolvedDisplayLine::Code { .. })
+        )
+    };
+    if is_code(clamped) {
+        return Some(clamped);
+    }
+    if prefer_down {
+        ((clamped + 1)..total)
+            .find(|&i| is_code(i))
+            .or_else(|| (0..clamped).rev().find(|&i| is_code(i)))
+    } else {
+        (0..clamped)
+            .rev()
+            .find(|&i| is_code(i))
+            .or_else(|| ((clamped + 1)..total).find(|&i| is_code(i)))
+    }
+}
+
+fn shape_code_text(
+    text: &str,
+    language: &'static str,
+    code_font: &gpui::Font,
+    theme: &MultiBufferTheme,
+    window: &mut Window,
+) -> ShapedLine {
+    let mut runs = Vec::new();
+    if text.is_empty() {
+        runs.push(TextRun {
+            len: 0,
+            font: code_font.clone(),
+            color: theme.fg_primary.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    } else {
+        let spans = SyntaxHighlighter::tokenize(text, language);
+        for span in spans {
+            if span.range.is_empty() {
+                continue;
+            }
+            let token_color = match span.token_type {
+                TokenType::Keyword => theme.syn_keyword,
+                TokenType::Type => theme.syn_type,
+                TokenType::Function => theme.syn_function,
+                TokenType::String => theme.syn_string,
+                TokenType::Number => theme.syn_number,
+                TokenType::Comment => theme.syn_comment,
+                TokenType::Property => theme.syn_property,
+                TokenType::Operator => theme.syn_operator,
+                TokenType::Punctuation => theme.syn_punctuation,
+                TokenType::Plain => theme.fg_primary,
+            };
+            runs.push(TextRun {
+                len: span.range.len(),
+                font: match span.token_type {
+                    TokenType::Keyword => code_font.clone().bold(),
+                    _ => code_font.clone(),
+                },
+                color: token_color.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+    }
+    window.text_system().shape_line(
+        SharedString::from(text.to_string()),
+        px(13.0),
+        &runs,
+        None,
+    )
 }

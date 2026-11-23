@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 gpui = { workspace = true }
+aera-multibuffer = { workspace = true }
 agent-client-protocol = { workspace = true }
 async-channel = "2.5"
 futures = "0.3"
