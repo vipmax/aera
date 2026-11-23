@@ -110,6 +110,22 @@ pub fn load_repo_snapshot_for_target(
     }
 }
 
+/// Loads the unified patch diff of a single commit (`hash`) into a [`GitRepoSnapshot`].
+pub fn load_commit_diff_snapshot(repo_root: &Path, hash: &str) -> GitRepoSnapshot {
+    let raw_bytes = Command::new("git")
+        .args(["show", "--format=", "--patch", "-m", "--first-parent", hash])
+        .current_dir(repo_root)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map_or_default(|out| out.stdout);
+    let (multi_buffer, files) = parse_diff_bytes(&raw_bytes, &HashSet::new(), false);
+    GitRepoSnapshot {
+        files,
+        multi_buffer,
+    }
+}
+
 /// Loads current branch, local branches, and worktrees for `repo_root`.
 pub fn load_branch_metadata(repo_root: &Path) -> GitBranchMetadata {
     let current_branch = Command::new("git")
