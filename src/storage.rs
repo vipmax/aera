@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use aera_agent_chat::SavedAgentSession;
 use rusqlite::{Connection, Result, params};
 
 use crate::content::PanelContent;
@@ -77,7 +78,22 @@ impl Database {
             CREATE TABLE IF NOT EXISTS app_state (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS agent_sessions (
+                id            TEXT PRIMARY KEY,
+                agent_id      TEXT NOT NULL,
+                agent_name    TEXT NOT NULL,
+                profile       TEXT NOT NULL,
+                cwd           TEXT NOT NULL,
+                title         TEXT NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                prompt_count  INTEGER NOT NULL DEFAULT 0,
+                items_json    TEXT NOT NULL,
+                created_at    INTEGER NOT NULL,
+                updated_at    INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_sessions_cwd_updated
+                ON agent_sessions (cwd, updated_at DESC);",
         )?;
         Ok(Self { conn })
     }
@@ -229,6 +245,97 @@ impl Database {
         )?;
         Ok(())
     }
+
+    /// Loads saved agent sessions ordered by most recently updated first.
+    /// When `cwd` is `Some`, filters to sessions belonging to that directory.
+    pub fn load_agent_sessions(&self, cwd: Option<&str>) -> Result<Vec<SavedAgentSession>> {
+        let map_row = |row: &rusqlite::Row<'_>| -> Result<SavedAgentSession> {
+            let msg_count: i64 = row.get(6)?;
+            let prompt_count: i64 = row.get(7)?;
+            Ok(SavedAgentSession {
+                id: row.get(0)?,
+                agent_id: row.get(1)?,
+                agent_name: row.get(2)?,
+                profile: row.get(3)?,
+                cwd: row.get(4)?,
+                title: row.get(5)?,
+                message_count: usize::try_from(msg_count).unwrap_or(0),
+                prompt_count: usize::try_from(prompt_count).unwrap_or(0),
+                items_json: row.get(8)?,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        };
+
+        let mut sessions = Vec::new();
+        if let Some(dir) = cwd {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, agent_id, agent_name, profile, cwd, title,
+                        message_count, prompt_count, items_json, created_at, updated_at
+                 FROM agent_sessions
+                 WHERE cwd = ?1
+                 ORDER BY updated_at DESC",
+            )?;
+            let mut rows = stmt.query(params![dir])?;
+            while let Some(row) = rows.next()? {
+                sessions.push(map_row(row)?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, agent_id, agent_name, profile, cwd, title,
+                        message_count, prompt_count, items_json, created_at, updated_at
+                 FROM agent_sessions
+                 ORDER BY updated_at DESC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                sessions.push(map_row(row)?);
+            }
+        }
+        Ok(sessions)
+    }
+
+    /// Inserts or updates a persisted agent session.
+    pub fn upsert_agent_session(&mut self, session: &SavedAgentSession) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO agent_sessions (
+                id, agent_id, agent_name, profile, cwd, title,
+                message_count, prompt_count, items_json, created_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                agent_id      = excluded.agent_id,
+                agent_name    = excluded.agent_name,
+                profile       = excluded.profile,
+                cwd           = excluded.cwd,
+                title         = excluded.title,
+                message_count = excluded.message_count,
+                prompt_count  = excluded.prompt_count,
+                items_json    = excluded.items_json,
+                updated_at    = excluded.updated_at",
+            params![
+                session.id,
+                session.agent_id,
+                session.agent_name,
+                session.profile,
+                session.cwd,
+                session.title,
+                i64::try_from(session.message_count).unwrap_or(i64::MAX),
+                i64::try_from(session.prompt_count).unwrap_or(i64::MAX),
+                session.items_json,
+                session.created_at,
+                session.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a persisted agent session by id.
+    pub fn delete_agent_session(&mut self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM agent_sessions WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -329,5 +436,49 @@ mod tests {
                 .map(String::as_str),
             Some("gemini-4-hydrogen")
         );
+    }
+
+    #[test]
+    fn saves_loads_and_deletes_agent_sessions() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let s1 = SavedAgentSession {
+            id: "sess-1".to_string(),
+            agent_id: "claude-acp".to_string(),
+            agent_name: "Claude".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/repo-a".to_string(),
+            title: "Fix bug".to_string(),
+            message_count: 4,
+            prompt_count: 2,
+            items_json: "[]".to_string(),
+            created_at: 100,
+            updated_at: 200,
+        };
+        let s2 = SavedAgentSession {
+            id: "sess-2".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock Agent".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/repo-b".to_string(),
+            title: "Other repo".to_string(),
+            message_count: 2,
+            prompt_count: 1,
+            items_json: "[]".to_string(),
+            created_at: 150,
+            updated_at: 300,
+        };
+
+        db.upsert_agent_session(&s1).expect("insert s1");
+        db.upsert_agent_session(&s2).expect("insert s2");
+
+        let repo_a = db.load_agent_sessions(Some("/tmp/repo-a")).expect("load a");
+        assert_eq!(repo_a, vec![s1.clone()]);
+
+        let all = db.load_agent_sessions(None).expect("load all");
+        assert_eq!(all, vec![s2.clone(), s1]);
+
+        db.delete_agent_session("sess-2").expect("delete s2");
+        let after_del = db.load_agent_sessions(None).expect("after del");
+        assert_eq!(after_del.len(), 1);
     }
 }

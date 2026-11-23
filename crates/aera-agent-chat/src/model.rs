@@ -6,6 +6,7 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, PlanEntryStatus, SessionId, SessionNotification, SessionUpdate, ToolCallContent,
     ToolCallLocation, ToolCallStatus, ToolCallUpdateFields, ToolKind,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::acp_mock::{
     initial_mock_notifications, stress_mock_notifications, stress_tools_notifications,
@@ -13,7 +14,7 @@ use crate::acp_mock::{
 use crate::markdown::{ParsedBlockKind, split_markdown_blocks};
 use crate::text_input::PromptPart;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     Text,
     Heading,
@@ -27,27 +28,28 @@ pub enum BlockKind {
     Loading,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthorRole {
     User,
     Agent,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanLine {
+    #[serde(skip)]
     pub mark: &'static str,
     pub done: bool,
     pub in_progress: bool,
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigOptionValue {
     pub value: String,
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionConfigOption {
     pub id: String,
     pub name: String,
@@ -134,7 +136,7 @@ pub fn default_mock_config_options() -> Vec<SessionConfigOption> {
     ]
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatBlockItem {
     pub id: u64,
     pub kind: BlockKind,
@@ -151,6 +153,7 @@ pub struct ChatBlockItem {
     pub tool_status: String,
     pub tool_detail: String,
     pub plan_lines: Vec<PlanLine>,
+    #[serde(skip)]
     pub image: Option<Arc<gpui::Image>>,
     pub image_size: Option<(u32, u32)>,
     pub expanded: bool,
@@ -222,8 +225,6 @@ pub struct ChatSessionModel {
     active_group_id: Option<i32>,
     active_group_header_idx: Option<usize>,
     active_group_counts: Vec<(String, usize)>,
-    pending_single_tool_idx: Option<usize>,
-    pending_single_tool_cat: Option<String>,
     collapsed_groups: HashMap<i32, Vec<ChatBlockItem>>,
 
     tool_index_by_id: HashMap<String, usize>,
@@ -256,8 +257,6 @@ impl Default for ChatSessionModel {
             active_group_id: None,
             active_group_header_idx: None,
             active_group_counts: Vec::new(),
-            pending_single_tool_idx: None,
-            pending_single_tool_cat: None,
             collapsed_groups: HashMap::new(),
             tool_index_by_id: HashMap::new(),
             stress_batch: 3,
@@ -272,6 +271,46 @@ impl Default for ChatSessionModel {
 }
 
 impl ChatSessionModel {
+    pub fn serialize_items(&self) -> String {
+        let persistable: Vec<&ChatBlockItem> = self
+            .items
+            .iter()
+            .filter(|item| item.kind != BlockKind::Loading)
+            .collect();
+        serde_json::to_string(&persistable).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    pub fn restore_items(&mut self, json: &str) -> ListOp {
+        let Ok(mut items) = serde_json::from_str::<Vec<ChatBlockItem>>(json) else {
+            return ListOp::Reset(self.items.len());
+        };
+        items.retain(|item| item.kind != BlockKind::Loading);
+        let mut max_id = 0u64;
+        let mut max_turn = 0i32;
+        let mut max_group = 0i32;
+        for item in &mut items {
+            max_id = max_id.max(item.id);
+            max_turn = max_turn.max(item.turn_id);
+            max_group = max_group.max(item.group_id);
+            for line in &mut item.plan_lines {
+                line.mark = if line.done {
+                    "✓"
+                } else if line.in_progress {
+                    "●"
+                } else {
+                    "○"
+                };
+            }
+        }
+        self.items = items;
+        self.next_item_id = max_id + 1;
+        self.next_turn_id = max_turn + 1;
+        self.next_group_id = max_group + 1;
+        self.is_streaming = false;
+        self.loading_placeholder_idx = None;
+        ListOp::Reset(self.items.len())
+    }
+
     pub fn active_streaming_turn_id(&self) -> Option<i32> {
         if !self.is_streaming {
             return None;
@@ -309,6 +348,21 @@ impl ChatSessionModel {
         }
         self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
         ListOp::Reset(self.items.len())
+    }
+
+    pub fn clear_for_replay(&mut self) -> ListOp {
+        self.items.clear();
+        self.next_item_id = 1;
+        self.next_turn_id = 1;
+        self.current_turn_id = 0;
+        self.current_turn_role = None;
+        self.reset_turn_streaming_state();
+        self.next_group_id = 1;
+        self.collapsed_groups.clear();
+        self.tool_index_by_id.clear();
+        self.is_streaming = false;
+        self.loading_placeholder_idx = None;
+        ListOp::Reset(0)
     }
 
     pub fn reset_demo(&mut self) -> ListOp {
@@ -550,8 +604,6 @@ impl ChatSessionModel {
         self.active_group_id = None;
         self.active_group_header_idx = None;
         self.active_group_counts.clear();
-        self.pending_single_tool_idx = None;
-        self.pending_single_tool_cat = None;
     }
 
     pub fn finish_acp_turn(&mut self, status_text: impl Into<String>) -> Vec<ListOp> {
@@ -852,24 +904,13 @@ impl ChatSessionModel {
                         let idx = self.push_block(new_item, &mut ops);
                         self.tool_index_by_id.insert(tool_id, idx);
                     }
-                } else if let (Some(first_idx), Some(first_cat)) = (
-                    self.pending_single_tool_idx.take(),
-                    self.pending_single_tool_cat.take(),
-                ) {
+                } else {
                     let gid = self.next_group_id;
                     self.next_group_id += 1;
                     self.active_group_id = Some(gid);
                     self.active_group_counts.clear();
-                    self.bump_group_count(&first_cat);
                     self.bump_group_count(&cat);
                     let group_title = self.format_group_title();
-
-                    let mut header_is_first_in_turn = false;
-                    if let Some(first_tc) = self.items.get_mut(first_idx) {
-                        header_is_first_in_turn = first_tc.is_first_in_turn;
-                        first_tc.is_first_in_turn = false;
-                        first_tc.group_id = gid;
-                    }
 
                     let header_id = self.alloc_id();
                     let header = ChatBlockItem {
@@ -878,7 +919,7 @@ impl ChatSessionModel {
                         turn_id: self.current_turn_id,
                         group_id: gid,
                         author: AuthorRole::Agent,
-                        is_first_in_turn: header_is_first_in_turn,
+                        is_first_in_turn: false,
                         is_last_in_turn: false,
                         markdown: String::new(),
                         raw_text: group_title.clone(),
@@ -890,24 +931,13 @@ impl ChatSessionModel {
                         plan_lines: Vec::new(),
                         image: None,
                         image_size: None,
-                        expanded: true,
+                        expanded: false,
                     };
-                    self.items.insert(first_idx, header);
-                    ops.push(ListOp::Splice {
-                        range: first_idx..first_idx,
-                        count: 1,
-                    });
-                    ops.push(ListOp::Remeasure((first_idx + 1)..(first_idx + 2)));
-                    self.active_group_header_idx = Some(first_idx);
+                    let header_idx = self.push_block(header, &mut ops);
+                    self.active_group_header_idx = Some(header_idx);
 
                     new_item.group_id = gid;
-                    self.push_block(new_item, &mut ops);
-                    self.rebuild_tool_and_group_indices();
-                } else {
-                    let idx = self.push_block(new_item, &mut ops);
-                    self.tool_index_by_id.insert(tool_id, idx);
-                    self.pending_single_tool_idx = Some(idx);
-                    self.pending_single_tool_cat = Some(cat);
+                    self.collapsed_groups.insert(gid, vec![new_item]);
                 }
             }
             SessionUpdate::ToolCallUpdate(update) => {
@@ -1238,17 +1268,18 @@ mod tests {
             .position(|b| b.kind == BlockKind::ToolGroup && b.tool_title == "worked (9 shell)")
             .expect("worked (9 shell) group should exist");
         assert!(model.items[group_idx].is_first_in_turn);
+        assert!(!model.items[group_idx].expanded);
 
         let before = model.items.len();
         let ops = model.toggle_expanded(group_idx);
-        assert_eq!(model.items.len(), before - 9);
-        assert!(!model.items[group_idx].expanded);
-        assert!(matches!(ops.first(), Some(ListOp::Splice { count: 0, .. })));
+        assert_eq!(model.items.len(), before + 9);
+        assert!(model.items[group_idx].expanded);
+        assert!(matches!(ops.first(), Some(ListOp::Splice { count: 9, .. })));
 
         let ops = model.toggle_expanded(group_idx);
         assert_eq!(model.items.len(), before);
-        assert!(model.items[group_idx].expanded);
-        assert!(matches!(ops.first(), Some(ListOp::Splice { count: 9, .. })));
+        assert!(!model.items[group_idx].expanded);
+        assert!(matches!(ops.first(), Some(ListOp::Splice { count: 0, .. })));
     }
 
     #[test]
@@ -1257,8 +1288,8 @@ mod tests {
         model.load_initial_demo();
         let before = model.items.len();
         model.append_stress_tools(1000);
-        // 1 user block + 1 ToolGroup header + 1000 ToolCall blocks + 1 summary block
-        assert_eq!(model.items.len(), before + 1003);
+        // 1 user block + 1 collapsed ToolGroup header + 1 summary block
+        assert_eq!(model.items.len(), before + 3);
 
         let big_group_ix = model
             .items
@@ -1270,11 +1301,11 @@ mod tests {
         assert!(model.next_turn_start_index(tid).is_none());
 
         model.toggle_expanded(big_group_ix);
-        assert_eq!(model.items.len(), before + 3);
+        assert_eq!(model.items.len(), before + 1003);
         assert_eq!(model.turn_first_index(tid), Some(big_group_ix));
 
         model.toggle_expanded(big_group_ix);
-        assert_eq!(model.items.len(), before + 1003);
+        assert_eq!(model.items.len(), before + 3);
     }
 
     #[test]
@@ -1332,4 +1363,93 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn extract_search_snippet_matches_content_not_json_keys() {
+        use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, TextContent};
+
+        let mut model = ChatSessionModel::default();
+        model.begin_user_and_agent_turn("первый вопрос");
+        let notif = SessionNotification::new(
+            agent_client_protocol::v1::schema::SessionId::new("s1"),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(
+                    "Здесь подробный ответ про синхронизацию мультибуффера и выделение текста.",
+                ),
+            ))),
+        );
+        model.apply_acp_notification(notif);
+        model.finish_acp_turn("end_turn");
+        let json = model.serialize_items();
+
+        assert_eq!(extract_search_snippet(&json, "markdown"), None);
+        let snip = extract_search_snippet(&json, "мультибуффера").expect("should match cyrillic");
+        assert!(snip.contains("мультибуффера"));
+    }
+}
+
+/// Searches serialized session `items_json` for `query_lower` (already lowercased)
+/// across user/agent message text and tool titles, returning a single-line snippet.
+pub fn extract_search_snippet(items_json: &str, query_lower: &str) -> Option<String> {
+    if query_lower.is_empty() || items_json.is_empty() {
+        return None;
+    }
+    if !items_json.to_lowercase().contains(query_lower) {
+        return None;
+    }
+    let items: Vec<ChatBlockItem> = serde_json::from_str(items_json).ok()?;
+    for item in &items {
+        if item.kind == BlockKind::Loading {
+            continue;
+        }
+        let candidates = [
+            item.markdown.as_str(),
+            item.raw_text.as_str(),
+            item.tool_title.as_str(),
+        ];
+        for text in candidates {
+            if let Some(snippet) = snippet_from_text(text, query_lower) {
+                return Some(snippet);
+            }
+        }
+        for plan in &item.plan_lines {
+            if let Some(snippet) = snippet_from_text(&plan.text, query_lower) {
+                return Some(snippet);
+            }
+        }
+    }
+    None
+}
+
+fn snippet_from_text(text: &str, query_lower: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let byte_pos = lower.find(query_lower)?;
+    let match_char_idx = lower[..byte_pos].chars().count();
+    let query_char_len = query_lower.chars().count();
+
+    let chars: Vec<char> = text.chars().collect();
+    if match_char_idx >= chars.len() {
+        return None;
+    }
+    let start_char = match_char_idx.saturating_sub(24);
+    let end_char = (match_char_idx + query_char_len + 44).min(chars.len());
+
+    let mut slice: String = chars[start_char..end_char]
+        .iter()
+        .map(|&c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .collect();
+    slice = slice.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let mut out = String::new();
+    if start_char > 0 {
+        out.push('…');
+    }
+    out.push_str(&slice);
+    if end_char < chars.len() {
+        out.push('…');
+    }
+    Some(out)
 }

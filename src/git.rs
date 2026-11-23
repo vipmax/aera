@@ -432,6 +432,8 @@ fn is_ignored_path(repo_path: &Path, rel_path: &str) -> bool {
     Command::new("git")
         .args(["check-ignore", "-q", "--no-index", "--", rel_path])
         .current_dir(repo_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
 }
@@ -462,6 +464,7 @@ fn query_check_ignore(repo_path: &Path, raw_bytes: &[u8]) -> HashSet<String> {
         .current_dir(repo_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
     else {
         return HashSet::new();

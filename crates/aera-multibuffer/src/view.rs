@@ -109,6 +109,12 @@ impl Selection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionMode {
     Char,
     Word {
@@ -124,12 +130,16 @@ pub struct MultiBufferView {
     pub focus_handle: FocusHandle,
     pub display_map: Arc<DisplayMap>,
     pub theme: Arc<MultiBufferTheme>,
+    pub current_scroll_x: f64,
+    pub target_scroll_x: f64,
     pub current_scroll_y: f64,
     pub target_scroll_y: f64,
+    pub max_code_width: f64,
     pub last_viewport_height: f64,
     pub cache: Rc<RefCell<ShapeCache>>,
     pub last_event_time: Option<Instant>,
     pub last_frame_time: Option<Instant>,
+    pub locked_scroll_axis: Option<ScrollAxis>,
     pub is_dragging_scrollbar: bool,
     pub is_hovering_scrollbar: bool,
     pub scrollbar_drag_offset_y: f64,
@@ -168,12 +178,16 @@ impl MultiBufferView {
             focus_handle: cx.focus_handle(),
             display_map,
             theme,
+            current_scroll_x: 0.0,
+            target_scroll_x: 0.0,
             current_scroll_y: 0.0,
             target_scroll_y: 0.0,
+            max_code_width: 0.0,
             last_viewport_height: 0.0,
             cache: Rc::new(RefCell::new(ShapeCache::new())),
             last_event_time: None,
             last_frame_time: None,
+            locked_scroll_axis: None,
             is_dragging_scrollbar: false,
             is_hovering_scrollbar: false,
             scrollbar_drag_offset_y: 0.0,
@@ -188,6 +202,9 @@ impl MultiBufferView {
     pub fn set_display_map(&mut self, display_map: Arc<DisplayMap>, cx: &mut Context<Self>) {
         self.display_map = display_map;
         self.cache.borrow_mut().clear();
+        self.current_scroll_x = 0.0;
+        self.target_scroll_x = 0.0;
+        self.max_code_width = 0.0;
         self.selection = None;
         self.is_selecting = false;
         self.goal_char_col = None;
@@ -286,10 +303,7 @@ impl MultiBufferView {
         let (start, end) = sel.range();
         let mut out = String::new();
         let mut first = true;
-        for row in start.row..=end.row {
-            let Some(text) = self.code_line_text(row) else {
-                continue;
-            };
+        self.display_map.for_each_code_line(start.row, end.row, |row, text| {
             if !first {
                 out.push('\n');
             }
@@ -308,7 +322,7 @@ impl MultiBufferView {
             if s_col <= e_col {
                 out.push_str(&text[s_col..e_col]);
             }
-        }
+        });
         out
     }
 
@@ -591,6 +605,7 @@ impl Render for MultiBufferView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .overflow_hidden()
             .track_focus(&self.focus_handle)
             .key_context("MultiBuffer")
             .cursor(CursorStyle::IBeam)

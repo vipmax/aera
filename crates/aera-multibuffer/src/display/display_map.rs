@@ -255,6 +255,48 @@ impl DisplayMap {
         None
     }
 
+    /// Visits every `Code` display line in `start_row..=end_row` in `O(log E + K)` without
+    /// per-line binary searches, skipping headers, fold gaps, and collapsed excerpts.
+    pub fn for_each_code_line(
+        &self,
+        start_row: usize,
+        end_row: usize,
+        mut f: impl FnMut(usize, &str),
+    ) {
+        if start_row > end_row || self.excerpt_locations.is_empty() {
+            return;
+        }
+        let Some(start_loc_idx) = self.excerpt_index_for_display_line(start_row) else {
+            return;
+        };
+        for loc in &self.excerpt_locations[start_loc_idx..] {
+            if loc.display_range.start > end_row {
+                break;
+            }
+            if loc.is_collapsed || loc.code_line_count == 0 {
+                continue;
+            }
+            let excerpt = &self.multi_buffer.excerpts[loc.excerpt_index];
+            let Some(buffer) = self.multi_buffer.buffer(excerpt.buffer_id) else {
+                continue;
+            };
+            let code_start =
+                loc.display_range.start + usize::from(loc.has_header) + usize::from(loc.has_top_gap);
+            let code_end = code_start + loc.code_line_count;
+            let from = start_row.max(code_start);
+            let to = (end_row + 1).min(code_end);
+            for row in from..to {
+                let offset = row - code_start;
+                let text = if let Some(ref hunk) = excerpt.hunk {
+                    hunk.lines.get(offset).map_or("", |hl| hl.text.as_str())
+                } else {
+                    buffer.line(excerpt.buffer_range.start + offset).unwrap_or("")
+                };
+                f(row, text);
+            }
+        }
+    }
+
     /// Returns only the visible lines falling within the requested display range.
     pub fn visible_lines(&self, range: Range<usize>) -> Vec<DisplayLineItem> {
         let total = self.total_display_lines();

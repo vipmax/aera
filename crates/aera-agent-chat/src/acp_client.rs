@@ -9,11 +9,12 @@ use std::path::PathBuf;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionConfigId, SessionConfigKind, SessionConfigOption as AcpSchemaConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
-    SessionConfigValueId, SessionId, SessionNotification, SetSessionConfigOptionRequest,
+    CancelNotification, ContentBlock, InitializeRequest, LoadSessionRequest, NewSessionRequest,
+    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
+    SessionConfigOption as AcpSchemaConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
+    SessionNotification, SetSessionConfigOptionRequest,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent};
 use futures::FutureExt as _;
@@ -27,6 +28,7 @@ pub struct AcpLaunchConfig {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
+    pub resume_session_id: Option<String>,
 }
 
 impl AcpLaunchConfig {
@@ -36,6 +38,7 @@ impl AcpLaunchConfig {
             args: agent.args.clone(),
             env: agent.resolved_env(),
             cwd,
+            resume_session_id: None,
         }
     }
 }
@@ -206,18 +209,45 @@ pub async fn run_acp_connection(
                 .await?;
 
             let agent_name = init_resp.agent_info.map(|info| info.name);
+            let supports_load = init_resp.agent_capabilities.load_session;
 
-            let new_sess_resp = connection
-                .send_request(NewSessionRequest::new(config.cwd))
-                .block_task()
-                .await?;
-
-            let session_id = new_sess_resp.session_id;
-            let config_options = new_sess_resp
-                .config_options
-                .as_deref()
-                .map(convert_acp_config_options)
-                .unwrap_or_default();
+            let (session_id, config_options) = if let Some(ref resume_id) = config.resume_session_id
+                && supports_load
+            {
+                let req = LoadSessionRequest::new(SessionId::new(resume_id.clone()), config.cwd.clone());
+                match connection.send_request(req).block_task().await {
+                    Ok(resp) => (
+                        SessionId::new(resume_id.clone()),
+                        resp.config_options
+                            .as_deref()
+                            .map(convert_acp_config_options)
+                            .unwrap_or_default(),
+                    ),
+                    Err(_) => {
+                        let new_resp = connection
+                            .send_request(NewSessionRequest::new(config.cwd))
+                            .block_task()
+                            .await?;
+                        let opts = new_resp
+                            .config_options
+                            .as_deref()
+                            .map(convert_acp_config_options)
+                            .unwrap_or_default();
+                        (new_resp.session_id, opts)
+                    }
+                }
+            } else {
+                let new_sess_resp = connection
+                    .send_request(NewSessionRequest::new(config.cwd))
+                    .block_task()
+                    .await?;
+                let opts = new_sess_resp
+                    .config_options
+                    .as_deref()
+                    .map(convert_acp_config_options)
+                    .unwrap_or_default();
+                (new_sess_resp.session_id, opts)
+            };
 
             let _ = conn_tx
                 .send(AcpEvent::Connected {

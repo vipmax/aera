@@ -1,0 +1,1075 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Window};
+
+use crate::acp_client::AcpLaunchConfig;
+use crate::acp_profiles::base_profiles_dir;
+use crate::acp_registry::{
+    ACPRegistryAgentEntry, DEFAULT_REGISTRY_URL, InstalledAgent, default_bin_dir,
+    default_installed_agents_path, default_registry_cache_path, fetch_registry,
+    install_registry_agent, load_cached_registry, load_installed_agents, remove_installed_agent,
+    run_on_tokio, save_installed_agents, upsert_installed_agent,
+};
+use crate::chat_view::{ChatView, ConfigMenuOpened, ConfigOptionSelected};
+use crate::model::AuthorRole;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedAgentSession {
+    pub id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub profile: String,
+    pub cwd: String,
+    pub title: String,
+    pub message_count: usize,
+    pub prompt_count: usize,
+    pub items_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone)]
+pub struct SessionPersistenceCallbacks {
+    pub load: Arc<dyn Fn(Option<&str>) -> Vec<SavedAgentSession> + Send + Sync>,
+    pub save: Arc<dyn Fn(&SavedAgentSession) + Send + Sync>,
+    pub delete: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+pub(super) fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+pub(super) fn format_relative_time(updated_at: i64) -> String {
+    let elapsed = (unix_now_secs() - updated_at).max(0);
+    if elapsed < 60 {
+        "just now".to_string()
+    } else if elapsed < 3600 {
+        format!("{}m ago", elapsed / 60)
+    } else if elapsed < 86_400 {
+        format!("{}h ago", elapsed / 3600)
+    } else {
+        format!("{}d ago", elapsed / 86_400)
+    }
+}
+
+/// A running agent session shared across panels.
+pub struct AgentSession {
+    pub id: usize,
+    pub short_id: SharedString,
+    pub persistent_id: Option<String>,
+    pub agent_name: SharedString,
+    pub profile: SharedString,
+    pub agent: Option<InstalledAgent>,
+    pub cwd: PathBuf,
+    pub created_at: i64,
+    pub last_persisted_count: usize,
+    pub chat: Entity<ChatView>,
+}
+
+impl AgentSession {
+    pub(super) fn title(&self, cx: &App) -> SharedString {
+        let model = &self.chat.read(cx).model;
+        if let Some(first_user) = model
+            .items
+            .iter()
+            .find(|item| item.author == AuthorRole::User && !item.markdown.trim().is_empty())
+        {
+            let line = first_user.markdown.lines().next().unwrap_or("").trim();
+            if !line.is_empty() {
+                return SharedString::from(line.to_string());
+            }
+        }
+        SharedString::from(format!("{} #{}", self.agent_name, self.id))
+    }
+
+    pub(super) fn message_count(&self, cx: &App) -> usize {
+        self.chat.read(cx).model.items.len()
+    }
+
+    pub(super) fn is_streaming(&self, cx: &App) -> bool {
+        self.chat.read(cx).model.is_streaming
+    }
+
+    pub(super) fn display_short_id(&self, cx: &App) -> SharedString {
+        let chat = self.chat.read(cx);
+        if self.agent.is_some() && !chat.is_connecting {
+            let sid = chat.model.session_id.0.as_ref();
+            if !sid.is_empty() {
+                let prefix: String = sid.chars().take(8).collect();
+                return SharedString::from(prefix);
+            }
+        }
+        self.short_id.clone()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeOption {
+    pub path: PathBuf,
+    pub branch: String,
+    pub is_main: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkInTarget {
+    Existing(PathBuf),
+    NewWorktree,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentGroup {
+    pub root_id: String,
+    pub base: InstalledAgent,
+    pub profiles: Vec<InstalledAgent>,
+    pub selected: InstalledAgent,
+}
+
+/// Owns all running agent sessions, installed ACP agents, and registry state.
+pub struct AgentSessionStore {
+    sessions: Vec<AgentSession>,
+    saved_sessions: Vec<SavedAgentSession>,
+    show_all_projects_sessions: bool,
+    session_persistence: Option<SessionPersistenceCallbacks>,
+    next_id: usize,
+    installed_agents: Vec<InstalledAgent>,
+    selected_profiles: BTreeMap<String, String>,
+    settings: BTreeMap<String, String>,
+    on_save_setting: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+    repo_name: String,
+    pub(super) default_cwd: Option<PathBuf>,
+    worktrees: Vec<WorktreeOption>,
+    pub(super) work_in: Option<WorkInTarget>,
+    on_create_worktree: Option<Arc<dyn Fn(&Path) -> Result<WorktreeOption, String> + Send + Sync>>,
+    registry_agents: Vec<ACPRegistryAgentEntry>,
+    pub(super) registry_loading: bool,
+    pub(super) registry_error: Option<String>,
+    pub(super) installing_agent_id: Option<String>,
+    pub(super) install_progress: f32,
+    install_tasks: Vec<gpui::Task<()>>,
+    _chat_subscriptions: Vec<(usize, Subscription)>,
+}
+
+impl EventEmitter<ConfigMenuOpened> for AgentSessionStore {}
+
+impl AgentSessionStore {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::build(BTreeMap::new(), None, cx)
+    }
+
+    pub fn new_with_settings(
+        settings: BTreeMap<String, String>,
+        on_save_setting: impl Fn(&str, &str) + Send + Sync + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(settings, Some(Arc::new(on_save_setting)), cx)
+    }
+
+    fn build(
+        settings: BTreeMap<String, String>,
+        on_save_setting: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+        _cx: &mut Context<Self>,
+    ) -> Self {
+        let installed_agents = load_installed_agents(&default_installed_agents_path());
+        let registry_agents = load_cached_registry(&default_registry_cache_path());
+        let selected_profiles = settings
+            .iter()
+            .filter_map(|(key, value)| {
+                key.strip_prefix("profile:")
+                    .map(|root_id| (root_id.to_string(), value.clone()))
+            })
+            .collect();
+        Self {
+            sessions: Vec::new(),
+            saved_sessions: Vec::new(),
+            show_all_projects_sessions: false,
+            session_persistence: None,
+            next_id: 1,
+            installed_agents,
+            selected_profiles,
+            settings,
+            on_save_setting,
+            repo_name: String::new(),
+            default_cwd: None,
+            worktrees: Vec::new(),
+            work_in: None,
+            on_create_worktree: None,
+            registry_agents,
+            registry_loading: false,
+            registry_error: None,
+            installing_agent_id: None,
+            install_progress: 0.0,
+            install_tasks: Vec::new(),
+            _chat_subscriptions: Vec::new(),
+        }
+    }
+
+    fn save_setting(&mut self, key: String, value: String) {
+        self.settings.insert(key.clone(), value.clone());
+        if let Some(cb) = &self.on_save_setting {
+            cb(&key, &value);
+        }
+    }
+
+    fn config_options_for(&self, agent_id: &str) -> BTreeMap<String, String> {
+        let prefix = format!("config:{agent_id}:");
+        self.settings
+            .iter()
+            .filter_map(|(key, value)| {
+                key.strip_prefix(&prefix)
+                    .map(|option_id| (option_id.to_string(), value.clone()))
+            })
+            .collect()
+    }
+
+    pub fn sessions(&self) -> &[AgentSession] {
+        &self.sessions
+    }
+
+    pub fn saved_sessions(&self) -> &[SavedAgentSession] {
+        &self.saved_sessions
+    }
+
+    pub fn show_all_projects_sessions(&self) -> bool {
+        self.show_all_projects_sessions
+    }
+
+    pub fn toggle_all_projects_sessions(&mut self, cx: &mut Context<Self>) {
+        self.show_all_projects_sessions = !self.show_all_projects_sessions;
+        self.reload_saved_sessions(cx);
+    }
+
+    pub fn set_session_persistence(
+        &mut self,
+        callbacks: SessionPersistenceCallbacks,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_persistence = Some(callbacks);
+        self.reload_saved_sessions(cx);
+    }
+
+    pub fn reload_saved_sessions(&mut self, cx: &mut Context<Self>) {
+        if let Some(cb) = &self.session_persistence {
+            let cwd_filter = if self.show_all_projects_sessions {
+                None
+            } else {
+                self.default_cwd.as_deref().and_then(|p| p.to_str())
+            };
+            self.saved_sessions = (cb.load)(cwd_filter);
+            cx.notify();
+        }
+    }
+
+    pub fn delete_saved_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.saved_sessions.retain(|s| s.id != id);
+        if let Some(cb) = &self.session_persistence {
+            (cb.delete)(id);
+        }
+        cx.notify();
+    }
+
+    fn on_chat_updated(
+        &mut self,
+        session_id: usize,
+        chat: &Entity<ChatView>,
+        cx: &mut Context<Self>,
+    ) {
+        let (is_streaming, is_connecting, msg_count, acp_sid) = {
+            let view = chat.read(cx);
+            let count = view
+                .model
+                .items
+                .iter()
+                .filter(|item| item.kind != crate::model::BlockKind::Loading)
+                .count();
+            (
+                view.model.is_streaming,
+                view.is_connecting,
+                count,
+                view.model.session_id.0.to_string(),
+            )
+        };
+
+        if msg_count == 0 || is_streaming {
+            return;
+        }
+
+        let Some(ix) = self.sessions.iter().position(|s| s.id == session_id) else {
+            return;
+        };
+
+        let needs_persist = {
+            let sess = &mut self.sessions[ix];
+            if sess.agent.is_some() && !is_connecting && !acp_sid.is_empty() {
+                sess.persistent_id = Some(acp_sid);
+            } else if sess.agent.is_none() && sess.persistent_id.is_none() {
+                sess.persistent_id = Some(format!("mock-{}", sess.short_id));
+            }
+            sess.persistent_id.is_some() && msg_count != sess.last_persisted_count
+        };
+
+        if needs_persist {
+            self.persist_session_by_id(session_id, cx);
+        }
+    }
+
+    pub fn persist_session_by_id(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(ix) = self.sessions.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let sess = &self.sessions[ix];
+        let Some(persistent_id) = sess.persistent_id.clone() else {
+            return;
+        };
+
+        let (title, message_count, prompt_count, items_json, agent_id) = {
+            let view = sess.chat.read(cx);
+            let message_count = view
+                .model
+                .items
+                .iter()
+                .filter(|item| item.kind != crate::model::BlockKind::Loading)
+                .count();
+            if message_count == 0 {
+                return;
+            }
+            let prompt_count = view
+                .model
+                .items
+                .iter()
+                .filter(|item| item.author == AuthorRole::User && item.is_first_in_turn)
+                .count();
+            (
+                sess.title(cx).to_string(),
+                message_count,
+                prompt_count,
+                view.model.serialize_items(),
+                view.agent_id.clone(),
+            )
+        };
+
+        let record = SavedAgentSession {
+            id: persistent_id.clone(),
+            agent_id,
+            agent_name: sess.agent_name.to_string(),
+            profile: sess.profile.to_string(),
+            cwd: sess.cwd.to_string_lossy().to_string(),
+            title,
+            message_count,
+            prompt_count,
+            items_json,
+            created_at: sess.created_at,
+            updated_at: unix_now_secs(),
+        };
+
+        self.sessions[ix].last_persisted_count = message_count;
+        if let Some(cb) = &self.session_persistence {
+            (cb.save)(&record);
+        }
+
+        let current_cwd = self
+            .default_cwd
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .unwrap_or("");
+        if self.show_all_projects_sessions || current_cwd.is_empty() || record.cwd == current_cwd {
+            self.saved_sessions.retain(|s| s.id != record.id);
+            self.saved_sessions.insert(0, record);
+        }
+    }
+
+    pub fn set_project_worktrees(
+        &mut self,
+        repo_name: String,
+        default_cwd: Option<PathBuf>,
+        worktrees: Vec<WorktreeOption>,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd_changed = self.default_cwd != default_cwd;
+        self.repo_name = repo_name;
+        self.default_cwd = default_cwd.clone();
+        self.worktrees = worktrees;
+        if let Some(WorkInTarget::Existing(ref p)) = self.work_in
+            && !self.worktrees.iter().any(|w| &w.path == p)
+        {
+            self.work_in = default_cwd.map(WorkInTarget::Existing);
+        } else if self.work_in.is_none()
+            && let Some(cwd) = default_cwd
+        {
+            self.work_in = Some(WorkInTarget::Existing(cwd));
+        }
+        if cwd_changed {
+            self.reload_saved_sessions(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_worktree_creator(
+        &mut self,
+        cb: impl Fn(&Path) -> Result<WorktreeOption, String> + Send + Sync + 'static,
+    ) {
+        self.on_create_worktree = Some(Arc::new(cb));
+    }
+
+    pub fn set_work_in(&mut self, target: Option<WorkInTarget>, cx: &mut Context<Self>) {
+        self.work_in = target;
+        cx.notify();
+    }
+
+    pub fn work_in_target(&self) -> Option<&WorkInTarget> {
+        self.work_in.as_ref()
+    }
+
+    pub fn worktrees(&self) -> &[WorktreeOption] {
+        &self.worktrees
+    }
+
+    pub fn repo_name(&self) -> &str {
+        &self.repo_name
+    }
+
+    pub fn work_in_label(&self) -> String {
+        match &self.work_in {
+            Some(WorkInTarget::NewWorktree) => "New worktree".to_string(),
+            Some(WorkInTarget::Existing(p)) => self
+                .worktrees
+                .iter()
+                .find(|w| w.path == *p)
+                .map(|w| w.branch.clone())
+                .or_else(|| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "HEAD".to_string()),
+            None => self
+                .worktrees
+                .first()
+                .map(|w| w.branch.clone())
+                .unwrap_or_else(|| {
+                    if self.repo_name.is_empty() {
+                        "current".to_string()
+                    } else {
+                        self.repo_name.clone()
+                    }
+                }),
+        }
+    }
+
+    pub fn resolve_launch_cwd(&mut self, cx: &mut Context<Self>) -> PathBuf {
+        let fallback = self
+            .default_cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+        match &self.work_in {
+            Some(WorkInTarget::NewWorktree) => {
+                let base = self
+                    .worktrees
+                    .iter()
+                    .find(|w| w.is_main)
+                    .map(|w| w.path.clone())
+                    .unwrap_or_else(|| fallback.clone());
+                if let Some(ref creator) = self.on_create_worktree
+                    && let Ok(created) = creator(&base)
+                {
+                    let path = created.path.clone();
+                    self.worktrees.push(created);
+                    self.work_in = Some(WorkInTarget::Existing(path.clone()));
+                    cx.notify();
+                    return path;
+                }
+                fallback
+            }
+            Some(WorkInTarget::Existing(p)) if p.is_dir() => p.clone(),
+            _ => fallback,
+        }
+    }
+
+    pub fn get(&self, id: usize) -> Option<&AgentSession> {
+        self.sessions.iter().find(|session| session.id == id)
+    }
+
+    pub fn installed_agents(&self) -> &[InstalledAgent] {
+        &self.installed_agents
+    }
+
+    pub fn agent_groups(&self) -> Vec<AgentGroup> {
+        let mut order: Vec<String> = Vec::new();
+        let mut by_root: BTreeMap<String, Vec<InstalledAgent>> = BTreeMap::new();
+        for agent in &self.installed_agents {
+            let root = agent.root_agent_id();
+            if !by_root.contains_key(&root) {
+                order.push(root.clone());
+            }
+            by_root.entry(root).or_default().push(agent.clone());
+        }
+
+        order
+            .into_iter()
+            .filter_map(|root_id| {
+                let profiles = by_root.remove(&root_id)?;
+                let base = profiles
+                    .iter()
+                    .find(|a| a.is_default_profile())
+                    .cloned()
+                    .unwrap_or_else(|| profiles[0].clone());
+                let selected = self
+                    .selected_profiles
+                    .get(&root_id)
+                    .and_then(|sel_id| profiles.iter().find(|a| &a.id == sel_id))
+                    .cloned()
+                    .unwrap_or_else(|| base.clone());
+                Some(AgentGroup {
+                    root_id,
+                    base,
+                    profiles,
+                    selected,
+                })
+            })
+            .collect()
+    }
+
+    pub fn select_profile(&mut self, root_id: &str, agent_id: &str, cx: &mut Context<Self>) {
+        self.selected_profiles
+            .insert(root_id.to_string(), agent_id.to_string());
+        self.save_setting(format!("profile:{root_id}"), agent_id.to_string());
+        cx.notify();
+    }
+
+    pub fn rename_profile(
+        &mut self,
+        agent_id: &str,
+        new_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut next = self.installed_agents.clone();
+        if let Some(target) = next.iter_mut().find(|a| a.id == agent_id) {
+            target.profile = Some(trimmed.to_string());
+            if save_installed_agents(&default_installed_agents_path(), &next).is_ok() {
+                self.installed_agents = next;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn registry_agents(&self) -> &[ACPRegistryAgentEntry] {
+        &self.registry_agents
+    }
+
+    pub fn is_installed(&self, agent_id: &str) -> bool {
+        self.installed_agents.iter().any(|a| a.id == agent_id)
+    }
+
+    fn available_avatar_profiles(&self) -> Vec<(String, String)> {
+        let mut profiles: Vec<(String, String)> = self
+            .installed_agents
+            .iter()
+            .map(|a| {
+                let label = if a.is_default_profile() {
+                    a.name.clone()
+                } else {
+                    format!("{} ({})", a.name, a.profile_display_name())
+                };
+                (a.id.clone(), label)
+            })
+            .collect();
+        profiles.push(("mock".to_string(), "Mock Agent".to_string()));
+        profiles
+    }
+
+    fn saved_user_avatar_path(&self) -> Option<PathBuf> {
+        self.settings
+            .get("avatar:user:path")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn saved_agent_avatar_paths(&self) -> BTreeMap<String, PathBuf> {
+        self.settings
+            .iter()
+            .filter_map(|(k, v)| {
+                let agent_id = k.strip_prefix("avatar:agent:")?.strip_suffix(":path")?;
+                if v.is_empty() {
+                    None
+                } else {
+                    Some((agent_id.to_string(), PathBuf::from(v)))
+                }
+            })
+            .collect()
+    }
+
+    fn saved_avatar_size(&self) -> Option<f32> {
+        self.settings
+            .get("chat:avatar_size")
+            .and_then(|v| v.parse::<f32>().ok())
+    }
+
+    fn handle_chat_option_selected(
+        &mut self,
+        default_agent_id: &str,
+        ev: &ConfigOptionSelected,
+        cx: &mut Context<Self>,
+    ) {
+        if ev.option_id == "__avatar_size__" {
+            self.save_setting("chat:avatar_size".to_string(), ev.value.clone());
+            if let Ok(size) = ev.value.parse::<f32>() {
+                for sess in &self.sessions {
+                    sess.chat
+                        .update(cx, |chat, cx| chat.set_avatar_size(size, cx));
+                }
+            }
+            return;
+        }
+        if ev.option_id == "__avatar_user_path__" {
+            self.save_setting("avatar:user:path".to_string(), ev.value.clone());
+            let bytes = if ev.value.is_empty() {
+                ChatView::default_user_avatar_bytes().to_vec()
+            } else {
+                std::fs::read(&ev.value).unwrap_or_else(|_| ChatView::default_user_avatar_bytes().to_vec())
+            };
+            for sess in &self.sessions {
+                let b = bytes.clone();
+                sess.chat
+                    .update(cx, |chat, cx| chat.apply_custom_avatars(Some(b), None, cx));
+            }
+            return;
+        }
+        if let Some(target_id) = ev.option_id.strip_prefix("__avatar_agent_path__:") {
+            self.save_setting(format!("avatar:agent:{target_id}:path"), ev.value.clone());
+            let bytes = if ev.value.is_empty() {
+                ChatView::default_agent_avatar_bytes().to_vec()
+            } else {
+                std::fs::read(&ev.value).unwrap_or_else(|_| ChatView::default_agent_avatar_bytes().to_vec())
+            };
+            let new_paths = self.saved_agent_avatar_paths();
+            for sess in &self.sessions {
+                let b = bytes.clone();
+                let paths = new_paths.clone();
+                sess.chat.update(cx, |chat, cx| {
+                    chat.saved_agent_avatar_paths = paths;
+                    if chat.agent_id == target_id {
+                        chat.apply_custom_avatars(None, Some(b), cx);
+                    }
+                });
+            }
+            return;
+        }
+        self.save_setting(
+            format!("config:{default_agent_id}:{}", ev.option_id),
+            ev.value.clone(),
+        );
+    }
+
+    /// Starts a new Mock Agent session and returns its id.
+    pub fn launch_mock_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let short_id =
+            SharedString::from(format!("{:08x}", 0xE3C0_E920u32.wrapping_add(id as u32)));
+        let saved_config = self.config_options_for("mock");
+        let profiles = self.available_avatar_profiles();
+        let user_path = self.saved_user_avatar_path();
+        let agent_paths = self.saved_agent_avatar_paths();
+        let avatar_size = self.saved_avatar_size();
+        let chat = cx.new(|cx| {
+            ChatView::new(window, cx)
+                .with_titlebar(false)
+                .with_saved_config_options(saved_config)
+                .with_avatar_settings(
+                    "mock".to_string(),
+                    "Mock Agent".to_string(),
+                    profiles,
+                    user_path,
+                    agent_paths,
+                    avatar_size,
+                )
+        });
+        let sub = cx.observe(&chat, move |store, chat, cx| {
+            store.on_chat_updated(id, &chat, cx);
+            cx.notify();
+        });
+        let sub_cfg = cx.subscribe(&chat, |store, _, ev: &ConfigOptionSelected, cx| {
+            store.handle_chat_option_selected("mock", ev, cx);
+        });
+        let sub_menu = cx.subscribe(&chat, |_, _, _: &ConfigMenuOpened, cx| {
+            cx.emit(ConfigMenuOpened);
+        });
+
+        let cwd = self.default_cwd.clone().unwrap_or_default();
+        self.sessions.push(AgentSession {
+            id,
+            short_id: short_id.clone(),
+            persistent_id: Some(format!("mock-{short_id}")),
+            agent_name: SharedString::from("Mock Agent"),
+            profile: SharedString::from("Default"),
+            agent: None,
+            cwd,
+            created_at: unix_now_secs(),
+            last_persisted_count: 0,
+            chat,
+        });
+        self._chat_subscriptions.push((id, sub));
+        self._chat_subscriptions.push((id, sub_cfg));
+        self._chat_subscriptions.push((id, sub_menu));
+        cx.notify();
+        id
+    }
+
+    /// Starts a new real ACP agent session and returns its id.
+    pub fn launch_acp_agent(
+        &mut self,
+        agent: &InstalledAgent,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let short_id =
+            SharedString::from(format!("{:08x}", 0xA3C0_0000u32.wrapping_add(id as u32)));
+        let launch_cfg = AcpLaunchConfig::from_installed(agent, cwd.clone());
+        let saved_config = self.config_options_for(&agent.id);
+        let profiles = self.available_avatar_profiles();
+        let user_path = self.saved_user_avatar_path();
+        let agent_paths = self.saved_agent_avatar_paths();
+        let avatar_size = self.saved_avatar_size();
+        let agent_id_str = agent.id.clone();
+        let agent_label_str = agent.name.clone();
+        let chat = cx.new(|cx| {
+            ChatView::new_acp(launch_cfg, window, cx)
+                .with_titlebar(false)
+                .with_saved_config_options(saved_config)
+                .with_avatar_settings(
+                    agent_id_str,
+                    agent_label_str,
+                    profiles,
+                    user_path,
+                    agent_paths,
+                    avatar_size,
+                )
+        });
+        let sub = cx.observe(&chat, move |store, chat, cx| {
+            store.on_chat_updated(id, &chat, cx);
+            cx.notify();
+        });
+        let agent_id = agent.id.clone();
+        let sub_cfg = cx.subscribe(&chat, move |store, _, ev: &ConfigOptionSelected, cx| {
+            store.handle_chat_option_selected(&agent_id, ev, cx);
+        });
+        let sub_menu = cx.subscribe(&chat, |_, _, _: &ConfigMenuOpened, cx| {
+            cx.emit(ConfigMenuOpened);
+        });
+
+        self.sessions.push(AgentSession {
+            id,
+            short_id,
+            persistent_id: None,
+            agent_name: SharedString::from(agent.name.clone()),
+            profile: SharedString::from(agent.profile_display_name()),
+            agent: Some(agent.clone()),
+            cwd,
+            created_at: unix_now_secs(),
+            last_persisted_count: 0,
+            chat,
+        });
+        self._chat_subscriptions.push((id, sub));
+        self._chat_subscriptions.push((id, sub_cfg));
+        self._chat_subscriptions.push((id, sub_menu));
+        cx.notify();
+        id
+    }
+
+    /// Restores a previously saved session from SQLite (and resumes via ACP `session/load` if supported).
+    pub fn restore_saved_session(
+        &mut self,
+        saved: &SavedAgentSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        if let Some(existing) = self
+            .sessions
+            .iter()
+            .find(|s| s.persistent_id.as_deref() == Some(saved.id.as_str()))
+        {
+            return existing.id;
+        }
+
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let short_prefix: String = saved.id.chars().take(8).collect();
+        let short_id = SharedString::from(short_prefix);
+        let cwd = if saved.cwd.is_empty() {
+            self.default_cwd.clone().unwrap_or_default()
+        } else {
+            PathBuf::from(&saved.cwd)
+        };
+
+        let matched_agent = if saved.agent_id == "mock" {
+            None
+        } else {
+            self.installed_agents
+                .iter()
+                .find(|a| a.id == saved.agent_id)
+                .or_else(|| {
+                    self.installed_agents
+                        .iter()
+                        .find(|a| a.name == saved.agent_name)
+                })
+                .cloned()
+        };
+
+        let profiles = self.available_avatar_profiles();
+        let user_path = self.saved_user_avatar_path();
+        let agent_paths = self.saved_agent_avatar_paths();
+        let avatar_size = self.saved_avatar_size();
+        let saved_config = self.config_options_for(&saved.agent_id);
+        let agent_id_for_sub = saved.agent_id.clone();
+
+        let chat = if let Some(ref agent) = matched_agent {
+            let mut launch_cfg = AcpLaunchConfig::from_installed(agent, cwd.clone());
+            launch_cfg.resume_session_id = Some(saved.id.clone());
+            let agent_id_str = agent.id.clone();
+            let agent_label_str = agent.name.clone();
+            let sid = saved.id.clone();
+            let json = saved.items_json.clone();
+            cx.new(|cx| {
+                ChatView::new_acp(launch_cfg, window, cx)
+                    .with_titlebar(false)
+                    .with_saved_config_options(saved_config)
+                    .with_avatar_settings(
+                        agent_id_str,
+                        agent_label_str,
+                        profiles,
+                        user_path,
+                        agent_paths,
+                        avatar_size,
+                    )
+                    .with_restored_items(&sid, &json)
+            })
+        } else {
+            let sid = saved.id.clone();
+            let json = saved.items_json.clone();
+            let agent_id_str = saved.agent_id.clone();
+            let agent_label_str = saved.agent_name.clone();
+            cx.new(|cx| {
+                ChatView::new(window, cx)
+                    .with_titlebar(false)
+                    .with_saved_config_options(saved_config)
+                    .with_avatar_settings(
+                        agent_id_str,
+                        agent_label_str,
+                        profiles,
+                        user_path,
+                        agent_paths,
+                        avatar_size,
+                    )
+                    .with_restored_items(&sid, &json)
+            })
+        };
+
+        let sub = cx.observe(&chat, move |store, chat, cx| {
+            store.on_chat_updated(id, &chat, cx);
+            cx.notify();
+        });
+        let sub_cfg = cx.subscribe(&chat, move |store, _, ev: &ConfigOptionSelected, cx| {
+            store.handle_chat_option_selected(&agent_id_for_sub, ev, cx);
+        });
+        let sub_menu = cx.subscribe(&chat, |_, _, _: &ConfigMenuOpened, cx| {
+            cx.emit(ConfigMenuOpened);
+        });
+
+        self.sessions.push(AgentSession {
+            id,
+            short_id,
+            persistent_id: Some(saved.id.clone()),
+            agent_name: SharedString::from(saved.agent_name.clone()),
+            profile: SharedString::from(saved.profile.clone()),
+            agent: matched_agent,
+            cwd,
+            created_at: saved.created_at,
+            last_persisted_count: saved.message_count,
+            chat,
+        });
+        self._chat_subscriptions.push((id, sub));
+        self._chat_subscriptions.push((id, sub_cfg));
+        self._chat_subscriptions.push((id, sub_menu));
+        cx.notify();
+        id
+    }
+
+    /// Stops and removes a running session by id.
+    pub fn close_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.persist_session_by_id(id, cx);
+        if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
+            let chat = session.chat.clone();
+            chat.update(cx, |view, _| view.shutdown());
+        }
+        let before = self.sessions.len();
+        self.sessions.retain(|s| s.id != id);
+        self._chat_subscriptions.retain(|(sid, _)| *sid != id);
+        if self.sessions.len() != before {
+            cx.notify();
+        }
+    }
+
+    /// Fetches the ACP Registry manifest asynchronously via Tokio + reqwest.
+    pub fn refresh_registry(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        if self.registry_loading {
+            return;
+        }
+        self.registry_loading = true;
+        self.registry_error = None;
+        cx.notify();
+
+        let cache_path = default_registry_cache_path();
+        cx.spawn(async move |this, cx| {
+            let result = run_on_tokio(async move {
+                fetch_registry(DEFAULT_REGISTRY_URL, &cache_path, force_refresh).await
+            })
+            .await;
+
+            let _ = this.update(cx, |store, cx| {
+                store.registry_loading = false;
+                match result {
+                    Ok(agents) => {
+                        store.registry_agents = agents;
+                        store.registry_error = None;
+                    }
+                    Err(err) => {
+                        store.registry_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Installs an agent from the ACP Registry (npx or native binary download).
+    pub fn install_from_registry(
+        &mut self,
+        entry: ACPRegistryAgentEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if self.installing_agent_id.is_some() {
+            return;
+        }
+        self.installing_agent_id = Some(entry.id.clone());
+        self.install_progress = 0.0;
+        self.registry_error = None;
+        self.install_tasks.clear();
+        cx.notify();
+
+        let (prog_tx, prog_rx) = async_channel::unbounded::<f32>();
+        let prog_task = cx.spawn(async move |this, cx| {
+            while let Ok(p) = prog_rx.recv().await {
+                let updated = this.update(cx, |store, cx| {
+                    store.install_progress = p;
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let bin_dir = default_bin_dir();
+        let installed_path = default_installed_agents_path();
+        let main_task = cx.spawn(async move |this, cx| {
+            let result = run_on_tokio(async move {
+                install_registry_agent(&entry, &bin_dir, &installed_path, Some(prog_tx)).await
+            })
+            .await;
+
+            let _ = this.update(cx, |store, cx| {
+                store.installing_agent_id = None;
+                store.install_progress = 0.0;
+                store.install_tasks.clear();
+                match result {
+                    Ok(_) => {
+                        store.installed_agents =
+                            load_installed_agents(&default_installed_agents_path());
+                        store.registry_error = None;
+                    }
+                    Err(err) => {
+                        store.registry_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+
+        self.install_tasks = vec![prog_task, main_task];
+    }
+
+    pub fn cancel_install(&mut self, cx: &mut Context<Self>) {
+        self.install_tasks.clear();
+        self.installing_agent_id = None;
+        self.install_progress = 0.0;
+        cx.notify();
+    }
+
+    /// Creates an isolated profile copy of `base_agent` under `~/aera/profiles/<id>`.
+    pub fn create_profile(
+        &mut self,
+        base_agent: &InstalledAgent,
+        profile_name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<InstalledAgent, String> {
+        let existing_ids: Vec<String> = self.installed_agents.iter().map(|a| a.id.clone()).collect();
+        let new_agent = base_agent.duplicating_with_profile(profile_name, &existing_ids);
+        let root_id = new_agent.root_agent_id();
+        let updated = upsert_installed_agent(&default_installed_agents_path(), new_agent.clone())?;
+        self.installed_agents = updated;
+        self.selected_profiles.insert(root_id, new_agent.id.clone());
+        cx.notify();
+        Ok(new_agent)
+    }
+
+    /// Removes an installed agent or profile. Keeps the shared binary if other profiles still use it.
+    pub fn remove_agent(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        let root_id = self
+            .installed_agents
+            .iter()
+            .find(|a| a.id == agent_id)
+            .map(InstalledAgent::root_agent_id);
+
+        let profile_dir = base_profiles_dir().join(agent_id);
+        if profile_dir.exists() {
+            let _ = std::fs::remove_dir_all(&profile_dir);
+        }
+
+        let remaining_with_same_root = root_id.as_ref().is_some_and(|root| {
+            self.installed_agents
+                .iter()
+                .any(|a| a.id != agent_id && a.root_agent_id() == *root)
+        });
+
+        if remaining_with_same_root {
+            let mut next = self.installed_agents.clone();
+            next.retain(|a| a.id != agent_id);
+            if save_installed_agents(&default_installed_agents_path(), &next).is_ok() {
+                self.installed_agents = next;
+                cx.notify();
+            }
+        } else if let Ok(updated) = remove_installed_agent(
+            &default_installed_agents_path(),
+            &default_bin_dir(),
+            agent_id,
+        ) {
+            self.installed_agents = updated;
+            cx.notify();
+        }
+    }
+}
+

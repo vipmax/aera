@@ -3,7 +3,8 @@ use crate::multibuffer::{DiffLineKind, FileDiffStatus};
 use crate::syntax::{SyntaxHighlighter, TokenType};
 use crate::theme::MultiBufferTheme;
 use crate::view::{
-    DisplayPoint, MultiBufferView, Selection, SelectionMode, clamp_char_boundary, word_range_at,
+    DisplayPoint, MultiBufferView, ScrollAxis, Selection, SelectionMode, clamp_char_boundary,
+    prev_char_boundary, word_range_at,
 };
 use gpui::{
     App, Bounds, DispatchPhase, Element, Entity, GlobalElementId, Hitbox, HitboxBehavior,
@@ -37,6 +38,36 @@ const MIN_THUMB_HEIGHT: f32 = 28.0;
 const SCROLLBAR_IDLE_TIMEOUT: Duration = Duration::from_millis(800);
 const SCROLLBAR_FADE_DURATION: f32 = 0.35;
 
+pub struct HeaderTitle {
+    pub shaped: ShapedLine,
+    pub text: String,
+    pub name_len: usize,
+    pub color: gpui::Hsla,
+}
+
+impl std::fmt::Debug for HeaderTitle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeaderTitle")
+            .field("text", &self.text)
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct HeaderStats {
+    pub shaped: ShapedLine,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+impl std::fmt::Debug for HeaderStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeaderStats")
+            .field("additions", &self.additions)
+            .field("deletions", &self.deletions)
+            .finish_non_exhaustive()
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 pub enum CachedLine {
     Header {
@@ -44,8 +75,8 @@ pub enum CachedLine {
         border: gpui::Hsla,
         is_collapsed: bool,
         chevron_color: gpui::Hsla,
-        title: ShapedLine,
-        stats: Option<ShapedLine>,
+        title: HeaderTitle,
+        stats: Option<HeaderStats>,
     },
     FoldGap {
         border: gpui::Hsla,
@@ -72,7 +103,7 @@ pub const SHAPE_CACHE_SLOTS: usize = 8192;
 
 pub struct ShapeCache {
     entries: Vec<Option<(usize, u64, CachedLine)>>,
-    sticky_cache: Option<(usize, bool, ShapedLine, Option<ShapedLine>)>,
+    sticky_cache: Option<(usize, bool, HeaderTitle, Option<HeaderStats>)>,
 }
 
 impl std::fmt::Debug for ShapeCache {
@@ -193,9 +224,12 @@ impl Element for MultiBufferElement {
         let total_content_h = (total_lines as f64 * f64::from(LINE_HEIGHT)).max(1.0);
         let viewport_h = f64::from(f32::from(bounds.size.height));
         let max_scroll = (total_content_h - viewport_h).max(0.0);
+        let code_viewport_w =
+            (f64::from(f32::from(bounds.size.width)) - f64::from(GUTTER_WIDTH + 6.0) - 24.0)
+                .max(1.0);
 
         // Clamp scroll if content shrank (e.g. after collapsing a file)
-        self.view.update(cx, |this, _| {
+        let max_scroll_x = self.view.update(cx, |this, _| {
             this.last_viewport_height = viewport_h;
             if this.target_scroll_y > max_scroll {
                 this.target_scroll_y = max_scroll;
@@ -203,6 +237,14 @@ impl Element for MultiBufferElement {
             if this.current_scroll_y > max_scroll {
                 this.current_scroll_y = max_scroll;
             }
+            let max_x = (this.max_code_width - code_viewport_w).max(0.0);
+            if this.target_scroll_x > max_x {
+                this.target_scroll_x = max_x;
+            }
+            if this.current_scroll_x > max_x {
+                this.current_scroll_x = max_x;
+            }
+            max_x
         });
 
         // 0. Header click -> toggle collapse (normal headers & sticky header),
@@ -226,7 +268,10 @@ impl Element for MultiBufferElement {
                 return;
             }
 
-            let current_scroll = view_click.read(cx).current_scroll_y;
+            let (current_scroll, current_scroll_x) = {
+                let v = view_click.read(cx);
+                (v.current_scroll_y, v.current_scroll_x)
+            };
             let line_h_f64 = f64::from(LINE_HEIGHT);
             let first_visible = (current_scroll / line_h_f64).floor().max(0.0) as usize;
             let subpixel_y = (current_scroll - (first_visible as f64 * line_h_f64)) as f32;
@@ -243,8 +288,8 @@ impl Element for MultiBufferElement {
                         let rel_ix =
                             next_loc.display_range.start as isize - first_visible as isize;
                         let next_header_top = rel_ix as f32 * LINE_HEIGHT - subpixel_y;
-                        if next_header_top < HEADER_HEIGHT {
-                            sticky_offset_y = next_header_top - HEADER_HEIGHT;
+                        if next_header_top < LINE_HEIGHT {
+                            sticky_offset_y = next_header_top - LINE_HEIGHT;
                         }
                         break;
                     }
@@ -284,6 +329,7 @@ impl Element for MultiBufferElement {
                     event.position,
                     bounds,
                     current_scroll,
+                    current_scroll_x,
                     &click_dm,
                     &mut cache_ref,
                     &click_theme,
@@ -340,11 +386,12 @@ impl Element for MultiBufferElement {
             if phase != DispatchPhase::Bubble {
                 return;
             }
-            let (is_selecting, current_scroll, anchor_row, mode) = {
+            let (is_selecting, current_scroll, current_scroll_x, anchor_row, mode) = {
                 let v = view_sel_move.read(cx);
                 (
                     v.is_selecting,
                     v.current_scroll_y,
+                    v.current_scroll_x,
                     v.selection.map_or(0, |s| s.anchor.row),
                     v.selection_mode,
                 )
@@ -372,6 +419,7 @@ impl Element for MultiBufferElement {
                     event.position,
                     bounds,
                     current_scroll,
+                    current_scroll_x,
                     &move_dm,
                     &mut cache_ref,
                     &move_theme,
@@ -441,6 +489,21 @@ impl Element for MultiBufferElement {
                         this.target_scroll_y = next_scroll;
                     }
 
+                    let code_left = bounds.origin.x + px(GUTTER_WIDTH + 6.0);
+                    if event.position.x < code_left {
+                        let overscroll = f64::from(f32::from(code_left - event.position.x));
+                        let next_x = (this.current_scroll_x - overscroll.min(24.0)).max(0.0);
+                        this.current_scroll_x = next_x;
+                        this.target_scroll_x = next_x;
+                    } else if event.position.x > bounds.origin.x + bounds.size.width {
+                        let overscroll = f64::from(f32::from(
+                            event.position.x - (bounds.origin.x + bounds.size.width),
+                        ));
+                        let next_x = (this.current_scroll_x + overscroll.min(24.0)).min(max_scroll_x);
+                        this.current_scroll_x = next_x;
+                        this.target_scroll_x = next_x;
+                    }
+
                     cx.notify();
                     cx.stop_propagation();
                 });
@@ -465,24 +528,66 @@ impl Element for MultiBufferElement {
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && event_hitbox.should_handle_scroll(window) {
                 let is_pixel_delta = matches!(event.delta, ScrollDelta::Pixels(_));
-                let delta_y = match event.delta {
-                    ScrollDelta::Pixels(pt) => f64::from(f32::from(pt.y)),
-                    ScrollDelta::Lines(pt) => f64::from(pt.y * LINE_HEIGHT * 3.0),
+                let (mut delta_x, mut delta_y) = match event.delta {
+                    ScrollDelta::Pixels(pt) => {
+                        (f64::from(f32::from(pt.x)), f64::from(f32::from(pt.y)))
+                    }
+                    ScrollDelta::Lines(pt) => (
+                        f64::from(pt.x * LINE_HEIGHT * 3.0),
+                        f64::from(pt.y * LINE_HEIGHT * 3.0),
+                    ),
                 };
 
+                if event.modifiers.shift && delta_x == 0.0 && delta_y != 0.0 {
+                    delta_x = delta_y;
+                    delta_y = 0.0;
+                }
+
+                let is_started = matches!(event.touch_phase, TouchPhase::Started);
                 let is_ended = matches!(event.touch_phase, TouchPhase::Ended);
 
-                if delta_y != 0.0 || is_ended {
+                if delta_x != 0.0 || delta_y != 0.0 || is_started || is_ended {
                     view_handle.update(cx, |this, cx| {
                         let now = Instant::now();
+                        if is_started
+                            || this
+                                .last_event_time
+                                .is_none_or(|t| now.duration_since(t) > GESTURE_ACTIVE_TIMEOUT)
+                        {
+                            this.locked_scroll_axis = None;
+                        }
+
+                        if delta_x != 0.0 || delta_y != 0.0 {
+                            let axis = *this.locked_scroll_axis.get_or_insert_with(|| {
+                                if delta_x.abs() > delta_y.abs() * 1.2 {
+                                    ScrollAxis::Horizontal
+                                } else {
+                                    ScrollAxis::Vertical
+                                }
+                            });
+                            match axis {
+                                ScrollAxis::Horizontal => delta_y = 0.0,
+                                ScrollAxis::Vertical => delta_x = 0.0,
+                            }
+                        }
+
+                        if is_ended {
+                            this.locked_scroll_axis = None;
+                        }
+
                         this.last_event_time = Some(now);
                         this.last_scroll_activity = Some(now);
 
-                        let next_target = (this.target_scroll_y - delta_y).clamp(0.0, max_scroll);
-                        this.target_scroll_y = next_target;
+                        let next_target_y = (this.target_scroll_y - delta_y).clamp(0.0, max_scroll);
+                        this.target_scroll_y = next_target_y;
+
+                        let next_target_x =
+                            (this.target_scroll_x - delta_x).clamp(0.0, max_scroll_x);
+                        this.target_scroll_x = next_target_x;
 
                         if is_pixel_delta {
-                            this.current_scroll_y = next_target;
+                            this.current_scroll_y = next_target_y;
+                            this.current_scroll_x = next_target_x;
                         }
 
                         cx.notify();
@@ -596,47 +701,62 @@ impl Element for MultiBufferElement {
         }
 
         // 3. Smooth animation calculations
-        let (current_scroll, is_animating, scrollbar_opacity) = self.view.update(cx, |this, _cx| {
-            let now = Instant::now();
-            let dt = this
-                .last_frame_time
-                .map_or(1.0 / 120.0, |t| now.duration_since(t).as_secs_f64())
-                .clamp(0.001, 0.050);
-            this.last_frame_time = Some(now);
+        let (current_scroll, current_scroll_x, is_animating, scrollbar_opacity) =
+            self.view.update(cx, |this, _cx| {
+                let now = Instant::now();
+                let dt = this
+                    .last_frame_time
+                    .map_or(1.0 / 120.0, |t| now.duration_since(t).as_secs_f64())
+                    .clamp(0.001, 0.050);
+                this.last_frame_time = Some(now);
 
-            let time_since_event = this
-                .last_event_time
-                .map_or(Duration::from_secs(10), |t| now.duration_since(t));
+                let time_since_event = this
+                    .last_event_time
+                    .map_or(Duration::from_secs(10), |t| now.duration_since(t));
 
-            let is_gesture_active = time_since_event < GESTURE_ACTIVE_TIMEOUT;
-            let diff = this.target_scroll_y - this.current_scroll_y;
-
-            if diff.abs() > 0.05 {
+                let is_gesture_active = time_since_event < GESTURE_ACTIVE_TIMEOUT;
+                let diff_y = this.target_scroll_y - this.current_scroll_y;
+                let diff_x = this.target_scroll_x - this.current_scroll_x;
                 let alpha = 1.0 - (-f64::from(DECAY_RATE) * dt).exp();
-                this.current_scroll_y += diff * alpha;
-            } else if !is_gesture_active {
-                this.current_scroll_y = this.target_scroll_y;
-            }
 
-            let remaining = (this.target_scroll_y - this.current_scroll_y).abs();
-            let time_since_activity = this
-                .last_scroll_activity
-                .map_or(Duration::from_secs(10), |t| now.duration_since(t));
+                if diff_y.abs() > 0.05 {
+                    this.current_scroll_y += diff_y * alpha;
+                } else if !is_gesture_active {
+                    this.current_scroll_y = this.target_scroll_y;
+                }
 
-            let opacity = if this.is_dragging_scrollbar
-                || this.is_hovering_scrollbar
-                || time_since_activity < SCROLLBAR_IDLE_TIMEOUT
-            {
-                1.0_f32
-            } else {
-                let fade_elapsed = (time_since_activity - SCROLLBAR_IDLE_TIMEOUT).as_secs_f32();
-                (1.0 - fade_elapsed / SCROLLBAR_FADE_DURATION).clamp(0.0, 1.0)
-            };
+                if diff_x.abs() > 0.05 {
+                    this.current_scroll_x += diff_x * alpha;
+                } else if !is_gesture_active {
+                    this.current_scroll_x = this.target_scroll_x;
+                }
 
-            let is_fading = opacity > 0.0 && opacity < 1.0;
-            let keep_animating = is_gesture_active || remaining > 0.05 || is_fading;
-            (this.current_scroll_y, keep_animating, opacity)
-        });
+                let remaining = (this.target_scroll_y - this.current_scroll_y)
+                    .abs()
+                    .max((this.target_scroll_x - this.current_scroll_x).abs());
+                let time_since_activity = this
+                    .last_scroll_activity
+                    .map_or(Duration::from_secs(10), |t| now.duration_since(t));
+
+                let opacity = if this.is_dragging_scrollbar
+                    || this.is_hovering_scrollbar
+                    || time_since_activity < SCROLLBAR_IDLE_TIMEOUT
+                {
+                    1.0_f32
+                } else {
+                    let fade_elapsed = (time_since_activity - SCROLLBAR_IDLE_TIMEOUT).as_secs_f32();
+                    (1.0 - fade_elapsed / SCROLLBAR_FADE_DURATION).clamp(0.0, 1.0)
+                };
+
+                let is_fading = opacity > 0.0 && opacity < 1.0;
+                let keep_animating = is_gesture_active || remaining > 0.05 || is_fading;
+                (
+                    this.current_scroll_y,
+                    this.current_scroll_x,
+                    keep_animating,
+                    opacity,
+                )
+            });
 
         if is_animating {
             window.request_animation_frame();
@@ -666,6 +786,8 @@ impl Element for MultiBufferElement {
             (v.selection, v.focus_handle.is_focused(window))
         };
         let mut cache_ref = self.cache.borrow_mut();
+        let mut max_visible_code_w: f64 = 0.0;
+        let scroll_x_px = px(current_scroll_x as f32);
 
         // 5. Render visible lines with cache lookup
         for line_idx in first_visible..last_visible {
@@ -793,33 +915,21 @@ impl Element for MultiBufferElement {
                             size(bounds.size.width, px(1.0)),
                         );
                         window.paint_quad(fill(border_bounds, *border));
-                        paint_chevron(
-                            point(bounds.origin.x + px(17.0), exact_top + line_h * 0.5),
+                        paint_header_contents(
+                            bounds.origin.x,
+                            exact_top,
+                            bounds.size.width,
+                            line_h,
                             *is_collapsed,
                             *chevron_color,
-                            window,
-                        );
-                        let _ = title.paint(
-                            point(bounds.origin.x + px(34.0), exact_top),
-                            line_h,
-                            TextAlign::Left,
-                            None,
+                            1.0,
+                            title,
+                            stats.as_ref(),
+                            &code_font,
+                            theme,
                             window,
                             cx,
                         );
-                        if let Some(stats_shaped) = stats {
-                            let right_x = bounds.origin.x + bounds.size.width
-                                - px(14.0)
-                                - stats_shaped.width;
-                            let _ = stats_shaped.paint(
-                                point(right_x, exact_top),
-                                line_h,
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
-                        }
                     }
 
                     CachedLine::FoldGap { border } => {
@@ -837,17 +947,13 @@ impl Element for MultiBufferElement {
                         gutter,
                         text,
                     } => {
+                        max_visible_code_w = max_visible_code_w.max(f64::from(f32::from(text.width)));
+
                         if let Some(bg_color) = bg {
                             window.paint_quad(fill(row_bounds, *bg_color));
                         }
-                        if let Some(ind_color) = indicator {
-                            let ind_bounds = Bounds::new(
-                                point(row_bounds.origin.x, exact_top),
-                                size(px(3.0), line_h),
-                            );
-                            window.paint_quad(fill(ind_bounds, *ind_color));
-                        }
-                        let text_origin_x = row_bounds.origin.x + px(GUTTER_WIDTH + 6.0);
+                        let gutter_edge_x = row_bounds.origin.x + px(GUTTER_WIDTH + 2.0);
+                        let text_origin_x = row_bounds.origin.x + px(GUTTER_WIDTH + 6.0) - scroll_x_px;
                         if let Some(sel) = selection
                             && !sel.is_empty()
                         {
@@ -864,8 +970,8 @@ impl Element for MultiBufferElement {
                                     text_origin_x + text.width + px(6.0)
                                 };
                                 let max_x = row_bounds.origin.x + row_bounds.size.width;
-                                let clamped_start = x_start.min(max_x);
-                                let clamped_end = x_end.min(max_x);
+                                let clamped_start = x_start.max(gutter_edge_x).min(max_x);
+                                let clamped_end = x_end.max(gutter_edge_x).min(max_x);
                                 if clamped_end > clamped_start {
                                     let sel_bounds = Bounds::new(
                                         point(clamped_start, exact_top),
@@ -874,16 +980,6 @@ impl Element for MultiBufferElement {
                                     window.paint_quad(fill(sel_bounds, theme.selection_bg));
                                 }
                             }
-                        }
-                        if let Some(gutter_shaped) = gutter {
-                            let _ = gutter_shaped.paint(
-                                point(row_bounds.origin.x + px(6.0), exact_top),
-                                line_h,
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
                         }
                         let _ = text.paint(
                             point(text_origin_x, exact_top),
@@ -898,11 +994,38 @@ impl Element for MultiBufferElement {
                             && sel.head.row == line_idx
                         {
                             let cursor_x = text_origin_x + text.x_for_index(sel.head.col);
-                            let cursor_bounds = Bounds::new(
-                                point(cursor_x, exact_top + px(2.0)),
-                                size(px(2.0), line_h - px(4.0)),
+                            if cursor_x >= gutter_edge_x {
+                                let cursor_bounds = Bounds::new(
+                                    point(cursor_x, exact_top + px(2.0)),
+                                    size(px(2.0), line_h - px(4.0)),
+                                );
+                                window.paint_quad(fill(cursor_bounds, theme.cursor));
+                            }
+                        }
+
+                        // Paint gutter mask + indicator + line numbers on top so scrolled code never overlaps gutter
+                        let gutter_bg: gpui::Hsla = bg.unwrap_or_else(|| theme.bg_editor.into());
+                        let gutter_bounds = Bounds::new(
+                            point(row_bounds.origin.x, exact_top),
+                            size(px(GUTTER_WIDTH + 2.0), line_h),
+                        );
+                        window.paint_quad(fill(gutter_bounds, gutter_bg));
+                        if let Some(ind_color) = indicator {
+                            let ind_bounds = Bounds::new(
+                                point(row_bounds.origin.x, exact_top),
+                                size(px(3.0), line_h),
                             );
-                            window.paint_quad(fill(cursor_bounds, theme.cursor));
+                            window.paint_quad(fill(ind_bounds, *ind_color));
+                        }
+                        if let Some(gutter_shaped) = gutter {
+                            let _ = gutter_shaped.paint(
+                                point(row_bounds.origin.x + px(6.0), exact_top),
+                                line_h,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
                         }
                     }
                 }
@@ -910,6 +1033,15 @@ impl Element for MultiBufferElement {
         }
 
         // 6. Sticky File Header
+        drop(cache_ref);
+        if max_visible_code_w > 0.0 {
+            self.view.update(cx, |this, _| {
+                if max_visible_code_w > this.max_code_width {
+                    this.max_code_width = max_visible_code_w;
+                }
+            });
+        }
+        let mut cache_ref = self.cache.borrow_mut();
         if let Some(first_loc_idx) = self.display_map.excerpt_index_for_display_line(first_visible)
             && let Some(loc) = self.display_map.excerpt_locations.get(first_loc_idx)
         {
@@ -924,8 +1056,8 @@ impl Element for MultiBufferElement {
                         let rel_ix =
                             next_loc.display_range.start as isize - first_visible as isize;
                         let next_header_top = rel_ix as f32 * LINE_HEIGHT - subpixel_y;
-                        if next_header_top < HEADER_HEIGHT {
-                            sticky_offset_y = next_header_top - HEADER_HEIGHT;
+                        if next_header_top < LINE_HEIGHT {
+                            sticky_offset_y = next_header_top - LINE_HEIGHT;
                         }
                         break;
                     }
@@ -970,33 +1102,22 @@ impl Element for MultiBufferElement {
                 }
 
                 if let Some((_, is_collapsed, ref title, ref stats)) = cache_ref.sticky_cache {
-                    paint_chevron(
-                        point(bounds.origin.x + px(17.0), header_origin_y + line_h * 0.5),
+                    let text_alpha = (1.0 + sticky_offset_y / LINE_HEIGHT).clamp(0.0, 1.0);
+                    paint_header_contents(
+                        bounds.origin.x,
+                        header_origin_y,
+                        bounds.size.width,
+                        line_h,
                         is_collapsed,
                         theme.fg_secondary.into(),
-                        window,
-                    );
-                    let _ = title.paint(
-                        point(bounds.origin.x + px(34.0), header_origin_y),
-                        line_h,
-                        TextAlign::Left,
-                        None,
+                        text_alpha,
+                        title,
+                        stats.as_ref(),
+                        &code_font,
+                        theme,
                         window,
                         cx,
                     );
-                    if let Some(stats_shaped) = stats {
-                        let right_x = bounds.origin.x + bounds.size.width
-                            - px(14.0)
-                            - stats_shaped.width;
-                        let _ = stats_shaped.paint(
-                            point(right_x, header_origin_y),
-                            line_h,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                    }
                 }
             }
         }
@@ -1035,6 +1156,35 @@ impl Element for MultiBufferElement {
                 thumb_quad.corner_radii = (3.0).into();
                 window.paint_quad(thumb_quad);
             }
+
+            let max_code_w = self.view.read(cx).max_code_width;
+            let max_x = (max_code_w - code_viewport_w).max(0.0);
+            if max_x > 0.0 {
+                let track_left = f64::from(f32::from(bounds.origin.x)) + f64::from(GUTTER_WIDTH);
+                let track_w = (f64::from(f32::from(bounds.size.width))
+                    - f64::from(GUTTER_WIDTH)
+                    - f64::from(SCROLLBAR_WIDTH + SCROLLBAR_PADDING_RIGHT * 2.0))
+                .max(1.0);
+                let total_w = (max_code_w).max(code_viewport_w + 1.0);
+                let thumb_w = ((code_viewport_w / total_w) * track_w)
+                    .clamp(f64::from(MIN_THUMB_HEIGHT), track_w);
+                let travel_x = (track_w - thumb_w).max(1.0);
+                let progress_x = (current_scroll_x / max_x).clamp(0.0, 1.0);
+                let thumb_left = track_left + progress_x * travel_x;
+                let track_y = bounds.origin.y + bounds.size.height
+                    - px(SCROLLBAR_WIDTH + SCROLLBAR_PADDING_RIGHT);
+
+                let thumb_bounds = Bounds::new(
+                    point(px(thumb_left as f32), track_y),
+                    size(px(thumb_w as f32), px(SCROLLBAR_WIDTH)),
+                );
+                let mut thumb_quad = fill(
+                    thumb_bounds,
+                    gpui::hsla(0.0, 0.0, 0.75, 0.30 * scrollbar_opacity),
+                );
+                thumb_quad.corner_radii = (3.0).into();
+                window.paint_quad(thumb_quad);
+            }
         }
     }
 }
@@ -1047,14 +1197,15 @@ fn shape_header_lines(
     code_font: &gpui::Font,
     theme: &MultiBufferTheme,
     window: &mut Window,
-) -> (ShapedLine, Option<ShapedLine>) {
-    let title_color = match file_status {
+) -> (HeaderTitle, Option<HeaderStats>) {
+    let title_color: gpui::Hsla = match file_status {
         FileDiffStatus::Added => theme.fg_added,
         FileDiffStatus::Deleted => theme.fg_deleted,
         _ => theme.fg_primary,
-    };
+    }
+    .into();
 
-    let (title_text, title_runs) = match file_path.rsplit_once('/') {
+    let (title_text, name_len, title_runs) = match file_path.rsplit_once('/') {
         Some((dir, name)) if !dir.is_empty() => {
             let full = format!("{name}  {dir}");
             let name_len = name.len();
@@ -1063,7 +1214,7 @@ fn shape_header_lines(
                 TextRun {
                     len: name_len,
                     font: code_font.clone().bold(),
-                    color: title_color.into(),
+                    color: title_color,
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -1077,68 +1228,291 @@ fn shape_header_lines(
                     strikethrough: None,
                 },
             ];
-            (full, runs)
+            (full, name_len, runs)
         }
         _ => {
             let full = file_path.to_string();
+            let name_len = full.len();
             let runs = vec![TextRun {
-                len: full.len(),
+                len: name_len,
                 font: code_font.clone().bold(),
-                color: title_color.into(),
+                color: title_color,
                 background_color: None,
                 underline: None,
                 strikethrough: None,
             }];
-            (full, runs)
+            (full, name_len, runs)
         }
     };
 
     let title_shaped = window.text_system().shape_line(
-        SharedString::from(title_text),
+        SharedString::from(title_text.clone()),
         px(12.5),
         &title_runs,
         None,
     );
-
-    let stats_shaped = if additions > 0 || deletions > 0 {
-        let mut stats_text = String::new();
-        let mut stats_runs = Vec::new();
-        if additions > 0 {
-            let s = format!("+{additions}");
-            stats_runs.push(TextRun {
-                len: s.len(),
-                font: code_font.clone().bold(),
-                color: theme.fg_added.into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
-            stats_text.push_str(&s);
-        }
-        if deletions > 0 {
-            let prefix = if additions > 0 { "  " } else { "" };
-            let s = format!("{prefix}-{deletions}");
-            stats_runs.push(TextRun {
-                len: s.len(),
-                font: code_font.clone().bold(),
-                color: theme.fg_deleted.into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
-            stats_text.push_str(&s);
-        }
-        Some(window.text_system().shape_line(
-            SharedString::from(stats_text),
-            px(12.0),
-            &stats_runs,
-            None,
-        ))
-    } else {
-        None
+    let title = HeaderTitle {
+        shaped: title_shaped,
+        text: title_text,
+        name_len,
+        color: title_color,
     };
 
-    (title_shaped, stats_shaped)
+    let stats = shape_stats_line(additions, deletions, 1.0, code_font, theme, window).map(
+        |shaped| HeaderStats {
+            shaped,
+            additions,
+            deletions,
+        },
+    );
+
+    (title, stats)
+}
+
+fn shape_stats_line(
+    additions: usize,
+    deletions: usize,
+    alpha: f32,
+    code_font: &gpui::Font,
+    theme: &MultiBufferTheme,
+    window: &mut Window,
+) -> Option<ShapedLine> {
+    if additions == 0 && deletions == 0 {
+        return None;
+    }
+    let mut stats_text = String::new();
+    let mut stats_runs = Vec::new();
+    if additions > 0 {
+        let s = format!("+{additions}");
+        let mut color: gpui::Hsla = theme.fg_added.into();
+        color.a *= alpha;
+        stats_runs.push(TextRun {
+            len: s.len(),
+            font: code_font.clone().bold(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+        stats_text.push_str(&s);
+    }
+    if deletions > 0 {
+        let prefix = if additions > 0 { " " } else { "" };
+        let s = format!("{prefix}-{deletions}");
+        let mut color: gpui::Hsla = theme.fg_deleted.into();
+        color.a *= alpha;
+        stats_runs.push(TextRun {
+            len: s.len(),
+            font: code_font.clone().bold(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+        stats_text.push_str(&s);
+    }
+    Some(window.text_system().shape_line(
+        SharedString::from(stats_text),
+        px(12.0),
+        &stats_runs,
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_header_contents(
+    origin_x: Pixels,
+    origin_y: Pixels,
+    width: Pixels,
+    line_h: Pixels,
+    is_collapsed: bool,
+    chevron_color: gpui::Hsla,
+    text_alpha: f32,
+    title: &HeaderTitle,
+    stats: Option<&HeaderStats>,
+    code_font: &gpui::Font,
+    theme: &MultiBufferTheme,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if text_alpha <= 0.01 {
+        return;
+    }
+
+    let mut faded_chevron = chevron_color;
+    faded_chevron.a *= text_alpha;
+    paint_chevron(
+        point(origin_x + px(17.0), origin_y + line_h * 0.5),
+        is_collapsed,
+        faded_chevron,
+        window,
+    );
+
+    let title_x = origin_x + px(34.0);
+    let name_width = title.shaped.x_for_index(title.name_len);
+    let right_reserved = match stats {
+        Some(s) => px(6.0) + s.shaped.width + px(8.0),
+        None => px(8.0),
+    };
+    let max_title_w = (width - px(34.0) - right_reserved).max(px(0.0));
+
+    let mut faded_title_color = title.color;
+    faded_title_color.a *= text_alpha;
+    let mut faded_muted_color: gpui::Hsla = theme.fg_muted.into();
+    faded_muted_color.a *= text_alpha;
+
+    if text_alpha >= 0.999 && title.shaped.width <= max_title_w {
+        let _ = title.shaped.paint(
+            point(title_x, origin_y),
+            line_h,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    } else if title.shaped.width <= max_title_w {
+        let runs = if title.name_len < title.text.len() {
+            vec![
+                TextRun {
+                    len: title.name_len,
+                    font: code_font.clone().bold(),
+                    color: faded_title_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                },
+                TextRun {
+                    len: title.text.len() - title.name_len,
+                    font: code_font.clone(),
+                    color: faded_muted_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                },
+            ]
+        } else {
+            vec![TextRun {
+                len: title.text.len(),
+                font: code_font.clone().bold(),
+                color: faded_title_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        let faded_shaped = window.text_system().shape_line(
+            SharedString::from(title.text.clone()),
+            px(12.5),
+            &runs,
+            None,
+        );
+        let _ = faded_shaped.paint(
+            point(title_x, origin_y),
+            line_h,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    } else if title.name_len < title.text.len() && max_title_w > name_width + px(14.0) {
+        let target_w = (max_title_w - px(9.0)).max(name_width);
+        let mut cut = clamp_char_boundary(&title.text, title.shaped.closest_index_for_x(target_w));
+        while cut > title.name_len && title.shaped.x_for_index(cut) > target_w {
+            cut = prev_char_boundary(&title.text, cut);
+        }
+
+        let truncated = format!("{}…", &title.text[..cut]);
+        let runs = vec![
+            TextRun {
+                len: title.name_len,
+                font: code_font.clone().bold(),
+                color: faded_title_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            },
+            TextRun {
+                len: truncated.len() - title.name_len,
+                font: code_font.clone(),
+                color: faded_muted_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            },
+        ];
+
+        let truncated_shaped = window.text_system().shape_line(
+            SharedString::from(truncated),
+            px(12.5),
+            &runs,
+            None,
+        );
+        let _ = truncated_shaped.paint(
+            point(title_x, origin_y),
+            line_h,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    } else {
+        let name_only = &title.text[..title.name_len];
+        let run = TextRun {
+            len: name_only.len(),
+            font: code_font.clone().bold(),
+            color: faded_title_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let name_shaped = window.text_system().shape_line(
+            SharedString::from(name_only.to_string()),
+            px(12.5),
+            &[run],
+            None,
+        );
+        let _ = name_shaped.paint(
+            point(title_x, origin_y),
+            line_h,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    if let Some(stats_entry) = stats {
+        let min_stats_x = title_x + name_width + px(8.0);
+        let right_x = (origin_x + width - px(6.0) - stats_entry.shaped.width).max(min_stats_x);
+        if right_x < origin_x + width {
+            if text_alpha >= 0.999 {
+                let _ = stats_entry.shaped.paint(
+                    point(right_x, origin_y),
+                    line_h,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            } else if let Some(faded_stats) = shape_stats_line(
+                stats_entry.additions,
+                stats_entry.deletions,
+                text_alpha,
+                code_font,
+                theme,
+                window,
+            ) {
+                let _ = faded_stats.paint(
+                    point(right_x, origin_y),
+                    line_h,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
 }
 
 fn paint_chevron(center: Point<Pixels>, is_collapsed: bool, color: gpui::Hsla, window: &mut Window) {
@@ -1162,6 +1536,7 @@ fn hit_test_code_position(
     pos: Point<Pixels>,
     bounds: Bounds<Pixels>,
     current_scroll: f64,
+    current_scroll_x: f64,
     display_map: &DisplayMap,
     cache: &mut ShapeCache,
     theme: &MultiBufferTheme,
@@ -1186,7 +1561,8 @@ fn hit_test_code_position(
         return None;
     };
 
-    let rel_x = (pos.x - (bounds.origin.x + px(GUTTER_WIDTH + 6.0))).max(px(0.0));
+    let rel_x = (pos.x - (bounds.origin.x + px(GUTTER_WIDTH + 6.0) - px(current_scroll_x as f32)))
+        .max(px(0.0));
     let version = display_map.multi_buffer.version;
 
     let col = if let Some(CachedLine::Code { text: shaped, .. }) = cache.get(code_row, version) {

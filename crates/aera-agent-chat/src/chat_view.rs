@@ -78,6 +78,11 @@ pub struct ConfigOptionSelected {
 
 impl EventEmitter<ConfigOptionSelected> for ChatView {}
 
+#[derive(Clone, Debug)]
+pub struct ConfigMenuOpened;
+
+impl EventEmitter<ConfigMenuOpened> for ChatView {}
+
 pub struct ChatView {
     pub model: ChatSessionModel,
     pub list_state: ListState,
@@ -121,6 +126,8 @@ pub struct ChatView {
     is_top_aligned: bool,
     pub is_connecting: bool,
     pub connecting_tick: u8,
+    pending_replay_clear: bool,
+    replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
     acp_cmd_tx: Option<async_channel::Sender<AcpCommand>>,
     pending_permission: Option<PendingPermission>,
     mock_stream_task: Option<gpui::Task<()>>,
@@ -149,6 +156,19 @@ impl ChatView {
 
     pub fn with_titlebar(mut self, show: bool) -> Self {
         self.show_titlebar = show;
+        self
+    }
+
+    pub fn with_restored_items(mut self, session_id: &str, items_json: &str) -> Self {
+        self.model.session_id =
+            agent_client_protocol::v1::schema::SessionId::new(session_id.to_string());
+        let op = self.model.restore_items(items_json);
+        self.apply_ops(vec![op]);
+        if !self.model.items.is_empty() {
+            let total = self.model.items.len() + 1;
+            self.list_state = ListState::new(total, ListAlignment::Bottom, px(400.)).measure_all();
+            self.is_top_aligned = false;
+        }
         self
     }
 
@@ -267,6 +287,8 @@ impl ChatView {
             is_top_aligned: false,
             is_connecting: false,
             connecting_tick: 0,
+            pending_replay_clear: false,
+            replay_buffer: Vec::new(),
             acp_cmd_tx: None,
             pending_permission: None,
             mock_stream_task: None,
@@ -299,6 +321,7 @@ impl ChatView {
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
 
+        let is_resuming = config.resume_session_id.is_some();
         let bg_task = cx
             .background_executor()
             .spawn(run_acp_connection(config, cmd_rx, event_tx));
@@ -382,6 +405,8 @@ impl ChatView {
             is_top_aligned: true,
             is_connecting: true,
             connecting_tick: 0,
+            pending_replay_clear: is_resuming,
+            replay_buffer: Vec::new(),
             acp_cmd_tx: Some(cmd_tx),
             pending_permission: None,
             mock_stream_task: None,
@@ -398,6 +423,7 @@ impl ChatView {
                 config_options,
             } => {
                 self.is_connecting = false;
+                self.pending_replay_clear = false;
                 self.model.session_id = session_id;
                 self.model.config_options = config_options;
                 let overrides: Vec<(String, String)> = self
@@ -426,9 +452,30 @@ impl ChatView {
                 }
                 let label = agent_name.unwrap_or_else(|| "ACP".to_string());
                 self.model.status_text = format!("Connected · {label}");
+                if !self.replay_buffer.is_empty() {
+                    let was_scrolled_up = !self.is_at_bottom();
+                    let saved_top = was_scrolled_up.then(|| self.list_state.logical_scroll_top());
+                    let _ = self.model.clear_for_replay();
+                    for notif in std::mem::take(&mut self.replay_buffer) {
+                        let _ = self.model.apply_acp_notification(notif);
+                    }
+                    let count = self.model.items.len();
+                    self.apply_ops(vec![ListOp::Reset(count)]);
+                    if let Some(mut top) = saved_top {
+                        if top.item_ix > count {
+                            top.item_ix = count;
+                            top.offset_in_item = px(0.);
+                        }
+                        self.list_state.scroll_to(top);
+                    }
+                }
             }
             AcpEvent::Notification(notif) => {
                 self.is_connecting = false;
+                if self.pending_replay_clear {
+                    self.replay_buffer.push(notif);
+                    return;
+                }
                 let ops = self.model.apply_acp_notification(notif);
                 self.apply_ops(ops);
             }
@@ -511,6 +558,7 @@ impl ChatView {
                 anchor,
                 active_option_id: None,
             });
+            cx.emit(ConfigMenuOpened);
         }
         cx.notify();
     }

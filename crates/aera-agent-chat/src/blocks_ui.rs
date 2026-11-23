@@ -19,8 +19,7 @@ use crate::avatar_settings::AvatarPopoverTab;
 use crate::chat_view::{ChatView, StickyAvatarState};
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem};
 use crate::selection::{
-    ResolvedSelection, SelectableText, TrackRowBounds, merge_selection_highlights,
-    parse_markdown_inline_with_links,
+    ResolvedSelection, SelectableText, TrackRowBounds, parse_markdown_inline_with_links,
 };
 use crate::theme_vesper as v;
 
@@ -123,8 +122,7 @@ impl ChatView {
             && next_item.is_some_and(|next| {
                 matches!(next.kind, BlockKind::ToolCall | BlockKind::ToolGroup)
             });
-        let enforce_avatar_min_h = item.is_first_in_turn
-            && (!next_is_same_turn || item.kind != BlockKind::ToolGroup || !item.expanded);
+        let enforce_avatar_min_h = item.is_first_in_turn && !next_is_same_turn;
 
         let bottom_pad = if item.is_last_in_turn {
             px(16.)
@@ -133,10 +131,10 @@ impl ChatView {
                 BlockKind::ToolCall | BlockKind::ToolGroup => {
                     if next_is_tool {
                         px(2.)
-                    } else if enforce_avatar_min_h && item.kind == BlockKind::ToolGroup {
+                    } else if enforce_avatar_min_h {
                         px(0.)
                     } else {
-                        px(10.)
+                        px(8.)
                     }
                 }
                 BlockKind::Code | BlockKind::Plan => px(8.),
@@ -230,14 +228,14 @@ impl ChatView {
         let (plain, base_hl, links) =
             parse_markdown_inline_with_links(&item.markdown, base_color, v::c(v::FG));
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, plain.len()));
-        let merged_hl = merge_selection_highlights(plain.len(), base_hl, sel_range);
-        let styled = StyledText::new(plain.clone()).with_highlights(merged_hl);
+        let styled = StyledText::new(plain.clone()).with_highlights(base_hl);
         let selectable = SelectableText::new(
             styled,
             item.id,
             idx,
             plain.into(),
             links,
+            sel_range,
             self.rendered_texts.clone(),
         );
         div()
@@ -273,14 +271,14 @@ impl ChatView {
             )]
         };
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));
-        let merged_hl = merge_selection_highlights(raw.len(), base_hl, sel_range);
-        let styled = StyledText::new(raw.clone()).with_highlights(merged_hl);
+        let styled = StyledText::new(raw.clone()).with_highlights(base_hl);
         let selectable = SelectableText::new(
             styled,
             item.id,
             idx,
             raw.clone().into(),
             Vec::new(),
+            sel_range,
             self.rendered_texts.clone(),
         );
         div()

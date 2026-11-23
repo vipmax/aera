@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use aera_agent_chat::{
-    AgentPanel, AgentSessionStore,
+    AgentPanel, AgentSessionStore, SavedAgentSession, SessionPersistenceCallbacks,
     agent_panel::WorktreeOption,
     text_input::{PromptInput, SubmitPrompt},
 };
@@ -237,6 +237,31 @@ impl AeraApp {
                     is_main: false,
                 })
             });
+            store.set_session_persistence(
+                SessionPersistenceCallbacks {
+                    load: Arc::new(|cwd| {
+                        default_db_path()
+                            .and_then(|p| Database::open(&p).ok())
+                            .and_then(|db| db.load_agent_sessions(cwd).ok())
+                            .unwrap_or_default()
+                    }),
+                    save: Arc::new(|session: &SavedAgentSession| {
+                        if let Some(path) = default_db_path()
+                            && let Ok(mut db) = Database::open(&path)
+                        {
+                            let _ = db.upsert_agent_session(session);
+                        }
+                    }),
+                    delete: Arc::new(|id: &str| {
+                        if let Some(path) = default_db_path()
+                            && let Ok(mut db) = Database::open(&path)
+                        {
+                            let _ = db.delete_agent_session(id);
+                        }
+                    }),
+                },
+                cx,
+            );
             store
         });
 
@@ -1121,7 +1146,7 @@ impl AeraApp {
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme.foreground)
                             .max_w(px(220.0))
                             .overflow_hidden()
@@ -1163,7 +1188,7 @@ impl AeraApp {
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(theme.foreground)
                                 .max_w(px(220.0))
                                 .overflow_hidden()

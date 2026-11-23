@@ -6,7 +6,7 @@ use gpui::{
     App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId, FontStyle,
     FontWeight, GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId, ListState,
     MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout,
-    UnderlineStyle, Window, px, quad, rgba, size,
+    UnderlineStyle, Window, fill, point, px, quad, rgba, size,
 };
 
 use crate::model::{BlockKind, ChatBlockItem};
@@ -317,6 +317,7 @@ pub struct SelectableText {
     item_idx: usize,
     plain: SharedString,
     links: Vec<MarkdownLink>,
+    sel_range: Option<Range<usize>>,
     registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
 }
 
@@ -327,6 +328,7 @@ impl SelectableText {
         item_idx: usize,
         plain: SharedString,
         links: Vec<MarkdownLink>,
+        sel_range: Option<Range<usize>>,
         registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
     ) -> Self {
         Self {
@@ -335,8 +337,77 @@ impl SelectableText {
             item_idx,
             plain,
             links,
+            sel_range,
             registry,
         }
+    }
+}
+
+/// Paints selection background quads behind `StyledText` using its already-shaped
+/// `TextLayout` so selection boundaries never split `TextRun`s or alter line wrapping.
+fn paint_selection_background(
+    layout: &TextLayout,
+    bounds: Bounds<Pixels>,
+    sel: &Range<usize>,
+    window: &mut Window,
+) {
+    let sel_bg = rgba(0xffc79940);
+    let line_height = layout.line_height();
+    let mut cur_y = bounds.top();
+    let mut line_start = 0usize;
+
+    for line in layout.line_layouts() {
+        let line_len = line.len();
+        let line_end = line_start + line_len;
+        let line_sz = line.size(line_height);
+
+        if sel.start < line_end && sel.end > line_start {
+            let s0 = sel.start.max(line_start) - line_start;
+            let s1 = sel.end.min(line_end) - line_start;
+            if let (Some(p0), Some(p1)) = (
+                line.position_for_index(s0, line_height),
+                line.position_for_index(s1, line_height),
+            ) {
+                if (p1.y - p0.y).abs() < px(1.) {
+                    window.paint_quad(fill(
+                        Bounds::from_corners(
+                            point(bounds.left() + p0.x, cur_y + p0.y),
+                            point(bounds.left() + p1.x, cur_y + p0.y + line_height),
+                        ),
+                        sel_bg,
+                    ));
+                } else {
+                    window.paint_quad(fill(
+                        Bounds::from_corners(
+                            point(bounds.left() + p0.x, cur_y + p0.y),
+                            point(bounds.right(), cur_y + p0.y + line_height),
+                        ),
+                        sel_bg,
+                    ));
+                    if p1.y > p0.y + line_height {
+                        window.paint_quad(fill(
+                            Bounds::from_corners(
+                                point(bounds.left(), cur_y + p0.y + line_height),
+                                point(bounds.right(), cur_y + p1.y),
+                            ),
+                            sel_bg,
+                        ));
+                    }
+                    if p1.x > px(0.) {
+                        window.paint_quad(fill(
+                            Bounds::from_corners(
+                                point(bounds.left(), cur_y + p1.y),
+                                point(bounds.left() + p1.x, cur_y + p1.y + line_height),
+                            ),
+                            sel_bg,
+                        ));
+                    }
+                }
+            }
+        }
+
+        cur_y += line_sz.height;
+        line_start = line_end + 1;
     }
 }
 
@@ -402,6 +473,9 @@ impl Element for SelectableText {
             window,
             cx,
         );
+        if let Some(sel) = self.sel_range.as_ref().filter(|r| !r.is_empty()) {
+            paint_selection_background(self.inner.layout(), bounds, sel, window);
+        }
     }
 }
 
