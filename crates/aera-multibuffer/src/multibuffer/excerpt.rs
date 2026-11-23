@@ -28,6 +28,7 @@ pub enum FileDiffStatus {
     Added,
     Deleted,
     Renamed,
+    Unmodified,
 }
 
 /// Kind of line inside a diff.

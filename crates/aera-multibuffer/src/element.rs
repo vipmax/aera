@@ -29,6 +29,9 @@ const CODE_FONT: &str = "DejaVu Sans Mono";
 pub const LINE_HEIGHT: f32 = 22.0;
 pub const HEADER_HEIGHT: f32 = 28.0;
 pub const GUTTER_WIDTH: f32 = 54.0;
+const CLOSE_BTN_CENTER_RIGHT: f32 = 18.0;
+const CLOSE_BTN_HIT_LEFT: f32 = 30.0;
+const CLOSE_BTN_HIT_RIGHT: f32 = 8.0;
 
 const DECAY_RATE: f32 = 32.0;
 const GESTURE_ACTIVE_TIMEOUT: Duration = Duration::from_millis(150);
@@ -71,9 +74,11 @@ impl std::fmt::Debug for HeaderStats {
 #[allow(clippy::large_enum_variant)]
 pub enum CachedLine {
     Header {
+        file_path: String,
         bg: gpui::Hsla,
         border: gpui::Hsla,
         is_collapsed: bool,
+        can_close: bool,
         chevron_color: gpui::Hsla,
         title: HeaderTitle,
         stats: Option<HeaderStats>,
@@ -101,9 +106,29 @@ impl std::fmt::Debug for CachedLine {
 
 pub const SHAPE_CACHE_SLOTS: usize = 8192;
 
+struct StickyHeaderCache {
+    excerpt_idx: usize,
+    file_path: String,
+    is_collapsed: bool,
+    can_close: bool,
+    title: HeaderTitle,
+    stats: Option<HeaderStats>,
+}
+
+impl std::fmt::Debug for StickyHeaderCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StickyHeaderCache")
+            .field("excerpt_idx", &self.excerpt_idx)
+            .field("file_path", &self.file_path)
+            .field("is_collapsed", &self.is_collapsed)
+            .field("can_close", &self.can_close)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct ShapeCache {
     entries: Vec<Option<(usize, u64, CachedLine)>>,
-    sticky_cache: Option<(usize, bool, HeaderTitle, Option<HeaderStats>)>,
+    sticky_cache: Option<StickyHeaderCache>,
 }
 
 impl std::fmt::Debug for ShapeCache {
@@ -278,6 +303,9 @@ impl Element for MultiBufferElement {
             let subpixel_y = (current_scroll - (first_visible as f64 * line_h_f64)) as f32;
             let rel_y = f32::from(event.position.y - bounds.origin.y);
 
+            let is_close_x = event.position.x >= bounds.origin.x + bounds.size.width - px(CLOSE_BTN_HIT_LEFT)
+                && event.position.x <= bounds.origin.x + bounds.size.width - px(CLOSE_BTN_HIT_RIGHT);
+
             // Check sticky header first (it overlays the top of the viewport)
             if let Some(first_loc_idx) = click_dm.excerpt_index_for_display_line(first_visible)
                 && let Some(loc) = click_dm.excerpt_locations.get(first_loc_idx)
@@ -298,8 +326,15 @@ impl Element for MultiBufferElement {
                 }
                 if rel_y >= sticky_offset_y && rel_y < sticky_offset_y + line_height {
                     let target_excerpt = loc.excerpt_index;
+                    let excerpt = &click_dm.multi_buffer.excerpts[target_excerpt];
+                    let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
+                    let file_path = excerpt.file_path.clone();
                     view_click.update(cx, |this, cx| {
-                        this.toggle_collapse(target_excerpt, cx);
+                        if can_close && is_close_x {
+                            this.request_close_file(file_path, cx);
+                        } else {
+                            this.toggle_collapse(target_excerpt, cx);
+                        }
                     });
                     cx.stop_propagation();
                     return;
@@ -316,8 +351,15 @@ impl Element for MultiBufferElement {
                     && line_idx == loc.display_range.start
                 {
                     let target_excerpt = loc.excerpt_index;
+                    let excerpt = &click_dm.multi_buffer.excerpts[target_excerpt];
+                    let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
+                    let file_path = excerpt.file_path.clone();
                     view_click.update(cx, |this, cx| {
-                        this.toggle_collapse(target_excerpt, cx);
+                        if can_close && is_close_x {
+                            this.request_close_file(file_path, cx);
+                        } else {
+                            this.toggle_collapse(target_excerpt, cx);
+                        }
                     });
                     cx.stop_propagation();
                     return;
@@ -520,6 +562,32 @@ impl Element for MultiBufferElement {
                         this.is_selecting = false;
                         cx.notify();
                     }
+                });
+            }
+        });
+
+        let view_close_hover = self.view.clone();
+        let hover_dm = self.display_map.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let hovered = if bounds.contains(&event.position) {
+                let current_scroll = view_close_hover.read(cx).current_scroll_y;
+                hit_test_close_button(
+                    event.position,
+                    bounds,
+                    current_scroll,
+                    line_height,
+                    &hover_dm,
+                )
+            } else {
+                None
+            };
+            if view_close_hover.read(cx).hovered_close_file != hovered {
+                view_close_hover.update(cx, |this, cx| {
+                    this.hovered_close_file = hovered;
+                    cx.notify();
                 });
             }
         });
@@ -798,9 +866,13 @@ impl Element for MultiBufferElement {
 
         let code_font = font(CODE_FONT);
         let version = self.display_map.multi_buffer.version;
-        let (selection, is_focused) = {
+        let (selection, is_focused, hovered_close_file) = {
             let v = self.view.read(cx);
-            (v.selection, v.focus_handle.is_focused(window))
+            (
+                v.selection,
+                v.focus_handle.is_focused(window),
+                v.hovered_close_file.clone(),
+            )
         };
         let mut cache_ref = self.cache.borrow_mut();
         let mut max_visible_code_w: f64 = 0.0;
@@ -837,9 +909,11 @@ impl Element for MultiBufferElement {
                         );
 
                         CachedLine::Header {
+                            file_path: file_path.to_string(),
                             bg: theme.bg_file_header.into(),
                             border: theme.border.into(),
                             is_collapsed,
+                            can_close: file_status == FileDiffStatus::Unmodified,
                             chevron_color: theme.fg_secondary.into(),
                             title,
                             stats,
@@ -919,9 +993,11 @@ impl Element for MultiBufferElement {
             if let Some(cached) = cache_ref.get(line_idx, version) {
                 match cached {
                     CachedLine::Header {
+                        file_path,
                         bg,
                         border,
                         is_collapsed,
+                        can_close,
                         chevron_color,
                         title,
                         stats,
@@ -932,12 +1008,16 @@ impl Element for MultiBufferElement {
                             size(bounds.size.width, px(1.0)),
                         );
                         window.paint_quad(fill(border_bounds, *border));
+                        let is_close_hovered = *can_close
+                            && hovered_close_file.as_deref() == Some(file_path.as_str());
                         paint_header_contents(
                             bounds.origin.x,
                             exact_top,
                             bounds.size.width,
                             line_h,
                             *is_collapsed,
+                            *can_close,
+                            is_close_hovered,
                             *chevron_color,
                             1.0,
                             title,
@@ -1096,8 +1176,10 @@ impl Element for MultiBufferElement {
 
                 let file_idx = loc.excerpt_index;
                 let need_reshape = match &cache_ref.sticky_cache {
-                    Some((cached_idx, cached_collapsed, _, _)) => {
-                        *cached_idx != file_idx || *cached_collapsed != excerpt.is_collapsed
+                    Some(sticky) => {
+                        sticky.excerpt_idx != file_idx
+                            || sticky.is_collapsed != excerpt.is_collapsed
+                            || sticky.file_path != excerpt.file_path
                     }
                     None => true,
                 };
@@ -1115,21 +1197,32 @@ impl Element for MultiBufferElement {
                         theme,
                         window,
                     );
-                    cache_ref.sticky_cache = Some((file_idx, excerpt.is_collapsed, title, stats));
+                    cache_ref.sticky_cache = Some(StickyHeaderCache {
+                        excerpt_idx: file_idx,
+                        file_path: excerpt.file_path.clone(),
+                        is_collapsed: excerpt.is_collapsed,
+                        can_close: excerpt.file_status == FileDiffStatus::Unmodified,
+                        title,
+                        stats,
+                    });
                 }
 
-                if let Some((_, is_collapsed, ref title, ref stats)) = cache_ref.sticky_cache {
+                if let Some(ref sticky) = cache_ref.sticky_cache {
                     let text_alpha = (1.0 + sticky_offset_y / line_height).clamp(0.0, 1.0);
+                    let is_close_hovered = sticky.can_close
+                        && hovered_close_file.as_deref() == Some(sticky.file_path.as_str());
                     paint_header_contents(
                         bounds.origin.x,
                         header_origin_y,
                         bounds.size.width,
                         line_h,
-                        is_collapsed,
+                        sticky.is_collapsed,
+                        sticky.can_close,
+                        is_close_hovered,
                         theme.fg_secondary.into(),
                         text_alpha,
-                        title,
-                        stats.as_ref(),
+                        &sticky.title,
+                        sticky.stats.as_ref(),
                         &code_font,
                         theme,
                         window,
@@ -1343,6 +1436,8 @@ fn paint_header_contents(
     width: Pixels,
     line_h: Pixels,
     is_collapsed: bool,
+    can_close: bool,
+    is_close_hovered: bool,
     chevron_color: gpui::Hsla,
     text_alpha: f32,
     title: &HeaderTitle,
@@ -1367,9 +1462,14 @@ fn paint_header_contents(
 
     let title_x = origin_x + px(34.0);
     let name_width = title.shaped.x_for_index(title.name_len);
+    let close_reserved = if can_close {
+        px(CLOSE_BTN_HIT_LEFT)
+    } else {
+        px(0.0)
+    };
     let right_reserved = match stats {
-        Some(s) => px(6.0) + s.shaped.width + px(8.0),
-        None => px(8.0),
+        Some(s) => px(6.0) + s.shaped.width + px(8.0) + close_reserved,
+        None => px(8.0) + close_reserved,
     };
     let max_title_w = (width - px(34.0) - right_reserved).max(px(0.0));
 
@@ -1500,8 +1600,10 @@ fn paint_header_contents(
 
     if let Some(stats_entry) = stats {
         let min_stats_x = title_x + name_width + px(8.0);
-        let right_x = (origin_x + width - px(6.0) - stats_entry.shaped.width).max(min_stats_x);
-        if right_x < origin_x + width {
+        let right_x =
+            (origin_x + width - px(6.0) - close_reserved - stats_entry.shaped.width)
+                .max(min_stats_x);
+        if right_x < origin_x + width - close_reserved {
             if text_alpha >= 0.999 {
                 let _ = stats_entry.shaped.paint(
                     point(right_x, origin_y),
@@ -1530,6 +1632,103 @@ fn paint_header_contents(
             }
         }
     }
+
+    if can_close && width > px(CLOSE_BTN_HIT_LEFT + 34.0) {
+        let center = point(
+            origin_x + width - px(CLOSE_BTN_CENTER_RIGHT),
+            origin_y + line_h * 0.5,
+        );
+        if is_close_hovered {
+            let mut hover_bg: gpui::Hsla = theme.fg_muted.into();
+            hover_bg.a = 0.16 * text_alpha;
+            let pill_bounds = Bounds::new(
+                point(center.x - px(9.0), center.y - px(9.0)),
+                size(px(18.0), px(18.0)),
+            );
+            let mut hover_quad = fill(pill_bounds, hover_bg);
+            hover_quad.corner_radii = (4.0).into();
+            window.paint_quad(hover_quad);
+        }
+        let mut icon_color: gpui::Hsla = if is_close_hovered {
+            theme.fg_primary.into()
+        } else {
+            theme.fg_muted.into()
+        };
+        icon_color.a *= text_alpha;
+        paint_close_icon(center, icon_color, window);
+    }
+}
+
+fn paint_close_icon(center: Point<Pixels>, color: gpui::Hsla, window: &mut Window) {
+    let mut builder = PathBuilder::stroke(px(1.3));
+    builder.move_to(point(center.x - px(3.5), center.y - px(3.5)));
+    builder.line_to(point(center.x + px(3.5), center.y + px(3.5)));
+    builder.move_to(point(center.x + px(3.5), center.y - px(3.5)));
+    builder.line_to(point(center.x - px(3.5), center.y + px(3.5)));
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn hit_test_close_button(
+    pos: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    current_scroll: f64,
+    line_height: f32,
+    display_map: &DisplayMap,
+) -> Option<String> {
+    let in_close_x = pos.x >= bounds.origin.x + bounds.size.width - px(CLOSE_BTN_HIT_LEFT)
+        && pos.x <= bounds.origin.x + bounds.size.width - px(CLOSE_BTN_HIT_RIGHT);
+    if !in_close_x {
+        return None;
+    }
+
+    let line_h_f64 = f64::from(line_height);
+    let first_visible = (current_scroll / line_h_f64).floor().max(0.0) as usize;
+    let subpixel_y = (current_scroll - (first_visible as f64 * line_h_f64)) as f32;
+    let rel_y = f32::from(pos.y - bounds.origin.y);
+
+    if let Some(first_loc_idx) = display_map.excerpt_index_for_display_line(first_visible)
+        && let Some(loc) = display_map.excerpt_locations.get(first_loc_idx)
+        && loc.has_header
+        && (first_visible > loc.display_range.start || subpixel_y > 0.001)
+    {
+        let mut sticky_offset_y: f32 = 0.0;
+        for next_loc in &display_map.excerpt_locations[(first_loc_idx + 1)..] {
+            if next_loc.has_header {
+                let rel_ix = next_loc.display_range.start as isize - first_visible as isize;
+                let next_header_top = rel_ix as f32 * line_height - subpixel_y;
+                if next_header_top < line_height {
+                    sticky_offset_y = next_header_top - line_height;
+                }
+                break;
+            }
+        }
+        if rel_y >= sticky_offset_y && rel_y < sticky_offset_y + line_height {
+            let excerpt = &display_map.multi_buffer.excerpts[loc.excerpt_index];
+            if excerpt.file_status == FileDiffStatus::Unmodified {
+                return Some(excerpt.file_path.clone());
+            }
+            return None;
+        }
+    }
+
+    let hovered_line = ((current_scroll + f64::from(rel_y)) / line_h_f64).floor();
+    if hovered_line >= 0.0 {
+        let line_idx = hovered_line as usize;
+        if let Some(loc_idx) = display_map.excerpt_index_for_display_line(line_idx)
+            && let Some(loc) = display_map.excerpt_locations.get(loc_idx)
+            && loc.has_header
+            && line_idx == loc.display_range.start
+        {
+            let excerpt = &display_map.multi_buffer.excerpts[loc.excerpt_index];
+            if excerpt.file_status == FileDiffStatus::Unmodified {
+                return Some(excerpt.file_path.clone());
+            }
+        }
+    }
+
+    None
 }
 
 fn paint_chevron(center: Point<Pixels>, is_collapsed: bool, color: gpui::Hsla, window: &mut Window) {

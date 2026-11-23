@@ -1,6 +1,7 @@
 //! The root view: toolbar, panels, dividers and global actions.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -9,7 +10,9 @@ use aera_agent_chat::{
     agent_panel::WorktreeOption,
     text_input::{PromptInput, SubmitPrompt},
 };
-use aera_multibuffer::{DisplayMap, MultiBuffer, MultiBufferTheme, MultiBufferView};
+use aera_multibuffer::{
+    DisplayMap, MultiBuffer, MultiBufferEvent, MultiBufferTheme, MultiBufferView,
+};
 use gpui::{
     App, AppContext as _, BorderStyle, Bounds, Context, Corners, CursorStyle, Edges, Entity,
     ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding, Menu,
@@ -19,6 +22,10 @@ use gpui::{
 };
 
 use crate::content::PanelContent;
+use crate::files::{
+    FileSearchRequest, FileTreeState, VisibleFileRow, file_icon_color, load_clean_file_buffer,
+    load_directories_batch, repo_relative_path, search_project_files,
+};
 use crate::git::{ComparisonTarget, GitBranchMetadata, GitChangeStatus, GitChangedFile};
 use crate::icons::Icon;
 use crate::layout::{DIVIDER_WIDTH, Layout, PanelId};
@@ -143,6 +150,7 @@ fn panel_icon(id: PanelId, open: bool) -> Icon {
 #[derive(Clone, Copy)]
 enum ScrollbarKind {
     Changes,
+    Files,
     BranchPopover,
     ProjectPopover,
 }
@@ -185,6 +193,13 @@ pub struct AeraApp {
     changes_search_input: Entity<PromptInput>,
     changes_scrollbar_visible: bool,
     changes_scrollbar_seq: usize,
+    files_tree: FileTreeState,
+    files_search_open: bool,
+    files_search_input: Entity<PromptInput>,
+    files_search_task: Option<gpui::Task<()>>,
+    files_scrollbar_visible: bool,
+    files_scrollbar_seq: usize,
+    manually_opened_files: HashSet<String>,
     branch_scroll_handle: gpui::ScrollHandle,
     branch_scrollbar_visible: bool,
     branch_scrollbar_seq: usize,
@@ -331,6 +346,31 @@ impl AeraApp {
         cx.observe(&changes_search_input, |_, _, cx| cx.notify())
             .detach();
 
+        let files_search_input = cx.new(|cx| PromptInput::new("Filter files...", cx));
+        cx.observe(&files_search_input, |this, input, cx| {
+            let query = input.read(cx).value().to_string();
+            this.update_files_search_query(&query, cx);
+        })
+        .detach();
+        let mut files_tree = FileTreeState::default();
+        if let Some(root_to_load) = files_tree.set_root(project_path.clone().or_else(|| repo_root.clone())) {
+            let root_gen = files_tree.root_generation();
+            let root_dir_opt = files_tree.root_dir().map(Path::to_path_buf);
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        load_directories_batch(vec![root_to_load], root_dir_opt.as_deref())
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.files_tree.apply_loaded_dirs(root_gen, loaded);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
         let project_path_input = cx.new(|cx| PromptInput::new("~/path/to/project or /Users/...", cx));
         cx.observe(&project_path_input, |_, _, cx| cx.notify())
             .detach();
@@ -413,6 +453,13 @@ impl AeraApp {
             changes_search_input,
             changes_scrollbar_visible: false,
             changes_scrollbar_seq: 0,
+            files_tree,
+            files_search_open: false,
+            files_search_input,
+            files_search_task: None,
+            files_scrollbar_visible: false,
+            files_scrollbar_seq: 0,
+            manually_opened_files: HashSet::new(),
             branch_scroll_handle: gpui::ScrollHandle::new(),
             branch_scrollbar_visible: false,
             branch_scrollbar_seq: 0,
@@ -431,6 +478,10 @@ impl AeraApp {
             ScrollbarKind::Changes => (
                 &mut self.changes_scrollbar_visible,
                 &mut self.changes_scrollbar_seq,
+            ),
+            ScrollbarKind::Files => (
+                &mut self.files_scrollbar_visible,
+                &mut self.files_scrollbar_seq,
             ),
             ScrollbarKind::BranchPopover => (
                 &mut self.branch_scrollbar_visible,
@@ -454,6 +505,10 @@ impl AeraApp {
                     ScrollbarKind::Changes => (
                         &mut this.changes_scrollbar_visible,
                         this.changes_scrollbar_seq,
+                    ),
+                    ScrollbarKind::Files => (
+                        &mut this.files_scrollbar_visible,
+                        this.files_scrollbar_seq,
                     ),
                     ScrollbarKind::BranchPopover => (
                         &mut this.branch_scrollbar_visible,
@@ -508,6 +563,173 @@ impl AeraApp {
         cx.notify();
     }
 
+    fn toggle_files_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.files_search_open = !self.files_search_open;
+        if self.files_search_open {
+            let focus = self.files_search_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            self.files_search_task = None;
+            self.files_search_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            let _ = self.files_tree.set_search_query("");
+        }
+        cx.notify();
+    }
+
+    fn spawn_load_file_dirs(&self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if dirs.is_empty() {
+            return;
+        }
+        let root_gen = self.files_tree.root_generation();
+        let root_dir = self.files_tree.root_dir().map(Path::to_path_buf);
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { load_directories_batch(dirs, root_dir.as_deref()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.files_tree.apply_loaded_dirs(root_gen, loaded);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_files_root(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.files_search_task = None;
+        if let Some(root_to_load) = self.files_tree.set_root(dir) {
+            self.spawn_load_file_dirs(vec![root_to_load], cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn toggle_files_dir(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(dir_to_load) = self.files_tree.toggle_expand(path) {
+            self.spawn_load_file_dirs(vec![dir_to_load], cx);
+        }
+        cx.notify();
+    }
+
+    fn reload_files_tree(&mut self, ensure_root_expanded: bool, cx: &mut Context<Self>) {
+        let dirs = self.files_tree.prepare_reload(ensure_root_expanded);
+        self.spawn_load_file_dirs(dirs, cx);
+
+        let query = self.files_tree.search_query().to_string();
+        if !query.trim().is_empty() {
+            let _ = self.files_tree.set_search_query("");
+            if let Some(req) = self.files_tree.set_search_query(&query) {
+                let root_gen = self.files_tree.root_generation();
+                self.spawn_files_search(root_gen, req, false, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn update_files_search_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        if let Some(req) = self.files_tree.set_search_query(query) {
+            let root_gen = self.files_tree.root_generation();
+            cx.notify();
+            self.spawn_files_search(root_gen, req, true, cx);
+        } else {
+            self.files_search_task = None;
+            cx.notify();
+        }
+    }
+
+    fn spawn_files_search(
+        &mut self,
+        root_gen: u64,
+        req: FileSearchRequest,
+        debounce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_search_task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(50))
+                    .await;
+            }
+            let search_gen = req.search_gen;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    search_project_files(&req.root_dir, &req.query_lower, &req.cached_dirs)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.files_tree
+                    .apply_search_result(root_gen, search_gen, result);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reload_clean_files_async(&self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(base) = self
+            .repo_root
+            .clone()
+            .or_else(|| self.project_path.clone())
+        else {
+            return;
+        };
+        let root_gen = self.files_tree.root_generation();
+        let collapsed: HashMap<String, bool> = paths
+            .iter()
+            .map(|p| (p.clone(), self.multi_buffer.is_file_collapsed(p)))
+            .collect();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|rel_path| {
+                            let full_path = base.join(&rel_path);
+                            let buf = load_clean_file_buffer(&full_path, &rel_path);
+                            (rel_path, buf)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.files_tree.root_generation() != root_gen {
+                    return;
+                }
+                let mut changed = false;
+                for (rel_path, loaded_opt) in loaded {
+                    if !app.manually_opened_files.contains(&rel_path) {
+                        continue;
+                    }
+                    let has_git_diff = app.git_files.iter().any(|f| f.path == rel_path);
+                    if has_git_diff {
+                        continue;
+                    }
+                    if let Some((buffer, mut excerpt)) = loaded_opt {
+                        excerpt.is_collapsed = collapsed.get(&rel_path).copied().unwrap_or(false);
+                        app.multi_buffer
+                            .replace_file(&rel_path, vec![buffer], vec![excerpt]);
+                        changed = true;
+                    } else {
+                        app.multi_buffer.remove_file(&rel_path);
+                        app.manually_opened_files.remove(&rel_path);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    app.refresh_display_map(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn apply_repo_snapshot(
         &mut self,
         snapshot: crate::git::GitRepoSnapshot,
@@ -515,7 +737,24 @@ impl AeraApp {
     ) {
         self.git_files = snapshot.files;
         self.multi_buffer = snapshot.multi_buffer;
+
+        let missing_manual: Vec<String> = self
+            .manually_opened_files
+            .iter()
+            .filter(|rel_path| {
+                !self
+                    .multi_buffer
+                    .excerpts
+                    .iter()
+                    .any(|ex| ex.file_path == **rel_path)
+            })
+            .cloned()
+            .collect();
+
         self.refresh_display_map(cx);
+        if !missing_manual.is_empty() {
+            self.reload_clean_files_async(missing_manual, cx);
+        }
     }
 
     fn refresh_display_map(&mut self, cx: &mut Context<Self>) {
@@ -531,6 +770,7 @@ impl AeraApp {
         let Some(root) = self.repo_root.clone() else {
             return;
         };
+        self.reload_files_tree(false, cx);
 
         match event {
             RepoWatchEvent::GitStateChanged => {
@@ -593,6 +833,7 @@ impl AeraApp {
         updates: Vec<(String, crate::git::SingleFileDiff)>,
         cx: &mut Context<Self>,
     ) {
+        let mut clean_to_reload = Vec::new();
         for (path, diff) in updates {
             if let Some(changed_file) = diff.file {
                 self.multi_buffer
@@ -608,11 +849,18 @@ impl AeraApp {
                     self.git_files.insert(pos, changed_file);
                 }
             } else {
-                self.multi_buffer.remove_file(&path);
                 self.git_files.retain(|f| f.path != path);
+                if self.manually_opened_files.contains(&path) {
+                    clean_to_reload.push(path);
+                } else {
+                    self.multi_buffer.remove_file(&path);
+                }
             }
         }
         self.refresh_display_map(cx);
+        if !clean_to_reload.is_empty() {
+            self.reload_clean_files_async(clean_to_reload, cx);
+        }
     }
 
     fn scroll_editors_to_file(&self, file_path: &str, cx: &mut Context<Self>) {
@@ -628,6 +876,127 @@ impl AeraApp {
             editor.update(cx, |view, cx| {
                 view.scroll_to_excerpt(excerpt_idx, cx);
             });
+        }
+    }
+
+    fn create_editor_entity(&self, cx: &mut Context<Self>) -> Entity<MultiBufferView> {
+        let dm = self.display_map.clone();
+        let theme = self.multibuffer_theme.clone();
+        let entity = cx.new(|cx| MultiBufferView::new(dm, theme, cx));
+        cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&entity, |this, _, ev: &MultiBufferEvent, cx| match ev {
+            MultiBufferEvent::CloseFileRequested(path) => {
+                this.close_file_in_multibuffer(path, cx);
+            }
+        })
+        .detach();
+        entity
+    }
+
+    fn ensure_editor_panel_visible(&mut self, cx: &mut Context<Self>) -> PanelId {
+        let existing_editor = PanelId::ALL
+            .into_iter()
+            .find(|&id| self.workspace.panel(id).content == Some(PanelContent::Editor));
+
+        let target = if let Some(id) = existing_editor {
+            if !self.workspace.panel(id).visible {
+                self.workspace.toggle(id);
+                self.workspace.save();
+            }
+            id
+        } else {
+            let slot = if self.workspace.panel(PanelId::Center).content.is_none() {
+                PanelId::Center
+            } else if self.workspace.panel(PanelId::Right).content.is_none() {
+                PanelId::Right
+            } else if self.workspace.panel(PanelId::Center).content != Some(PanelContent::Agent) {
+                PanelId::Center
+            } else {
+                PanelId::Right
+            };
+            self.workspace.select_content(slot, PanelContent::Editor);
+            if !self.workspace.panel(slot).visible {
+                self.workspace.toggle(slot);
+            }
+            self.workspace.save();
+            slot
+        };
+
+        if self.editor_panels[target.index()].is_none() {
+            let entity = self.create_editor_entity(cx);
+            self.editor_panels[target.index()] = Some(entity);
+        }
+
+        target
+    }
+
+    fn open_file_in_multibuffer(
+        &mut self,
+        full_path: &Path,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_tree.selected_file_path = Some(rel_path.to_string());
+        self.review_state = None;
+        self.ensure_editor_panel_visible(cx);
+
+        let already_in_mb = self
+            .multi_buffer
+            .excerpts
+            .iter()
+            .any(|ex| ex.file_path == rel_path);
+
+        if already_in_mb {
+            self.scroll_editors_to_file(rel_path, cx);
+            cx.notify();
+            return;
+        }
+
+        let root_gen = self.files_tree.root_generation();
+        let full_path_buf = full_path.to_path_buf();
+        let rel_path_owned = rel_path.to_string();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { load_clean_file_buffer(&full_path_buf, &rel_path_owned).map(|res| (rel_path_owned, res)) })
+                .await;
+
+            let Some((rel_path, (buffer, excerpt))) = loaded else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.files_tree.root_generation() != root_gen {
+                    return;
+                }
+                let already = app
+                    .multi_buffer
+                    .excerpts
+                    .iter()
+                    .any(|ex| ex.file_path == rel_path);
+                if !already {
+                    app.multi_buffer
+                        .replace_file(&rel_path, vec![buffer], vec![excerpt]);
+                    app.manually_opened_files.insert(rel_path.clone());
+                    app.refresh_display_map(cx);
+                }
+                app.scroll_editors_to_file(&rel_path, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn close_file_in_multibuffer(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        self.manually_opened_files.remove(rel_path);
+        if self.files_tree.selected_file_path.as_deref() == Some(rel_path) {
+            self.files_tree.selected_file_path = None;
+        }
+        if self.multi_buffer.remove_file(rel_path) {
+            self.refresh_display_map(cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -840,6 +1209,11 @@ impl AeraApp {
         self.changes_search_open = false;
         self.changes_search_input
             .update(cx, |input, cx| input.set_value("", cx));
+        self.files_search_open = false;
+        self.files_search_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.manually_opened_files.clear();
+        self.set_files_root(Some(resolved.clone()), cx);
 
         let new_repo_root = crate::git::find_repo_root(&resolved);
         self.repo_root = new_repo_root.clone();
@@ -944,6 +1318,11 @@ impl AeraApp {
         self.changes_search_open = false;
         self.changes_search_input
             .update(cx, |input, cx| input.set_value("", cx));
+        self.files_search_open = false;
+        self.files_search_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.manually_opened_files.clear();
+        self.set_files_root(Some(resolved.clone()), cx);
 
         self.repo_root = Some(resolved.clone());
         self._repo_watcher = None;
@@ -1345,8 +1724,14 @@ impl AeraApp {
                         .header_extra(self.render_review_header_extra(id, review, cx))
                         .body(review.view.clone());
                 } else {
+                    let editor_title =
+                        if self.git_files.is_empty() && !self.manually_opened_files.is_empty() {
+                            "Files"
+                        } else {
+                            "Uncommitted"
+                        };
                     panel = panel
-                        .title("Uncommitted")
+                        .title(editor_title)
                         .hide_icon(true)
                         .header_extra(self.render_editor_header_extra(id, editor_panel, cx))
                         .body(editor_panel.clone());
@@ -1362,6 +1747,12 @@ impl AeraApp {
                         &state.scroll_handle,
                         cx,
                     ));
+            } else if state.content == Some(PanelContent::Files) {
+                panel = panel
+                    .title("FILES")
+                    .hide_icon(true)
+                    .header_extra(self.render_files_header_extra(id, cx))
+                    .body(self.render_files_tree(id, &state.scroll_handle, cx));
             }
             row = row.child(panel);
             if position + 1 < visible.len() {
@@ -1549,7 +1940,14 @@ impl AeraApp {
             theme.gutter_foreground
         };
         let file_count = self.git_files.len();
-        let changes_label = if file_count == 1 {
+        let open_clean_count = self.manually_opened_files.len();
+        let changes_label = if file_count == 0 && open_clean_count > 0 {
+            if open_clean_count == 1 {
+                "1 file".to_string()
+            } else {
+                format!("{open_clean_count} files")
+            }
+        } else if file_count == 1 {
             "1 change".to_string()
         } else {
             format!("{file_count} changes")
@@ -1970,42 +2368,238 @@ impl AeraApp {
                     .track_scroll(scroll_handle),
                 )
                 .when(self.changes_scrollbar_visible, |el| {
-                    el.child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, (), window, _| {
-                                let base = &scroll_for_canvas.0.borrow().base_handle;
-                                let max_f = f32::from(base.max_offset().y);
-                                let vp_f = f32::from(bounds.size.height);
-                                if max_f <= 0.5 || vp_f <= 16.0 {
-                                    return;
-                                }
-                                let cur_f = (-f32::from(base.offset().y)).clamp(0.0, max_f);
-                                let track_h = (vp_f - 8.0).max(12.0);
-                                let thumb_h =
-                                    (track_h * (vp_f / (max_f + vp_f))).clamp(28.0, track_h);
-                                let max_travel = (track_h - thumb_h).max(0.0);
-                                let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
-                                let thumb_bounds = Bounds::new(
-                                    point(
-                                        bounds.right() - px(8.0),
-                                        bounds.top() + px(4.0 + top_off),
-                                    ),
-                                    size(px(6.0), px(thumb_h)),
-                                );
-                                window.paint_quad(quad(
-                                    thumb_bounds,
-                                    Corners::all(px(3.0)),
-                                    gpui::hsla(0.0, 0.0, 0.75, 0.30),
-                                    Edges::default(),
-                                    gpui::transparent_black(),
-                                    BorderStyle::default(),
-                                ));
-                            },
+                    el.child(render_uniform_scrollbar_overlay(scroll_for_canvas))
+                })
+                .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when_some(search_bar, gpui::ParentElement::child)
+            .child(list_body)
+            .into_any_element()
+    }
+
+    fn render_files_header_extra(
+        &self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let root_label = self.files_tree.root_name().unwrap_or("").to_string();
+        let can_collapse = self.files_tree.can_collapse_all();
+        let search_color = if self.files_search_open {
+            theme.accent
+        } else {
+            theme.gutter_foreground
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(theme.gutter_foreground.alpha(0.8))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(root_label),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(can_collapse, |actions| {
+                        actions.child(
+                            IconButton::new(
+                                ("files-collapse-all", panel_id.index()),
+                                Icon::CollapseAll,
+                                theme.gutter_foreground,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.files_tree.collapse_all();
+                                    cx.notify();
+                                }),
+                            )
+                            .icon_size(13.0)
+                            .frame(22.0, 22.0, 5.0),
                         )
-                        .absolute()
-                        .inset_0(),
+                    })
+                    .child(
+                        IconButton::new(
+                            ("files-refresh", panel_id.index()),
+                            Icon::Refresh,
+                            theme.gutter_foreground,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.reload_files_tree(true, cx);
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0),
                     )
+                    .child(
+                        IconButton::new(
+                            ("files-search", panel_id.index()),
+                            Icon::Search,
+                            search_color,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_files_search(window, cx);
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0),
+                    ),
+            )
+    }
+
+    fn render_files_search_bar(&self, panel_id: PanelId, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let border_color = theme.gutter_foreground.alpha(0.22);
+        div()
+            .w_full()
+            .px_2()
+            .py_1p5()
+            .border_b_1()
+            .border_color(border_color)
+            .child(
+                div()
+                    .w_full()
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(6.0))
+                    .bg(theme.row_alt_bg())
+                    .border_1()
+                    .border_color(border_color)
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(crate::icons::render_icon(
+                        Icon::Search,
+                        12.0,
+                        theme.gutter_foreground,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.files_search_input.clone()),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("files-search-close", panel_id.index()),
+                            Icon::Close,
+                            theme.gutter_foreground,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_files_search(window, cx);
+                            }),
+                        )
+                        .icon_size(11.0)
+                        .frame(18.0, 18.0, 4.0),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_files_tree(
+        &self,
+        panel_id: PanelId,
+        scroll_handle: &gpui::UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let search_bar = self
+            .files_search_open
+            .then(|| self.render_files_search_bar(panel_id, cx));
+        let visible_rows = self.files_tree.visible_rows().to_vec();
+        let is_searching = !self.files_tree.search_query().trim().is_empty();
+
+        let list_body = if visible_rows.is_empty() {
+            render_files_empty_state(self.files_tree.root_dir().is_none(), is_searching, theme)
+        } else {
+            let count = visible_rows.len();
+            let app_entity = cx.entity().clone();
+            let scroll_for_canvas = scroll_handle.clone();
+            let git_status_map: HashMap<String, GitChangeStatus> = self
+                .git_files
+                .iter()
+                .map(|f| (f.path.clone(), f.status))
+                .collect();
+            let open_file_paths: HashSet<String> = self
+                .multi_buffer
+                .excerpts
+                .iter()
+                .map(|e| e.file_path.clone())
+                .collect();
+            let selected_file_path = self.files_tree.selected_file_path.clone();
+            let repo_root = self.repo_root.clone();
+
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .on_scroll(cx.listener(|this, _, _, cx| {
+                    this.flash_scrollbar(ScrollbarKind::Files, cx);
+                }))
+                .child(
+                    uniform_list(
+                        ("files-tree", panel_id.index()),
+                        count,
+                        move |range, _window, _cx| {
+                            range
+                                .map(|row_idx| {
+                                    let row = &visible_rows[row_idx];
+                                    let rel_path = repo_relative_path(
+                                        &row.entry.full_path,
+                                        &row.entry.relative_path,
+                                        repo_root.as_deref(),
+                                    );
+                                    let git_status = if row.entry.is_directory {
+                                        None
+                                    } else {
+                                        git_status_map.get(&rel_path).copied()
+                                    };
+                                    let is_open =
+                                        !row.entry.is_directory && open_file_paths.contains(&rel_path);
+                                    let is_selected = !row.entry.is_directory
+                                        && selected_file_path.as_deref() == Some(rel_path.as_str());
+                                    render_file_tree_row(
+                                        row_idx,
+                                        row,
+                                        rel_path,
+                                        FileRowVisuals {
+                                            git_status,
+                                            is_open,
+                                            is_selected,
+                                            is_searching,
+                                        },
+                                        theme,
+                                        app_entity.clone(),
+                                    )
+                                })
+                                .collect()
+                        },
+                    )
+                    .h_full()
+                    .w_full()
+                    .track_scroll(scroll_handle),
+                )
+                .when(self.files_scrollbar_visible, |el| {
+                    el.child(render_uniform_scrollbar_overlay(scroll_for_canvas))
                 })
                 .into_any_element()
         };
@@ -2973,10 +3567,7 @@ impl Render for AeraApp {
             } else if content == Some(PanelContent::Editor)
                 && self.editor_panels[id.index()].is_none()
             {
-                let dm = self.display_map.clone();
-                let theme = self.multibuffer_theme.clone();
-                let entity = cx.new(|cx| MultiBufferView::new(dm, theme, cx));
-                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                let entity = self.create_editor_entity(cx);
                 self.editor_panels[id.index()] = Some(entity);
             }
         }
@@ -3040,4 +3631,240 @@ impl Render for AeraApp {
                 root.child(self.render_branch_popover(toolbar_left_inset, cx))
             })
     }
+}
+
+#[derive(Clone, Copy)]
+struct FileRowVisuals {
+    git_status: Option<GitChangeStatus>,
+    is_open: bool,
+    is_selected: bool,
+    is_searching: bool,
+}
+
+fn render_files_empty_state(no_root: bool, is_searching: bool, theme: &Theme) -> gpui::AnyElement {
+    let msg = if no_root {
+        "No project open"
+    } else if is_searching {
+        "No matching files"
+    } else {
+        "Empty directory"
+    };
+    div()
+        .flex_1()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_sm()
+        .text_color(theme.gutter_foreground)
+        .child(msg)
+        .into_any_element()
+}
+
+fn git_status_color(status: GitChangeStatus) -> gpui::Rgba {
+    match status {
+        GitChangeStatus::Added => gpui::rgb(0x99ffe4),
+        GitChangeStatus::Deleted => gpui::rgb(0xff8080),
+        GitChangeStatus::Modified | GitChangeStatus::Renamed => gpui::rgb(0xffc799),
+    }
+}
+
+fn render_file_row_badges(visuals: FileRowVisuals, theme: &Theme) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .pr(px(4.0))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .when(visuals.is_open, |trailing| {
+            trailing.child(div().size(px(5.0)).rounded_full().bg(theme.accent))
+        })
+        .when_some(visuals.git_status, |trailing, status| {
+            let badge_color = git_status_color(status);
+            trailing.child(
+                div()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(badge_color.alpha(0.14))
+                    .text_size(px(10.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(badge_color)
+                    .child(status.badge()),
+            )
+        })
+}
+
+fn render_file_row_label(
+    name: String,
+    search_parent: Option<String>,
+    name_weight: gpui::FontWeight,
+    name_color: gpui::Rgba,
+    theme: &Theme,
+) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(name_weight)
+                .text_color(name_color)
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(name),
+        )
+        .when_some(search_parent, |el, parent| {
+            el.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(10.5))
+                    .text_color(theme.gutter_foreground.alpha(0.75))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(parent),
+            )
+        })
+}
+
+fn render_file_tree_row(
+    row_idx: usize,
+    row: &VisibleFileRow,
+    rel_path: String,
+    visuals: FileRowVisuals,
+    theme: &Theme,
+    app_handle: Entity<AeraApp>,
+) -> gpui::Div {
+    let hover_bg = theme.row_hover_bg();
+    let row_bg = if visuals.is_selected {
+        theme.row_selected_bg()
+    } else {
+        theme.panel_bg()
+    };
+    let indent_px = f32::from(u16::try_from(row.level.min(32)).unwrap_or(32)) * 14.0;
+    let is_dir = row.entry.is_directory;
+    let icon = match (is_dir, row.is_expanded) {
+        (true, true) => Icon::FolderOpen,
+        (true, false) => Icon::Folder,
+        (false, _) => Icon::File,
+    };
+    let icon_color = if is_dir {
+        theme.accent.alpha(0.85)
+    } else {
+        file_icon_color(&row.entry.name, theme)
+    };
+    let name_color = if !is_dir && let Some(status) = visuals.git_status {
+        git_status_color(status)
+    } else {
+        theme.foreground
+    };
+    let name_weight = if (is_dir && row.level == 0) || visuals.is_selected {
+        gpui::FontWeight::SEMIBOLD
+    } else {
+        gpui::FontWeight::NORMAL
+    };
+    let search_parent = visuals
+        .is_searching
+        .then(|| {
+            row.entry
+                .relative_path
+                .rsplit_once('/')
+                .map(|(dir, _)| dir.to_string())
+                .filter(|dir| !dir.is_empty())
+        })
+        .flatten();
+    let full_path = row.entry.full_path.clone();
+    let name = row.entry.name.clone();
+
+    div().w_full().px(px(4.0)).child(
+        div()
+            .id(("file-tree-row", row_idx))
+            .h(px(26.0))
+            .w_full()
+            .px(px(6.0))
+            .rounded(px(5.0))
+            .bg(row_bg)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |style| style.bg(hover_bg))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(indent_px > 0.0, |el| {
+                        el.child(div().w(px(indent_px)).flex_shrink_0())
+                    })
+                    .child(crate::icons::render_icon(icon, 14.0, icon_color))
+                    .child(render_file_row_label(
+                        name,
+                        search_parent,
+                        name_weight,
+                        name_color,
+                        theme,
+                    )),
+            )
+            .when(!is_dir && (visuals.is_open || visuals.git_status.is_some()), |el| {
+                el.child(render_file_row_badges(visuals, theme))
+            })
+            .on_click(move |_, _, cx| {
+                app_handle.update(cx, |this, cx| {
+                    if is_dir {
+                        this.toggle_files_dir(&full_path, cx);
+                    } else {
+                        this.open_file_in_multibuffer(&full_path, &rel_path, cx);
+                    }
+                });
+            }),
+    )
+}
+
+fn render_uniform_scrollbar_overlay(
+    scroll_for_canvas: gpui::UniformListScrollHandle,
+) -> gpui::AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let base = &scroll_for_canvas.0.borrow().base_handle;
+            let max_f = f32::from(base.max_offset().y);
+            let vp_f = f32::from(bounds.size.height);
+            if max_f <= 0.5 || vp_f <= 16.0 {
+                return;
+            }
+            let cur_f = (-f32::from(base.offset().y)).clamp(0.0, max_f);
+            let track_h = (vp_f - 8.0).max(12.0);
+            let thumb_h = (track_h * (vp_f / (max_f + vp_f))).clamp(28.0, track_h);
+            let max_travel = (track_h - thumb_h).max(0.0);
+            let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
+            let thumb_bounds = Bounds::new(
+                point(
+                    bounds.right() - px(8.0),
+                    bounds.top() + px(4.0 + top_off),
+                ),
+                size(px(6.0), px(thumb_h)),
+            );
+            window.paint_quad(quad(
+                thumb_bounds,
+                Corners::all(px(3.0)),
+                gpui::hsla(0.0, 0.0, 0.75, 0.30),
+                Edges::default(),
+                gpui::transparent_black(),
+                BorderStyle::default(),
+            ));
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }

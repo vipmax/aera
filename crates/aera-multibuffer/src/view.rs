@@ -2,8 +2,9 @@ use crate::display::{DisplayMap, ResolvedDisplayLine};
 use crate::element::{LINE_HEIGHT, MultiBufferElement, ShapeCache};
 use crate::theme::MultiBufferTheme;
 use gpui::{
-    App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, Render, Styled, Window, actions, div,
+    App, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, Styled, Window, actions,
+    div,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -126,6 +127,13 @@ pub enum SelectionMode {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MultiBufferEvent {
+    CloseFileRequested(String),
+}
+
+impl EventEmitter<MultiBufferEvent> for MultiBufferView {}
+
 pub struct MultiBufferView {
     pub focus_handle: FocusHandle,
     pub display_map: Arc<DisplayMap>,
@@ -145,6 +153,7 @@ pub struct MultiBufferView {
     pub scrollbar_drag_offset_y: f64,
     pub last_scroll_activity: Option<Instant>,
     pub last_scroll_x_activity: Option<Instant>,
+    pub hovered_close_file: Option<String>,
 
     pub selection: Option<Selection>,
     pub is_selecting: bool,
@@ -194,6 +203,7 @@ impl MultiBufferView {
             scrollbar_drag_offset_y: 0.0,
             last_scroll_activity: None,
             last_scroll_x_activity: None,
+            hovered_close_file: None,
             selection: None,
             is_selecting: false,
             selection_mode: SelectionMode::Char,
@@ -207,6 +217,7 @@ impl MultiBufferView {
         self.current_scroll_x = 0.0;
         self.target_scroll_x = 0.0;
         self.max_code_width = 0.0;
+        self.hovered_close_file = None;
         self.selection = None;
         self.is_selecting = false;
         self.goal_char_col = None;
@@ -217,6 +228,10 @@ impl MultiBufferView {
         self.theme = theme;
         self.cache.borrow_mut().clear();
         cx.notify();
+    }
+
+    pub fn request_close_file(&mut self, file_path: String, cx: &mut Context<Self>) {
+        cx.emit(MultiBufferEvent::CloseFileRequested(file_path));
     }
 
     pub fn toggle_collapse(&mut self, excerpt_idx: usize, cx: &mut Context<Self>) {
@@ -610,7 +625,11 @@ impl Render for MultiBufferView {
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .key_context("MultiBuffer")
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.hovered_close_file.is_some() {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::clear_selection))

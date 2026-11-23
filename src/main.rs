@@ -3,6 +3,7 @@
 mod app;
 mod content;
 mod empty_panel;
+mod files;
 mod git;
 mod icons;
 mod layout;
