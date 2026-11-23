@@ -592,8 +592,9 @@ impl ChatView {
         let row_idx = self.model.items.len();
         let av = self.avatar_size;
         let text_pl = av + 14.0;
+        let text_top = (av * 0.5 - 10.25).max(0.0).round();
         let composer_pl = text_pl - 6.0;
-        let composer_pt = (av * 0.5 - 16.0).max(0.0).round();
+        let composer_pt = (text_top - 6.0).max(0.0);
         let loading_pt = (av * 0.5 - 10.0).max(0.0).round();
 
         let connecting_dots = match self.connecting_tick {
@@ -642,7 +643,7 @@ impl ChatView {
                 };
                 d.child(
                     div()
-                        .mt(px(16.))
+                        .mt(px(10.))
                         .relative()
                         .w_full()
                         .min_h(px(av))
