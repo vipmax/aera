@@ -382,6 +382,56 @@ impl ChatSessionModel {
         ListOp::Reset(self.items.len())
     }
 
+    pub fn tool_diffs_snapshot(&self) -> Vec<Vec<ToolDiff>> {
+        let mut out = Vec::new();
+        for item in &self.items {
+            if item.kind == BlockKind::ToolCall && item.code_lang == "Edit" {
+                out.push(item.tool_diffs.clone());
+            } else if item.kind == BlockKind::ToolGroup
+                && let Some(children) = self.collapsed_groups.get(&item.group_id)
+            {
+                for child in children {
+                    if child.kind == BlockKind::ToolCall && child.code_lang == "Edit" {
+                        out.push(child.tool_diffs.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn restore_tool_diffs(&mut self, saved: &[Vec<ToolDiff>]) {
+        if saved.is_empty() {
+            return;
+        }
+        let mut ix = 0usize;
+        for item in &mut self.items {
+            if item.kind == BlockKind::ToolCall && item.code_lang == "Edit" {
+                if let Some(diffs) = saved.get(ix)
+                    && item.tool_diffs.is_empty()
+                    && !diffs.is_empty()
+                {
+                    item.tool_diffs = diffs.clone();
+                }
+                ix += 1;
+            } else if item.kind == BlockKind::ToolGroup
+                && let Some(children) = self.collapsed_groups.get_mut(&item.group_id)
+            {
+                for child in children {
+                    if child.kind == BlockKind::ToolCall && child.code_lang == "Edit" {
+                        if let Some(diffs) = saved.get(ix)
+                            && child.tool_diffs.is_empty()
+                            && !diffs.is_empty()
+                        {
+                            child.tool_diffs = diffs.clone();
+                        }
+                        ix += 1;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn expanded_state_snapshot(&self) -> (Vec<i32>, Vec<String>) {
         let mut groups = Vec::new();
         let mut tools = Vec::new();
@@ -699,11 +749,11 @@ impl ChatSessionModel {
 
     pub fn finish_acp_turn(&mut self, status_text: impl Into<String>) -> Vec<ListOp> {
         let mut ops = Vec::new();
-        if let Some(loading_idx) = self.loading_placeholder_idx.take()
-            && self
-                .items
-                .get(loading_idx)
-                .is_some_and(|b| b.kind == BlockKind::Loading)
+        self.loading_placeholder_idx = None;
+        while let Some(loading_idx) = self
+            .items
+            .iter()
+            .rposition(|b| b.kind == BlockKind::Loading)
         {
             self.items.remove(loading_idx);
             ops.push(ListOp::Splice {
@@ -711,6 +761,7 @@ impl ChatSessionModel {
                 count: 0,
             });
         }
+        self.rebuild_tool_and_group_indices();
         self.is_streaming = false;
         self.status_text = status_text.into();
         self.reset_turn_streaming_state();
@@ -754,12 +805,15 @@ impl ChatSessionModel {
 
     fn rebuild_tool_and_group_indices(&mut self) {
         self.tool_index_by_id.clear();
+        self.loading_placeholder_idx = None;
         let active_gid = self.active_group_id;
         if active_gid.is_some() {
             self.active_group_header_idx = None;
         }
         for (idx, item) in self.items.iter().enumerate() {
-            if item.kind == BlockKind::ToolCall && !item.tool_id.is_empty() {
+            if item.kind == BlockKind::Loading {
+                self.loading_placeholder_idx = Some(idx);
+            } else if item.kind == BlockKind::ToolCall && !item.tool_id.is_empty() {
                 self.tool_index_by_id.insert(item.tool_id.clone(), idx);
             } else if item.kind == BlockKind::ToolGroup && Some(item.group_id) == active_gid {
                 self.active_group_header_idx = Some(idx);
@@ -768,18 +822,27 @@ impl ChatSessionModel {
     }
 
     fn push_block(&mut self, mut item: ChatBlockItem, ops: &mut Vec<ListOp>) -> usize {
-        if item.kind != BlockKind::Loading
-            && let Some(loading_idx) = self.loading_placeholder_idx.take()
-            && self
-                .items
-                .get(loading_idx)
-                .is_some_and(|b| b.kind == BlockKind::Loading && b.turn_id == item.turn_id)
-        {
-            item.is_first_in_turn = true;
-            item.is_last_in_turn = true;
-            self.items[loading_idx] = item;
-            ops.push(ListOp::Remeasure(loading_idx..loading_idx + 1));
-            return loading_idx;
+        if item.kind != BlockKind::Loading {
+            let loading_idx = self
+                .loading_placeholder_idx
+                .take()
+                .filter(|&idx| {
+                    self.items
+                        .get(idx)
+                        .is_some_and(|b| b.kind == BlockKind::Loading && b.turn_id == item.turn_id)
+                })
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .rposition(|b| b.kind == BlockKind::Loading && b.turn_id == item.turn_id)
+                });
+            if let Some(loading_idx) = loading_idx {
+                item.is_first_in_turn = true;
+                item.is_last_in_turn = true;
+                self.items[loading_idx] = item;
+                ops.push(ListOp::Remeasure(loading_idx..loading_idx + 1));
+                return loading_idx;
+            }
         }
 
         let turn_id = item.turn_id;

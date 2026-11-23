@@ -470,10 +470,12 @@ impl ChatView {
                     let was_scrolled_up = !self.is_at_bottom();
                     let saved_top = was_scrolled_up.then(|| self.list_state.logical_scroll_top());
                     let (exp_groups, exp_tools) = self.model.expanded_state_snapshot();
+                    let saved_diffs = self.model.tool_diffs_snapshot();
                     let _ = self.model.clear_for_replay();
                     for notif in std::mem::take(&mut self.replay_buffer) {
                         let _ = self.model.apply_acp_notification(notif);
                     }
+                    self.model.restore_tool_diffs(&saved_diffs);
                     let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
                     let count = self.model.items.len();
                     self.apply_ops(vec![ListOp::Reset(count)]);
@@ -952,9 +954,9 @@ impl ChatView {
     }
 
     pub fn toggle_expanded(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let list_count = self.model.items.len() + 1;
+        let old_list_count = self.model.items.len() + 1;
         let top = self.list_state.logical_scroll_top();
-        let anchor = if top.item_ix >= list_count {
+        let anchor = if top.item_ix >= old_list_count {
             let vp = self.list_state.viewport_bounds();
             self.rendered_row_bounds
                 .borrow()
@@ -970,7 +972,21 @@ impl ChatView {
 
         let ops = self.model.toggle_expanded(idx);
         self.apply_ops(ops);
-        if let Some(offset) = anchor {
+        let new_list_count = self.model.items.len() + 1;
+        if let Some(mut offset) = anchor {
+            if new_list_count < old_list_count {
+                let removed = old_list_count - new_list_count;
+                if offset.item_ix > idx + removed {
+                    offset.item_ix -= removed;
+                } else if offset.item_ix > idx {
+                    offset.item_ix = idx;
+                    offset.offset_in_item = px(0.);
+                }
+            }
+            if offset.item_ix >= new_list_count {
+                offset.item_ix = new_list_count.saturating_sub(1);
+                offset.offset_in_item = px(0.);
+            }
             self.list_state.scroll_to(offset);
         }
         cx.notify();

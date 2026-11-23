@@ -6,7 +6,18 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn git_branch_icon() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            include_bytes!("../../assets/icon_git_branch.svg").to_vec(),
+        ))
+    })
+    .clone()
+}
 use std::time::Duration;
 
 use gpui::{
@@ -959,14 +970,33 @@ impl AgentPanel {
                                             .child(profile),
                                     )
                                     .when_some(location_label, |d, loc| {
-                                        d.child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_color(v::c(v::DIM))
-                                                .truncate()
-                                                .child(loc),
-                                        )
+                                        if let Some(branch) = loc.strip_prefix("⎇ ") {
+                                            d.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .text_color(v::c(v::DIM))
+                                                    .child(
+                                                        img(git_branch_icon())
+                                                            .w(px(11.))
+                                                            .h(px(11.))
+                                                            .flex_shrink_0(),
+                                                    )
+                                                    .child(div().truncate().child(branch.to_string())),
+                                            )
+                                        } else {
+                                            d.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_color(v::c(v::DIM))
+                                                    .truncate()
+                                                    .child(loc),
+                                            )
+                                        }
                                     }),
                             )
                             .child(
@@ -1353,10 +1383,10 @@ impl AgentPanel {
                 })
                 .collect()
         };
-        let show_all = self.store.read(cx).show_all_projects_sessions();
-        let active_persistent_ids: Vec<String> = self
-            .store
-            .read(cx)
+        let store_ref = self.store.read(cx);
+        let show_all = store_ref.show_all_projects_sessions();
+        let worktrees = store_ref.worktrees().to_vec();
+        let active_persistent_ids: Vec<String> = store_ref
             .sessions()
             .iter()
             .filter_map(|s| s.persistent_id.clone())
@@ -1385,13 +1415,32 @@ impl AgentPanel {
             } else {
                 format!("{} ({})", item.agent_name, item.profile)
             };
-            if show_all && !item.cwd.is_empty() {
-                let project = std::path::Path::new(&item.cwd)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&item.cwd);
-                meta_line = format!("{meta_line} · {project}");
+            let mut wt_branch_label: Option<String> = None;
+            if !item.cwd.is_empty() {
+                let wt_branch = worktrees
+                    .iter()
+                    .find(|w| w.path == std::path::Path::new(&item.cwd) && !w.is_main)
+                    .map(|w| w.branch.as_str())
+                    .or_else(|| {
+                        item.cwd
+                            .contains("/worktrees/")
+                            .then(|| {
+                                std::path::Path::new(&item.cwd)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                            })
+                            .flatten()
+                    });
+                if let Some(branch) = wt_branch {
+                    wt_branch_label = Some(branch.to_string());
+                } else if show_all {
+                    let project = std::path::Path::new(&item.cwd)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&item.cwd);
+                    meta_line = format!("{meta_line} · {project}");
+                }
             }
             let time_line = format!("{short_id} · {}", format_relative_time(item.updated_at));
             let item_for_click = item.clone();
@@ -1466,10 +1515,22 @@ impl AgentPanel {
                             .child(
                                 div()
                                     .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
                                     .text_size(px(11.))
                                     .text_color(v::c(v::MUTED))
-                                    .truncate()
-                                    .child(meta_line),
+                                    .child(div().truncate().child(meta_line))
+                                    .when_some(wt_branch_label, |d, branch| {
+                                        d.child(div().flex_shrink_0().child("·"))
+                                            .child(
+                                                img(git_branch_icon())
+                                                    .w(px(11.))
+                                                    .h(px(11.))
+                                                    .flex_shrink_0(),
+                                            )
+                                            .child(div().truncate().child(branch))
+                                    }),
                             )
                             .child(
                                 div()
