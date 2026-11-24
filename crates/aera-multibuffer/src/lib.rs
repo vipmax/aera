@@ -11,6 +11,7 @@ pub mod multibuffer;
 pub mod syntax;
 pub mod theme;
 pub mod view;
+pub mod word_diff;
 
 use gpui::App;
 
@@ -25,6 +26,7 @@ pub use multibuffer::{
 pub use syntax::{HighlightSpan, SyntaxHighlighter, TokenType};
 pub use theme::MultiBufferTheme;
 pub use view::{DisplayPoint, MultiBufferEvent, MultiBufferView, Selection};
+pub use word_diff::{diff_words, process_word_diffs};
 
 /// Registers key bindings and global resources required by [`MultiBufferView`].
 pub fn init(cx: &mut App) {

@@ -1,5 +1,6 @@
 use super::buffer::BufferId;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_EXCERPT_ID: AtomicU64 = AtomicU64::new(1);
@@ -48,6 +49,7 @@ pub struct DiffLine {
     pub text: String,
     pub old_lineno: Option<usize>,
     pub new_lineno: Option<usize>,
+    pub word_diff_ranges: Option<Arc<[Range<usize>]>>,
 }
 
 /// Diff hunk associated with an excerpt.

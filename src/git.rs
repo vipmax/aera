@@ -535,10 +535,12 @@ impl CurrentFile {
 
     fn flush_hunk(&mut self) {
         if !self.cur_hunk_lines.is_empty() {
+            let mut lines = std::mem::take(&mut self.cur_hunk_lines);
+            aera_multibuffer::process_word_diffs(&mut lines);
             self.hunks.push(DiffHunk {
                 old_range: self.cur_old_range.clone(),
                 new_range: self.cur_new_range.clone(),
-                lines: std::mem::take(&mut self.cur_hunk_lines),
+                lines,
             });
         }
     }
@@ -651,6 +653,7 @@ pub fn parse_diff_bytes(
                 text,
                 old_lineno: None,
                 new_lineno: Some(new_line_num),
+                word_diff_ranges: None,
             });
             new_line_num += 1;
         } else if let Some(deleted) = line.strip_prefix('-')
@@ -664,6 +667,7 @@ pub fn parse_diff_bytes(
                 text,
                 old_lineno: Some(old_line_num),
                 new_lineno: None,
+                word_diff_ranges: None,
             });
             old_line_num += 1;
         } else if let Some(ctx) = line.strip_prefix(' ') {
@@ -674,6 +678,7 @@ pub fn parse_diff_bytes(
                 text,
                 old_lineno: Some(old_line_num),
                 new_lineno: Some(new_line_num),
+                word_diff_ranges: None,
             });
             old_line_num += 1;
             new_line_num += 1;
@@ -737,5 +742,30 @@ index 1234567..89abcdef 100644
         assert_eq!(files[0].deletions, 1);
         assert_eq!(mb.excerpts.len(), 1);
         assert_eq!(mb.total_lines(), 5);
+    }
+
+    #[test]
+    fn parses_single_line_replacement_with_word_diff() {
+        let diff = b"\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1234567..89abcdef 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ fn hello() {
+-    let count = 1;
++    let total = 1;
+ }
+";
+        let (mb, _) = parse_diff_bytes(diff, &HashSet::new(), false);
+        let hunk = mb.excerpts[0].hunk.as_ref().unwrap();
+        let del = &hunk.lines[1];
+        let add = &hunk.lines[2];
+        let del_ranges = del.word_diff_ranges.as_ref().unwrap();
+        let add_ranges = add.word_diff_ranges.as_ref().unwrap();
+        assert_eq!(del_ranges.len(), 1);
+        assert_eq!(add_ranges.len(), 1);
+        assert_eq!(&del.text[del_ranges[0].clone()], "count");
+        assert_eq!(&add.text[add_ranges[0].clone()], "total");
     }
 }

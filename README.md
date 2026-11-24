@@ -9,7 +9,7 @@ Three resizable panels (`Left`, `Center`, `Right`) can each host a workspace mod
 
 * **Resizable 3-panel workspace**: Toggle left, center, and right panels independently, drag dividers to resize, and preserve preferred panel widths across window resizes and restarts.
 * **Projects, branches & worktrees**: Toolbar project switcher (`⌘O`, recent projects, path input, or folder drag-and-drop onto the window) and branch/worktree popover to compare against any local branch or create git worktrees.
-* **Live Changes & Multi-Buffer Diff Viewer**: Debounced repository watcher (`notify`), searchable modified-files list (`Changes`), and a virtualized multi-buffer unified diff viewer (`Editor`, powered by `aera-multibuffer`) with syntax highlighting, collapsible file headers, fold gaps, and keyboard/mouse selection.
+* **Live Changes & Multi-Buffer Diff Viewer**: Debounced repository watcher (`notify`), searchable modified-files list (`Changes`), and a virtualized multi-buffer unified diff viewer (`Editor`, powered by `aera-multibuffer`) with syntax highlighting, intra-line word diff highlighting, collapsible file headers, fold gaps, and keyboard/mouse selection.
 * **AI Agent Chat (`aera-agent-chat`)**:
   * [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) client and online registry installer, plus a built-in mock agent.
   * Isolated account profiles under `~/aera/profiles/<id>` (`GEMINI_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AERA_PROFILE_DIR`).
@@ -76,7 +76,7 @@ Drag dividers between panels to resize them, or drop a directory onto the window
 │   └── theme/          Theme struct and 30 built-in palettes
 └── crates/
     ├── aera-agent-chat/   reusable GPUI agent chat view, ACP client/registry/profiles, markdown & input
-    └── aera-multibuffer/  virtualized GPUI multi-buffer & unified diff viewer with syntax highlighting
+    └── aera-multibuffer/  virtualized GPUI multi-buffer & unified diff viewer with syntax & word-diff highlighting
 ```
 
 The design keeps behaviour out of the rendering code:

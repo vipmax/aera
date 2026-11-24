@@ -8,6 +8,8 @@ pub struct MultiBufferTheme {
     pub bg_hunk_header: Rgba,
     pub bg_line_added: Rgba,
     pub bg_line_deleted: Rgba,
+    pub bg_word_added: Rgba,
+    pub bg_word_deleted: Rgba,
     pub border: Rgba,
     pub cursor: Rgba,
     pub selection_bg: Rgba,
@@ -56,6 +58,8 @@ impl MultiBufferTheme {
             bg_hunk_header: rgb(0x121212),
             bg_line_added: rgb(0x192e26),
             bg_line_deleted: rgb(0x342121),
+            bg_word_added: rgba(0x99ffe459),
+            bg_word_deleted: rgba(0xff808059),
             border: rgb(0x282828),
             cursor: rgb(0xffc799),
             selection_bg: rgba(0x273747bf),
@@ -84,9 +88,9 @@ impl MultiBufferTheme {
             syn_operator: rgb(0xa0a0a0),
             syn_punctuation: rgb(0xa0a0a0),
 
-            font_size: 13.0,
-            gutter_font_size: 12.0,
-            line_height: 22.0,
+            font_size: 12.0,
+            gutter_font_size: 11.0,
+            line_height: 19.0,
         }
     }
 
@@ -98,6 +102,8 @@ impl MultiBufferTheme {
             bg_hunk_header: rgb(0x262423),
             bg_line_added: rgb(0x233a2a),
             bg_line_deleted: rgb(0x412227),
+            bg_word_added: rgba(0x47c77059),
+            bg_word_deleted: rgba(0xeb526159),
             border: rgb(0x373534),
             cursor: rgb(0xebedf5),
             selection_bg: rgba(0x3d7ae048),
@@ -126,9 +132,9 @@ impl MultiBufferTheme {
             syn_operator: rgb(0x8ac2e0),
             syn_punctuation: rgb(0xb8c2d6),
 
-            font_size: 13.0,
-            gutter_font_size: 12.0,
-            line_height: 22.0,
+            font_size: 12.0,
+            gutter_font_size: 11.0,
+            line_height: 19.0,
         }
     }
 }

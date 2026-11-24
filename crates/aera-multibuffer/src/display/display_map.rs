@@ -43,6 +43,7 @@ pub enum ResolvedDisplayLine<'a> {
         text: &'a str,
         old_lineno: Option<usize>,
         new_lineno: Option<usize>,
+        word_diff_ranges: &'a [Range<usize>],
         language: &'static str,
     },
 }
@@ -233,13 +234,19 @@ impl DisplayMap {
                 && line_idx < (cur + loc.code_line_count)
             {
                 let offset = line_idx - cur;
-                let (diff_kind, text, old_lineno, new_lineno) =
+                let (diff_kind, text, old_lineno, new_lineno, word_diff_ranges) =
                     if let Some(ref hunk) = excerpt.hunk {
                         if offset < hunk.lines.len() {
                             let hl = &hunk.lines[offset];
-                            (hl.kind, hl.text.as_str(), hl.old_lineno, hl.new_lineno)
+                            (
+                                hl.kind,
+                                hl.text.as_str(),
+                                hl.old_lineno,
+                                hl.new_lineno,
+                                hl.word_diff_ranges.as_deref().unwrap_or(&[]),
+                            )
                         } else {
-                            (DiffLineKind::Unchanged, "", None, None)
+                            (DiffLineKind::Unchanged, "", None, None, &[][..])
                         }
                     } else {
                         let buf_row = excerpt.buffer_range.start + offset;
@@ -249,6 +256,7 @@ impl DisplayMap {
                             line_text,
                             Some(buf_row + 1),
                             Some(buf_row + 1),
+                            &[][..],
                         )
                     };
                 return Some(ResolvedDisplayLine::Code {
@@ -256,6 +264,7 @@ impl DisplayMap {
                     text,
                     old_lineno,
                     new_lineno,
+                    word_diff_ranges,
                     language: buffer.language,
                 });
             }
@@ -400,13 +409,19 @@ impl DisplayMap {
                     let line_display_idx = code_start_idx + offset;
                     let line_mb_row = loc.code_range.start + offset;
 
-                    let (diff_kind, text, old_lineno, new_lineno) =
+                    let (diff_kind, text, old_lineno, new_lineno, word_diff_ranges) =
                         if let Some(ref hunk) = excerpt.hunk {
                             if offset < hunk.lines.len() {
                                 let hl = &hunk.lines[offset];
-                                (hl.kind, hl.text.clone(), hl.old_lineno, hl.new_lineno)
+                                (
+                                    hl.kind,
+                                    hl.text.clone(),
+                                    hl.old_lineno,
+                                    hl.new_lineno,
+                                    hl.word_diff_ranges.clone(),
+                                )
                             } else {
-                                (DiffLineKind::Unchanged, String::new(), None, None)
+                                (DiffLineKind::Unchanged, String::new(), None, None, None)
                             }
                         } else {
                             let buf_row = excerpt.buffer_range.start + offset;
@@ -416,6 +431,7 @@ impl DisplayMap {
                                 line_text,
                                 Some(buf_row + 1),
                                 Some(buf_row + 1),
+                                None,
                             )
                         };
 
@@ -431,6 +447,7 @@ impl DisplayMap {
                             new_lineno,
                             diff_kind,
                             text,
+                            word_diff_ranges,
                             language: buffer.language,
                             can_expand_up: loc.top_hidden > 0,
                             can_expand_down: loc.has_bottom_gap,

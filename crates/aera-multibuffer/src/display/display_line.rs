@@ -1,4 +1,6 @@
 use crate::multibuffer::{DiffLineKind, FileDiffStatus, MultiBufferRow};
+use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcerptHeaderInfo {
@@ -28,6 +30,7 @@ pub struct CodeLineInfo {
     pub new_lineno: Option<usize>,
     pub diff_kind: DiffLineKind,
     pub text: String,
+    pub word_diff_ranges: Option<Arc<[Range<usize>]>>,
     pub language: &'static str,
     pub can_expand_up: bool,
     pub can_expand_down: bool,

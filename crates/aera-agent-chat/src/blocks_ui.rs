@@ -925,6 +925,7 @@ fn compute_diff_hunk(
                 text: (*t).to_string(),
                 old_lineno: None,
                 new_lineno: Some(i + 1),
+                word_diff_ranges: None,
             })
             .collect();
         let added = lines.len();
@@ -973,6 +974,7 @@ fn compute_diff_hunk(
             text: t.to_string(),
             old_lineno: Some(ln),
             new_lineno: Some(ln),
+            word_diff_ranges: None,
         });
     }
 
@@ -1001,6 +1003,7 @@ fn compute_diff_hunk(
                     text: old_mid[i].to_string(),
                     old_lineno: Some(prefix + i + 1),
                     new_lineno: Some(prefix + j + 1),
+                    word_diff_ranges: None,
                 });
                 i += 1;
                 j += 1;
@@ -1010,6 +1013,7 @@ fn compute_diff_hunk(
                     text: old_mid[i].to_string(),
                     old_lineno: Some(prefix + i + 1),
                     new_lineno: None,
+                    word_diff_ranges: None,
                 });
                 deleted += 1;
                 i += 1;
@@ -1019,6 +1023,7 @@ fn compute_diff_hunk(
                     text: new_mid[j].to_string(),
                     old_lineno: None,
                     new_lineno: Some(prefix + j + 1),
+                    word_diff_ranges: None,
                 });
                 added += 1;
                 j += 1;
@@ -1030,6 +1035,7 @@ fn compute_diff_hunk(
                 text: old_mid[i].to_string(),
                 old_lineno: Some(prefix + i + 1),
                 new_lineno: None,
+                word_diff_ranges: None,
             });
             deleted += 1;
             i += 1;
@@ -1040,6 +1046,7 @@ fn compute_diff_hunk(
                 text: new_mid[j].to_string(),
                 old_lineno: None,
                 new_lineno: Some(prefix + j + 1),
+                word_diff_ranges: None,
             });
             added += 1;
             j += 1;
@@ -1051,6 +1058,7 @@ fn compute_diff_hunk(
                 text: t.to_string(),
                 old_lineno: Some(prefix + i + 1),
                 new_lineno: None,
+                word_diff_ranges: None,
             });
             deleted += 1;
         }
@@ -1060,6 +1068,7 @@ fn compute_diff_hunk(
                 text: t.to_string(),
                 old_lineno: None,
                 new_lineno: Some(prefix + j + 1),
+                word_diff_ranges: None,
             });
             added += 1;
         }
@@ -1072,9 +1081,11 @@ fn compute_diff_hunk(
             text: old_lines[old_mid_end + k].to_string(),
             old_lineno: Some(old_mid_end + k + 1),
             new_lineno: Some(new_mid_end + k + 1),
+            word_diff_ranges: None,
         });
     }
 
+    aera_multibuffer::process_word_diffs(&mut lines);
     let hunk = DiffHunk {
         old_range: (ctx_start + 1)..(ctx_end_old + 1),
         new_range: (ctx_start + 1)..(new_mid_end + suffix_ctx + 1),

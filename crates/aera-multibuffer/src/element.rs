@@ -88,6 +88,8 @@ pub enum CachedLine {
     },
     Code {
         bg: Option<gpui::Hsla>,
+        word_diff_bg: Option<gpui::Hsla>,
+        word_diff_rects: Option<Box<[(Pixels, Pixels)]>>,
         indicator: Option<gpui::Hsla>,
         gutter: Option<ShapedLine>,
         text: ShapedLine,
@@ -929,11 +931,17 @@ impl Element for MultiBufferElement {
                         text,
                         old_lineno,
                         new_lineno,
+                        word_diff_ranges,
                         language,
                     } => {
                         let bg = match diff_kind {
                             DiffLineKind::Added => Some(theme.bg_line_added.into()),
                             DiffLineKind::Deleted => Some(theme.bg_line_deleted.into()),
+                            _ => None,
+                        };
+                        let word_diff_bg = match diff_kind {
+                            DiffLineKind::Added => Some(theme.bg_word_added.into()),
+                            DiffLineKind::Deleted => Some(theme.bg_word_deleted.into()),
                             _ => None,
                         };
                         let indicator = match diff_kind {
@@ -977,9 +985,26 @@ impl Element for MultiBufferElement {
 
                         let text_shaped =
                             shape_code_text(text, language, &code_font, theme, window);
+                        let word_diff_rects = if word_diff_bg.is_some() && !word_diff_ranges.is_empty() {
+                            let rects: Box<[(Pixels, Pixels)]> = word_diff_ranges
+                                .iter()
+                                .filter(|r| r.start < r.end && r.end <= text.len())
+                                .map(|r| {
+                                    (
+                                        text_shaped.x_for_index(r.start),
+                                        text_shaped.x_for_index(r.end),
+                                    )
+                                })
+                                .collect();
+                            if rects.is_empty() { None } else { Some(rects) }
+                        } else {
+                            None
+                        };
 
                         CachedLine::Code {
                             bg,
+                            word_diff_bg,
+                            word_diff_rects,
                             indicator,
                             gutter: Some(gutter_shaped),
                             text: text_shaped,
@@ -1040,6 +1065,8 @@ impl Element for MultiBufferElement {
 
                     CachedLine::Code {
                         bg,
+                        word_diff_bg,
+                        word_diff_rects,
                         indicator,
                         gutter,
                         text,
@@ -1051,6 +1078,33 @@ impl Element for MultiBufferElement {
                         }
                         let gutter_edge_x = row_bounds.origin.x + px(GUTTER_WIDTH + 2.0);
                         let text_origin_x = row_bounds.origin.x + px(GUTTER_WIDTH + 6.0) - scroll_x_px;
+                        if let Some(word_bg) = word_diff_bg
+                            && let Some(rects) = word_diff_rects.as_deref()
+                        {
+                            let pad = px(2.0);
+                            let max_x = row_bounds.origin.x + row_bounds.size.width;
+                            let highlight_y = exact_top + px(2.0);
+                            let highlight_h = (line_h - px(4.0)).max(px(1.0));
+                            for &(start_x, end_x) in rects {
+                                let raw_start = text_origin_x + start_x - pad;
+                                let raw_end =
+                                    text_origin_x + end_x + pad;
+                                let raw_end = raw_end.max(raw_start + px(4.0) + pad * 2.0);
+                                let clamped_start = raw_start.max(gutter_edge_x).min(max_x);
+                                let clamped_end = raw_end.max(gutter_edge_x).min(max_x);
+                                if clamped_end > clamped_start {
+                                    let mut quad = fill(
+                                        Bounds::new(
+                                            point(clamped_start, highlight_y),
+                                            size(clamped_end - clamped_start, highlight_h),
+                                        ),
+                                        *word_bg,
+                                    );
+                                    quad.corner_radii = (3.0).into();
+                                    window.paint_quad(quad);
+                                }
+                            }
+                        }
                         if let Some(sel) = selection
                             && !sel.is_empty()
                         {
