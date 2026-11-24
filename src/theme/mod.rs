@@ -118,10 +118,6 @@ impl Theme {
         self.gutter_background.blend(self.foreground.alpha(0.025))
     }
 
-    pub fn card_hover_bg(&self) -> Rgba {
-        self.gutter_background.blend(self.foreground.alpha(0.06))
-    }
-
     pub fn card_border(&self) -> Rgba {
         self.gutter_foreground.alpha(0.18)
     }

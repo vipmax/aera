@@ -41,6 +41,7 @@ const SEARCH_SVG_ACTIVE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" vi
 const REFRESH_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#A0A0A0" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.75h-2.75"/></svg>"##;
 const PERSON_CIRCLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#A0A0A0" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="6.2" r="2"/><path d="M4.5 12.6a4.2 4.2 0 0 1 7 0"/></svg>"##;
 const CHEVRON_DOWN_MUTED_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#A0A0A0" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6L8 10.5L12.5 6"/></svg>"##;
+const CHEVRON_RIGHT_MUTED_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#666666" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8L6 12.5"/></svg>"##;
 const PLUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#A0A0A0" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.25V12.75"/><path d="M3.25 8H12.75"/></svg>"##;
 const ARROW_UP_DARK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#FFFFFF" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.2V3.8"/><path d="M4.3 7.5L8 3.8L11.7 7.5"/></svg>"##;
 
@@ -163,6 +164,7 @@ pub struct AgentPanel {
     pub(super) registry_scroll: AutoHideScrollbar,
     pub(super) empty_tab: EmptyTab,
     pub(super) registry_search_open: bool,
+    pub(super) registry_installed_only: bool,
     pub(super) registry_search: Entity<PromptInput>,
     sessions_search_open: bool,
     sessions_search: Entity<PromptInput>,
@@ -178,6 +180,7 @@ pub struct AgentPanel {
     pub(super) refresh_icon: Arc<Image>,
     person_icon: Arc<Image>,
     chevron_down_icon: Arc<Image>,
+    chevron_right_icon: Arc<Image>,
     pub(super) plus_icon: Arc<Image>,
     arrow_up_icon: Arc<Image>,
     _search_sub: Subscription,
@@ -243,6 +246,7 @@ impl AgentPanel {
             registry_scroll: AutoHideScrollbar::new(),
             empty_tab: EmptyTab::Agents,
             registry_search_open: false,
+            registry_installed_only: false,
             registry_search,
             sessions_search_open: false,
             sessions_search,
@@ -269,6 +273,10 @@ impl AgentPanel {
             chevron_down_icon: Arc::new(Image::from_bytes(
                 ImageFormat::Svg,
                 CHEVRON_DOWN_MUTED_SVG.to_vec(),
+            )),
+            chevron_right_icon: Arc::new(Image::from_bytes(
+                ImageFormat::Svg,
+                CHEVRON_RIGHT_MUTED_SVG.to_vec(),
             )),
             plus_icon: Arc::new(Image::from_bytes(ImageFormat::Svg, PLUS_SVG.to_vec())),
             arrow_up_icon: Arc::new(Image::from_bytes(
@@ -1111,8 +1119,6 @@ impl AgentPanel {
             .py(px(12.))
             .rounded(px(14.))
             .bg(v::c(v::SURFACE))
-            .border_1()
-            .border_color(v::c(v::BORDER))
             .cursor(CursorStyle::PointingHand)
             .flex()
             .items_center()
@@ -1136,7 +1142,7 @@ impl AgentPanel {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .items_start()
+                    .items_center()
                     .gap(px(4.))
                     .child(
                         div()
@@ -1144,6 +1150,7 @@ impl AgentPanel {
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(v::c(v::FG))
+                            .text_center()
                             .truncate()
                             .child(title),
                     )
@@ -1152,9 +1159,20 @@ impl AgentPanel {
                             .w_full()
                             .text_size(px(11.5))
                             .text_color(v::c(v::MUTED))
+                            .text_center()
                             .truncate()
                             .child(subtitle),
                     ),
+            )
+            .child(
+                div()
+                    .w(px(46.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pr(px(2.))
+                    .child(img(self.chevron_right_icon.clone()).w(px(13.)).h(px(13.))),
             )
     }
 
@@ -1189,8 +1207,6 @@ impl AgentPanel {
             .py(px(12.))
             .rounded(px(14.))
             .bg(v::c(v::SURFACE))
-            .border_1()
-            .border_color(v::c(v::BORDER))
             .cursor(CursorStyle::PointingHand)
             .flex()
             .items_center()
@@ -1214,7 +1230,7 @@ impl AgentPanel {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .items_start()
+                    .items_center()
                     .gap(px(4.))
                     .child(
                         div()
@@ -1222,6 +1238,7 @@ impl AgentPanel {
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(v::c(v::FG))
+                            .text_center()
                             .truncate()
                             .child(name),
                     )
@@ -1229,11 +1246,11 @@ impl AgentPanel {
                         div()
                             .w_full()
                             .min_w_0()
-                            .ml(px(-6.))
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .items_center()
+                            .justify_center()
                             .gap_x(px(4.))
                             .gap_y(px(2.))
                             .child(
@@ -1349,6 +1366,16 @@ impl AgentPanel {
                                 )
                             }),
                     ),
+            )
+            .child(
+                div()
+                    .w(px(46.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pr(px(2.))
+                    .child(img(self.chevron_right_icon.clone()).w(px(13.)).h(px(13.))),
             )
     }
 
@@ -1614,10 +1641,28 @@ impl AgentPanel {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(v::c(v::FG))
-                            .child("Sessions"),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(v::c(v::FG))
+                                    .child("Sessions"),
+                            )
+                            .when(total_saved > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(v::c(v::CONTROL))
+                                        .text_size(px(11.))
+                                        .text_color(v::c(v::MUTED))
+                                        .child(total_saved.to_string()),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1729,7 +1774,6 @@ impl AgentPanel {
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let has_sessions = !store.sessions().is_empty();
-        let saved_count = store.saved_sessions().len();
         let groups = store.agent_groups();
         let mut installed_cards = Vec::with_capacity(groups.len());
         for (ix, group) in groups.into_iter().enumerate() {
@@ -1818,21 +1862,7 @@ impl AgentPanel {
                                 this.empty_tab = EmptyTab::Agents;
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(if is_agents_tab {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if is_agents_tab {
-                                        v::c(v::FG)
-                                    } else {
-                                        v::c(v::DIM)
-                                    })
-                                    .child("Agents"),
-                            ),
+                            .child(render_tab_label("Agents", is_agents_tab)),
                     )
                     .child(
                         div()
@@ -1844,34 +1874,11 @@ impl AgentPanel {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(5.))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.empty_tab = EmptyTab::Sessions;
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(if is_sessions_tab {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if is_sessions_tab {
-                                        v::c(v::FG)
-                                    } else {
-                                        v::c(v::DIM)
-                                    })
-                                    .child("Sessions"),
-                            )
-                            .when(saved_count > 0, |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(v::c(v::DIM))
-                                        .child(saved_count.to_string()),
-                                )
-                            }),
+                            .child(render_tab_label("Sessions", is_sessions_tab)),
                     )
                     .child(
                         div()
@@ -1886,21 +1893,7 @@ impl AgentPanel {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_registry(cx);
                             }))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(if is_registry_tab {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if is_registry_tab {
-                                        v::c(v::FG)
-                                    } else {
-                                        v::c(v::DIM)
-                                    })
-                                    .child("Registry"),
-                            ),
+                            .child(render_tab_label("Registry", is_registry_tab)),
                     ),
             )
             .child(if is_agents_tab {
@@ -1960,6 +1953,34 @@ impl AgentPanel {
                 d.child(self.render_work_in_menu(anchor, cx))
             })
     }
+}
+
+fn render_tab_label(label: &'static str, active: bool) -> impl IntoElement {
+    div()
+        .relative()
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .opacity(0.0)
+                .child(label),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active { v::c(v::FG) } else { v::c(v::DIM) })
+                .child(label),
+        )
 }
 
 fn render_scrollbar_overlay(scroll_for_canvas: ScrollHandle) -> impl IntoElement {

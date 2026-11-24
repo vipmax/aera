@@ -115,8 +115,7 @@ impl CardContext<'_> {
     /// Styling and behaviour shared by every card variant.
     fn card(&self, content: PanelContent) -> Stateful<Div> {
         let theme = self.theme;
-        let hover_bg = theme.card_hover_bg();
-        let hover_border = content.accent_color().alpha(0.65);
+        let hover_bg = content.accent_color().alpha(0.14);
         let on_event = Rc::clone(self.on_event);
         let event = PanelEvent::SelectContent {
             panel: self.slot,
@@ -127,11 +126,9 @@ impl CardContext<'_> {
             .id(("card", content.index()))
             .rounded_lg()
             .bg(theme.card_bg())
-            .border_1()
-            .border_color(theme.card_border())
             .flex()
             .cursor(CursorStyle::PointingHand)
-            .hover(move |style| style.bg(hover_bg).border_color(hover_border))
+            .hover(move |style| style.bg(hover_bg))
             .on_click(move |_, window, cx| on_event(&event, window, cx))
     }
 

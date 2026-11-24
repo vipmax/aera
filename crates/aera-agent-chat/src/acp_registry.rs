@@ -283,6 +283,100 @@ pub fn default_bin_dir() -> PathBuf {
     default_aera_dir().join("bin")
 }
 
+pub fn default_registry_icons_dir() -> PathBuf {
+    default_aera_dir().join("registry_icons")
+}
+
+pub fn cached_registry_icon_paths(
+    agents: &[ACPRegistryAgentEntry],
+    icons_dir: &Path,
+) -> BTreeMap<String, PathBuf> {
+    let mut map = BTreeMap::new();
+    for entry in agents {
+        let has_icon = entry
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|u| !u.is_empty());
+        if !has_icon {
+            continue;
+        }
+        let path = icons_dir.join(format!("{}.svg", sanitize_segment(&entry.id)));
+        if path
+            .metadata()
+            .ok()
+            .is_some_and(|m| m.is_file() && m.len() > 0)
+        {
+            map.insert(entry.id.clone(), path);
+        }
+    }
+    map
+}
+
+pub async fn download_registry_icons(
+    agents: &[ACPRegistryAgentEntry],
+    icons_dir: &Path,
+) -> BTreeMap<String, PathBuf> {
+    let mut result = cached_registry_icon_paths(agents, icons_dir);
+    let pending: Vec<(String, String, PathBuf)> = agents
+        .iter()
+        .filter_map(|entry| {
+            if result.contains_key(&entry.id) {
+                return None;
+            }
+            let url = entry
+                .icon
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))?
+                .to_string();
+            let path = icons_dir.join(format!("{}.svg", sanitize_segment(&entry.id)));
+            Some((entry.id.clone(), url, path))
+        })
+        .collect();
+
+    if pending.is_empty() {
+        return result;
+    }
+    if fs::create_dir_all(icons_dir).is_err() {
+        return result;
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("aera/0.1")
+        .build()
+    else {
+        return result;
+    };
+
+    let mut set = tokio::task::JoinSet::new();
+    for (id, url, path) in pending {
+        let client = client.clone();
+        set.spawn(async move {
+            let resp = client.get(&url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = resp.bytes().await.ok()?;
+            if bytes.is_empty() {
+                return None;
+            }
+            let tmp_path = path.with_extension("svg.tmp");
+            tokio::fs::write(&tmp_path, &bytes).await.ok()?;
+            tokio::fs::rename(&tmp_path, &path).await.ok()?;
+            Some((id, path))
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some((id, path))) = joined {
+            result.insert(id, path);
+        }
+    }
+    result
+}
+
 pub fn sanitize_segment(raw: &str) -> String {
     raw.replace(['/', '\\'], "_")
 }

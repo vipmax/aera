@@ -28,7 +28,8 @@ const CODE_FONT: &str = "DejaVu Sans Mono";
 
 pub const LINE_HEIGHT: f32 = 22.0;
 pub const HEADER_HEIGHT: f32 = 28.0;
-pub const GUTTER_WIDTH: f32 = 54.0;
+pub const GUTTER_WIDTH: f32 = 58.0;
+pub const CODE_LEFT_PADDING: f32 = 12.0;
 const CLOSE_BTN_CENTER_RIGHT: f32 = 18.0;
 const CLOSE_BTN_HIT_LEFT: f32 = 30.0;
 const CLOSE_BTN_HIT_RIGHT: f32 = 8.0;
@@ -253,7 +254,7 @@ impl Element for MultiBufferElement {
         let viewport_h = f64::from(f32::from(bounds.size.height));
         let max_scroll = (total_content_h - viewport_h).max(0.0);
         let code_viewport_w =
-            (f64::from(f32::from(bounds.size.width)) - f64::from(GUTTER_WIDTH + 6.0) - 24.0)
+            (f64::from(f32::from(bounds.size.width)) - f64::from(GUTTER_WIDTH + CODE_LEFT_PADDING) - 24.0)
                 .max(1.0);
 
         // Clamp scroll if content shrank (e.g. after collapsing a file)
@@ -535,7 +536,7 @@ impl Element for MultiBufferElement {
                         this.target_scroll_y = next_scroll;
                     }
 
-                    let code_left = bounds.origin.x + px(GUTTER_WIDTH + 6.0);
+                    let code_left = bounds.origin.x + px(GUTTER_WIDTH + CODE_LEFT_PADDING);
                     if event.position.x < code_left {
                         let overscroll = f64::from(f32::from(code_left - event.position.x));
                         let next_x = (this.current_scroll_x - overscroll.min(24.0)).max(0.0);
@@ -1077,7 +1078,7 @@ impl Element for MultiBufferElement {
                             window.paint_quad(fill(row_bounds, *bg_color));
                         }
                         let gutter_edge_x = row_bounds.origin.x + px(GUTTER_WIDTH + 2.0);
-                        let text_origin_x = row_bounds.origin.x + px(GUTTER_WIDTH + 6.0) - scroll_x_px;
+                        let text_origin_x = row_bounds.origin.x + px(GUTTER_WIDTH + CODE_LEFT_PADDING) - scroll_x_px;
                         if let Some(word_bg) = word_diff_bg
                             && let Some(rects) = word_diff_rects.as_deref()
                         {
@@ -1170,7 +1171,7 @@ impl Element for MultiBufferElement {
                         }
                         if let Some(gutter_shaped) = gutter {
                             let _ = gutter_shaped.paint(
-                                point(row_bounds.origin.x + px(6.0), exact_top),
+                                point(row_bounds.origin.x + px(18.0), exact_top),
                                 line_h,
                                 TextAlign::Left,
                                 None,
@@ -1194,11 +1195,14 @@ impl Element for MultiBufferElement {
         }
         let mut cache_ref = self.cache.borrow_mut();
         if let Some(first_loc_idx) = self.display_map.excerpt_index_for_display_line(first_visible)
-            && let Some(loc) = self.display_map.excerpt_locations.get(first_loc_idx)
+            && let Some(header_loc_idx) = (0..=first_loc_idx)
+                .rev()
+                .find(|&idx| self.display_map.excerpt_locations[idx].has_header)
         {
-            let excerpt = &self.display_map.multi_buffer.excerpts[loc.excerpt_index];
+            let header_loc = &self.display_map.excerpt_locations[header_loc_idx];
+            let excerpt = &self.display_map.multi_buffer.excerpts[header_loc.excerpt_index];
             let is_scrolled_past_header =
-                loc.has_header && (first_visible > loc.display_range.start || subpixel_y > 0.001);
+                first_visible > header_loc.display_range.start || subpixel_y > 0.001;
 
             if is_scrolled_past_header {
                 let mut sticky_offset_y: f32 = 0.0;
@@ -1228,7 +1232,7 @@ impl Element for MultiBufferElement {
                 );
                 window.paint_quad(fill(border_bounds, theme.border));
 
-                let file_idx = loc.excerpt_index;
+                let file_idx = header_loc.excerpt_index;
                 let need_reshape = match &cache_ref.sticky_cache {
                     Some(sticky) => {
                         sticky.excerpt_idx != file_idx
@@ -1831,7 +1835,7 @@ fn hit_test_code_position(
         return None;
     };
 
-    let rel_x = (pos.x - (bounds.origin.x + px(GUTTER_WIDTH + 6.0) - px(current_scroll_x as f32)))
+    let rel_x = (pos.x - (bounds.origin.x + px(GUTTER_WIDTH + CODE_LEFT_PADDING) - px(current_scroll_x as f32)))
         .max(px(0.0));
     let version = display_map.multi_buffer.version;
 

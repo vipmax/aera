@@ -1,6 +1,7 @@
 use gpui::{
     Context, CursorStyle, Focusable as _, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Window, div, img, prelude::*, px,
+    svg,
 };
 
 use crate::theme_vesper as v;
@@ -56,10 +57,21 @@ impl AgentPanel {
         };
 
         let total_count = store.registry_agents().len();
-        let filtered: Vec<_> = store
+        let installed_ids: Vec<String> = store
+            .installed_agents()
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        let installed_count = installed_ids.len();
+        let installed_map = store.installed_agents().to_vec();
+        let installed_only = self.registry_installed_only;
+        let mut filtered: Vec<_> = store
             .registry_agents()
             .iter()
             .filter(|entry| {
+                if installed_only && !installed_ids.contains(&entry.id) {
+                    return false;
+                }
                 if query.is_empty() {
                     return true;
                 }
@@ -73,14 +85,17 @@ impl AgentPanel {
             })
             .cloned()
             .collect();
-
-        let installed_ids: Vec<String> = store
-            .installed_agents()
-            .iter()
-            .map(|a| a.id.clone())
-            .collect();
-        let installed_count = installed_ids.len();
-        let installed_map = store.installed_agents().to_vec();
+        filtered.sort_by_key(|entry| {
+            let has_update = store.has_update_available(entry);
+            let is_inst = installed_ids.contains(&entry.id);
+            if has_update {
+                0u8
+            } else if is_inst {
+                1u8
+            } else {
+                2u8
+            }
+        });
         let count_label = SharedString::from(format!("{installed_count}/{total_count}"));
         let search_open = self.registry_search_open;
 
@@ -98,22 +113,50 @@ impl AgentPanel {
                 div()
                     .w_full()
                     .px(px(14.))
-                    .py(px(8.))
-                    .border_b_1()
-                    .border_color(v::c(v::BORDER))
+                    .pt(px(6.))
+                    .pb(px(4.))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
                     .child(
                         div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded_full()
-                            .bg(v::c(v::CONTROL))
-                            .text_size(px(11.))
-                            .text_color(v::c(v::MUTED))
-                            .child(count_label),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(v::c(v::FG))
+                                    .child("Agents"),
+                            )
+                            .child(
+                                div()
+                                    .id("registry-installed-filter")
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(if installed_only {
+                                        v::c(v::PEACH).opacity(0.14)
+                                    } else {
+                                        v::c(v::CONTROL)
+                                    })
+                                    .hover(|s| s.bg(v::c(v::HOVER)))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(11.))
+                                    .text_color(if installed_only {
+                                        v::c(v::PEACH)
+                                    } else {
+                                        v::c(v::MUTED)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.registry_installed_only =
+                                            !this.registry_installed_only;
+                                        cx.notify();
+                                    }))
+                                    .child(count_label),
+                            ),
                     )
                     .child(
                         div()
@@ -242,7 +285,9 @@ impl AgentPanel {
                                 this.flash_registry_scrollbar(cx);
                             }))
                             .overflow_y_scroll()
-                            .p(px(14.))
+                            .px(px(14.))
+                            .pt(px(6.))
+                            .pb(px(14.))
                             .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -260,12 +305,36 @@ impl AgentPanel {
                     .children(filtered.into_iter().enumerate().map(|(ix, entry)| {
                         let is_installed = installed_ids.contains(&entry.id);
                         let is_installing = installing_id.as_deref() == Some(entry.id.as_str());
+                        let has_update = store.has_update_available(&entry);
+                        let is_updating = store.is_agent_updating(&entry.id);
+                        let icon_path = store.registry_icon_path(&entry.id);
+                        let monogram = SharedString::from(
+                            entry
+                                .name
+                                .chars()
+                                .next()
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_else(|| "?".to_string()),
+                        );
                         let is_supported = entry.is_supported_on_current_platform();
                         let dist_label = entry.distribution_label();
                         let name = SharedString::from(entry.name.clone());
                         let version = SharedString::from(format!("v{}", entry.version));
                         let provider = SharedString::from(entry.provider_name());
                         let desc = SharedString::from(entry.description.clone());
+                        let repo_url = entry
+                            .repository
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let site_url = entry
+                            .website
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .filter(|s| repo_url.as_deref() != Some(*s))
+                            .map(str::to_string);
                         let entry_for_install = entry.clone();
                         let installed_match =
                             installed_map.iter().find(|a| a.id == entry.id).cloned();
@@ -277,60 +346,173 @@ impl AgentPanel {
                             .p(px(12.))
                             .rounded(px(10.))
                             .bg(v::c(v::SURFACE))
-                            .border_1()
-                            .border_color(v::c(v::BORDER))
                             .flex()
                             .flex_col()
                             .gap(px(6.))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
                                     .gap(px(8.))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .w(px(30.))
+                                            .h(px(30.))
+                                            .rounded(px(8.))
+                                            .bg(v::c(v::CONTROL))
+                                            .flex_shrink_0()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(v::c(v::FG))
-                                                    .truncate()
-                                                    .child(name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(5.))
-                                                    .py(px(1.))
-                                                    .rounded(px(4.))
-                                                    .bg(v::c(v::CONTROL))
-                                                    .text_size(px(10.5))
-                                                    .text_color(v::c(v::MUTED))
-                                                    .child(version),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(5.))
-                                                    .py(px(1.))
-                                                    .rounded(px(4.))
-                                                    .bg(v::c(v::CONTROL))
-                                                    .text_size(px(10.5))
-                                                    .text_color(v::c(v::DIM))
-                                                    .child(dist_label),
-                                            ),
+                                            .justify_center()
+                                            .map(|d| {
+                                                if let Some(path) = icon_path {
+                                                    d.child(
+                                                        svg()
+                                                            .external_path(path)
+                                                            .w(px(16.))
+                                                            .h(px(16.))
+                                                            .text_color(v::c(v::MUTED)),
+                                                    )
+                                                } else {
+                                                    d.text_size(px(12.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(v::c(v::MUTED))
+                                                        .child(monogram)
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(v::c(v::FG))
+                                            .truncate()
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(v::c(v::CONTROL))
+                                            .text_size(px(10.5))
+                                            .text_color(v::c(v::MUTED))
+                                            .flex_shrink_0()
+                                            .child(version),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(v::c(v::CONTROL))
+                                            .text_size(px(10.5))
+                                            .text_color(v::c(v::DIM))
+                                            .flex_shrink_0()
+                                            .child(dist_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(8.))
+                                            .text_size(px(11.))
+                                            .text_color(v::c(v::DIM))
+                                            .child(provider)
+                                            .when_some(repo_url, |d, url| {
+                                                let label = if url.contains("github.com") {
+                                                    "GitHub ↗"
+                                                } else {
+                                                    "Repo ↗"
+                                                };
+                                                d.child(
+                                                    div()
+                                                        .id(("reg-repo-link", ix))
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .hover(|s| s.text_color(v::c(v::FG)))
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.open_url(&url);
+                                                        })
+                                                        .child(label),
+                                                )
+                                            })
+                                            .when_some(site_url, |d, url| {
+                                                d.child(
+                                                    div()
+                                                        .id(("reg-site-link", ix))
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .hover(|s| s.text_color(v::c(v::FG)))
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.open_url(&url);
+                                                        })
+                                                        .child("Website ↗"),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
-                                            .when(is_installed, |d| {
-                                                d.child(
+                                            .when(is_installed && !is_installing, |d| {
+                                                let entry_for_update = entry_for_install.clone();
+                                                d.when(is_updating, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .px(px(7.))
+                                                            .py(px(4.))
+                                                            .rounded(px(6.))
+                                                            .bg(v::c(v::CONTROL))
+                                                            .text_color(v::c(v::PEACH))
+                                                            .text_size(px(11.))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .child("Updating…"),
+                                                    )
+                                                })
+                                                .when(!is_updating && has_update && is_supported, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id(("reg-update", ix))
+                                                            .px(px(8.))
+                                                            .py(px(4.))
+                                                            .rounded(px(6.))
+                                                            .bg(v::c(v::CONTROL))
+                                                            .hover(|s| s.bg(v::c(v::HOVER)))
+                                                            .text_color(v::c(v::PEACH))
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .cursor(CursorStyle::PointingHand)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let entry_c =
+                                                                        entry_for_update.clone();
+                                                                    this.store.update(
+                                                                        cx,
+                                                                        |store, cx| {
+                                                                            store
+                                                                                .install_from_registry(
+                                                                                    entry_c, cx,
+                                                                                );
+                                                                        },
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("Update"),
+                                                    )
+                                                })
+                                                .child(
                                                     div()
                                                         .id(("reg-launch", ix))
                                                         .px(px(9.))
@@ -384,8 +566,9 @@ impl AgentPanel {
                                                         .px(px(9.))
                                                         .py(px(4.))
                                                         .rounded(px(6.))
-                                                        .bg(v::c(v::PEACH))
-                                                        .text_color(v::c(v::BG))
+                                                        .bg(v::c(v::CONTROL))
+                                                        .hover(|s| s.bg(v::c(v::HOVER)))
+                                                        .text_color(v::c(v::FG))
                                                         .text_size(px(11.5))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .cursor(CursorStyle::PointingHand)
@@ -453,12 +636,6 @@ impl AgentPanel {
                                                 )
                                             }),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(v::c(v::DIM))
-                                    .child(provider),
                             )
                             .child(
                                 div()

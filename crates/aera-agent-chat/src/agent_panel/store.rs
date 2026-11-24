@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,8 +7,9 @@ use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Su
 use crate::acp_client::AcpLaunchConfig;
 use crate::acp_profiles::base_profiles_dir;
 use crate::acp_registry::{
-    ACPRegistryAgentEntry, DEFAULT_REGISTRY_URL, InstalledAgent, default_bin_dir,
-    fetch_registry, install_agent, is_cache_fresh, remove_agent_bin, run_on_tokio,
+    ACPRegistryAgentEntry, DEFAULT_REGISTRY_URL, InstalledAgent, cached_registry_icon_paths,
+    default_bin_dir, default_registry_icons_dir, download_registry_icons, fetch_registry,
+    install_agent, is_cache_fresh, remove_agent_bin, run_on_tokio,
 };
 use crate::chat_view::{ChatView, ConfigMenuOpened, ConfigOptionSelected, ReviewDiffsRequested};
 use crate::model::AuthorRole;
@@ -157,12 +158,15 @@ pub struct AgentSessionStore {
     pub(super) work_in: Option<WorkInTarget>,
     on_create_worktree: Option<Arc<dyn Fn(&Path) -> Result<WorktreeOption, String> + Send + Sync>>,
     registry_agents: Vec<ACPRegistryAgentEntry>,
+    registry_icon_paths: BTreeMap<String, SharedString>,
     registry_fetched_at: u64,
     pub(super) registry_loading: bool,
     pub(super) registry_error: Option<String>,
     pub(super) installing_agent_id: Option<String>,
     pub(super) install_progress: f32,
+    pub(super) updating_agent_ids: BTreeSet<String>,
     install_tasks: Vec<gpui::Task<()>>,
+    _auto_update_task: Option<gpui::Task<()>>,
     _chat_subscriptions: Vec<(usize, Subscription)>,
 }
 
@@ -185,7 +189,7 @@ impl AgentSessionStore {
     fn build(
         settings: BTreeMap<String, String>,
         on_save_setting: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
         let installed_agents = settings
             .get(ACP_INSTALLED_AGENTS_KEY)
@@ -205,7 +209,13 @@ impl AgentSessionStore {
                     .map(|root_id| (root_id.to_string(), value.clone()))
             })
             .collect();
-        Self {
+        let has_persistence = on_save_setting.is_some();
+        let registry_icon_paths =
+            cached_registry_icon_paths(&registry_agents, &default_registry_icons_dir())
+                .into_iter()
+                .map(|(k, p)| (k, SharedString::from(p.to_string_lossy().into_owned())))
+                .collect();
+        let mut store = Self {
             sessions: Vec::new(),
             saved_sessions: Vec::new(),
             show_all_projects_sessions: false,
@@ -221,14 +231,22 @@ impl AgentSessionStore {
             work_in: None,
             on_create_worktree: None,
             registry_agents,
+            registry_icon_paths,
             registry_fetched_at,
             registry_loading: false,
             registry_error: None,
             installing_agent_id: None,
             install_progress: 0.0,
+            updating_agent_ids: BTreeSet::new(),
             install_tasks: Vec::new(),
+            _auto_update_task: None,
             _chat_subscriptions: Vec::new(),
+        };
+        if has_persistence {
+            store.sync_registry_icons(cx);
+            store.start_periodic_auto_update(cx);
         }
+        store
     }
 
     fn save_setting(&mut self, key: String, value: String) {
@@ -639,6 +657,33 @@ impl AgentSessionStore {
         &self.registry_agents
     }
 
+    pub fn registry_icon_path(&self, agent_id: &str) -> Option<SharedString> {
+        self.registry_icon_paths.get(agent_id).cloned()
+    }
+
+    fn sync_registry_icons(&mut self, cx: &mut Context<Self>) {
+        if self.registry_agents.is_empty() {
+            return;
+        }
+        let agents = self.registry_agents.clone();
+        let icons_dir = default_registry_icons_dir();
+        cx.spawn(async move |this, cx| {
+            let paths = run_on_tokio(async move {
+                download_registry_icons(&agents, &icons_dir).await
+            })
+            .await;
+            let _ = this.update(cx, |store, cx| {
+                for (id, path) in paths {
+                    store
+                        .registry_icon_paths
+                        .insert(id, SharedString::from(path.to_string_lossy().into_owned()));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn is_installed(&self, agent_id: &str) -> bool {
         self.installed_agents.iter().any(|a| a.id == agent_id)
     }
@@ -1036,6 +1081,7 @@ impl AgentSessionStore {
                         store.registry_fetched_at = u64::try_from(unix_now_secs()).unwrap_or(0);
                         store.registry_error = None;
                         store.save_registry();
+                        store.sync_registry_icons(cx);
                     }
                     Err(err) => {
                         store.registry_error = Some(err);
@@ -1088,16 +1134,7 @@ impl AgentSessionStore {
                 store.install_tasks.clear();
                 match result {
                     Ok(installed) => {
-                        if let Some(existing) = store
-                            .installed_agents
-                            .iter_mut()
-                            .find(|a| a.id == installed.id)
-                        {
-                            *existing = installed;
-                        } else {
-                            store.installed_agents.push(installed);
-                        }
-                        store.save_agents();
+                        store.apply_installed_agent_update(installed);
                         store.registry_error = None;
                     }
                     Err(err) => {
@@ -1168,6 +1205,146 @@ impl AgentSessionStore {
         }
         self.save_agents();
         cx.notify();
+    }
+
+    /// Returns `true` if `entry` is installed and has a newer/different version in the registry.
+    pub fn has_update_available(&self, entry: &ACPRegistryAgentEntry) -> bool {
+        self.installed_agents
+            .iter()
+            .find(|a| a.root_agent_id() == entry.id)
+            .is_some_and(|installed| installed.version != entry.version)
+    }
+
+    pub fn is_agent_updating(&self, agent_id: &str) -> bool {
+        self.updating_agent_ids.contains(agent_id)
+    }
+
+    pub fn is_agent_in_active_use(&self, agent_id: &str) -> bool {
+        self.sessions
+            .iter()
+            .any(|s| s.agent.as_ref().is_some_and(|a| a.root_agent_id() == agent_id))
+    }
+
+    fn apply_installed_agent_update(&mut self, updated: InstalledAgent) {
+        let mut found_any = false;
+        for existing in &mut self.installed_agents {
+            if existing.root_agent_id() == updated.id {
+                found_any = true;
+                existing.version = updated.version.clone();
+                existing.description = updated.description.clone();
+                existing.provider = updated.provider.clone();
+                existing.command = updated.command.clone();
+                existing.args = updated.args.clone();
+                existing.is_npx = updated.is_npx;
+                let mut merged_env = updated.env.clone();
+                for (k, v) in &existing.env {
+                    merged_env.insert(k.clone(), v.clone());
+                }
+                existing.env = merged_env;
+            }
+        }
+        if !found_any {
+            self.installed_agents.push(updated);
+        }
+        self.save_agents();
+    }
+
+    pub fn start_periodic_auto_update(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            // Initial check 3 seconds after startup.
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            loop {
+                Self::run_auto_update_pass(&this, cx).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3600))
+                    .await;
+            }
+        });
+        self._auto_update_task = Some(task);
+    }
+
+    async fn run_auto_update_pass(
+        this: &gpui::WeakEntity<Self>,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        let Ok((cached, cache_fresh)) = this.read_with(cx, |store, _| {
+            let cached = store.registry_agents.clone();
+            let cache_fresh =
+                store.registry_fetched_at > 0 && is_cache_fresh(store.registry_fetched_at);
+            (cached, cache_fresh)
+        }) else {
+            return;
+        };
+
+        let fetch_result = run_on_tokio(async move {
+            fetch_registry(DEFAULT_REGISTRY_URL, cached, cache_fresh, false).await
+        })
+        .await;
+
+        let Ok(agents) = fetch_result else {
+            return;
+        };
+
+        let Ok(candidates) = this.update(cx, |store, cx| {
+            store.registry_agents = agents;
+            store.registry_fetched_at = u64::try_from(unix_now_secs()).unwrap_or(0);
+            store.save_registry();
+            store.sync_registry_icons(cx);
+
+            let candidates: Vec<ACPRegistryAgentEntry> = store
+                .registry_agents
+                .iter()
+                .filter(|entry| {
+                    store.has_update_available(entry)
+                        && !store.is_agent_in_active_use(&entry.id)
+                        && !store.updating_agent_ids.contains(&entry.id)
+                        && store.installing_agent_id.as_deref() != Some(entry.id.as_str())
+                })
+                .cloned()
+                .collect();
+            cx.notify();
+            candidates
+        }) else {
+            return;
+        };
+
+        let bin_dir = default_bin_dir();
+        for entry in candidates {
+            let entry_id = entry.id.clone();
+            let still_eligible = this
+                .update(cx, |store, cx| {
+                    if store.is_agent_in_active_use(&entry_id)
+                        || store.installing_agent_id.as_deref() == Some(entry_id.as_str())
+                    {
+                        return false;
+                    }
+                    store.updating_agent_ids.insert(entry_id.clone());
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+
+            if !still_eligible {
+                continue;
+            }
+
+            let bin_dir_c = bin_dir.clone();
+            let install_res =
+                run_on_tokio(async move { install_agent(&entry, &bin_dir_c, None).await }).await;
+
+            let updated = this.update(cx, |store, cx| {
+                store.updating_agent_ids.remove(&entry_id);
+                if let Ok(installed) = install_res {
+                    store.apply_installed_agent_update(installed);
+                }
+                cx.notify();
+            });
+            if updated.is_err() {
+                break;
+            }
+        }
     }
 }
 
