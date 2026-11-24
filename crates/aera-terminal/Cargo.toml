@@ -1,0 +1,28 @@
+[package]
+name = "aera-terminal"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Integrated terminal panel with MultiBuffer block mode and Interactive PTY mode"
+publish = false
+
+[dependencies]
+gpui = { workspace = true }
+portable-pty = "0.9"
+vte = "0.14"
+async-channel = "2.5"
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"

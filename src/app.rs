@@ -13,6 +13,7 @@ use aera_agent_chat::{
 use aera_multibuffer::{
     DisplayMap, MultiBuffer, MultiBufferEvent, MultiBufferTheme, MultiBufferView,
 };
+use aera_terminal::{TerminalPanel, TerminalTheme};
 use gpui::{
     App, AppContext as _, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges,
     Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
@@ -145,6 +146,24 @@ fn viewport_width(window: &Window) -> f32 {
     f32::from(window.viewport_size().width).max(1.0)
 }
 
+fn terminal_theme_from(theme: &Theme) -> TerminalTheme {
+    TerminalTheme {
+        is_dark: theme.is_dark,
+        background: theme.background,
+        foreground: theme.foreground,
+        gutter_foreground: theme.gutter_foreground,
+        accent: theme.accent,
+        input_background: theme.current_line_background,
+        header_background: theme.header_background,
+        header_border: theme.header_border,
+        selection_background: theme.selection_background,
+        cursor_color: theme.accent,
+        success: theme.diff_added_gutter,
+        failure: theme.diff_deleted_gutter,
+        warning: theme.diff_modified_gutter,
+    }
+}
+
 fn panel_icon(id: PanelId, open: bool) -> Icon {
     match (id, open) {
         (PanelId::Left, true) => Icon::PanelLeftOpen,
@@ -178,6 +197,7 @@ pub struct AeraApp {
     theme: &'static Theme,
     agent_store: Entity<AgentSessionStore>,
     agent_panels: [Option<Entity<AgentPanel>>; 3],
+    terminal_panels: [Option<Entity<TerminalPanel>>; 3],
     project_path: Option<PathBuf>,
     recent_projects: Vec<String>,
     project_popover_open: bool,
@@ -449,6 +469,7 @@ impl AeraApp {
             theme,
             agent_store,
             agent_panels: [None, None, None],
+            terminal_panels: [None, None, None],
             project_path,
             recent_projects,
             project_popover_open: false,
@@ -1158,6 +1179,13 @@ impl AeraApp {
         });
     }
 
+    fn terminal_cwd(&self) -> PathBuf {
+        self.project_path
+            .clone()
+            .or_else(|| self.repo_root.clone())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")))
+    }
+
     fn current_project_name(&self) -> String {
         self.project_path
             .as_deref()
@@ -1277,6 +1305,12 @@ impl AeraApp {
         self.repo_root = new_repo_root.clone();
         self._repo_watcher = None;
         self._watcher_task = None;
+
+        let term_cwd = self.terminal_cwd();
+        for terminal_panel in self.terminal_panels.iter().flatten() {
+            let cwd = term_cwd.clone();
+            terminal_panel.update(cx, |tp, _| tp.set_working_dir(cwd));
+        }
 
         if let Some(root) = new_repo_root {
             let root_clone = root.clone();
@@ -1834,6 +1868,15 @@ impl AeraApp {
                     .hide_icon(true)
                     .header_extra(self.render_history_header_extra(id, cx))
                     .body(self.render_history_panel(id, &state.scroll_handle, cx));
+            } else if state.content == Some(PanelContent::Terminal)
+                && let Some(terminal_panel) = &self.terminal_panels[id.index()]
+            {
+                let header_extra = terminal_panel.update(cx, |tp, cx| tp.render_header_extra(cx));
+                panel = panel
+                    .title("")
+                    .hide_icon(true)
+                    .header_extra(header_extra)
+                    .body(terminal_panel.clone());
             }
             row = row.child(panel);
             if position + 1 < visible.len() {
@@ -4459,6 +4502,14 @@ impl Render for AeraApp {
             {
                 let entity = self.create_editor_entity(cx);
                 self.editor_panels[id.index()] = Some(entity);
+            } else if content == Some(PanelContent::Terminal)
+                && self.terminal_panels[id.index()].is_none()
+            {
+                let cwd = self.terminal_cwd();
+                let term_theme = terminal_theme_from(self.theme);
+                let entity = cx.new(|cx| TerminalPanel::new(cwd, term_theme, cx));
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                self.terminal_panels[id.index()] = Some(entity);
             }
         }
 

@@ -1,0 +1,147 @@
+//! Safe PTY session wrapper backed by `portable-pty`.
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+/// Events emitted by a running PTY session.
+#[derive(Debug)]
+pub enum PtyEvent {
+    Output(Vec<u8>),
+    Exited(Option<i32>),
+}
+
+/// Manages a live pseudo-terminal child process.
+pub struct PtySession {
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for PtySession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PtySession").finish_non_exhaustive()
+    }
+}
+
+impl PtySession {
+    /// Spawns an interactive shell in `working_dir` with initial `(cols, rows)`.
+    pub fn spawn(
+        working_dir: &Path,
+        cols: u16,
+        rows: u16,
+        event_tx: async_channel::Sender<PtyEvent>,
+    ) -> Result<Self, String> {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: rows.max(1),
+                cols: cols.max(1),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|err| format!("failed to open pty: {err}"))?;
+
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
+        let mut cmd = CommandBuilder::new(&shell);
+        cmd.arg("-l");
+        if working_dir.exists() {
+            cmd.cwd(working_dir);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|err| format!("failed to spawn shell: {err}"))?;
+
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| format!("failed to clone pty reader: {err}"))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|err| format!("failed to take pty writer: {err}"))?;
+
+        let child = Arc::new(Mutex::new(child));
+        let child_for_wait = Arc::clone(&child);
+
+        std::thread::Builder::new()
+            .name("aera-pty-reader".to_owned())
+            .spawn(move || {
+                let mut reader = reader;
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if event_tx.send_blocking(PtyEvent::Output(buf[..n].to_vec())).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let exit_code = child_for_wait
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.wait().ok())
+                    .map(|status| i32::try_from(status.exit_code()).unwrap_or(1));
+                let _ = event_tx.send_blocking(PtyEvent::Exited(exit_code));
+            })
+            .map_err(|err| format!("failed to spawn pty reader thread: {err}"))?;
+
+        Ok(Self {
+            master: Arc::new(Mutex::new(pair.master)),
+            writer: Arc::new(Mutex::new(writer)),
+            child,
+        })
+    }
+
+    /// Writes raw bytes to the PTY stdin.
+    pub fn write_bytes(&self, bytes: &[u8]) {
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = writer.write_all(bytes);
+            let _ = writer.flush();
+        }
+    }
+
+    /// Sends a string to the PTY stdin.
+    pub fn write_str(&self, text: &str) {
+        self.write_bytes(text.as_bytes());
+    }
+
+    /// Sends Ctrl+C (`ETX`) to interrupt the foreground process.
+    pub fn send_interrupt(&self) {
+        self.write_bytes(&[0x03]);
+    }
+
+    /// Resizes the PTY window dimensions.
+    pub fn resize(&self, cols: u16, rows: u16) {
+        if let Ok(master) = self.master.lock() {
+            let _ = master.resize(PtySize {
+                rows: rows.max(1),
+                cols: cols.max(1),
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+    }
+
+    /// Terminates the child process.
+    pub fn kill(&self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+        }
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
