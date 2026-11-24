@@ -2240,6 +2240,7 @@ impl AeraApp {
                     .when(total_additions > 0 || total_deletions > 0, |el| {
                         el.child(
                             div()
+                                .pr(px(4.0))
                                 .flex()
                                 .items_center()
                                 .gap_1p5()

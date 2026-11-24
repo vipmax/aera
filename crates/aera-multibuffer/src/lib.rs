@@ -8,6 +8,7 @@
 pub mod display;
 pub mod element;
 pub mod multibuffer;
+pub mod search;
 pub mod syntax;
 pub mod theme;
 pub mod view;

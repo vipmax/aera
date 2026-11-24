@@ -851,13 +851,22 @@ impl Element for MultiBufferElement {
 
         let code_font = font(CODE_FONT);
         let version = self.display_map.multi_buffer.version;
-        let (selection, is_focused, cursor_visible, hovered_close_file) = {
+        let (selection, is_focused, cursor_visible, hovered_close_file, search_matches, current_match) = {
             let v = self.view.read(cx);
+            let (matches, current) = if v.search.open
+                && let Some(ref res) = v.search.results
+            {
+                (Some(res.matches.clone()), res.current)
+            } else {
+                (None, None)
+            };
             (
                 v.selection,
                 v.focus_handle.is_focused(window),
                 v.cursor_visible,
                 v.hovered_close_file.clone(),
+                matches,
+                current,
             )
         };
         let mut cache_ref = self.cache.borrow_mut();
@@ -1132,6 +1141,45 @@ impl Element for MultiBufferElement {
                                         size(clamped_end - clamped_start, line_h),
                                     );
                                     window.paint_quad(fill(sel_bounds, theme.selection_bg));
+                                }
+                            }
+                        }
+                        if let Some(ref matches) = search_matches {
+                            let start_m = matches.partition_point(|m| m.row < line_idx);
+                            let max_x = row_bounds.origin.x + row_bounds.size.width;
+                            for (offset, m) in matches[start_m..].iter().enumerate() {
+                                if m.row != line_idx {
+                                    break;
+                                }
+                                let is_cur = current_match == Some(start_m + offset);
+                                let sx = (text_origin_x + text.x_for_index(m.start_col))
+                                    .max(gutter_edge_x)
+                                    .min(max_x);
+                                let ex = (text_origin_x + text.x_for_index(m.end_col))
+                                    .max(gutter_edge_x)
+                                    .min(max_x);
+                                if ex > sx {
+                                    let bg = if is_cur {
+                                        gpui::hsla(0.08, 0.95, 0.65, 0.45)
+                                    } else {
+                                        gpui::hsla(0.12, 0.90, 0.60, 0.25)
+                                    };
+                                    let mut quad = fill(
+                                        Bounds::new(
+                                            point(sx - px(1.0), exact_top + px(1.0)),
+                                            size(
+                                                (ex - sx) + px(2.0),
+                                                (line_h - px(2.0)).max(px(1.0)),
+                                            ),
+                                        ),
+                                        bg,
+                                    );
+                                    quad.corner_radii = (3.0).into();
+                                    if is_cur {
+                                        quad.border_widths = gpui::Edges::all(px(1.0));
+                                        quad.border_color = gpui::hsla(0.08, 0.95, 0.72, 0.85);
+                                    }
+                                    window.paint_quad(quad);
                                 }
                             }
                         }
@@ -1504,8 +1552,8 @@ fn paint_header_contents(
         px(0.0)
     };
     let right_reserved = match stats {
-        Some(s) => px(6.0) + s.shaped.width + px(8.0) + close_reserved,
-        None => px(8.0) + close_reserved,
+        Some(s) => px(6.0) + s.shaped.width + px(10.0) + close_reserved,
+        None => px(10.0) + close_reserved,
     };
     let max_title_w = (width - px(34.0) - right_reserved).max(px(0.0));
 
@@ -1637,7 +1685,7 @@ fn paint_header_contents(
     if let Some(stats_entry) = stats {
         let min_stats_x = title_x + name_width + px(8.0);
         let right_x =
-            (origin_x + width - px(6.0) - close_reserved - stats_entry.shaped.width)
+            (origin_x + width - px(10.0) - close_reserved - stats_entry.shaped.width)
                 .max(min_stats_x);
         if right_x < origin_x + width - close_reserved {
             if text_alpha >= 0.999 {

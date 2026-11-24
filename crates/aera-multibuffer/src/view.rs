@@ -1,10 +1,16 @@
 use crate::display::{DisplayMap, ResolvedDisplayLine};
 use crate::element::{HEADER_HEIGHT, MultiBufferElement, ShapeCache};
+use crate::search::{
+    SearchCommand, SearchMoveUnit, SearchResults, SearchState,
+    find_case_insensitive_ascii_or_utf8, parse_search_command,
+};
 use crate::theme::MultiBufferTheme;
 use gpui::{
-    App, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, Styled, Window, actions,
-    div,
+    App, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, TextAlign, TextRun, Window, actions, canvas, div, fill,
+    font, point, prelude::*, px, size,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -34,11 +40,19 @@ actions!(
         MoveToLineEnd,
         SelectToLineStart,
         SelectToLineEnd,
+        Find,
+        FindNext,
+        FindPrev,
     ]
 );
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("cmd-f", Find, Some("MultiBuffer")),
+        KeyBinding::new("cmd-g", FindNext, Some("MultiBuffer")),
+        KeyBinding::new("cmd-shift-g", FindPrev, Some("MultiBuffer")),
+        KeyBinding::new("cmd-g", FindNext, Some("MultiBufferSearch")),
+        KeyBinding::new("cmd-shift-g", FindPrev, Some("MultiBufferSearch")),
         KeyBinding::new("cmd-c", Copy, Some("MultiBuffer")),
         KeyBinding::new("cmd-a", SelectAll, Some("MultiBuffer")),
         KeyBinding::new("escape", ClearSelection, Some("MultiBuffer")),
@@ -136,6 +150,7 @@ impl EventEmitter<MultiBufferEvent> for MultiBufferView {}
 
 pub struct MultiBufferView {
     pub focus_handle: FocusHandle,
+    pub search_focus_handle: FocusHandle,
     pub display_map: Arc<DisplayMap>,
     pub theme: Arc<MultiBufferTheme>,
     pub current_scroll_x: f64,
@@ -162,6 +177,8 @@ pub struct MultiBufferView {
     pub cursor_visible: bool,
     last_cursor_activity: Instant,
     _blink_task: gpui::Task<()>,
+
+    pub search: SearchState,
 }
 
 impl std::fmt::Debug for MultiBufferView {
@@ -194,7 +211,7 @@ impl MultiBufferView {
                     .await;
                 let alive = this
                     .update(cx, |view, cx| {
-                        if view.selection.is_none() {
+                        if view.selection.is_none() && !view.search.open {
                             return;
                         }
                         if view.last_cursor_activity.elapsed() >= Duration::from_millis(500) {
@@ -214,6 +231,7 @@ impl MultiBufferView {
 
         Self {
             focus_handle: cx.focus_handle(),
+            search_focus_handle: cx.focus_handle(),
             display_map,
             theme,
             current_scroll_x: 0.0,
@@ -239,6 +257,7 @@ impl MultiBufferView {
             cursor_visible: true,
             last_cursor_activity: Instant::now(),
             _blink_task,
+            search: SearchState::default(),
         }
     }
 
@@ -257,6 +276,9 @@ impl MultiBufferView {
         self.selection = None;
         self.is_selecting = false;
         self.goal_char_col = None;
+        if self.search.open {
+            self.recompute_search_matches(false);
+        }
         cx.notify();
     }
 
@@ -668,45 +690,527 @@ impl MultiBufferView {
     ) {
         self.move_line_edge_impl(true, true, cx);
     }
+
+    fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.open = true;
+        if let Some(sel) = self.selection
+            && !sel.is_empty()
+        {
+            let (start, end) = sel.range();
+            if start.row == end.row {
+                let text = self.selected_text();
+                if !text.is_empty() && !text.contains('\n') {
+                    self.search.push_undo();
+                    self.search.query = text;
+                }
+            }
+        }
+        self.search.cursor = self.search.query.len();
+        self.search.anchor = if self.search.query.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        self.recompute_search_matches(true);
+        self.reset_cursor_blink();
+        window.focus(&self.search_focus_handle, cx);
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.open = false;
+        self.search.results = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_match(true, cx);
+    }
+
+    fn find_prev(&mut self, _: &FindPrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_match(false, cx);
+    }
+
+    fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(ref mut results) = self.search.results else {
+            return;
+        };
+        if results.matches.is_empty() {
+            return;
+        }
+        let len = results.matches.len();
+        let next = match results.current {
+            Some(cur) => {
+                if forward {
+                    (cur + 1) % len
+                } else {
+                    (cur + len - 1) % len
+                }
+            }
+            None => {
+                if forward {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+        };
+        results.current = Some(next);
+        self.scroll_to_current_match();
+        cx.notify();
+    }
+
+    fn recompute_search_matches(&mut self, jump_to_nearest: bool) {
+        self.search.results = None;
+        if self.search.query.is_empty() {
+            return;
+        }
+        let query_lower = self.search.query.to_lowercase();
+        let query_is_ascii = query_lower.is_ascii();
+        let query_chars: Vec<char> = if query_is_ascii {
+            Vec::new()
+        } else {
+            query_lower.chars().collect()
+        };
+        let mut found = Vec::new();
+        let total = self.display_map.total_display_lines();
+        for row in 0..total {
+            if let Some(ResolvedDisplayLine::Code { text, .. }) =
+                self.display_map.resolve_display_line(row)
+            {
+                find_case_insensitive_ascii_or_utf8(
+                    text,
+                    &query_lower,
+                    &query_chars,
+                    row,
+                    &mut found,
+                );
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let anchor_row = if jump_to_nearest {
+            Some(self.selection.map(|s| s.head.row).unwrap_or_else(|| {
+                self.display_map.line_at_y(
+                    self.current_scroll_y,
+                    self.theme.line_height,
+                    HEADER_HEIGHT,
+                )
+            }))
+        } else {
+            None
+        };
+        let idx = anchor_row
+            .and_then(|ar| found.iter().position(|m| m.row >= ar))
+            .unwrap_or(0);
+        self.search.results = Some(SearchResults {
+            matches: Arc::from(found),
+            current: Some(idx),
+        });
+        if jump_to_nearest {
+            self.scroll_to_current_match();
+        }
+    }
+
+    fn scroll_to_current_match(&mut self) {
+        let Some(ref results) = self.search.results else {
+            return;
+        };
+        let Some(idx) = results.current else {
+            return;
+        };
+        let Some(&m) = results.matches.get(idx) else {
+            return;
+        };
+        self.selection = Some(Selection::caret(DisplayPoint::new(m.row, m.start_col)));
+        self.ensure_cursor_visible();
+        self.reset_cursor_blink();
+    }
+
+    fn handle_search_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmd) = parse_search_command(&ev.keystroke) else {
+            return;
+        };
+
+        let mut text_changed = false;
+        match cmd {
+            SearchCommand::Consume => {}
+            SearchCommand::Close => self.close_find(window, cx),
+            SearchCommand::Step { forward } => self.step_match(forward, cx),
+            SearchCommand::Move {
+                forward,
+                unit,
+                extend,
+            } => {
+                let target = match (forward, unit) {
+                    (false, SearchMoveUnit::Line) => 0,
+                    (true, SearchMoveUnit::Line) => self.search.query.len(),
+                    (false, SearchMoveUnit::Word) => {
+                        prev_word_boundary(&self.search.query, self.search.cursor)
+                    }
+                    (true, SearchMoveUnit::Word) => {
+                        next_word_boundary(&self.search.query, self.search.cursor)
+                    }
+                    (false, SearchMoveUnit::Char) => {
+                        if !extend && let Some(r) = self.search.selection_range() {
+                            r.start
+                        } else {
+                            prev_char_boundary(&self.search.query, self.search.cursor)
+                        }
+                    }
+                    (true, SearchMoveUnit::Char) => {
+                        if !extend && let Some(r) = self.search.selection_range() {
+                            r.end
+                        } else {
+                            next_char_boundary(&self.search.query, self.search.cursor)
+                        }
+                    }
+                };
+                self.search.move_cursor(target, extend);
+                self.reset_cursor_blink();
+                cx.notify();
+            }
+            SearchCommand::SelectAll => {
+                self.search.anchor = Some(0);
+                self.search.cursor = self.search.query.len();
+                self.reset_cursor_blink();
+                cx.notify();
+            }
+            SearchCommand::Copy => {
+                if let Some(r) = self.search.selection_range() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.search.query[r].to_string(),
+                    ));
+                }
+            }
+            SearchCommand::Cut => {
+                if let Some(r) = self.search.selection_range() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.search.query[r].to_string(),
+                    ));
+                    self.search.replace_selection_or_insert("");
+                    text_changed = true;
+                }
+            }
+            SearchCommand::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    let clean: String = text.chars().filter(|&c| c != '\n' && c != '\r').collect();
+                    if !clean.is_empty() {
+                        self.search.replace_selection_or_insert(&clean);
+                        text_changed = true;
+                    }
+                }
+            }
+            SearchCommand::Undo => {
+                text_changed = self.search.apply_history(false);
+            }
+            SearchCommand::Redo => {
+                text_changed = self.search.apply_history(true);
+            }
+            SearchCommand::Backspace(unit) => {
+                text_changed = self.search.backspace(unit);
+            }
+            SearchCommand::Delete => {
+                text_changed = self.search.delete_forward();
+            }
+            SearchCommand::Insert(ch) => {
+                self.search.replace_selection_or_insert(ch);
+                text_changed = true;
+            }
+        }
+
+        if text_changed {
+            self.recompute_search_matches(true);
+            self.reset_cursor_blink();
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    fn render_search_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let count_text = if self.search.query.is_empty() {
+            String::new()
+        } else if let Some(ref results) = self.search.results {
+            format!(
+                "{}/{}",
+                results.current.map_or(0, |i| i + 1),
+                results.matches.len()
+            )
+        } else {
+            "0/0".to_string()
+        };
+        let is_placeholder = self.search.query.is_empty();
+        let display_text: SharedString = if is_placeholder {
+            "Find in diff...".into()
+        } else {
+            self.search.query.clone().into()
+        };
+        let text_color = if is_placeholder {
+            theme.fg_muted
+        } else {
+            theme.fg_primary
+        };
+        let sel_range = self.search.selection_range();
+        let cursor_pos = self.search.cursor.min(self.search.query.len());
+        let show_cursor = self.search_focus_handle.is_focused(window) && self.cursor_visible;
+        let sel_bg = theme.selection_bg;
+        let cursor_color = theme.cursor;
+        let font_size = px(12.0);
+        let ui_font = font("Menlo");
+
+        let shaped_line = window.text_system().shape_line(
+            display_text,
+            font_size,
+            &[TextRun {
+                len: if is_placeholder {
+                    "Find in diff...".len()
+                } else {
+                    self.search.query.len()
+                },
+                font: ui_font,
+                color: text_color.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+
+        let bounds_cell = Rc::clone(&self.search.input_bounds);
+        let shaped_cell = Rc::clone(&self.search.shaped);
+        let shaped_for_paint = shaped_line.clone();
+        *shaped_cell.borrow_mut() = Some(shaped_line);
+
+        let input_canvas = canvas(
+            move |bounds, _, _| {
+                bounds_cell.set(bounds);
+            },
+            move |bounds: Bounds<_>, (), window, cx| {
+                let line_h = bounds.size.height;
+                let text_y = bounds.origin.y + ((line_h - px(16.0)) * 0.5).max(px(0.0));
+                if let Some(ref r) = sel_range
+                    && !is_placeholder
+                {
+                    let sx = bounds.origin.x + shaped_for_paint.x_for_index(r.start);
+                    let ex = bounds.origin.x + shaped_for_paint.x_for_index(r.end);
+                    let cs = sx.max(bounds.origin.x).min(bounds.right());
+                    let ce = ex.max(bounds.origin.x).min(bounds.right());
+                    if ce > cs {
+                        window.paint_quad(fill(
+                            Bounds::new(point(cs, text_y), size(ce - cs, px(16.0))),
+                            sel_bg,
+                        ));
+                    }
+                }
+                let _ = shaped_for_paint.paint(
+                    point(bounds.origin.x, text_y),
+                    px(16.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                if show_cursor {
+                    let cx_pos = if is_placeholder {
+                        bounds.origin.x
+                    } else {
+                        bounds.origin.x + shaped_for_paint.x_for_index(cursor_pos)
+                    };
+                    if cx_pos >= bounds.origin.x && cx_pos <= bounds.right() {
+                        window.paint_quad(fill(
+                            Bounds::new(point(cx_pos, text_y + px(1.0)), size(px(1.5), px(14.0))),
+                            cursor_color,
+                        ));
+                    }
+                }
+            },
+        )
+        .w(px(170.))
+        .h(px(22.));
+
+        div()
+            .id("multibuffer-search-bar")
+            .track_focus(&self.search_focus_handle)
+            .key_context("MultiBufferSearch")
+            .on_action(cx.listener(Self::find_next))
+            .on_action(cx.listener(Self::find_prev))
+            .on_key_down(cx.listener(Self::handle_search_key_down))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .absolute()
+            .top(px(8.))
+            .right(px(14.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(8.))
+            .bg(theme.bg_file_header)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id("mb-search-input-area")
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            window.focus(&this.search_focus_handle, cx);
+                            let col = this.search.col_for_x(ev.position.x);
+                            if ev.click_count >= 3 {
+                                this.search.anchor = Some(0);
+                                this.search.cursor = this.search.query.len();
+                                this.search.is_selecting = false;
+                            } else if ev.click_count == 2 && !this.search.query.is_empty() {
+                                let r = word_range_at(&this.search.query, col);
+                                this.search.anchor = Some(r.start);
+                                this.search.cursor = r.end;
+                                this.search.is_selecting = false;
+                            } else if ev.modifiers.shift {
+                                if this.search.anchor.is_none() {
+                                    this.search.anchor = Some(this.search.cursor);
+                                }
+                                this.search.cursor = col;
+                                this.search.is_selecting = true;
+                            } else {
+                                this.search.anchor = Some(col);
+                                this.search.cursor = col;
+                                this.search.is_selecting = true;
+                            }
+                            this.reset_cursor_blink();
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        if this.search.is_selecting {
+                            let col = this.search.col_for_x(ev.position.x);
+                            if col != this.search.cursor {
+                                this.search.cursor = col;
+                                this.reset_cursor_blink();
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, _| {
+                            this.search.is_selecting = false;
+                            if this.search.anchor == Some(this.search.cursor) {
+                                this.search.anchor = None;
+                            }
+                        }),
+                    )
+                    .child(input_canvas),
+            )
+            .when(!count_text.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w(px(48.))
+                        .flex()
+                        .justify_end()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(theme.fg_muted)
+                        .child(count_text),
+                )
+            })
+            .child(
+                div()
+                    .id("mb-search-prev")
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .cursor(CursorStyle::PointingHand)
+                    .text_xs()
+                    .text_color(theme.fg_secondary)
+                    .on_click(cx.listener(|this, _, _, cx| this.step_match(false, cx)))
+                    .child("↑"),
+            )
+            .child(
+                div()
+                    .id("mb-search-next")
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .cursor(CursorStyle::PointingHand)
+                    .text_xs()
+                    .text_color(theme.fg_secondary)
+                    .on_click(cx.listener(|this, _, _, cx| this.step_match(true, cx)))
+                    .child("↓"),
+            )
+            .child(
+                div()
+                    .id("mb-search-close")
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .cursor(CursorStyle::PointingHand)
+                    .text_xs()
+                    .text_color(theme.fg_secondary)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_find(window, cx);
+                    }))
+                    .child("×"),
+            )
+    }
 }
 
 impl Render for MultiBufferView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .relative()
             .size_full()
             .overflow_hidden()
-            .track_focus(&self.focus_handle)
-            .key_context("MultiBuffer")
-            .cursor(if self.hovered_close_file.is_some() {
-                CursorStyle::PointingHand
-            } else {
-                CursorStyle::IBeam
-            })
-            .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::clear_selection))
-            .on_action(cx.listener(Self::move_left))
-            .on_action(cx.listener(Self::move_right))
-            .on_action(cx.listener(Self::move_up))
-            .on_action(cx.listener(Self::move_down))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_up))
-            .on_action(cx.listener(Self::select_down))
-            .on_action(cx.listener(Self::move_to_prev_word))
-            .on_action(cx.listener(Self::move_to_next_word))
-            .on_action(cx.listener(Self::select_to_prev_word))
-            .on_action(cx.listener(Self::select_to_next_word))
-            .on_action(cx.listener(Self::move_to_line_start))
-            .on_action(cx.listener(Self::move_to_line_end))
-            .on_action(cx.listener(Self::select_to_line_start))
-            .on_action(cx.listener(Self::select_to_line_end))
-            .child(MultiBufferElement {
-                view: cx.entity().clone(),
-                display_map: self.display_map.clone(),
-                theme: self.theme.clone(),
-                cache: self.cache.clone(),
-            })
+            .child(
+                div()
+                    .size_full()
+                    .track_focus(&self.focus_handle)
+                    .key_context("MultiBuffer")
+                    .cursor(if self.hovered_close_file.is_some() {
+                        CursorStyle::PointingHand
+                    } else {
+                        CursorStyle::IBeam
+                    })
+                    .on_action(cx.listener(Self::find))
+                    .on_action(cx.listener(Self::find_next))
+                    .on_action(cx.listener(Self::find_prev))
+                    .on_action(cx.listener(Self::copy))
+                    .on_action(cx.listener(Self::select_all))
+                    .on_action(cx.listener(Self::clear_selection))
+                    .on_action(cx.listener(Self::move_left))
+                    .on_action(cx.listener(Self::move_right))
+                    .on_action(cx.listener(Self::move_up))
+                    .on_action(cx.listener(Self::move_down))
+                    .on_action(cx.listener(Self::select_left))
+                    .on_action(cx.listener(Self::select_right))
+                    .on_action(cx.listener(Self::select_up))
+                    .on_action(cx.listener(Self::select_down))
+                    .on_action(cx.listener(Self::move_to_prev_word))
+                    .on_action(cx.listener(Self::move_to_next_word))
+                    .on_action(cx.listener(Self::select_to_prev_word))
+                    .on_action(cx.listener(Self::select_to_next_word))
+                    .on_action(cx.listener(Self::move_to_line_start))
+                    .on_action(cx.listener(Self::move_to_line_end))
+                    .on_action(cx.listener(Self::select_to_line_start))
+                    .on_action(cx.listener(Self::select_to_line_end))
+                    .child(MultiBufferElement {
+                        view: cx.entity().clone(),
+                        display_map: self.display_map.clone(),
+                        theme: self.theme.clone(),
+                        cache: self.cache.clone(),
+                    }),
+            )
+            .when(self.search.open, |d| d.child(self.render_search_bar(window, cx)))
     }
 }
 
@@ -866,5 +1370,56 @@ mod tests {
         assert_eq!(clamp_char_boundary(s, cyr_start + 1), cyr_start);
         assert_eq!(prev_word_boundary(s, 11), 4);
         assert_eq!(next_word_boundary(s, 4), 11);
+    }
+
+    #[gpui::test]
+    fn test_search_matches_stepping_and_undo_redo(cx: &mut gpui::TestAppContext) {
+        use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+
+        let mut mb = MultiBuffer::new();
+        let buf = Buffer::new(
+            "test.rs",
+            vec![
+                "let alpha = 1;".into(),
+                "let beta = 2;".into(),
+                "let alpha_two = 3;".into(),
+            ],
+            1,
+            0,
+            0,
+        );
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(id, "test.rs", FileDiffStatus::Modified, 0..3, None, true));
+        let dm = Arc::new(DisplayMap::new(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx));
+
+        view.update(cx, |v, cx| {
+            v.search.open = true;
+            v.search.replace_selection_or_insert("alpha");
+            v.recompute_search_matches(true);
+            assert_eq!(v.search.results.as_ref().map_or(0, |r| r.matches.len()), 2);
+            assert_eq!(v.search.results.as_ref().and_then(|r| r.current), Some(0));
+
+            v.step_match(true, cx);
+            assert_eq!(v.search.results.as_ref().and_then(|r| r.current), Some(1));
+            v.step_match(true, cx);
+            assert_eq!(v.search.results.as_ref().and_then(|r| r.current), Some(0));
+            v.step_match(false, cx);
+            assert_eq!(v.search.results.as_ref().and_then(|r| r.current), Some(1));
+
+            // Select all, replace with "beta", then undo
+            v.search.anchor = Some(0);
+            v.search.cursor = v.search.query.len();
+            v.search.replace_selection_or_insert("beta");
+            v.recompute_search_matches(true);
+            assert_eq!(v.search.query, "beta");
+            assert_eq!(v.search.results.as_ref().map_or(0, |r| r.matches.len()), 1);
+
+            assert!(v.search.apply_history(false));
+            v.recompute_search_matches(true);
+            assert_eq!(v.search.query, "alpha");
+            assert_eq!(v.search.results.as_ref().map_or(0, |r| r.matches.len()), 2);
+        });
     }
 }
