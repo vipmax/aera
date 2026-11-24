@@ -2582,7 +2582,7 @@ impl AeraApp {
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .pr(px(8.0))
+                                                        .pr(px(14.0))
                                                         .flex()
                                                         .items_center()
                                                         .gap_1p5()

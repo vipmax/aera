@@ -1,5 +1,5 @@
 use crate::display::{DisplayMap, ResolvedDisplayLine};
-use crate::element::{LINE_HEIGHT, MultiBufferElement, ShapeCache};
+use crate::element::{HEADER_HEIGHT, MultiBufferElement, ShapeCache};
 use crate::theme::MultiBufferTheme;
 use gpui::{
     App, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
@@ -257,7 +257,11 @@ impl MultiBufferView {
 
     pub fn scroll_to_excerpt(&mut self, excerpt_idx: usize, cx: &mut Context<Self>) {
         if let Some(loc) = self.display_map.excerpt_locations.get(excerpt_idx) {
-            let target = loc.display_range.start as f64 * f64::from(LINE_HEIGHT);
+            let target = self.display_map.y_for_line(
+                loc.display_range.start,
+                self.theme.line_height,
+                HEADER_HEIGHT,
+            );
             self.target_scroll_y = target;
             self.current_scroll_y = target;
             self.last_frame_time = None;
@@ -350,15 +354,26 @@ impl MultiBufferView {
         if self.last_viewport_height <= 0.0 {
             return;
         }
-        let line_h = f64::from(LINE_HEIGHT);
-        let total_h = (self.display_map.total_display_lines() as f64 * line_h).max(1.0);
+        let line_h = f64::from(self.theme.line_height);
+        let total_h = self
+            .display_map
+            .total_height(self.theme.line_height, HEADER_HEIGHT)
+            .max(1.0);
         let max_scroll = (total_h - self.last_viewport_height).max(0.0);
 
-        let cursor_top = sel.head.row as f64 * line_h;
+        let cursor_top = self.display_map.y_for_line(
+            sel.head.row,
+            self.theme.line_height,
+            HEADER_HEIGHT,
+        );
         let cursor_bottom = cursor_top + line_h;
 
-        // Leave 1 line clearance for the sticky header when scrolling up
-        let top_clearance = if sel.head.row > 0 { line_h } else { 0.0 };
+        // Leave clearance for the sticky header when scrolling up
+        let top_clearance = if sel.head.row > 0 {
+            f64::from(HEADER_HEIGHT)
+        } else {
+            0.0
+        };
         let mut next_scroll = self.current_scroll_y;
         if cursor_top < next_scroll + top_clearance {
             next_scroll = (cursor_top - top_clearance).max(0.0);

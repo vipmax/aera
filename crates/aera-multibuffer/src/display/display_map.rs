@@ -53,22 +53,27 @@ pub enum ResolvedDisplayLine<'a> {
 pub struct DisplayMap {
     pub multi_buffer: Arc<MultiBuffer>,
     pub excerpt_locations: Arc<Vec<ExcerptSliceRange>>,
+    pub header_display_lines: Arc<Vec<usize>>,
 }
 
 impl DisplayMap {
     pub fn new(multi_buffer: MultiBuffer) -> Self {
         let locations = Self::build_locations(&multi_buffer);
+        let header_display_lines = Self::collect_header_lines(&locations);
         Self {
             multi_buffer: Arc::new(multi_buffer),
             excerpt_locations: Arc::new(locations),
+            header_display_lines: Arc::new(header_display_lines),
         }
     }
 
     pub fn from_shared(multi_buffer: Arc<MultiBuffer>) -> Self {
         let locations = Self::build_locations(&multi_buffer);
+        let header_display_lines = Self::collect_header_lines(&locations);
         Self {
             multi_buffer,
             excerpt_locations: Arc::new(locations),
+            header_display_lines: Arc::new(header_display_lines),
         }
     }
 
@@ -78,7 +83,56 @@ impl DisplayMap {
         Self {
             multi_buffer,
             excerpt_locations: Arc::new(locations),
+            header_display_lines: Arc::new(Vec::new()),
         }
+    }
+
+    fn collect_header_lines(locations: &[ExcerptSliceRange]) -> Vec<usize> {
+        locations
+            .iter()
+            .filter(|loc| loc.has_header)
+            .map(|loc| loc.display_range.start)
+            .collect()
+    }
+
+    pub fn is_header_line(&self, line_idx: usize) -> bool {
+        self.header_display_lines.binary_search(&line_idx).is_ok()
+    }
+
+    pub fn height_for_line(&self, line_idx: usize, line_height: f32, header_height: f32) -> f32 {
+        if self.is_header_line(line_idx) {
+            header_height
+        } else {
+            line_height
+        }
+    }
+
+    pub fn y_for_line(&self, line_idx: usize, line_height: f32, header_height: f32) -> f64 {
+        let headers_before = self.header_display_lines.partition_point(|&h| h < line_idx);
+        let extra = f64::from((header_height - line_height).max(0.0));
+        line_idx as f64 * f64::from(line_height) + headers_before as f64 * extra
+    }
+
+    pub fn total_height(&self, line_height: f32, header_height: f32) -> f64 {
+        self.y_for_line(self.total_display_lines(), line_height, header_height)
+    }
+
+    pub fn line_at_y(&self, y: f64, line_height: f32, header_height: f32) -> usize {
+        let total = self.total_display_lines();
+        if total == 0 || y <= 0.0 {
+            return 0;
+        }
+        let mut lo = 0usize;
+        let mut hi = total;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.y_for_line(mid, line_height, header_height) <= y {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo.min(total - 1)
     }
 
     pub fn total_display_lines(&self) -> usize {

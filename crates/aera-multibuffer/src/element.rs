@@ -27,7 +27,7 @@ const CODE_FONT: &str = "Cascadia Code";
 const CODE_FONT: &str = "DejaVu Sans Mono";
 
 pub const LINE_HEIGHT: f32 = 22.0;
-pub const HEADER_HEIGHT: f32 = 28.0;
+pub const HEADER_HEIGHT: f32 = 34.0;
 pub const GUTTER_WIDTH: f32 = 58.0;
 pub const CODE_LEFT_PADDING: f32 = 12.0;
 const CLOSE_BTN_CENTER_RIGHT: f32 = 18.0;
@@ -250,7 +250,10 @@ impl Element for MultiBufferElement {
     ) {
         let line_height = self.theme.line_height;
         let total_lines = self.display_map.total_display_lines();
-        let total_content_h = (total_lines as f64 * f64::from(line_height)).max(1.0);
+        let total_content_h = self
+            .display_map
+            .total_height(line_height, HEADER_HEIGHT)
+            .max(1.0);
         let viewport_h = f64::from(f32::from(bounds.size.height));
         let max_scroll = (total_content_h - viewport_h).max(0.0);
         let code_viewport_w =
@@ -301,53 +304,35 @@ impl Element for MultiBufferElement {
                 let v = view_click.read(cx);
                 (v.current_scroll_y, v.current_scroll_x)
             };
-            let line_h_f64 = f64::from(line_height);
-            let first_visible = (current_scroll / line_h_f64).floor().max(0.0) as usize;
-            let subpixel_y = (current_scroll - (first_visible as f64 * line_h_f64)) as f32;
             let rel_y = f32::from(event.position.y - bounds.origin.y);
 
             let is_close_x = event.position.x >= bounds.origin.x + bounds.size.width - px(CLOSE_BTN_HIT_LEFT)
                 && event.position.x <= bounds.origin.x + bounds.size.width - px(CLOSE_BTN_HIT_RIGHT);
 
             // Check sticky header first (it overlays the top of the viewport)
-            if let Some(first_loc_idx) = click_dm.excerpt_index_for_display_line(first_visible)
-                && let Some(loc) = click_dm.excerpt_locations.get(first_loc_idx)
-                && loc.has_header
-                && (first_visible > loc.display_range.start || subpixel_y > 0.001)
+            if let Some((target_excerpt, sticky_offset_y)) =
+                sticky_header_state(&click_dm, current_scroll, line_height)
+                && rel_y >= sticky_offset_y
+                && rel_y < sticky_offset_y + HEADER_HEIGHT
             {
-                let mut sticky_offset_y: f32 = 0.0;
-                for next_loc in &click_dm.excerpt_locations[(first_loc_idx + 1)..] {
-                    if next_loc.has_header {
-                        let rel_ix =
-                            next_loc.display_range.start as isize - first_visible as isize;
-                        let next_header_top = rel_ix as f32 * line_height - subpixel_y;
-                        if next_header_top < line_height {
-                            sticky_offset_y = next_header_top - line_height;
-                        }
-                        break;
+                let excerpt = &click_dm.multi_buffer.excerpts[target_excerpt];
+                let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
+                let file_path = excerpt.file_path.clone();
+                view_click.update(cx, |this, cx| {
+                    if can_close && is_close_x {
+                        this.request_close_file(file_path, cx);
+                    } else {
+                        this.toggle_collapse(target_excerpt, cx);
                     }
-                }
-                if rel_y >= sticky_offset_y && rel_y < sticky_offset_y + line_height {
-                    let target_excerpt = loc.excerpt_index;
-                    let excerpt = &click_dm.multi_buffer.excerpts[target_excerpt];
-                    let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
-                    let file_path = excerpt.file_path.clone();
-                    view_click.update(cx, |this, cx| {
-                        if can_close && is_close_x {
-                            this.request_close_file(file_path, cx);
-                        } else {
-                            this.toggle_collapse(target_excerpt, cx);
-                        }
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
+                });
+                cx.stop_propagation();
+                return;
             }
 
             // Otherwise check regular visible line under cursor
-            let clicked_line = ((current_scroll + f64::from(rel_y)) / line_h_f64).floor();
-            if clicked_line >= 0.0 {
-                let line_idx = clicked_line as usize;
+            if rel_y >= 0.0 {
+                let line_idx =
+                    click_dm.line_at_y(current_scroll + f64::from(rel_y), line_height, HEADER_HEIGHT);
                 if let Some(loc_idx) = click_dm.excerpt_index_for_display_line(line_idx)
                     && let Some(loc) = click_dm.excerpt_locations.get(loc_idx)
                     && loc.has_header
@@ -455,9 +440,8 @@ impl Element for MultiBufferElement {
             }
 
             let rel_y = f32::from(event.position.y - bounds.origin.y);
-            let raw_line = ((current_scroll + f64::from(rel_y)) / f64::from(line_height))
-                .floor()
-                .max(0.0) as usize;
+            let raw_line =
+                move_dm.line_at_y(current_scroll + f64::from(rel_y), line_height, HEADER_HEIGHT);
             let prefer_down = raw_line >= anchor_row;
 
             let pt = {
@@ -857,12 +841,9 @@ impl Element for MultiBufferElement {
         }
 
         let line_h = px(line_height);
-        let line_h_f64 = f64::from(line_height);
-        let first_visible = (current_scroll / line_h_f64).floor().max(0.0) as usize;
-        let subpixel_y = (current_scroll - (first_visible as f64 * line_h_f64)) as f32;
-
-        let visible_count = (f32::from(bounds.size.height) / line_height).ceil() as usize + 2;
-        let last_visible = (first_visible + visible_count).min(total_lines);
+        let first_visible = self
+            .display_map
+            .line_at_y(current_scroll, line_height, HEADER_HEIGHT);
 
         // 4. Fill editor canvas background
         window.paint_quad(fill(bounds, theme.bg_editor));
@@ -880,14 +861,24 @@ impl Element for MultiBufferElement {
         let mut cache_ref = self.cache.borrow_mut();
         let mut max_visible_code_w: f64 = 0.0;
         let scroll_x_px = px(current_scroll_x as f32);
+        let viewport_h_f64 = f64::from(f32::from(bounds.size.height));
 
         // 5. Render visible lines with cache lookup
-        for line_idx in first_visible..last_visible {
-            let rel_ix = line_idx - first_visible;
-            let exact_top = bounds.origin.y + px(rel_ix as f32 * line_height - subpixel_y);
+        for line_idx in first_visible..total_lines {
+            let line_y =
+                self.display_map
+                    .y_for_line(line_idx, line_height, HEADER_HEIGHT)
+                    - current_scroll;
+            if line_y >= viewport_h_f64 {
+                break;
+            }
+            let row_h = px(self
+                .display_map
+                .height_for_line(line_idx, line_height, HEADER_HEIGHT));
+            let exact_top = bounds.origin.y + px(line_y as f32);
             let row_bounds = Bounds::new(
                 point(bounds.origin.x, exact_top),
-                size(bounds.size.width, line_h),
+                size(bounds.size.width, row_h),
             );
 
             if cache_ref.get(line_idx, version).is_none()
@@ -1021,7 +1012,7 @@ impl Element for MultiBufferElement {
                     CachedLine::Header {
                         file_path,
                         bg,
-                        border,
+                        border: _,
                         is_collapsed,
                         can_close,
                         chevron_color,
@@ -1029,18 +1020,13 @@ impl Element for MultiBufferElement {
                         stats,
                     } => {
                         window.paint_quad(fill(row_bounds, *bg));
-                        let border_bounds = Bounds::new(
-                            point(bounds.origin.x, exact_top + line_h - px(1.0)),
-                            size(bounds.size.width, px(1.0)),
-                        );
-                        window.paint_quad(fill(border_bounds, *border));
                         let is_close_hovered = *can_close
                             && hovered_close_file.as_deref() == Some(file_path.as_str());
                         paint_header_contents(
                             bounds.origin.x,
                             exact_top,
                             bounds.size.width,
-                            line_h,
+                            row_h,
                             *is_collapsed,
                             *can_close,
                             is_close_hovered,
@@ -1194,105 +1180,78 @@ impl Element for MultiBufferElement {
             });
         }
         let mut cache_ref = self.cache.borrow_mut();
-        if let Some(first_loc_idx) = self.display_map.excerpt_index_for_display_line(first_visible)
-            && let Some(header_loc_idx) = (0..=first_loc_idx)
-                .rev()
-                .find(|&idx| self.display_map.excerpt_locations[idx].has_header)
+        if let Some((file_idx, sticky_offset_y)) =
+            sticky_header_state(&self.display_map, current_scroll, line_height)
         {
-            let header_loc = &self.display_map.excerpt_locations[header_loc_idx];
-            let excerpt = &self.display_map.multi_buffer.excerpts[header_loc.excerpt_index];
-            let is_scrolled_past_header =
-                first_visible > header_loc.display_range.start || subpixel_y > 0.001;
+            let excerpt = &self.display_map.multi_buffer.excerpts[file_idx];
+            let header_h = px(HEADER_HEIGHT);
+            let header_origin_y = bounds.origin.y + px(sticky_offset_y);
+            let header_bounds = Bounds::new(
+                point(bounds.origin.x, header_origin_y),
+                size(bounds.size.width, header_h),
+            );
 
-            if is_scrolled_past_header {
-                let mut sticky_offset_y: f32 = 0.0;
-                for next_loc in &self.display_map.excerpt_locations[(first_loc_idx + 1)..] {
-                    if next_loc.has_header {
-                        let rel_ix =
-                            next_loc.display_range.start as isize - first_visible as isize;
-                        let next_header_top = rel_ix as f32 * line_height - subpixel_y;
-                        if next_header_top < line_height {
-                            sticky_offset_y = next_header_top - line_height;
-                        }
-                        break;
-                    }
+            window.paint_quad(fill(header_bounds, theme.bg_file_header));
+
+            let need_reshape = match &cache_ref.sticky_cache {
+                Some(sticky) => {
+                    sticky.excerpt_idx != file_idx
+                        || sticky.is_collapsed != excerpt.is_collapsed
+                        || sticky.file_path != excerpt.file_path
                 }
+                None => true,
+            };
 
-                let header_origin_y = bounds.origin.y + px(sticky_offset_y);
-                let header_bounds = Bounds::new(
-                    point(bounds.origin.x, header_origin_y),
-                    size(bounds.size.width, line_h),
+            if need_reshape {
+                let buf = self.display_map.multi_buffer.buffer(excerpt.buffer_id);
+                let adds = buf.map_or(0, |b| b.total_additions);
+                let dels = buf.map_or(0, |b| b.total_deletions);
+                let (title, stats) = shape_header_lines(
+                    &excerpt.file_path,
+                    excerpt.file_status,
+                    adds,
+                    dels,
+                    &code_font,
+                    theme,
+                    window,
                 );
+                cache_ref.sticky_cache = Some(StickyHeaderCache {
+                    excerpt_idx: file_idx,
+                    file_path: excerpt.file_path.clone(),
+                    is_collapsed: excerpt.is_collapsed,
+                    can_close: excerpt.file_status == FileDiffStatus::Unmodified,
+                    title,
+                    stats,
+                });
+            }
 
-                window.paint_quad(fill(header_bounds, theme.bg_file_header));
-
-                let border_bounds = Bounds::new(
-                    point(bounds.origin.x, header_origin_y + line_h - px(1.0)),
-                    size(bounds.size.width, px(1.0)),
+            if let Some(ref sticky) = cache_ref.sticky_cache {
+                let text_alpha = (1.0 + sticky_offset_y / (HEADER_HEIGHT * 0.45)).clamp(0.0, 1.0);
+                let is_close_hovered = sticky.can_close
+                    && hovered_close_file.as_deref() == Some(sticky.file_path.as_str());
+                paint_header_contents(
+                    bounds.origin.x,
+                    header_origin_y,
+                    bounds.size.width,
+                    header_h,
+                    sticky.is_collapsed,
+                    sticky.can_close,
+                    is_close_hovered,
+                    theme.fg_secondary.into(),
+                    text_alpha,
+                    &sticky.title,
+                    sticky.stats.as_ref(),
+                    &code_font,
+                    theme,
+                    window,
+                    cx,
                 );
-                window.paint_quad(fill(border_bounds, theme.border));
-
-                let file_idx = header_loc.excerpt_index;
-                let need_reshape = match &cache_ref.sticky_cache {
-                    Some(sticky) => {
-                        sticky.excerpt_idx != file_idx
-                            || sticky.is_collapsed != excerpt.is_collapsed
-                            || sticky.file_path != excerpt.file_path
-                    }
-                    None => true,
-                };
-
-                if need_reshape {
-                    let buf = self.display_map.multi_buffer.buffer(excerpt.buffer_id);
-                    let adds = buf.map_or(0, |b| b.total_additions);
-                    let dels = buf.map_or(0, |b| b.total_deletions);
-                    let (title, stats) = shape_header_lines(
-                        &excerpt.file_path,
-                        excerpt.file_status,
-                        adds,
-                        dels,
-                        &code_font,
-                        theme,
-                        window,
-                    );
-                    cache_ref.sticky_cache = Some(StickyHeaderCache {
-                        excerpt_idx: file_idx,
-                        file_path: excerpt.file_path.clone(),
-                        is_collapsed: excerpt.is_collapsed,
-                        can_close: excerpt.file_status == FileDiffStatus::Unmodified,
-                        title,
-                        stats,
-                    });
-                }
-
-                if let Some(ref sticky) = cache_ref.sticky_cache {
-                    let text_alpha = (1.0 + sticky_offset_y / line_height).clamp(0.0, 1.0);
-                    let is_close_hovered = sticky.can_close
-                        && hovered_close_file.as_deref() == Some(sticky.file_path.as_str());
-                    paint_header_contents(
-                        bounds.origin.x,
-                        header_origin_y,
-                        bounds.size.width,
-                        line_h,
-                        sticky.is_collapsed,
-                        sticky.can_close,
-                        is_close_hovered,
-                        theme.fg_secondary.into(),
-                        text_alpha,
-                        &sticky.title,
-                        sticky.stats.as_ref(),
-                        &code_font,
-                        theme,
-                        window,
-                        cx,
-                    );
-                }
             }
         }
 
         // 7. Custom Overlay Scrollbar
         if total_lines > 0 && (scrollbar_opacity > 0.001 || scrollbar_x_opacity > 0.001) {
-            let total_content_h = total_lines as f64 * f64::from(line_height);
+            let total_content_h = self.display_map.total_height(line_height, HEADER_HEIGHT);
             let viewport_h = f64::from(f32::from(bounds.size.height));
 
             if scrollbar_opacity > 0.001 && total_content_h > viewport_h {
@@ -1728,6 +1687,40 @@ fn paint_close_icon(center: Point<Pixels>, color: gpui::Hsla, window: &mut Windo
     }
 }
 
+fn sticky_header_state(
+    display_map: &DisplayMap,
+    current_scroll: f64,
+    line_height: f32,
+) -> Option<(usize, f32)> {
+    let first_visible = display_map.line_at_y(current_scroll, line_height, HEADER_HEIGHT);
+    let first_loc_idx = display_map.excerpt_index_for_display_line(first_visible)?;
+    let header_loc_idx = (0..=first_loc_idx)
+        .rev()
+        .find(|&idx| display_map.excerpt_locations[idx].has_header)?;
+    let header_loc = &display_map.excerpt_locations[header_loc_idx];
+    let header_top =
+        display_map.y_for_line(header_loc.display_range.start, line_height, HEADER_HEIGHT);
+    if current_scroll <= header_top + 0.001 {
+        return None;
+    }
+
+    let mut sticky_offset_y: f32 = 0.0;
+    for next_loc in &display_map.excerpt_locations[(first_loc_idx + 1)..] {
+        if next_loc.has_header {
+            let next_header_top = (display_map.y_for_line(
+                next_loc.display_range.start,
+                line_height,
+                HEADER_HEIGHT,
+            ) - current_scroll) as f32;
+            if next_header_top < HEADER_HEIGHT {
+                sticky_offset_y = next_header_top - HEADER_HEIGHT;
+            }
+            break;
+        }
+    }
+    Some((header_loc.excerpt_index, sticky_offset_y))
+}
+
 fn hit_test_close_button(
     pos: Point<Pixels>,
     bounds: Bounds<Pixels>,
@@ -1741,39 +1734,22 @@ fn hit_test_close_button(
         return None;
     }
 
-    let line_h_f64 = f64::from(line_height);
-    let first_visible = (current_scroll / line_h_f64).floor().max(0.0) as usize;
-    let subpixel_y = (current_scroll - (first_visible as f64 * line_h_f64)) as f32;
     let rel_y = f32::from(pos.y - bounds.origin.y);
-
-    if let Some(first_loc_idx) = display_map.excerpt_index_for_display_line(first_visible)
-        && let Some(loc) = display_map.excerpt_locations.get(first_loc_idx)
-        && loc.has_header
-        && (first_visible > loc.display_range.start || subpixel_y > 0.001)
+    if let Some((target_excerpt, sticky_offset_y)) =
+        sticky_header_state(display_map, current_scroll, line_height)
+        && rel_y >= sticky_offset_y
+        && rel_y < sticky_offset_y + HEADER_HEIGHT
     {
-        let mut sticky_offset_y: f32 = 0.0;
-        for next_loc in &display_map.excerpt_locations[(first_loc_idx + 1)..] {
-            if next_loc.has_header {
-                let rel_ix = next_loc.display_range.start as isize - first_visible as isize;
-                let next_header_top = rel_ix as f32 * line_height - subpixel_y;
-                if next_header_top < line_height {
-                    sticky_offset_y = next_header_top - line_height;
-                }
-                break;
-            }
+        let excerpt = &display_map.multi_buffer.excerpts[target_excerpt];
+        if excerpt.file_status == FileDiffStatus::Unmodified {
+            return Some(excerpt.file_path.clone());
         }
-        if rel_y >= sticky_offset_y && rel_y < sticky_offset_y + line_height {
-            let excerpt = &display_map.multi_buffer.excerpts[loc.excerpt_index];
-            if excerpt.file_status == FileDiffStatus::Unmodified {
-                return Some(excerpt.file_path.clone());
-            }
-            return None;
-        }
+        return None;
     }
 
-    let hovered_line = ((current_scroll + f64::from(rel_y)) / line_h_f64).floor();
-    if hovered_line >= 0.0 {
-        let line_idx = hovered_line as usize;
+    if rel_y >= 0.0 {
+        let line_idx =
+            display_map.line_at_y(current_scroll + f64::from(rel_y), line_height, HEADER_HEIGHT);
         if let Some(loc_idx) = display_map.excerpt_index_for_display_line(line_idx)
             && let Some(loc) = display_map.excerpt_locations.get(loc_idx)
             && loc.has_header
@@ -1822,11 +1798,12 @@ fn hit_test_code_position(
         return None;
     }
 
-    let rel_y = f32::from(pos.y - bounds.origin.y);
-    let raw_line = ((current_scroll + f64::from(rel_y)) / f64::from(theme.line_height))
-        .floor()
-        .max(0.0) as usize;
-    let clamped = raw_line.min(total_lines - 1);
+    let rel_y = f32::from(pos.y - bounds.origin.y).max(0.0);
+    let clamped = display_map.line_at_y(
+        current_scroll + f64::from(rel_y),
+        theme.line_height,
+        HEADER_HEIGHT,
+    );
 
     let code_row = find_nearest_code_line(display_map, clamped, prefer_down)?;
     let ResolvedDisplayLine::Code { text, language, .. } =
