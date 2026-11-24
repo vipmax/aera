@@ -237,7 +237,8 @@ impl ChatView {
             links,
             sel_range,
             self.rendered_texts.clone(),
-        );
+        )
+        .with_search_results(self.active_search_results());
         div()
             .id(("txt-row", item.id))
             .w_full()
@@ -280,7 +281,8 @@ impl ChatView {
             Vec::new(),
             sel_range,
             self.rendered_texts.clone(),
-        );
+        )
+        .with_search_results(self.active_search_results());
         div()
             .w_full()
             .rounded(px(10.))

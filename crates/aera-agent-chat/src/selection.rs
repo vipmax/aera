@@ -9,6 +9,7 @@ use gpui::{
     UnderlineStyle, Window, fill, point, px, quad, rgba, size,
 };
 
+use crate::chat_search::ChatSearchResults;
 use crate::model::{BlockKind, ChatBlockItem};
 use crate::theme_vesper as v;
 
@@ -317,6 +318,7 @@ pub struct SelectableText {
     plain: SharedString,
     links: Vec<MarkdownLink>,
     sel_range: Option<Range<usize>>,
+    search_results: Option<ChatSearchResults>,
     registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
 }
 
@@ -337,20 +339,26 @@ impl SelectableText {
             plain,
             links,
             sel_range,
+            search_results: None,
             registry,
         }
     }
+
+    pub fn with_search_results(mut self, search_results: Option<ChatSearchResults>) -> Self {
+        self.search_results = search_results;
+        self
+    }
 }
 
-/// Paints selection background quads behind `StyledText` using its already-shaped
-/// `TextLayout` so selection boundaries never split `TextRun`s or alter line wrapping.
-fn paint_selection(
+/// Paints background quads behind `StyledText` using its already-shaped
+/// `TextLayout` so highlight boundaries never split `TextRun`s or alter line wrapping.
+fn paint_text_range(
     layout: &TextLayout,
     bounds: Bounds<Pixels>,
     sel: &Range<usize>,
+    bg: Hsla,
     window: &mut Window,
 ) {
-    let sel_bg = rgba(0xffc79940);
     let line_height = layout.line_height();
     let mut cur_y = bounds.top();
     let mut line_start = 0usize;
@@ -373,7 +381,7 @@ fn paint_selection(
                             point(bounds.left() + p0.x, cur_y + p0.y),
                             point(bounds.left() + p1.x, cur_y + p0.y + line_height),
                         ),
-                        sel_bg,
+                        bg,
                     ));
                 } else {
                     window.paint_quad(fill(
@@ -381,7 +389,7 @@ fn paint_selection(
                             point(bounds.left() + p0.x, cur_y + p0.y),
                             point(bounds.right(), cur_y + p0.y + line_height),
                         ),
-                        sel_bg,
+                        bg,
                     ));
                     if p1.y > p0.y + line_height {
                         window.paint_quad(fill(
@@ -389,7 +397,7 @@ fn paint_selection(
                                 point(bounds.left(), cur_y + p0.y + line_height),
                                 point(bounds.right(), cur_y + p1.y),
                             ),
-                            sel_bg,
+                            bg,
                         ));
                     }
                     if p1.x > px(0.) {
@@ -398,7 +406,7 @@ fn paint_selection(
                                 point(bounds.left(), cur_y + p1.y),
                                 point(bounds.left() + p1.x, cur_y + p1.y + line_height),
                             ),
-                            sel_bg,
+                            bg,
                         ));
                     }
                 }
@@ -472,8 +480,38 @@ impl Element for SelectableText {
             window,
             cx,
         );
+        if let Some(ref res) = self.search_results {
+            let start = res.matches.partition_point(|m| m.item_idx < self.item_idx);
+            let text_len = self.plain.len();
+            for (offset, m) in res.matches[start..].iter().enumerate() {
+                if m.item_idx != self.item_idx {
+                    break;
+                }
+                if m.start_col < m.end_col && m.end_col <= text_len {
+                    let is_current = res.current == Some(start + offset);
+                    let bg = if is_current {
+                        rgba(0xf59e0b73)
+                    } else {
+                        rgba(0xf59e0b40)
+                    };
+                    paint_text_range(
+                        self.inner.layout(),
+                        bounds,
+                        &(m.start_col..m.end_col),
+                        bg.into(),
+                        window,
+                    );
+                }
+            }
+        }
         if let Some(sel) = self.sel_range.as_ref().filter(|r| !r.is_empty()) {
-            paint_selection(self.inner.layout(), bounds, sel, window);
+            paint_text_range(
+                self.inner.layout(),
+                bounds,
+                sel,
+                rgba(0xffc79940).into(),
+                window,
+            );
         }
     }
 }

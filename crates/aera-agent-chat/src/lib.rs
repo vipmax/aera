@@ -12,6 +12,7 @@ pub mod agent_panel;
 pub mod aura;
 pub mod avatar_settings;
 pub mod blocks_ui;
+pub mod chat_search;
 pub mod chat_selection;
 pub mod chat_view;
 pub mod markdown;

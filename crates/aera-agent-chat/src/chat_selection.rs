@@ -31,7 +31,12 @@ impl ChatView {
         }
     }
 
-    pub fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn clear_selection(&mut self, _: &ClearSelection, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.open {
+            self.last_escape_at = None;
+            self.close_find(window, cx);
+            return;
+        }
         if self.config_menu.is_some() {
             self.last_escape_at = None;
             self.close_config_menu(cx);

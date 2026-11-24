@@ -13,9 +13,9 @@ use crate::avatar_settings::{
 use agent_client_protocol::v1::schema::{ContentBlock, ImageContent, SessionId, TextContent};
 use gpui::{
     Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
-    Focusable as _, FontWeight, Image, ImageFormat, IntoElement, KeyBinding, ListAlignment,
-    ListOffset, ListState, MouseButton, Pixels, Point, SharedString, Subscription, Window,
-    WindowControlArea, actions, anchored, deferred, div, list, prelude::*, px,
+    Focusable as _, FontWeight, Image, ImageFormat, IntoElement, KeyBinding, KeyDownEvent,
+    ListAlignment, ListOffset, ListState, MouseButton, Pixels, Point, SharedString, Subscription,
+    Window, WindowControlArea, actions, anchored, deferred, div, list, prelude::*, px,
 };
 
 use crate::acp_client::{
@@ -23,18 +23,32 @@ use crate::acp_client::{
 };
 use crate::acp_mock;
 use crate::blocks_ui::AuraState;
+use crate::chat_search::{ChatSearchResults, ChatSearchState, recompute_matches};
 use crate::chat_selection::SelectionMode;
 use crate::model::{AuthorRole, ChatSessionModel, ListOp};
 use crate::selection::{ChatSelection, PostListSync, PrepaintReset, RenderedTextBlock};
-use crate::text_input::{PromptInput, PromptPart, SubmitPrompt};
+use crate::text_input::{Down, Newline, PromptInput, PromptPart, Submit, SubmitPrompt, Up};
 use crate::theme_vesper as v;
 
-actions!(chat_view, [CopySelection, ClearSelection, CloseWindow]);
+actions!(
+    chat_view,
+    [
+        CopySelection,
+        ClearSelection,
+        CloseWindow,
+        Find,
+        FindNext,
+        FindPrev
+    ]
+);
 
 pub fn bind_chat_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-c", CopySelection, Some("ChatView")),
         KeyBinding::new("escape", ClearSelection, Some("ChatView")),
+        KeyBinding::new("cmd-f", Find, Some("ChatView")),
+        KeyBinding::new("cmd-g", FindNext, Some("ChatView")),
+        KeyBinding::new("cmd-shift-g", FindPrev, Some("ChatView")),
         KeyBinding::new("cmd-w", CloseWindow, None),
     ]);
 }
@@ -95,6 +109,7 @@ pub struct ChatView {
     pub list_state: ListState,
     pub focus_handle: FocusHandle,
     pub input_state: Entity<PromptInput>,
+    pub search: ChatSearchState,
     pub selection: Option<ChatSelection>,
     pub(crate) selection_mode: SelectionMode,
     pub is_selecting: bool,
@@ -248,6 +263,7 @@ impl ChatView {
             this.submit_input(cx);
         });
         let sub_input = cx.observe(&input_state, |_, _, cx| cx.notify());
+        let (search, sub_search) = Self::init_search(cx);
 
         let svg_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()));
         let png_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
@@ -257,6 +273,7 @@ impl ChatView {
             list_state,
             focus_handle: cx.focus_handle(),
             input_state,
+            search,
             selection: None,
             selection_mode: SelectionMode::Char,
             is_selecting: false,
@@ -306,7 +323,7 @@ impl ChatView {
             pending_permission: None,
             mock_stream_task: None,
             _acp_tasks: Vec::new(),
-            _subscriptions: vec![sub_submit, sub_input],
+            _subscriptions: vec![sub_submit, sub_input, sub_search],
         }
     }
 
@@ -327,6 +344,7 @@ impl ChatView {
             this.submit_input(cx);
         });
         let sub_input = cx.observe(&input_state, |_, _, cx| cx.notify());
+        let (search, sub_search) = Self::init_search(cx);
 
         let svg_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()));
         let png_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
@@ -376,6 +394,7 @@ impl ChatView {
             list_state,
             focus_handle: cx.focus_handle(),
             input_state,
+            search,
             selection: None,
             selection_mode: SelectionMode::Char,
             is_selecting: false,
@@ -425,7 +444,7 @@ impl ChatView {
             pending_permission: None,
             mock_stream_task: None,
             _acp_tasks: vec![bg_task, ui_task, tick_task],
-            _subscriptions: vec![sub_submit, sub_input],
+            _subscriptions: vec![sub_submit, sub_input, sub_search],
         }
     }
 
@@ -1529,6 +1548,270 @@ impl ChatView {
                     ),
             )
     }
+
+    fn init_search(cx: &mut Context<Self>) -> (ChatSearchState, Subscription) {
+        let search_input = cx.new(|cx| PromptInput::new("Find in chat...", cx));
+        let sub_search = cx.observe(&search_input, |this, _, cx| {
+            if this.search.open {
+                this.recompute_search_matches(true, cx);
+                cx.notify();
+            }
+        });
+        (ChatSearchState::new(search_input), sub_search)
+    }
+
+    pub(crate) fn active_search_results(&self) -> Option<ChatSearchResults> {
+        if self.search.open {
+            self.search.results.clone()
+        } else {
+            None
+        }
+    }
+
+    fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.open = true;
+        if let Some(sel) = self.selection {
+            let text = sel.extract_text(&self.model.items);
+            if !text.is_empty() && !text.contains('\n') && text.len() <= 200 {
+                self.search.input.update(cx, |input, cx| {
+                    input.set_value(text, cx);
+                    input.select_all_text(cx);
+                });
+            } else {
+                self.search.input.update(cx, |input, cx| {
+                    input.select_all_text(cx);
+                });
+            }
+        } else {
+            self.search.input.update(cx, |input, cx| {
+                input.select_all_text(cx);
+            });
+        }
+        self.recompute_search_matches(true, cx);
+        let input_focus = self.search.input.focus_handle(cx);
+        window.focus(&input_focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.open = false;
+        self.search.results = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
+        if self.search.open {
+            self.step_match(true, cx);
+        }
+    }
+
+    fn find_prev(&mut self, _: &FindPrev, _: &mut Window, cx: &mut Context<Self>) {
+        if self.search.open {
+            self.step_match(false, cx);
+        }
+    }
+
+    pub(crate) fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(ref mut results) = self.search.results else {
+            return;
+        };
+        if results.matches.is_empty() {
+            return;
+        }
+        let len = results.matches.len();
+        let next = match results.current {
+            Some(cur) => {
+                if forward {
+                    (cur + 1) % len
+                } else {
+                    (cur + len - 1) % len
+                }
+            }
+            None => {
+                if forward {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+        };
+        results.current = Some(next);
+        self.scroll_to_current_match();
+        cx.notify();
+    }
+
+    fn recompute_search_matches(&mut self, jump_to_nearest: bool, cx: &App) {
+        let query = self.search.input.read(cx).value();
+        let anchor_item_idx = if jump_to_nearest {
+            let scroll_top = self.list_state.logical_scroll_top();
+            Some(scroll_top.item_ix)
+        } else {
+            None
+        };
+        self.search.results = recompute_matches(&self.model.items, query, anchor_item_idx);
+        if jump_to_nearest {
+            self.scroll_to_current_match();
+        }
+    }
+
+    fn scroll_to_current_match(&mut self) {
+        let Some(ref results) = self.search.results else {
+            return;
+        };
+        let Some(idx) = results.current else {
+            return;
+        };
+        let Some(&m) = results.matches.get(idx) else {
+            return;
+        };
+        self.autoscroll_active = false;
+        self.list_state.scroll_to_reveal_item(m.item_idx);
+    }
+
+    fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query_empty = self.search.input.read(cx).value().is_empty();
+        let count_text = if query_empty {
+            String::new()
+        } else if let Some(ref results) = self.search.results {
+            format!(
+                "{}/{}",
+                results.current.map_or(0, |i| i + 1),
+                results.matches.len()
+            )
+        } else {
+            "0/0".to_string()
+        };
+
+        div()
+            .id("chat-search-bar")
+            .absolute()
+            .top(px(10.))
+            .right(px(16.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(8.))
+            .bg(v::c(v::SURFACE))
+            .border_1()
+            .border_color(v::c(v::BORDER))
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .capture_action(cx.listener(|this, _: &ClearSelection, window, cx| {
+                this.close_find(window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &Up, _, cx| {
+                this.step_match(false, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &Down, _, cx| {
+                this.step_match(true, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &Submit, _, cx| {
+                this.step_match(true, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &Newline, _, cx| {
+                this.step_match(false, cx);
+                cx.stop_propagation();
+            }))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let ks = &ev.keystroke;
+                if ks.key == "escape" {
+                    this.close_find(window, cx);
+                    cx.stop_propagation();
+                } else if ks.key == "enter" {
+                    this.step_match(!ks.modifiers.shift, cx);
+                    cx.stop_propagation();
+                } else if ks.key == "up" {
+                    this.step_match(false, cx);
+                    cx.stop_propagation();
+                } else if ks.key == "down" {
+                    this.step_match(true, cx);
+                    cx.stop_propagation();
+                } else if ks.modifiers.platform && ks.key == "f" {
+                    cx.stop_propagation();
+                } else if ks.modifiers.platform && ks.key == "g" {
+                    this.step_match(!ks.modifiers.shift, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .w(px(190.))
+                    .min_w_0()
+                    .child(self.search.input.clone()),
+            )
+            .child(
+                div()
+                    .w(px(52.))
+                    .text_size(px(11.))
+                    .text_color(v::c(v::MUTED))
+                    .text_right()
+                    .child(count_text),
+            )
+            .child(
+                div()
+                    .id("chat-search-prev")
+                    .px(px(4.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(v::c(v::TEXT))
+                    .hover(|s| s.bg(v::c(v::HOVER)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.step_match(false, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("↑"),
+            )
+            .child(
+                div()
+                    .id("chat-search-next")
+                    .px(px(4.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(v::c(v::TEXT))
+                    .hover(|s| s.bg(v::c(v::HOVER)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.step_match(true, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("↓"),
+            )
+            .child(
+                div()
+                    .id("chat-search-close")
+                    .px(px(4.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(v::c(v::MUTED))
+                    .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::TEXT)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_find(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("✕"),
+            )
+    }
 }
 
 impl Render for ChatView {
@@ -1623,6 +1906,9 @@ impl Render for ChatView {
                     .track_focus(&self.focus_handle)
                     .on_action(cx.listener(Self::copy_selection))
                     .on_action(cx.listener(Self::clear_selection))
+                    .on_action(cx.listener(Self::find))
+                    .on_action(cx.listener(Self::find_next))
+                    .on_action(cx.listener(Self::find_prev))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
                     .relative()
                     .flex_1()
@@ -1658,6 +1944,7 @@ impl Render for ChatView {
                         )
                     })
                     .when_some(sticky_avatar_el, |d, avatar| d.child(avatar))
+                    .when(self.search.open, |d| d.child(self.render_search_bar(cx)))
                     .when_some(self.toast.clone(), |d, msg| {
                         d.child(
                             div()
