@@ -28,6 +28,7 @@ use crate::files::{
     load_directories_batch, repo_relative_path, search_project_files,
 };
 use crate::git::{ComparisonTarget, GitBranchMetadata, GitChangeStatus, GitChangedFile};
+use crate::global_search::GlobalSearchState;
 use crate::history::{
     GitCommit, HISTORY_BATCH_SIZE, build_graph_layout, calculate_graph_rows_with_search,
     now_unix_seconds, read_commit_files, read_commits,
@@ -54,7 +55,8 @@ actions!(
         ToggleLeftPanel,
         ToggleCenterPanel,
         ToggleRightPanel,
-        ResetPanels
+        ResetPanels,
+        GlobalSearch
     ]
 );
 
@@ -87,6 +89,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-2", ToggleCenterPanel, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-3", ToggleRightPanel, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-0", ResetPanels, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-shift-f", GlobalSearch, None),
     ]);
 }
 
@@ -188,13 +191,13 @@ struct ReviewState {
 }
 
 pub struct AeraApp {
-    focus_handle: FocusHandle,
-    workspace: Workspace,
-    theme: &'static Theme,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) workspace: Workspace,
+    pub(crate) theme: &'static Theme,
     agent_store: Entity<AgentSessionStore>,
     agent_panels: [Option<Entity<AgentPanel>>; 3],
     terminal_panels: [Option<Entity<TerminalPanel>>; 3],
-    project_path: Option<PathBuf>,
+    pub(crate) project_path: Option<PathBuf>,
     recent_projects: Vec<String>,
     project_popover_open: bool,
     project_path_input: Entity<PromptInput>,
@@ -208,12 +211,13 @@ pub struct AeraApp {
     new_worktree_base_input: Entity<PromptInput>,
     worktree_creating: bool,
     worktree_error: Option<String>,
-    repo_root: Option<PathBuf>,
+    pub(crate) repo_root: Option<PathBuf>,
     git_files: Vec<GitChangedFile>,
     multi_buffer: MultiBuffer,
     display_map: Arc<DisplayMap>,
-    multibuffer_theme: Arc<MultiBufferTheme>,
-    editor_panels: [Option<Entity<MultiBufferView>>; 3],
+    pub(crate) multibuffer_theme: Arc<MultiBufferTheme>,
+    pub(crate) editor_panels: [Option<Entity<MultiBufferView>>; 3],
+    pub(crate) global_searches: [Option<GlobalSearchState>; 3],
     review_state: Option<ReviewState>,
     commit_diff: Option<CommitDiffState>,
     commit_diff_generation: u64,
@@ -486,6 +490,7 @@ impl AeraApp {
             display_map,
             multibuffer_theme,
             editor_panels: [None, None, None],
+            global_searches: [None, None, None],
             review_state: None,
             commit_diff: None,
             commit_diff_generation: 0,
@@ -827,6 +832,14 @@ impl AeraApp {
 
         match event {
             RepoWatchEvent::GitStateChanged => {
+                for id in PanelId::ALL {
+                    if self.global_searches[id.index()]
+                        .as_ref()
+                        .is_some_and(|gs| gs.active && !gs.query.is_empty())
+                    {
+                        self.refresh_global_search_full(id, cx);
+                    }
+                }
                 self.load_history_commits(false, cx);
                 let target = self.comparison_target.clone();
                 cx.spawn(async move |this, cx| {
@@ -847,6 +860,14 @@ impl AeraApp {
                 .detach();
             }
             RepoWatchEvent::FilesChanged(paths) => {
+                for id in PanelId::ALL {
+                    if self.global_searches[id.index()]
+                        .as_ref()
+                        .is_some_and(|gs| gs.active && !gs.query.is_empty())
+                    {
+                        self.refresh_global_search_files(id, paths.clone(), cx);
+                    }
+                }
                 if !matches!(self.comparison_target, ComparisonTarget::WorkingTree) {
                     self.reload_repo(cx);
                     return;
@@ -947,7 +968,7 @@ impl AeraApp {
         entity
     }
 
-    fn ensure_editor_panel_visible(&mut self, cx: &mut Context<Self>) -> PanelId {
+    pub(crate) fn ensure_editor_panel_visible(&mut self, cx: &mut Context<Self>) -> PanelId {
         let existing_editor = PanelId::ALL
             .into_iter()
             .find(|&id| self.workspace.panel(id).content == Some(PanelContent::Editor));
@@ -1816,7 +1837,16 @@ impl AeraApp {
             } else if state.content == Some(PanelContent::Editor)
                 && let Some(editor_panel) = &self.editor_panels[id.index()]
             {
-                if let Some(review) = &self.review_state {
+                if self.global_searches[id.index()]
+                    .as_ref()
+                    .is_some_and(|gs| gs.active)
+                {
+                    panel = panel
+                        .title("Search")
+                        .hide_icon(true)
+                        .header_extra(self.render_global_search_header_extra(id, cx))
+                        .body(self.render_global_search_body(id, cx));
+                } else if let Some(review) = &self.review_state {
                     panel = panel
                         .title("Review")
                         .hide_icon(true)
@@ -2170,7 +2200,7 @@ impl AeraApp {
         &self,
         panel_id: PanelId,
         editor_panel: &Entity<MultiBufferView>,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
         let all_collapsed = editor_panel.read(cx).are_all_collapsed();
@@ -2223,7 +2253,21 @@ impl AeraApp {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
+                    .child(
+                        IconButton::new(
+                            ("editor-global-search", panel_id.index()),
+                            Icon::Search,
+                            theme.gutter_foreground,
+                            theme,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_global_search(panel_id, window, cx);
+                            }),
+                        )
+                        .icon_size(12.5)
+                        .frame(22.0, 22.0, 5.0),
+                    )
                     .child(
                         IconButton::new(
                             ("collapse-all-files", panel_id.index()),
@@ -4621,6 +4665,9 @@ impl Render for AeraApp {
             }))
             .on_action(cx.listener(|this, _: &ResetPanels, _, cx| {
                 this.show_all_panels(cx);
+            }))
+            .on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
+                this.toggle_global_search(window, cx);
             }))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(

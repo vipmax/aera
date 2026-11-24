@@ -5,6 +5,7 @@ mod content;
 mod empty_panel;
 mod files;
 mod git;
+mod global_search;
 mod history;
 mod history_view;
 mod icons;

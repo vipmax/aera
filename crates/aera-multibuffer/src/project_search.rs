@@ -1,0 +1,640 @@
+use crate::display::{DisplayMap, ResolvedDisplayLine};
+use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+use crate::search::{SearchMatch, find_case_insensitive_ascii_or_utf8};
+use regex::{Regex, RegexBuilder};
+use std::collections::HashSet;
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const DEFAULT_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    ".build",
+    ".swiftpm",
+    "node_modules",
+    "dist",
+    "build",
+    "target",
+    "Pods",
+    "Carthage",
+    "DerivedData",
+    ".svn",
+    ".hg",
+    ".bzr",
+    ".cache",
+    ".idea",
+    ".vscode",
+    ".gemini",
+    ".turbo",
+    ".next",
+    ".nuxt",
+    "venv",
+    ".venv",
+    "env",
+    ".env",
+    "__pycache__",
+    "coverage",
+    ".nyc_output",
+    "vendor",
+];
+
+const BINARY_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "bmp", "ico", "icns", "tiff", "webp", "pdf", "zip", "tar", "gz",
+    "bz2", "7z", "rar", "dmg", "pkg", "exe", "dll", "dylib", "so", "a", "o", "obj", "class", "jar",
+    "pyc", "pyo", "mp3", "mp4", "mov", "wav", "avi", "mkv", "ttf", "otf", "woff", "woff2", "eot",
+    "sqlite", "db", "bin", "dat", "car",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectSearchQuery {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub is_regex: bool,
+    pub include_pattern: String,
+    pub exclude_pattern: String,
+    pub context_lines: usize,
+    pub max_matches: usize,
+    pub max_file_size: u64,
+}
+
+impl Default for ProjectSearchQuery {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            case_sensitive: false,
+            whole_word: false,
+            is_regex: false,
+            include_pattern: String::new(),
+            exclude_pattern: String::new(),
+            context_lines: 2,
+            max_matches: 10_000,
+            max_file_size: 10 * 1024 * 1024,
+        }
+    }
+}
+
+impl ProjectSearchQuery {
+    pub fn is_empty(&self) -> bool {
+        self.query.trim().is_empty()
+    }
+}
+
+#[derive(Debug)]
+pub struct ProjectSearchOutput {
+    pub display_map: Arc<DisplayMap>,
+    pub matches: Vec<SearchMatch>,
+    pub total_files_matched: usize,
+    pub total_files_searched: usize,
+    pub is_truncated: bool,
+    pub regex_error: Option<String>,
+}
+
+enum LineMatcher {
+    Regex(Regex),
+    CaseSensitiveLiteral(String),
+    CaseInsensitiveLiteral {
+        query_lower: String,
+        query_chars: Vec<char>,
+    },
+}
+
+impl LineMatcher {
+    fn compile(query: &ProjectSearchQuery) -> Result<Self, String> {
+        if query.is_regex {
+            RegexBuilder::new(&query.query)
+                .case_insensitive(!query.case_sensitive)
+                .build()
+                .map(LineMatcher::Regex)
+                .map_err(|e| e.to_string())
+        } else if query.whole_word {
+            let pattern = format!(r"\b{}\b", regex::escape(&query.query));
+            RegexBuilder::new(&pattern)
+                .case_insensitive(!query.case_sensitive)
+                .build()
+                .map(LineMatcher::Regex)
+                .map_err(|e| e.to_string())
+        } else if query.case_sensitive {
+            Ok(LineMatcher::CaseSensitiveLiteral(query.query.clone()))
+        } else {
+            let query_lower = query.query.to_lowercase();
+            let query_chars = if query_lower.is_ascii() {
+                Vec::new()
+            } else {
+                query_lower.chars().collect()
+            };
+            Ok(LineMatcher::CaseInsensitiveLiteral {
+                query_lower,
+                query_chars,
+            })
+        }
+    }
+
+    fn line_has_match(&self, text: &str) -> bool {
+        match self {
+            LineMatcher::Regex(re) => re.is_match(text),
+            LineMatcher::CaseSensitiveLiteral(needle) => text.contains(needle.as_str()),
+            LineMatcher::CaseInsensitiveLiteral {
+                query_lower,
+                query_chars,
+            } => {
+                let mut tmp = Vec::new();
+                find_case_insensitive_ascii_or_utf8(text, query_lower, query_chars, 0, &mut tmp);
+                !tmp.is_empty()
+            }
+        }
+    }
+
+    fn find_matches_in_line(&self, text: &str, row: usize, out: &mut Vec<SearchMatch>) {
+        match self {
+            LineMatcher::Regex(re) => {
+                for m in re.find_iter(text) {
+                    if m.start() < m.end() {
+                        out.push(SearchMatch {
+                            row,
+                            start_col: m.start(),
+                            end_col: m.end(),
+                        });
+                    }
+                }
+            }
+            LineMatcher::CaseSensitiveLiteral(needle) => {
+                if needle.is_empty() {
+                    return;
+                }
+                let mut offset = 0;
+                while let Some(pos) = text[offset..].find(needle.as_str()) {
+                    let start = offset + pos;
+                    let end = start + needle.len();
+                    out.push(SearchMatch {
+                        row,
+                        start_col: start,
+                        end_col: end,
+                    });
+                    offset = end;
+                }
+            }
+            LineMatcher::CaseInsensitiveLiteral {
+                query_lower,
+                query_chars,
+            } => {
+                find_case_insensitive_ascii_or_utf8(text, query_lower, query_chars, row, out);
+            }
+        }
+    }
+}
+
+fn compile_glob_list(raw: &str) -> Vec<Regex> {
+    raw.split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|glob| {
+            let mut pat = String::from("^");
+            let has_slash = glob.contains('/');
+            if !has_slash {
+                pat.push_str("(?:.*/)?");
+            }
+            for ch in glob.chars() {
+                match ch {
+                    '*' => pat.push_str(".*"),
+                    '?' => pat.push('.'),
+                    '.' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | '[' | ']' | '\\' => {
+                        pat.push('\\');
+                        pat.push(ch);
+                    }
+                    _ => pat.push(ch),
+                }
+            }
+            pat.push('$');
+            RegexBuilder::new(&pat).case_insensitive(true).build().ok()
+        })
+        .collect()
+}
+
+fn merge_context_ranges(matched_rows: &[usize], total_lines: usize, ctx: usize) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::with_capacity(matched_rows.len());
+    for &row in matched_rows {
+        let start = row.saturating_sub(ctx);
+        let end = (row + ctx + 1).min(total_lines);
+        if let Some(last) = ranges.last_mut()
+            && start <= last.end
+        {
+            last.end = last.end.max(end);
+        } else {
+            ranges.push(start..end);
+        }
+    }
+    ranges
+}
+
+fn search_single_file(
+    disk_path: &Path,
+    rel_path: &str,
+    matcher: &LineMatcher,
+    query: &ProjectSearchQuery,
+) -> Option<(Buffer, Vec<Excerpt>, usize)> {
+    let meta = fs::metadata(disk_path).ok()?;
+    if meta.len() > query.max_file_size {
+        return None;
+    }
+    let bytes = fs::read(disk_path).ok()?;
+    let probe = bytes.len().min(4096);
+    if bytes[..probe].contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let lines: Vec<String> = text.lines().map(ToString::to_string).collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut matched_rows = Vec::new();
+    for (row_idx, line) in lines.iter().enumerate() {
+        if matcher.line_has_match(line) {
+            matched_rows.push(row_idx);
+        }
+    }
+    if matched_rows.is_empty() {
+        return None;
+    }
+
+    let ranges = merge_context_ranges(&matched_rows, lines.len(), query.context_lines);
+    let buf = Buffer::new(rel_path, lines, 1, 0, 0);
+    let buf_id = buf.id;
+    let excerpts = ranges
+        .into_iter()
+        .enumerate()
+        .map(|(i, range)| {
+            Excerpt::new(
+                buf_id,
+                rel_path,
+                FileDiffStatus::Unmodified,
+                range,
+                None,
+                i == 0,
+            )
+        })
+        .collect();
+    Some((buf, excerpts, matched_rows.len()))
+}
+
+fn collect_display_matches(
+    display_map: &DisplayMap,
+    matcher: &LineMatcher,
+    max_matches: usize,
+) -> (Vec<SearchMatch>, bool) {
+    let mut matches = Vec::new();
+    let mut is_truncated = false;
+    let total_display = display_map.total_display_lines();
+    for row in 0..total_display {
+        if matches.len() >= max_matches {
+            is_truncated = true;
+            break;
+        }
+        if let Some(ResolvedDisplayLine::Code { text, .. }) =
+            display_map.resolve_display_line(row)
+        {
+            matcher.find_matches_in_line(text, row, &mut matches);
+        }
+    }
+    if matches.len() > max_matches {
+        matches.truncate(max_matches);
+        is_truncated = true;
+    }
+    (matches, is_truncated)
+}
+
+fn file_passes_filters(
+    rel_path: &str,
+    ignored_dirs: &HashSet<&str>,
+    binary_exts: &HashSet<&str>,
+    include_globs: &[Regex],
+    exclude_globs: &[Regex],
+) -> bool {
+    if Path::new(rel_path)
+        .components()
+        .any(|c| ignored_dirs.contains(c.as_os_str().to_string_lossy().as_ref()))
+    {
+        return false;
+    }
+    if let Some(ext) = Path::new(rel_path).extension().and_then(|e| e.to_str())
+        && binary_exts.contains(ext.to_ascii_lowercase().as_str())
+    {
+        return false;
+    }
+    if !include_globs.is_empty() && !include_globs.iter().any(|r| r.is_match(rel_path)) {
+        return false;
+    }
+    if exclude_globs.iter().any(|r| r.is_match(rel_path)) {
+        return false;
+    }
+    true
+}
+
+pub fn update_project_search_files(
+    root: &Path,
+    existing: &MultiBuffer,
+    changed_rel_paths: &[String],
+    query: &ProjectSearchQuery,
+) -> ProjectSearchOutput {
+    if query.is_empty() || !root.exists() {
+        return ProjectSearchOutput {
+            display_map: Arc::new(DisplayMap::new(MultiBuffer::new())),
+            matches: Vec::new(),
+            total_files_matched: 0,
+            total_files_searched: 0,
+            is_truncated: false,
+            regex_error: None,
+        };
+    }
+
+    let matcher = match LineMatcher::compile(query) {
+        Ok(m) => m,
+        Err(err) => {
+            return ProjectSearchOutput {
+                display_map: Arc::new(DisplayMap::new(MultiBuffer::new())),
+                matches: Vec::new(),
+                total_files_matched: 0,
+                total_files_searched: 0,
+                is_truncated: false,
+                regex_error: Some(err),
+            };
+        }
+    };
+
+    let ignored_dirs: HashSet<&str> = DEFAULT_IGNORED_DIRS.iter().copied().collect();
+    let binary_exts: HashSet<&str> = BINARY_EXTENSIONS.iter().copied().collect();
+    let include_globs = compile_glob_list(&query.include_pattern);
+    let exclude_globs = compile_glob_list(&query.exclude_pattern);
+
+    let mut mb = existing.clone();
+    for rel_path in changed_rel_paths {
+        let norm = rel_path.replace('\\', "/");
+        if !file_passes_filters(
+            &norm,
+            &ignored_dirs,
+            &binary_exts,
+            &include_globs,
+            &exclude_globs,
+        ) {
+            mb.replace_file(&norm, Vec::new(), Vec::new());
+            continue;
+        }
+        let disk_path = root.join(&norm);
+        if let Some((buf, excerpts, _)) = search_single_file(&disk_path, &norm, &matcher, query) {
+            mb.replace_file(&norm, vec![buf], excerpts);
+        } else {
+            mb.replace_file(&norm, Vec::new(), Vec::new());
+        }
+    }
+
+    let total_files_matched = mb.excerpts.iter().filter(|e| e.is_file_start).count();
+    let display_map = Arc::new(DisplayMap::new(mb));
+    let (matches, is_truncated) =
+        collect_display_matches(&display_map, &matcher, query.max_matches);
+
+    ProjectSearchOutput {
+        display_map,
+        matches,
+        total_files_matched,
+        total_files_searched: changed_rel_paths.len(),
+        is_truncated,
+        regex_error: None,
+    }
+}
+
+pub fn search_project(root: &Path, query: &ProjectSearchQuery) -> ProjectSearchOutput {
+    if query.is_empty() || !root.exists() {
+        return ProjectSearchOutput {
+            display_map: Arc::new(DisplayMap::new(MultiBuffer::new())),
+            matches: Vec::new(),
+            total_files_matched: 0,
+            total_files_searched: 0,
+            is_truncated: false,
+            regex_error: None,
+        };
+    }
+
+    let matcher = match LineMatcher::compile(query) {
+        Ok(m) => m,
+        Err(err) => {
+            return ProjectSearchOutput {
+                display_map: Arc::new(DisplayMap::new(MultiBuffer::new())),
+                matches: Vec::new(),
+                total_files_matched: 0,
+                total_files_searched: 0,
+                is_truncated: false,
+                regex_error: Some(err),
+            };
+        }
+    };
+
+    let ignored_dirs: HashSet<&str> = DEFAULT_IGNORED_DIRS.iter().copied().collect();
+    let binary_exts: HashSet<&str> = BINARY_EXTENSIONS.iter().copied().collect();
+    let include_globs = compile_glob_list(&query.include_pattern);
+    let exclude_globs = compile_glob_list(&query.exclude_pattern);
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        let mut dir_files = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if ft.is_dir() {
+                if !ignored_dirs.contains(name_str.as_ref()) {
+                    subdirs.push(path);
+                }
+            } else if ft.is_file() {
+                if let Some(ext) = path.extension().and_then(|e| e.to_str())
+                    && binary_exts.contains(ext.to_ascii_lowercase().as_str())
+                {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if !include_globs.is_empty() && !include_globs.iter().any(|r| r.is_match(&rel)) {
+                    continue;
+                }
+                if exclude_globs.iter().any(|r| r.is_match(&rel)) {
+                    continue;
+                }
+                dir_files.push((rel, path));
+            }
+        }
+        subdirs.sort();
+        dir_files.sort_by(|a, b| a.0.cmp(&b.0));
+        files.extend(dir_files);
+        for sd in subdirs.into_iter().rev() {
+            stack.push(sd);
+        }
+    }
+
+    let mut mb = MultiBuffer::new();
+    let mut total_files_matched = 0usize;
+    let mut total_files_searched = 0usize;
+    let mut total_match_estimate = 0usize;
+    let mut is_truncated = false;
+
+    for (rel_path, disk_path) in files {
+        if total_match_estimate >= query.max_matches {
+            is_truncated = true;
+            break;
+        }
+        total_files_searched += 1;
+        if let Some((buf, excerpts, row_hits)) =
+            search_single_file(&disk_path, &rel_path, &matcher, query)
+        {
+            total_files_matched += 1;
+            total_match_estimate += row_hits;
+            mb.add_buffer(buf);
+            for ex in excerpts {
+                mb.add_excerpt(ex);
+            }
+        }
+    }
+
+    let display_map = Arc::new(DisplayMap::new(mb));
+    let (matches, matches_truncated) =
+        collect_display_matches(&display_map, &matcher, query.max_matches);
+    is_truncated |= matches_truncated;
+
+    ProjectSearchOutput {
+        display_map,
+        matches,
+        total_files_matched,
+        total_files_searched,
+        is_truncated,
+        regex_error: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_project_search_builds_context_excerpts_and_matches() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("aera_proj_search_{nanos}"));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+
+        fs::write(
+            root.join("src/main.rs"),
+            "line 0\nline 1\nfn needle_one() {}\nline 3\nline 4\nline 5\nline 6\nfn needle_two() {}\nline 8\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/pkg/ignored.js"),
+            "const needle_ignored = 1;\n",
+        )
+        .unwrap();
+
+        let q = ProjectSearchQuery {
+            query: "needle".into(),
+            context_lines: 1,
+            ..Default::default()
+        };
+        let out = search_project(&root, &q);
+        assert_eq!(out.total_files_matched, 1);
+        assert_eq!(out.matches.len(), 2);
+        assert!(out.regex_error.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_project_search_whole_word_and_regex_and_globs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("aera_proj_search_glob_{nanos}"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.rs"), "foo foobar foo\n").unwrap();
+        fs::write(root.join("b.txt"), "foo\n").unwrap();
+
+        let q = ProjectSearchQuery {
+            query: "foo".into(),
+            whole_word: true,
+            include_pattern: "*.rs".into(),
+            ..Default::default()
+        };
+        let out = search_project(&root, &q);
+        assert_eq!(out.total_files_matched, 1);
+        assert_eq!(out.matches.len(), 2);
+
+        let bad_re = ProjectSearchQuery {
+            query: "[unclosed".into(),
+            is_regex: true,
+            ..Default::default()
+        };
+        let bad_out = search_project(&root, &bad_re);
+        assert!(bad_out.regex_error.is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_update_project_search_files_incremental() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("aera_proj_search_inc_{nanos}"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.rs"), "let target = 1;\n").unwrap();
+
+        let q = ProjectSearchQuery {
+            query: "target".into(),
+            ..Default::default()
+        };
+        let initial = search_project(&root, &q);
+        assert_eq!(initial.total_files_matched, 1);
+        assert_eq!(initial.matches.len(), 1);
+
+        // New file created with 2 matches
+        fs::write(root.join("b.rs"), "target one\ntarget two\n").unwrap();
+        let added = update_project_search_files(
+            &root,
+            &initial.display_map.multi_buffer,
+            &["b.rs".to_string()],
+            &q,
+        );
+        assert_eq!(added.total_files_matched, 2);
+        assert_eq!(added.matches.len(), 3);
+
+        // Match removed from a.rs
+        fs::write(root.join("a.rs"), "let other = 1;\n").unwrap();
+        let removed = update_project_search_files(
+            &root,
+            &added.display_map.multi_buffer,
+            &["a.rs".to_string()],
+            &q,
+        );
+        assert_eq!(removed.total_files_matched, 1);
+        assert_eq!(removed.matches.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

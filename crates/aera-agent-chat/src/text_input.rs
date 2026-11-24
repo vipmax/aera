@@ -128,6 +128,7 @@ pub struct PromptInput {
     redo_stack: Vec<UndoSnapshot>,
     last_undo_at: Instant,
     last_edit_was_typing_burst: bool,
+    compact: bool,
     _blink_task: gpui::Task<()>,
 }
 
@@ -179,8 +180,14 @@ impl PromptInput {
             redo_stack: Vec::new(),
             last_undo_at: Instant::now(),
             last_edit_was_typing_burst: false,
+            compact: false,
             _blink_task,
         }
+    }
+
+    pub fn with_compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
     }
 
     fn snapshot(&self) -> UndoSnapshot {
@@ -1505,10 +1512,10 @@ impl Render for PromptInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .py(px(6.))
-            .px(px(6.))
-            .text_size(px(13.5))
-            .line_height(px(20.5))
+            .py(px(if self.compact { 1. } else { 6. }))
+            .px(px(if self.compact { 2. } else { 6. }))
+            .text_size(px(if self.compact { 12. } else { 13.5 }))
+            .line_height(px(if self.compact { 18. } else { 20.5 }))
             .flex()
             .flex_col()
             .gap(px(6.))

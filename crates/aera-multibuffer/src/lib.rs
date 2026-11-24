@@ -8,6 +8,7 @@
 pub mod display;
 pub mod element;
 pub mod multibuffer;
+pub mod project_search;
 pub mod search;
 pub mod syntax;
 pub mod theme;
@@ -23,6 +24,9 @@ pub use display::{
 pub use multibuffer::{
     Buffer, BufferId, BufferPoint, BufferStorage, DiffHunk, DiffLine, DiffLineKind, Excerpt,
     ExcerptId, ExcerptLocation, FileDiffStatus, MultiBuffer, MultiBufferPoint, MultiBufferRow,
+};
+pub use project_search::{
+    ProjectSearchOutput, ProjectSearchQuery, search_project, update_project_search_files,
 };
 pub use syntax::{HighlightSpan, SyntaxHighlighter, TokenType};
 pub use theme::MultiBufferTheme;

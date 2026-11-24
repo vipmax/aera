@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 gpui = { workspace = true }
+regex = "1"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

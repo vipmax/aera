@@ -1,7 +1,7 @@
 use crate::display::{DisplayMap, ResolvedDisplayLine};
 use crate::element::{HEADER_HEIGHT, MultiBufferElement, ShapeCache};
 use crate::search::{
-    SearchCommand, SearchMoveUnit, SearchResults, SearchState,
+    SearchCommand, SearchMatch, SearchMoveUnit, SearchResults, SearchState,
     find_case_insensitive_ascii_or_utf8, parse_search_command,
 };
 use crate::theme::MultiBufferTheme;
@@ -276,7 +276,7 @@ impl MultiBufferView {
         self.selection = None;
         self.is_selecting = false;
         self.goal_char_col = None;
-        if self.search.open {
+        if self.search.open && self.search.show_bar {
             self.recompute_search_matches(false);
         }
         cx.notify();
@@ -693,6 +693,7 @@ impl MultiBufferView {
 
     fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         self.search.open = true;
+        self.search.show_bar = true;
         if let Some(sel) = self.selection
             && !sel.is_empty()
         {
@@ -719,6 +720,7 @@ impl MultiBufferView {
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.open = false;
+        self.search.show_bar = false;
         self.search.results = None;
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -730,6 +732,39 @@ impl MultiBufferView {
 
     fn find_prev(&mut self, _: &FindPrev, _: &mut Window, cx: &mut Context<Self>) {
         self.step_match(false, cx);
+    }
+
+    pub fn set_external_search_results(
+        &mut self,
+        matches: Vec<SearchMatch>,
+        jump_to_first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.search.open = !matches.is_empty();
+        self.search.show_bar = false;
+        if matches.is_empty() {
+            self.search.results = None;
+        } else {
+            self.search.results = Some(SearchResults {
+                matches: Arc::from(matches),
+                current: Some(0),
+            });
+            if jump_to_first {
+                self.scroll_to_current_match();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn step_search_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.step_match(forward, cx);
+    }
+
+    pub fn search_match_status(&self) -> (usize, Option<usize>) {
+        match self.search.results {
+            Some(ref r) => (r.matches.len(), r.current),
+            None => (0, None),
+        }
     }
 
     fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -1210,7 +1245,9 @@ impl Render for MultiBufferView {
                         cache: self.cache.clone(),
                     }),
             )
-            .when(self.search.open, |d| d.child(self.render_search_bar(window, cx)))
+            .when(self.search.open && self.search.show_bar, |d| {
+                d.child(self.render_search_bar(window, cx))
+            })
     }
 }
 

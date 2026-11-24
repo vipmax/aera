@@ -29,6 +29,7 @@ pub struct SearchResults {
 #[derive(Debug)]
 pub struct SearchState {
     pub open: bool,
+    pub show_bar: bool,
     pub query: String,
     pub cursor: usize,
     pub anchor: Option<usize>,
@@ -44,6 +45,7 @@ impl Default for SearchState {
     fn default() -> Self {
         Self {
             open: false,
+            show_bar: false,
             query: String::new(),
             cursor: 0,
             anchor: None,
