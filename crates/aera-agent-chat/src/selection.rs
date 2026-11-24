@@ -207,21 +207,20 @@ impl Element for PostListSync {
             let max_f: f32 = max_y.into();
             let vp_f: f32 = vp_h.into();
             let cur_f: f32 = cur_y.into();
-            let track_h = (vp_f - 12.0).max(12.0);
-            let thumb_h = (track_h * (vp_f / (max_f + vp_f))).clamp(20.0, track_h);
-            let max_travel = (track_h - thumb_h).max(0.0);
+            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(28.0, vp_f);
+            let max_travel = (vp_f - thumb_h).max(0.0);
             let top_off = if max_f > 0.0 {
                 (cur_f / max_f).clamp(0.0, 1.0) * max_travel
             } else {
                 0.0
             };
             let thumb_bounds = Bounds::new(
-                gpui::point(vp.right() - px(9.), vp.top() + px(6. + top_off)),
-                size(px(5.), px(thumb_h)),
+                gpui::point(vp.right() - px(8.), vp.top() + px(top_off)),
+                size(px(6.), px(thumb_h)),
             );
             window.paint_quad(quad(
                 thumb_bounds,
-                Corners::all(px(2.5)),
+                Corners::all(px(3.)),
                 gpui::hsla(0.0, 0.0, 0.75, 0.30),
                 Edges::default(),
                 gpui::transparent_black(),

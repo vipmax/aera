@@ -117,21 +117,17 @@ fn render_scroll_overlay(handle: gpui::ScrollHandle) -> impl IntoElement {
                 return;
             }
             let cur_f = (-f32::from(handle.offset().y)).clamp(0.0, max_f);
-            let track_h = (vp_f - 8.0).max(12.0);
-            let thumb_h = (track_h * (vp_f / (max_f + vp_f))).clamp(24.0, track_h);
-            let max_travel = (track_h - thumb_h).max(0.0);
+            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(28.0, vp_f);
+            let max_travel = (vp_f - thumb_h).max(0.0);
             let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
             let thumb_bounds = Bounds::new(
-                point(
-                    bounds.right() - px(6.0),
-                    bounds.top() + px(4.0 + top_off),
-                ),
-                size(px(4.0), px(thumb_h)),
+                point(bounds.right() - px(8.0), bounds.top() + px(top_off)),
+                size(px(6.0), px(thumb_h)),
             );
             window.paint_quad(quad(
                 thumb_bounds,
-                Corners::all(px(2.0)),
-                gpui::hsla(0.0, 0.0, 0.75, 0.35),
+                Corners::all(px(3.0)),
+                gpui::hsla(0.0, 0.0, 0.75, 0.30),
                 Edges::default(),
                 gpui::transparent_black(),
                 BorderStyle::default(),
@@ -4858,15 +4854,11 @@ fn render_uniform_scrollbar_overlay(
                 return;
             }
             let cur_f = (-f32::from(base.offset().y)).clamp(0.0, max_f);
-            let track_h = (vp_f - 8.0).max(12.0);
-            let thumb_h = (track_h * (vp_f / (max_f + vp_f))).clamp(28.0, track_h);
-            let max_travel = (track_h - thumb_h).max(0.0);
+            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(28.0, vp_f);
+            let max_travel = (vp_f - thumb_h).max(0.0);
             let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
             let thumb_bounds = Bounds::new(
-                point(
-                    bounds.right() - px(8.0),
-                    bounds.top() + px(4.0 + top_off),
-                ),
+                point(bounds.right() - px(8.0), bounds.top() + px(top_off)),
                 size(px(6.0), px(thumb_h)),
             );
             window.paint_quad(quad(

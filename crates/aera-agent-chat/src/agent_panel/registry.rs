@@ -9,7 +9,7 @@ use super::AgentPanel;
 
 impl AgentPanel {
     pub fn open_registry(&mut self, cx: &mut Context<Self>) {
-        self.show_registry = true;
+        self.empty_tab = super::EmptyTab::Registry;
         let is_empty = self.store.read(cx).registry_agents().is_empty();
         if is_empty {
             self.store
@@ -19,7 +19,7 @@ impl AgentPanel {
     }
 
     pub fn close_registry(&mut self, cx: &mut Context<Self>) {
-        self.show_registry = false;
+        self.empty_tab = super::EmptyTab::Agents;
         self.registry_search_open = false;
         self.registry_search
             .update(cx, |input, cx| input.set_value("", cx));
@@ -86,7 +86,8 @@ impl AgentPanel {
 
         div()
             .relative()
-            .size_full()
+            .flex_1()
+            .w_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
@@ -97,7 +98,7 @@ impl AgentPanel {
                 div()
                     .w_full()
                     .px(px(14.))
-                    .py(px(10.))
+                    .py(px(8.))
                     .border_b_1()
                     .border_color(v::c(v::BORDER))
                     .flex()
@@ -106,39 +107,13 @@ impl AgentPanel {
                     .gap(px(8.))
                     .child(
                         div()
-                            .id("registry-back-btn")
-                            .px(px(8.))
-                            .py(px(4.))
-                            .rounded(px(6.))
-                            .hover(|s| s.bg(v::c(v::HOVER)))
-                            .cursor(CursorStyle::PointingHand)
-                            .text_size(px(12.))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(v::c(v::CONTROL))
+                            .text_size(px(11.))
                             .text_color(v::c(v::MUTED))
-                            .on_click(cx.listener(|this, _, _, cx| this.close_registry(cx)))
-                            .child("‹ Back"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(v::c(v::FG))
-                                    .child("ACP Registry"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded_full()
-                                    .bg(v::c(v::CONTROL))
-                                    .text_size(px(11.))
-                                    .text_color(v::c(v::MUTED))
-                                    .child(count_label),
-                            ),
+                            .child(count_label),
                     )
                     .child(
                         div()
@@ -252,13 +227,23 @@ impl AgentPanel {
             })
             .child(
                 div()
-                    .id("acp-registry-scroll")
-                    .track_scroll(&self.registry_scroll.handle)
+                    .relative()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(14.))
-                    .flex()
+                    .child(
+                        div()
+                            .id("acp-registry-scroll")
+                            .w_full()
+                            .h_full()
+                            .min_h_0()
+                            .track_scroll(&self.registry_scroll.handle)
+                            .on_scroll(cx.listener(|this, _, _, cx| {
+                                this.flash_registry_scrollbar(cx);
+                            }))
+                            .overflow_y_scroll()
+                            .p(px(14.))
+                            .flex()
                     .flex_col()
                     .gap(px(8.))
                     .when(filtered.is_empty() && !is_loading, |d| {
@@ -501,6 +486,12 @@ impl AgentPanel {
                                 )
                             })
                     })),
+                    )
+                    .when(self.registry_scroll.visible, |el| {
+                        el.child(super::render_scrollbar_overlay(
+                            self.registry_scroll.handle.clone(),
+                        ))
+                    }),
             )
     }
 

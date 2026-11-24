@@ -595,15 +595,6 @@ impl ChatView {
         let text_top = (av * 0.5 - 10.25).max(0.0).round();
         let composer_pl = text_pl - 6.0;
         let composer_pt = (text_top - 6.0).max(0.0);
-        let loading_pt = (av * 0.5 - 10.0).max(0.0).round();
-
-        let connecting_dots = match self.connecting_tick {
-            0 => "",
-            1 => ".",
-            2 => "..",
-            _ => "...",
-        };
-        let connecting_label = format!("Loading{connecting_dots}");
 
         let composer_div = div()
             .id("composer-row")
@@ -634,44 +625,7 @@ impl ChatView {
                             .items_center()
                             .child(div().flex_1().min_w_0().child(self.input_state.clone())),
                     ),
-            )
-            .when(row_idx == 0 || self.is_connecting, |d| {
-                let aura_state = if self.is_connecting {
-                    AuraState::Active
-                } else {
-                    AuraState::Hidden
-                };
-                d.child(
-                    div()
-                        .mt(px(10.))
-                        .relative()
-                        .w_full()
-                        .min_h(px(av))
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .child(self.render_avatar_with_aura(
-                                    &AuthorRole::Agent,
-                                    aura_state,
-                                    "chat-connecting-aura",
-                                    cx,
-                                )),
-                        )
-                        .when(self.is_connecting, |d| {
-                            d.child(
-                                div()
-                                    .pl(px(text_pl))
-                                    .pr(px(12.))
-                                    .pt(px(loading_pt))
-                                    .text_size(px(13.5))
-                                    .text_color(v::c(v::MUTED))
-                                    .child(connecting_label),
-                            )
-                        }),
-                )
-            });
+            );
         TrackRowBounds::new(row_idx, self.rendered_row_bounds.clone(), composer_div)
             .into_any_element()
     }

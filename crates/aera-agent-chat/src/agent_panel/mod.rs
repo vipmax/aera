@@ -128,9 +128,10 @@ impl AutoHideScrollbar {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EmptyTab {
+pub(super) enum EmptyTab {
     Agents,
     Sessions,
+    Registry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,8 +161,7 @@ pub struct AgentPanel {
     empty_scroll: AutoHideScrollbar,
     saved_scroll: AutoHideScrollbar,
     pub(super) registry_scroll: AutoHideScrollbar,
-    empty_tab: EmptyTab,
-    pub(super) show_registry: bool,
+    pub(super) empty_tab: EmptyTab,
     pub(super) registry_search_open: bool,
     pub(super) registry_search: Entity<PromptInput>,
     sessions_search_open: bool,
@@ -242,7 +242,6 @@ impl AgentPanel {
             saved_scroll: AutoHideScrollbar::new(),
             registry_scroll: AutoHideScrollbar::new(),
             empty_tab: EmptyTab::Agents,
-            show_registry: false,
             registry_search_open: false,
             registry_search,
             sessions_search_open: false,
@@ -337,23 +336,25 @@ impl AgentPanel {
         let arrow_up_icon = self.arrow_up_icon.clone();
 
         let model_selector = if chat_ref.is_connecting && !has_config_options {
-            let dots = match chat_ref.connecting_tick % 3 {
-                0 => ".",
-                1 => "..",
+            let dots = match chat_ref.connecting_tick % 4 {
+                0 => "",
+                1 => ".",
+                2 => "..",
                 _ => "...",
             };
             Some(
                 div()
                     .id(("header-model-loading", id))
-                    .w(px(26.))
+                    .w(px(80.))
                     .h(px(22.))
                     .px(px(6.))
                     .flex()
                     .items_center()
+                    .whitespace_nowrap()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .text_color(v::c(v::MUTED))
-                    .child(dots)
+                    .child(format!("Loading{dots}"))
                     .into_any_element(),
             )
         } else {
@@ -619,7 +620,6 @@ impl AgentPanel {
     /// Starts a new Mock Agent session in the shared store and opens it here.
     pub fn launch_mock_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sessions_popover = None;
-        self.show_registry = false;
         let id = self
             .store
             .update(cx, |store, cx| store.launch_mock_agent(window, cx));
@@ -641,7 +641,6 @@ impl AgentPanel {
     ) {
         self.sessions_popover = None;
         self.work_in_menu = None;
-        self.show_registry = false;
         let id = self.store.update(cx, |store, cx| {
             let cwd = store.resolve_launch_cwd(cx);
             store.launch_acp_agent(agent, cwd, window, cx)
@@ -797,17 +796,31 @@ impl AgentPanel {
     }
 
     fn flash_saved_scrollbar(&mut self, cx: &mut Context<Self>) {
-        self.saved_scroll.visible = true;
-        self.saved_scroll.seq = self.saved_scroll.seq.wrapping_add(1);
-        let seq = self.saved_scroll.seq;
+        self.flash_auto_scrollbar(|this| &mut this.saved_scroll, cx);
+    }
+
+    pub(super) fn flash_registry_scrollbar(&mut self, cx: &mut Context<Self>) {
+        self.flash_auto_scrollbar(|this| &mut this.registry_scroll, cx);
+    }
+
+    fn flash_auto_scrollbar(
+        &mut self,
+        get_sb: fn(&mut Self) -> &mut AutoHideScrollbar,
+        cx: &mut Context<Self>,
+    ) {
+        let sb = get_sb(self);
+        sb.visible = true;
+        sb.seq = sb.seq.wrapping_add(1);
+        let seq = sb.seq;
         cx.notify();
         cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(900))
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.saved_scroll.seq == seq {
-                    this.saved_scroll.visible = false;
+                let sb = get_sb(this);
+                if sb.seq == seq {
+                    sb.visible = false;
                     cx.notify();
                 }
             });
@@ -1767,35 +1780,12 @@ impl AgentPanel {
                         "Mock Agent",
                         "Default · Mock ACP v1",
                         cx,
-                    ))
-                    .child(
-                        div()
-                            .id("open-acp-registry-btn")
-                            .w_full()
-                            .mt(px(4.))
-                            .px(px(12.))
-                            .py(px(10.))
-                            .rounded(px(10.))
-                            .hover(|s| s.bg(v::c(v::HOVER)))
-                            .cursor(CursorStyle::PointingHand)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_registry(cx);
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(v::c(v::FG))
-                                    .child("Install from ACP Registry…"),
-                            ),
-                    ),
+                    )),
             );
 
         let is_agents_tab = self.empty_tab == EmptyTab::Agents;
         let is_sessions_tab = self.empty_tab == EmptyTab::Sessions;
+        let is_registry_tab = self.empty_tab == EmptyTab::Registry;
 
         div()
             .relative()
@@ -1882,6 +1872,35 @@ impl AgentPanel {
                                         .child(saved_count.to_string()),
                                 )
                             }),
+                    )
+                    .child(
+                        div()
+                            .id("empty-tab-registry")
+                            .relative()
+                            .pt(px(10.))
+                            .pb(px(9.))
+                            .cursor(CursorStyle::PointingHand)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_registry(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(if is_registry_tab {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_registry_tab {
+                                        v::c(v::FG)
+                                    } else {
+                                        v::c(v::DIM)
+                                    })
+                                    .child("Registry"),
+                            ),
                     ),
             )
             .child(if is_agents_tab {
@@ -1909,7 +1928,7 @@ impl AgentPanel {
                             .child(picker_column),
                     )
                     .into_any_element()
-            } else {
+            } else if is_sessions_tab {
                 div()
                     .flex_1()
                     .w_full()
@@ -1928,6 +1947,8 @@ impl AgentPanel {
                             .child(self.render_saved_sessions(cx)),
                     )
                     .into_any_element()
+            } else {
+                self.render_registry(cx).into_any_element()
             })
             .when_some(self.context_menu.as_ref(), |d, menu| {
                 d.child(self.render_context_menu(menu, cx))
@@ -1951,17 +1972,16 @@ fn render_scrollbar_overlay(scroll_for_canvas: ScrollHandle) -> impl IntoElement
                 return;
             }
             let cur_f = (-f32::from(scroll_for_canvas.offset().y)).clamp(0.0, max_f);
-            let track_h = (vp_f - 12.0).max(12.0);
-            let thumb_h = (track_h * (vp_f / (max_f + vp_f))).clamp(20.0, track_h);
-            let max_travel = (track_h - thumb_h).max(0.0);
+            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(28.0, vp_f);
+            let max_travel = (vp_f - thumb_h).max(0.0);
             let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
             let thumb_bounds = Bounds::new(
-                gpui::point(bounds.right() - px(6.), bounds.top() + px(6. + top_off)),
-                size(px(3.5), px(thumb_h)),
+                gpui::point(bounds.right() - px(8.), bounds.top() + px(top_off)),
+                size(px(6.), px(thumb_h)),
             );
             window.paint_quad(quad(
                 thumb_bounds,
-                Corners::all(px(2.)),
+                Corners::all(px(3.)),
                 gpui::hsla(0.0, 0.0, 0.75, 0.30),
                 Edges::default(),
                 gpui::transparent_black(),
@@ -1992,9 +2012,6 @@ impl Render for AgentPanel {
                     d.child(self.render_context_menu(menu, cx))
                 })
                 .into_any_element();
-        }
-        if self.show_registry {
-            return self.render_registry(cx).into_any_element();
         }
         self.render_empty(cx).into_any_element()
     }
