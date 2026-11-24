@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 actions!(
     multi_buffer,
@@ -159,6 +159,9 @@ pub struct MultiBufferView {
     pub is_selecting: bool,
     pub selection_mode: SelectionMode,
     pub goal_char_col: Option<usize>,
+    pub cursor_visible: bool,
+    last_cursor_activity: Instant,
+    _blink_task: gpui::Task<()>,
 }
 
 impl std::fmt::Debug for MultiBufferView {
@@ -184,6 +187,31 @@ impl MultiBufferView {
         theme: Arc<MultiBufferTheme>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let _blink_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let alive = this
+                    .update(cx, |view, cx| {
+                        if view.selection.is_none() {
+                            return;
+                        }
+                        if view.last_cursor_activity.elapsed() >= Duration::from_millis(500) {
+                            view.cursor_visible = !view.cursor_visible;
+                            cx.notify();
+                        } else if !view.cursor_visible {
+                            view.cursor_visible = true;
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
+
         Self {
             focus_handle: cx.focus_handle(),
             display_map,
@@ -208,7 +236,15 @@ impl MultiBufferView {
             is_selecting: false,
             selection_mode: SelectionMode::Char,
             goal_char_col: None,
+            cursor_visible: true,
+            last_cursor_activity: Instant::now(),
+            _blink_task,
         }
+    }
+
+    pub fn reset_cursor_blink(&mut self) {
+        self.cursor_visible = true;
+        self.last_cursor_activity = Instant::now();
     }
 
     pub fn set_display_map(&mut self, display_map: Arc<DisplayMap>, cx: &mut Context<Self>) {
@@ -401,6 +437,7 @@ impl MultiBufferView {
             _ => Selection::caret(point),
         });
         self.ensure_cursor_visible();
+        self.reset_cursor_blink();
     }
 
     fn current_or_first_head(&self) -> Option<DisplayPoint> {

@@ -373,6 +373,7 @@ impl Element for MultiBufferElement {
             view_click.update(cx, |this, cx| {
                 window.focus(&this.focus_handle, cx);
                 this.goal_char_col = None;
+                this.reset_cursor_blink();
 
                 if let Some(pt) = pt {
                     let line_text = this.code_line_text(pt.row).unwrap_or("");
@@ -850,11 +851,12 @@ impl Element for MultiBufferElement {
 
         let code_font = font(CODE_FONT);
         let version = self.display_map.multi_buffer.version;
-        let (selection, is_focused, hovered_close_file) = {
+        let (selection, is_focused, cursor_visible, hovered_close_file) = {
             let v = self.view.read(cx);
             (
                 v.selection,
                 v.focus_handle.is_focused(window),
+                v.cursor_visible,
                 v.hovered_close_file.clone(),
             )
         };
@@ -1065,6 +1067,20 @@ impl Element for MultiBufferElement {
                         }
                         let gutter_edge_x = row_bounds.origin.x + px(GUTTER_WIDTH + 2.0);
                         let text_origin_x = row_bounds.origin.x + px(GUTTER_WIDTH + CODE_LEFT_PADDING) - scroll_x_px;
+                        if is_focused
+                            && let Some(sel) = selection
+                            && sel.is_empty()
+                            && sel.head.row == line_idx
+                        {
+                            let code_w = (row_bounds.origin.x + row_bounds.size.width - gutter_edge_x)
+                                .max(px(0.0));
+                            let cur_line_bounds =
+                                Bounds::new(point(gutter_edge_x, exact_top), size(code_w, line_h));
+                            window.paint_quad(fill(
+                                cur_line_bounds,
+                                gpui::hsla(0.0, 0.0, 1.0, 0.05),
+                            ));
+                        }
                         if let Some(word_bg) = word_diff_bg
                             && let Some(rects) = word_diff_rects.as_deref()
                         {
@@ -1128,6 +1144,7 @@ impl Element for MultiBufferElement {
                             cx,
                         );
                         if is_focused
+                            && cursor_visible
                             && let Some(sel) = selection
                             && sel.head.row == line_idx
                         {
@@ -1142,12 +1159,14 @@ impl Element for MultiBufferElement {
                         }
 
                         // Paint gutter mask + indicator + line numbers on top so scrolled code never overlaps gutter
-                        let gutter_bg: gpui::Hsla = bg.unwrap_or_else(|| theme.bg_editor.into());
                         let gutter_bounds = Bounds::new(
                             point(row_bounds.origin.x, exact_top),
                             size(px(GUTTER_WIDTH + 2.0), line_h),
                         );
-                        window.paint_quad(fill(gutter_bounds, gutter_bg));
+                        window.paint_quad(fill(gutter_bounds, theme.bg_editor));
+                        if let Some(bg_color) = bg {
+                            window.paint_quad(fill(gutter_bounds, *bg_color));
+                        }
                         if let Some(ind_color) = indicator {
                             let ind_bounds = Bounds::new(
                                 point(row_bounds.origin.x, exact_top),
