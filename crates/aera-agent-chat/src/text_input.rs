@@ -89,6 +89,7 @@ actions!(
     ]
 );
 
+#[derive(Debug)]
 pub struct SubmitPrompt;
 
 pub fn bind_keys(cx: &mut App) {
@@ -162,6 +163,16 @@ pub struct PromptInput {
     last_edit_was_typing_burst: bool,
     compact: bool,
     _blink_task: gpui::Task<()>,
+}
+
+impl std::fmt::Debug for PromptInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptInput")
+            .field("content_len", &self.content.len())
+            .field("images", &self.images.len())
+            .field("selected_range", &self.selected_range)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EventEmitter<SubmitPrompt> for PromptInput {}

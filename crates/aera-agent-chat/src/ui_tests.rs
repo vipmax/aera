@@ -648,3 +648,130 @@ fn test_multiline_run_command_renders_as_single_line_row(cx: &mut TestAppContext
         );
     });
 }
+
+#[gpui::test]
+fn test_permission_card_layout_and_cancellation(cx: &mut TestAppContext) {
+    use crate::acp_client::{PermissionKind, PermissionOptionChoice};
+    use crate::chat_view::{
+        PendingPermission, primary_allow_option_index, should_stack_permission_options,
+    };
+
+    let compact_opts = vec![
+        PermissionOptionChoice {
+            option_id: "always".to_string(),
+            name: "Allow always".to_string(),
+            kind: PermissionKind::AllowAlways,
+        },
+        PermissionOptionChoice {
+            option_id: "once".to_string(),
+            name: "Allow once".to_string(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOptionChoice {
+            option_id: "reject".to_string(),
+            name: "Reject".to_string(),
+            kind: PermissionKind::RejectOnce,
+        },
+    ];
+    assert!(!should_stack_permission_options(&compact_opts));
+    assert_eq!(primary_allow_option_index(&compact_opts), Some(1));
+
+    let long_opts = vec![
+        PermissionOptionChoice {
+            option_id: "o1".to_string(),
+            name: "Commit everything in a single clean commit (without draft icons)".to_string(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOptionChoice {
+            option_id: "o2".to_string(),
+            name: "Split changes into 2-3 logical commits".to_string(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOptionChoice {
+            option_id: "o3".to_string(),
+            name: "Include all files including draft icons".to_string(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOptionChoice {
+            option_id: "o4".to_string(),
+            name: "No, I will commit manually".to_string(),
+            kind: PermissionKind::RejectOnce,
+        },
+    ];
+    assert!(should_stack_permission_options(&long_opts));
+    assert_eq!(primary_allow_option_index(&long_opts), Some(0));
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+    let (view, cx) = cx.add_window_view(ChatView::new);
+
+    let composer_ix = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        view.read(cx).model.items.len()
+    });
+    let base_composer_h = cx.update(|_, cx| {
+        view.read(cx)
+            .row_bounds(composer_ix)
+            .expect("base composer bounds")
+            .size
+            .height
+    });
+
+    let (tx1, rx1) = async_channel::bounded(1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.pending_permission = Some(PendingPermission {
+                title: "Run cargo test --workspace?".to_string(),
+                tool_kind: Some("Run".to_string()),
+                detail: Some("cargo test --workspace".to_string()),
+                options: compact_opts,
+                reply: tx1,
+            });
+            v.remeasure_composer_row();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        let with_perm_h = view
+            .read(cx)
+            .row_bounds(composer_ix)
+            .expect("composer bounds with permission")
+            .size
+            .height;
+        assert!(
+            with_perm_h > base_composer_h + px(60.),
+            "permission card should expand inline row above composer: base={base_composer_h:?}, with_perm={with_perm_h:?}"
+        );
+        view.update(cx, |v, cx| {
+            v.respond_permission(Some("once".to_string()), cx)
+        });
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).pending_permission.is_none());
+        let restored_h = view
+            .read(cx)
+            .row_bounds(composer_ix)
+            .expect("restored composer bounds")
+            .size
+            .height;
+        assert_eq!(restored_h, base_composer_h);
+    });
+    assert_eq!(rx1.try_recv().ok(), Some(Some("once".to_string())));
+
+    let (tx2, rx2) = async_channel::bounded(1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.pending_permission = Some(PendingPermission {
+                title: "Commit changes on main?".to_string(),
+                tool_kind: None,
+                detail: None,
+                options: long_opts,
+                reply: tx2,
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        view.update(cx, |v, cx| v.cancel_turn(cx));
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).pending_permission.is_none());
+    });
+    assert_eq!(rx2.try_recv().ok(), Some(None));
+}

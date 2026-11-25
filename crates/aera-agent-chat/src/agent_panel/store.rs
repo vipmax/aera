@@ -47,6 +47,13 @@ pub struct SessionPersistenceCallbacks {
     pub delete: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
+impl std::fmt::Debug for SessionPersistenceCallbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionPersistenceCallbacks")
+            .finish_non_exhaustive()
+    }
+}
+
 pub(super) fn unix_now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -81,6 +88,19 @@ pub struct AgentSession {
     pub(super) last_seen_msg_count: usize,
     pub last_persisted_count: usize,
     pub chat: Entity<ChatView>,
+}
+
+impl std::fmt::Debug for AgentSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSession")
+            .field("id", &self.id)
+            .field("short_id", &self.short_id)
+            .field("persistent_id", &self.persistent_id)
+            .field("agent_name", &self.agent_name)
+            .field("profile", &self.profile)
+            .field("cwd", &self.cwd)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AgentSession {
@@ -183,6 +203,16 @@ pub struct AgentSessionStore {
     install_tasks: Vec<gpui::Task<()>>,
     _auto_update_task: Option<gpui::Task<()>>,
     _chat_subscriptions: Vec<(usize, Subscription)>,
+}
+
+impl std::fmt::Debug for AgentSessionStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSessionStore")
+            .field("sessions", &self.sessions.len())
+            .field("saved_sessions", &self.saved_sessions.len())
+            .field("repo_name", &self.repo_name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EventEmitter<ConfigMenuOpened> for AgentSessionStore {}

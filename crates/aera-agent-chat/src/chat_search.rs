@@ -18,6 +18,7 @@ pub struct ChatSearchResults {
     pub current: Option<usize>,
 }
 
+#[derive(Debug)]
 pub struct ChatSearchState {
     pub open: bool,
     pub input: Entity<PromptInput>,
@@ -222,7 +223,7 @@ mod tests {
         code_item.raw_text = "cargo test -p aera".into();
 
         let items = vec![text_item, code_item];
-        let res = recompute_matches(&items, "cargo", Some(1)).unwrap();
+        let res = recompute_matches(&items, "cargo", Some(1)).expect("matches should exist");
         assert_eq!(res.matches.len(), 2);
         assert_eq!(res.current, Some(1));
         assert_eq!(res.matches[0].item_idx, 0);

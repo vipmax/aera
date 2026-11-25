@@ -213,6 +213,15 @@ pub struct AgentPanel {
     _store_menu_sub: Subscription,
 }
 
+impl std::fmt::Debug for AgentPanel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentPanel")
+            .field("active_session", &self.active_session)
+            .field("last_selected", &self.last_selected)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AgentPanel {
     /// Creates a panel backed by a shared [`AgentSessionStore`].
     pub fn new(store: Entity<AgentSessionStore>, cx: &mut Context<Self>) -> Self {

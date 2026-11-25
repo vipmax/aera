@@ -41,7 +41,7 @@ pub fn initial_mock_notifications(session_id: &SessionId) -> Vec<SessionNotifica
         user_notification(
             &sid,
             "u-1",
-            "Разбери, как у нас сейчас устроена виртуализация ленты и какие в ней ограничения?",
+            "Break down how timeline virtualization currently works and what its limitations are.",
         ),
         SessionNotification::new(
             sid.clone(),
@@ -70,82 +70,82 @@ pub fn initial_mock_notifications(session_id: &SessionId) -> Vec<SessionNotifica
             sid.clone(),
             SessionUpdate::AgentMessageChunk(text_chunk(
                 "a-1",
-                r#"### В чём ограничения текущего подхода
+                r#"### Limitations of the current approach
 
-- **Память не освобождается при скролле**: пула переиспользования нет (`prepareForReuse()` в чате не используется). Все `AgentMessageCell`, `orderedAssistantViews` и уже созданные [`MultiBufferEditorView`](file:///src/detail_view.rs#L118) остаются жить в RAM.
-- **Один огромный markdown-блок не режется по строкам**: если ассистент выдал полотно текста в одном блоке без разбивки, весь контейнер рендерится целиком.
-- **Полный проход при ресайзе/апдейте**: [`layoutContent(for:)`](file:///src/chat_list.rs#L42) при пересчёте пробегает `0..<orderedCells.count` (спасает только кэширование высоты по ширине).
-- **Мелкий лишний churn**: `rebuildMarkdownViews` сначала всё равно монтирует блоки, а затем visibility-pass тут же снимает ушедшие за экран."#,
+- **Memory is not reclaimed while scrolling**: there is no reuse pool (`prepareForReuse()` is unused in chat). Every `AgentMessageCell`, `orderedAssistantViews`, and created [`MultiBufferEditorView`](file:///src/detail_view.rs#L118) stays resident in RAM.
+- **Large markdown blocks are not split by line**: if an assistant emits a long wall of text in a single block without breaks, the entire container renders at once.
+- **Full pass on resize/update**: [`layoutContent(for:)`](file:///src/chat_list.rs#L42) scans `0..<orderedCells.count` on recomputation (only cached heights per width keep it fast).
+- **Minor extra churn**: `rebuildMarkdownViews` initially mounts blocks before the visibility pass detaches off-screen views."#,
             )),
         ),
-        user_notification(&sid, "u-2", "виртуализация???"),
+        user_notification(&sid, "u-2", "virtualization details?"),
         completed_shell_tool(
             &sid,
             "sh-1",
-            "sed -n '900,1290p' /Users/max/.anydiff/Sources/AnyDiffUI/Agent/AgentChatScrollView.swift",
+            "sed -n '900,1290p' Sources/AgentUI/Agent/AgentChatScrollView.swift",
             "900: func updateVisibleCells(in rect: CGRect, force: Bool = false) { ... }",
         ),
         completed_shell_tool(
             &sid,
             "sh-2",
-            "sed -n '280,450p' /Users/max/.anydiff/Sources/AnyDiffUI/Agent/AgentToolCardView.swift",
+            "sed -n '280,450p' Sources/AgentUI/Agent/AgentToolCardView.swift",
             "280: final class AgentToolCardView: NSView { ... }",
         ),
         completed_shell_tool(
             &sid,
             "sh-3",
-            "rg -n \"prepareForReuse\" /Users/max/dev/anydiff-swift/perf-agent-scroll/Sources/",
+            "rg -n \"prepareForReuse\" perf-agent-scroll/Sources/",
             "No matches in AgentChatScrollView.swift",
         ),
         completed_shell_tool(
             &sid,
             "sh-4",
-            "sed -n '710,920p' /Users/max/.anydiff/Sources/AnyDiffUI/Agent/AgentToolCardView.swift",
+            "sed -n '710,920p' Sources/AgentUI/Agent/AgentToolCardView.swift",
             "710: func installVirtualizedDetailView() { ... }",
         ),
         completed_shell_tool(
             &sid,
             "sh-5",
-            "rg -n \"updateVisible|orderedAssistantViews\" Sources/AnyDiffUI/Agent/AgentToolCardView.swift",
+            "rg -n \"updateVisible|orderedAssistantViews\" Sources/AgentUI/Agent/AgentToolCardView.swift",
             "112: private var orderedAssistantViews: [NSView] = []",
         ),
         completed_shell_tool(
             &sid,
             "sh-6",
-            "rg -n \"updateVisible|orderedAssistantViews\" perf-agent-scroll/Sources/AnyDiffUI/",
+            "rg -n \"updateVisible|orderedAssistantViews\" perf-agent-scroll/Sources/AgentUI/",
             "214: func updateVisibleAssistantViews(in visibleRect: CGRect)",
         ),
         completed_shell_tool(
             &sid,
             "sh-7",
-            "sed -n '1275,1425p' /Users/max/.anydiff/Sources/AnyDiffUI/Agent/AgentContentBlocks.swift",
+            "sed -n '1275,1425p' Sources/AgentUI/Agent/AgentContentBlocks.swift",
             "1275: struct AgentMarkdownBlock { ... }",
         ),
         completed_shell_tool(
             &sid,
             "sh-8",
-            "sed -n '1275,1425p' /Users/max/.anydiff/Sources/AnyDiffUI/Agent/AgentMessageCellLayout.swift",
+            "sed -n '1275,1425p' Sources/AgentUI/Agent/AgentMessageCellLayout.swift",
             "1275: final class AgentMessageCellLayout { ... }",
         ),
         completed_shell_tool(
             &sid,
             "sh-9",
-            "sed -n '1210,1275p' /Users/max/.anydiff/Sources/AnyDiffUI/Agent/AgentToolCardView.swift",
+            "sed -n '1210,1275p' Sources/AgentUI/Agent/AgentToolCardView.swift",
             "1210: func applyAssistantViewLayout(frames: [CGRect]) { ... }",
         ),
         SessionNotification::new(
             sid.clone(),
             SessionUpdate::AgentMessageChunk(text_chunk(
                 "a-2",
-                r#"В `perf/agent-scroll` сделана **не классическая cell-recycling виртуализация** (как в `NSTableView` с пулом переиспользования и `prepareForReuse()`), а **3-уровневый viewport culling** (`addSubview / removeFromSuperview` + ленивый layout).
+                r#"In `perf/agent-scroll`, virtualization is **not classic cell recycling** (like `NSTableView` with a reuse pool and `prepareForReuse()`), but **3-level viewport culling** (`addSubview / removeFromSuperview` + lazy layout).
 
-### Как это реально работает
+### How it actually works
 
-1. **Уровень 1 — сообщения в [`AgentChatDocumentView`](file:///Sources/AnyDiffUI/Agent/AgentChatScrollView.swift#L900)**: [`AgentChatDocumentView`](file:///Sources/AnyDiffUI/Agent/AgentChatScrollView.swift#L900) хранит все [`AgentMessageCell`](file:///Sources/AnyDiffUI/Agent/AgentMessageCellLayout.swift#L1275) в памяти (`cells / orderedCells`). [`updateVisibleCells(in:force:)`](file:///Sources/AnyDiffUI/Agent/AgentChatScrollView.swift#L900) бинарным поиском по `frame` (с буфером `350pt` и гистерезисом `96pt`) монтирует видимые ячейки и снимает ушедшие за экран.
-2. **Уровень 2 — блоки внутри длинного сообщения ассистента**: вместо рендера целиком считаются только высоты видимых блоков и монтируются только попавшие в окно просмотра.
+1. **Level 1 — messages in [`AgentChatDocumentView`](file:///Sources/AgentUI/Agent/AgentChatScrollView.swift#L900)**: [`AgentChatDocumentView`](file:///Sources/AgentUI/Agent/AgentChatScrollView.swift#L900) keeps all [`AgentMessageCell`](file:///Sources/AgentUI/Agent/AgentMessageCellLayout.swift#L1275) instances in memory (`cells / orderedCells`). [`updateVisibleCells(in:force:)`](file:///Sources/AgentUI/Agent/AgentChatScrollView.swift#L900) binary-searches by `frame` (with a `350pt` buffer and `96pt` hysteresis) to mount visible cells and detach off-screen ones.
+2. **Level 2 — blocks inside long assistant messages**: instead of rendering the whole message, only visible block heights are measured and only in-viewport blocks are mounted.
 
 ```rust
-// Чистый GPUI: без QML, с рендером прямо на Metal
+// Pure GPUI: no QML, rendered directly on Metal
 list(self.list_state.clone(), move |ix, window, cx| {
     render_chat_block(ix, window, cx)
 })
@@ -155,7 +155,7 @@ list(self.list_state.clone(), move |ix, window, cx| {
         user_notification(
             &sid,
             "u-3",
-            "А как в ACP (`agent-client-protocol`) правильно прокидывать группы тулов, стриминг и диффы?",
+            "And how should ACP (`agent-client-protocol`) handle tool groups, streaming, and diffs?",
         ),
         SessionNotification::new(
             sid.clone(),
@@ -177,7 +177,7 @@ list(self.list_state.clone(), move |ix, window, cx| {
             SessionUpdate::ToolCall(
                 ToolCall::new(
                     "tc-11",
-                    "Edit src/model.rs — группировка последовательных ToolCall в worked (...)",
+                    "Edit src/model.rs — group consecutive ToolCalls into worked (...)",
                 )
                 .name("edit_file")
                 .kind(ToolKind::Edit)
@@ -194,18 +194,18 @@ list(self.list_state.clone(), move |ix, window, cx| {
         completed_shell_tool(
             &sid,
             "tc-12",
-            "cargo test --package aera-rust-gpui",
+            "cargo test --package aera-agent-chat",
             "test result: ok. 3 passed; 0 failed",
         ),
         SessionNotification::new(
             sid.clone(),
             SessionUpdate::AgentMessageChunk(text_chunk(
                 "a-3",
-                r#"Последовательные вызовы тулов в одном ходе автоматически собираются в сворачиваемую группу вида `worked (9 shell)` или `worked (1 read, 1 edit, 1 shell)`:
+                r#"Consecutive tool calls in a single turn are automatically grouped into a collapsible header like `worked (9 shell)` or `worked (1 read, 1 edit, 1 shell)`:
 
-- При **сворачивании группы** дочерние строки `tool_call` удаляются из `ListState` через `splice()`, оставляя только компактный заголовок `› worked (9 shell)`.
-- При **разворачивании группы** каждая строка `tool_call` вставляется обратно через `splice()`, сохраняя полноценную виртуализацию на уровне `gpui::list`.
-- Каждая отдельная строка тула раскрывается по клику и показывает вывод или diff."#,
+- When **collapsing a group**, child `tool_call` rows are removed from `ListState` via `splice()`, leaving only the compact header `› worked (9 shell)`.
+- When **expanding a group**, each `tool_call` row is re-inserted via `splice()`, preserving full virtualization in `gpui::list`.
+- Clicking any individual tool row expands its output or diff."#,
             )),
         ),
     ];
@@ -231,7 +231,7 @@ pub fn stress_mock_notifications(
         out.push(user_notification(
             &sid,
             &u_id,
-            &format!("Шаг #{n}: проверь скролл, sticky-аватары и группировку тулколов в GPUI."),
+            &format!("Step #{n}: check scrolling, sticky avatars, and tool grouping in GPUI."),
         ));
         out.push(completed_shell_tool(
             &sid,
@@ -271,10 +271,10 @@ pub fn stress_mock_notifications(
             SessionUpdate::AgentMessageChunk(text_chunk(
                 &a_id,
                 &format!(
-                    r#"### Результат проверки шага #{n}
+                    r#"### Step #{n} verification
 
-- Серия из 3 тулколов объединена в группу `worked (2 shell, 1 edit)` — её можно свернуть целиком или кликнуть по любому тулу отдельно.
-- Sticky-аватар держится у верхней кромки на Metal-сцене GPUI вплоть до границы следующего хода."#
+- A sequence of 3 tool calls is grouped into `worked (2 shell, 1 edit)` — you can collapse the whole group or click any tool individually.
+- The sticky avatar stays pinned at the top edge on the GPUI Metal scene until the next turn boundary."#
                 ),
             )),
         ));
@@ -294,7 +294,7 @@ pub fn stress_tools_notifications(
     out.push(user_notification(
         &sid,
         &format!("stress1k-u-{batch_seq}"),
-        &format!("Стресс-тест #{batch_seq}: {tool_count} тулколов подряд и скролл."),
+        &format!("Stress test #{batch_seq}: {tool_count} consecutive tool calls and scroll."),
     ));
 
     for i in 0..tool_count {
@@ -358,7 +358,7 @@ pub fn stress_tools_notifications(
         sid,
         SessionUpdate::AgentMessageChunk(text_chunk(
             &format!("stress1k-a-{batch_seq}"),
-            &format!("Готово: добавлено **{tool_count} тулколов** в одну группу `worked (...)`."),
+            &format!("Done: added **{tool_count} tool calls** into a single `worked (...)` group."),
         )),
     ));
     out
@@ -379,17 +379,17 @@ pub fn mock_stream_steps(
     let plan_with = |last_status: PlanEntryStatus| {
         SessionUpdate::Plan(Plan::new(vec![
             PlanEntry::new(
-                "Принять SessionNotification из agent-client-protocol",
+                "Receive SessionNotification from agent-client-protocol",
                 PlanEntryPriority::High,
                 PlanEntryStatus::Completed,
             ),
             PlanEntry::new(
-                "Сгруппировать подряд идущие ToolCall в worked (...)",
+                "Group consecutive ToolCall items into worked (...)",
                 PlanEntryPriority::High,
                 PlanEntryStatus::Completed,
             ),
             PlanEntry::new(
-                "Отрендерить чанки через gpui::list и sticky-аватары",
+                "Render chunks via gpui::list and sticky avatars",
                 PlanEntryPriority::Medium,
                 last_status,
             ),
@@ -403,7 +403,7 @@ pub fn mock_stream_steps(
                 session_id.clone(),
                 SessionUpdate::AgentThoughtChunk(text_chunk(
                     &thought_id,
-                    &format!("Анализирую запрос «{}» через ACP SessionUpdate...", prompt.trim()),
+                    &format!("Analyzing prompt \"{}\" via ACP SessionUpdate...", prompt.trim()),
                 )),
             ),
         ),
@@ -486,12 +486,12 @@ pub fn mock_stream_steps(
     ];
 
     let chunks = [
-        "Принял запрос и прогнал его через мок-пайплайн **`agent-client-protocol` v1** на чистом **GPUI + Metal**.\n\n",
-        "### Что сейчас отработало\n\n",
-        "- Серия из 3 тулов (`Search` + `Run` + `Edit`) автоматически собралась в группу `worked (...)`.\n",
-        &format!("- Контекст запроса: `{}`\n\n", prompt.replace('`', "'")),
+        "Processed the request through the mock **`agent-client-protocol` v1** pipeline on pure **GPUI + Metal**.\n\n",
+        "### What ran\n\n",
+        "- A sequence of 3 tools (`Search` + `Run` + `Edit`) was grouped automatically into `worked (...)`.\n",
+        &format!("- Prompt context: `{}`\n\n", prompt.replace('`', "'")),
         "```rust\nSessionNotification::new(session_id, SessionUpdate::AgentMessageChunk(chunk))\n```\n\n",
-        "Весь рендер идёт чистым Rust-кодом на GPU без QML и без сторонних UI-китов.",
+        "Everything renders in pure Rust on the GPU without external UI toolkits.",
     ];
 
     for part in chunks {

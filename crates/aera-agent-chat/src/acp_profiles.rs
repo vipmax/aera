@@ -1,7 +1,6 @@
 //! Isolated agent account profiles stored under `~/aera/profiles/<profile_id>`.
 //!
-//! Ported from AnyDiff's `AgentProfileService` so each agent can have multiple
-//! isolated accounts (e.g. Work / Personal) with separate `GEMINI_HOME`,
+//! Gives each agent multiple isolated accounts (e.g. Work / Personal) with separate `GEMINI_HOME`,
 //! `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `AERA_PROFILE_DIR`.
 
 use std::collections::BTreeMap;

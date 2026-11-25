@@ -2,7 +2,7 @@
 
 A GPU-accelerated, panel-based workspace and AI coding shell built on [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui).
 
-Three resizable panels (`Left`, `Center`, `Right`) can each host a workspace module —
+Three resizable panels (`Left`, `Center`, `Right`) can each host any workspace module —
 `Changes`, `Editor`, `Agent`, `Files`, `History`, or `Terminal` — with 30 built-in colour themes.
 
 ## Features
@@ -10,14 +10,15 @@ Three resizable panels (`Left`, `Center`, `Right`) can each host a workspace mod
 * **Resizable 3-panel workspace**: Toggle left, center, and right panels independently, drag dividers to resize, and preserve preferred panel widths across window resizes and restarts.
 * **Projects, branches & worktrees**: Toolbar project switcher (`⌘O`, recent projects, path input, or folder drag-and-drop onto the window) and branch/worktree popover to compare against any local branch or create git worktrees.
 * **Live Changes & Multi-Buffer Diff Viewer**: Debounced repository watcher (`notify`), searchable modified-files list (`Changes`), and a virtualized multi-buffer unified diff viewer (`Editor`, powered by `aera-multibuffer`) with syntax highlighting, intra-line word diff highlighting, collapsible file headers, fold gaps, and keyboard/mouse selection.
+* **Project Files & Global Search**: Lazy, virtualized repository file tree (`Files`) with live file filtering and a project-wide search & replace view powered by `aera-multibuffer`.
+* **Git History Graph**: Topological commit graph (`History`) with multi-lane rails, commit details, and diff inspection.
+* **Integrated Terminal (`aera-terminal`)**: Built-in PTY terminal (`Terminal`) supporting both MultiBuffer block mode (command/output blocks with shell completion) and Interactive PTY mode with ANSI/VT screen emulation, selection, and search.
 * **AI Agent Chat (`aera-agent-chat`)**:
   * [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) client and online registry installer, plus a built-in mock agent.
   * Isolated account profiles under `~/aera/profiles/<id>` (`GEMINI_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AERA_PROFILE_DIR`).
   * Shared `AgentSessionStore` so multiple `Agent` panels can run or view sessions side-by-side, with session search, history restore, and worktree targeting.
-  * Streaming markdown, collapsible tool-call blocks with embedded multibuffer diffs, permission prompts, model/config selectors, clickable file links, image paste/attachments, avatar customization, and double-`Esc` turn cancellation.
-* **SQLite persistence**: Panel layout, recent projects, agent profiles/settings, and chat sessions are stored in `~/aera/aera.db`.
-
-> `Changes`, `Editor`, and `Agent` are implemented; `Files`, `History`, and `Terminal` currently use the placeholder panel list.
+  * Streaming markdown, collapsible tool-call blocks with embedded multibuffer diffs, permission prompts, model/config selectors, clickable file links, normalized image paste/attachments, avatar customization, and double-`Esc` turn cancellation.
+* **SQLite persistence**: Panel layout, recent projects, agent profiles/settings, compressed chat sessions, and content-addressed image blobs are stored in `~/aera/aera.db`.
 
 ## Run
 
@@ -61,22 +62,27 @@ Drag dividers between panels to resize them, or drop a directory onto the window
 ```
 .
 ├── src/
-│   ├── main.rs         window setup only
-│   ├── app.rs          root view: toolbar, popovers, panels, dividers, key bindings, menus
-│   ├── workspace.rs    panel state, content assignment, drag-to-resize rules
-│   ├── layout.rs       pure width maths (no UI dependencies)
-│   ├── panel.rs        PanelView component and PanelEvent
-│   ├── empty_panel.rs  the content picker (responsive card grid / list)
-│   ├── content.rs      PanelContent: titles, icons, accent colours
-│   ├── git.rs          git status, branch/worktree operations, diff parsing into MultiBuffer
-│   ├── watcher.rs      debounced filesystem & git state watcher
-│   ├── storage.rs      SQLite persistence (~/aera/aera.db)
-│   ├── widgets.rs      ActionChip, IconButton
-│   ├── icons.rs        embedded SVG icons
-│   └── theme/          Theme struct and 30 built-in palettes
+│   ├── main.rs           window setup only
+│   ├── app.rs            root view: toolbar, popovers, panels, dividers, key bindings, menus
+│   ├── workspace.rs      panel state, content assignment, drag-to-resize rules
+│   ├── layout.rs         pure width maths (no UI dependencies)
+│   ├── panel.rs          PanelView component and PanelEvent
+│   ├── empty_panel.rs    the content picker (responsive card grid / list)
+│   ├── content.rs        PanelContent: titles, icons, accent colours
+│   ├── files.rs          lazy file tree state and directory/file loaders
+│   ├── git.rs            git status, branch/worktree operations, diff parsing into MultiBuffer
+│   ├── global_search.rs  project-wide search overlay and results view
+│   ├── history.rs        topological Git commit graph layout engine
+│   ├── history_view.rs   History panel UI, commit details, and context menu
+│   ├── watcher.rs        debounced filesystem & git state watcher
+│   ├── storage.rs        SQLite persistence (~/aera/aera.db)
+│   ├── widgets.rs        ActionChip, IconButton
+│   ├── icons.rs          embedded SVG icons
+│   └── theme/            Theme struct and 30 built-in palettes
 └── crates/
-    ├── aera-agent-chat/   reusable GPUI agent chat view, ACP client/registry/profiles, markdown & input
-    └── aera-multibuffer/  virtualized GPUI multi-buffer & unified diff viewer with syntax & word-diff highlighting
+    ├── aera-agent-chat/  reusable GPUI agent chat view, ACP client/registry/profiles, markdown & input
+    ├── aera-multibuffer/ virtualized GPUI multi-buffer & unified diff viewer with syntax & word-diff highlighting
+    └── aera-terminal/    integrated GPUI terminal with block mode, interactive PTY mode, and completion
 ```
 
 The design keeps behaviour out of the rendering code:
@@ -95,9 +101,8 @@ The design keeps behaviour out of the rendering code:
 ```sh
 cargo test --workspace                                # unit tests
 cargo clippy --workspace --all-targets -- -D warnings # lints (pedantic is enabled in Cargo.toml)
-cargo fmt --check                                     # formatting
+cargo fmt --all -- --check                            # formatting
 ```
 
 `gpui` is pinned to an exact `zed` revision in `Cargo.toml` and `Cargo.lock` is
 committed, so builds are reproducible. Update the revision deliberately.
-

@@ -1,5 +1,4 @@
-//! Hardware-accelerated-looking multi-color glowing aura around the working agent avatar,
-//! matching `AgentAvatarAuraView` in `anydiff-swift`.
+//! Multi-color glowing aura around the active working agent avatar.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::{Arc, OnceLock};
@@ -41,7 +40,7 @@ const fn hex_rgb(hex: u32) -> [f32; 3] {
     ]
 }
 
-/// Padding outside the avatar on each side, matching `anydiff-swift`.
+/// Padding outside the avatar on each side for the glowing aura ring.
 pub fn aura_padding(avatar_size: f32) -> f32 {
     (avatar_size * 0.30).ceil().clamp(6.0, 9.0)
 }

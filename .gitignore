@@ -1,4 +1,6 @@
 /target
 /tmp
 /dist
+/.blaze/
+/skills/
 .DS_Store

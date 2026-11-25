@@ -15,8 +15,8 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
     SessionConfigOption as AcpSchemaConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
-    SessionNotification, SetSessionConfigOptionRequest, WriteTextFileRequest,
-    WriteTextFileResponse,
+    SessionNotification, SetSessionConfigOptionRequest, ToolCallUpdateFields, ToolKind,
+    WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent};
 use futures::FutureExt as _;
@@ -45,12 +45,20 @@ impl AcpLaunchConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+    Other,
+}
+
 #[derive(Debug, Clone)]
 pub struct PermissionOptionChoice {
     pub option_id: String,
     pub name: String,
-    pub is_allow: bool,
-    pub is_reject: bool,
+    pub kind: PermissionKind,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +85,8 @@ pub enum AcpEvent {
     },
     PermissionPrompt {
         title: String,
+        tool_kind: Option<String>,
+        detail: Option<String>,
         options: Vec<PermissionOptionChoice>,
         reply: async_channel::Sender<Option<String>>,
     },
@@ -175,20 +185,15 @@ pub async fn run_acp_connection(
                     .title
                     .clone()
                     .unwrap_or_else(|| "Permission Request".to_string());
+                let tool_kind = permission_tool_kind_label(request.tool_call.fields.kind);
+                let detail = extract_permission_detail(&request.tool_call.fields, &title);
                 let options: Vec<PermissionOptionChoice> = request
                     .options
                     .iter()
                     .map(|opt| PermissionOptionChoice {
                         option_id: opt.option_id.0.to_string(),
                         name: opt.name.clone(),
-                        is_allow: matches!(
-                            opt.kind,
-                            PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
-                        ),
-                        is_reject: matches!(
-                            opt.kind,
-                            PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
-                        ),
+                        kind: map_permission_kind(opt.kind),
                     })
                     .collect();
 
@@ -196,6 +201,8 @@ pub async fn run_acp_connection(
                 if perm_tx
                     .send(AcpEvent::PermissionPrompt {
                         title,
+                        tool_kind,
+                        detail,
                         options,
                         reply: reply_tx,
                     })
@@ -433,4 +440,55 @@ fn slice_file_lines(raw: &str, line: Option<u32>, limit: Option<u32>) -> String 
         None => lines.len(),
     };
     lines[start_idx..end_idx].concat()
+}
+
+fn map_permission_kind(kind: PermissionOptionKind) -> PermissionKind {
+    match kind {
+        PermissionOptionKind::AllowOnce => PermissionKind::AllowOnce,
+        PermissionOptionKind::AllowAlways => PermissionKind::AllowAlways,
+        PermissionOptionKind::RejectOnce => PermissionKind::RejectOnce,
+        PermissionOptionKind::RejectAlways => PermissionKind::RejectAlways,
+        _ => PermissionKind::Other,
+    }
+}
+
+fn permission_tool_kind_label(kind: Option<ToolKind>) -> Option<String> {
+    let label = match kind? {
+        ToolKind::Execute => "Run",
+        ToolKind::Edit => "Edit",
+        ToolKind::Read => "Read",
+        ToolKind::Search => "Search",
+        ToolKind::Delete => "Delete",
+        ToolKind::Move => "Move",
+        ToolKind::Fetch => "Fetch",
+        ToolKind::SwitchMode => "Mode",
+        ToolKind::Think | ToolKind::Other => return None,
+        _ => return None,
+    };
+    Some(label.to_string())
+}
+
+fn extract_permission_detail(fields: &ToolCallUpdateFields, title: &str) -> Option<String> {
+    if let Some(raw_input) = &fields.raw_input {
+        for key in ["command", "cmd", "path", "file_path"] {
+            if let Some(val) = raw_input.get(key).and_then(|v| v.as_str()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && !title.contains(trimmed) {
+                    return Some(trimmed.chars().take(240).collect());
+                }
+            }
+        }
+    }
+    if let Some(locations) = &fields.locations {
+        let joined: Vec<String> = locations
+            .iter()
+            .map(|loc| loc.path.display().to_string())
+            .filter(|path| !path.is_empty() && !title.contains(path.as_str()))
+            .take(3)
+            .collect();
+        if !joined.is_empty() {
+            return Some(joined.join(", "));
+        }
+    }
+    None
 }

@@ -30,7 +30,7 @@ pub enum AvatarPopoverTab {
     ChatSizes,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AvatarEditDraft {
     pub bytes: Vec<u8>,
     pub img_w: u32,
@@ -96,6 +96,7 @@ impl AvatarEditDraft {
     }
 }
 
+#[derive(Debug)]
 pub struct AvatarPopoverState {
     pub anchor: Point<Pixels>,
     pub active_tab: AvatarPopoverTab,

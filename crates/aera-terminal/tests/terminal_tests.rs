@@ -641,12 +641,12 @@ fn block_session_strips_pty_crlf_around_markers() {
 
     session.execute("pwd");
     let pty_output = format!(
-        "\r\n{start_marker}\r\n/Users/max/dev/aera\r\n\r\n{prompt_marker}:0:/Users/max/dev/aera\r\n"
+        "\r\n{start_marker}\r\n/workspace/aera\r\n\r\n{prompt_marker}:0:/workspace/aera\r\n"
     );
     session.handle_pty_event(PtyEvent::Output(pty_output.into_bytes()));
 
     assert_eq!(session.blocks[0].lines.len(), 1);
-    assert_eq!(session.blocks[0].lines[0].raw_text, "/Users/max/dev/aera");
+    assert_eq!(session.blocks[0].lines[0].raw_text, "/workspace/aera");
 }
 
 #[test]

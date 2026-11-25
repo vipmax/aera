@@ -41,6 +41,17 @@ pub struct RenderedTextBlock {
     pub links: Vec<MarkdownLink>,
 }
 
+impl std::fmt::Debug for RenderedTextBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderedTextBlock")
+            .field("item_id", &self.item_id)
+            .field("idx", &self.idx)
+            .field("bounds", &self.bounds)
+            .field("links", &self.links)
+            .finish_non_exhaustive()
+    }
+}
+
 type RowBoundsRegistry = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
 type TextBlocksRegistry = Rc<RefCell<Vec<RenderedTextBlock>>>;
 type MouseMoveCallback = Box<dyn FnMut(&MouseMoveEvent, &mut Window, &mut App) + 'static>;
@@ -53,6 +64,12 @@ pub struct PrepaintReset {
     row_bounds: RowBoundsRegistry,
     on_move: Option<MouseMoveCallback>,
     on_up: Option<MouseUpCallback>,
+}
+
+impl std::fmt::Debug for PrepaintReset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrepaintReset").finish_non_exhaustive()
+    }
 }
 
 impl PrepaintReset {
@@ -137,6 +154,14 @@ pub struct PostListSync {
     list_state: ListState,
     show_scrollbar: bool,
     on_prepaint: Option<PrepaintCallback>,
+}
+
+impl std::fmt::Debug for PostListSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostListSync")
+            .field("show_scrollbar", &self.show_scrollbar)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PostListSync {
@@ -244,6 +269,14 @@ pub struct TrackRowBounds<E> {
     row_bounds: RowBoundsRegistry,
 }
 
+impl<E> std::fmt::Debug for TrackRowBounds<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackRowBounds")
+            .field("row_idx", &self.row_idx)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<E> TrackRowBounds<E> {
     pub fn new(row_idx: usize, row_bounds: RowBoundsRegistry, inner: E) -> Self {
         Self {
@@ -323,6 +356,17 @@ pub struct SelectableText {
     sel_range: Option<Range<usize>>,
     search_results: Option<ChatSearchResults>,
     registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
+}
+
+impl std::fmt::Debug for SelectableText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectableText")
+            .field("item_id", &self.item_id)
+            .field("item_idx", &self.item_idx)
+            .field("links", &self.links)
+            .field("sel_range", &self.sel_range)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SelectableText {
@@ -535,6 +579,15 @@ pub fn parse_markdown_inline_with_links(
     base_color: Hsla,
     bold_color: Hsla,
 ) -> (String, HighlightRuns, Vec<MarkdownLink>) {
+    parse_markdown_inline_with_links_streaming(src, base_color, bold_color, false)
+}
+
+pub fn parse_markdown_inline_with_links_streaming(
+    src: &str,
+    base_color: Hsla,
+    bold_color: Hsla,
+    allow_incomplete_links: bool,
+) -> (String, HighlightRuns, Vec<MarkdownLink>) {
     let mut trimmed = src.trim_end();
     for prefix in ["### ", "## ", "# "] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
@@ -548,9 +601,12 @@ pub fn parse_markdown_inline_with_links(
     let mut links: Vec<MarkdownLink> = Vec::new();
     parse_inline_span(
         trimmed,
-        bold_color,
-        false,
-        false,
+        InlineParseCtx {
+            bold_color,
+            bold: false,
+            italic: false,
+            allow_incomplete_links,
+        },
         &mut plain,
         &mut highlights,
         &mut links,
@@ -617,23 +673,30 @@ fn fill_span_gaps(
     highlights[prev_hl_len..].sort_by_key(|(r, _)| r.start);
 }
 
-fn parse_inline_span(
-    src: &str,
+#[derive(Clone, Copy)]
+struct InlineParseCtx {
     bold_color: Hsla,
     bold: bool,
     italic: bool,
+    allow_incomplete_links: bool,
+}
+
+fn parse_inline_span(
+    src: &str,
+    ctx: InlineParseCtx,
     plain: &mut String,
     highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
     links: &mut Vec<MarkdownLink>,
 ) {
     let bytes = src.as_bytes();
     let mut i = 0;
-    let font_weight = bold.then_some(FontWeight::BOLD);
-    let font_style = italic.then_some(FontStyle::Italic);
+    let font_weight = ctx.bold.then_some(FontWeight::BOLD);
+    let font_style = ctx.italic.then_some(FontStyle::Italic);
 
     while i < bytes.len() {
         if bytes[i] == b'['
-            && let Some((label, url, consumed)) = parse_markdown_link(&src[i..])
+            && let Some((label, url, consumed)) =
+                parse_markdown_link(&src[i..], ctx.allow_incomplete_links)
         {
             let start = plain.len();
             plain.push_str(label);
@@ -654,29 +717,41 @@ fn parse_inline_span(
                         ..Default::default()
                     },
                 ));
-                links.push(MarkdownLink {
-                    range: start..end,
-                    url: url.to_string(),
-                });
+                if let Some(url) = url {
+                    links.push(MarkdownLink {
+                        range: start..end,
+                        url: url.to_string(),
+                    });
+                }
             }
             i += consumed;
             continue;
         }
         if bytes[i..].starts_with(b"**")
-            && !bold
+            && !ctx.bold
             && let Some(end_rel) = src[i + 2..].find("**")
         {
             let inner = &src[i + 2..i + 2 + end_rel];
             let start = plain.len();
             let prev_hl_len = highlights.len();
-            parse_inline_span(inner, bold_color, true, italic, plain, highlights, links);
+            parse_inline_span(
+                inner,
+                InlineParseCtx {
+                    bold: true,
+                    allow_incomplete_links: false,
+                    ..ctx
+                },
+                plain,
+                highlights,
+                links,
+            );
             let end = plain.len();
             fill_span_gaps(
                 start,
                 end,
                 prev_hl_len,
                 HighlightStyle {
-                    color: Some(bold_color),
+                    color: Some(ctx.bold_color),
                     font_weight: Some(FontWeight::BOLD),
                     font_style,
                     ..Default::default()
@@ -687,7 +762,7 @@ fn parse_inline_span(
             continue;
         }
         if bytes[i] == b'*'
-            && !italic
+            && !ctx.italic
             && !bytes[i..].starts_with(b"**")
             && !src[i + 1..].is_empty()
             && !src[i + 1..].starts_with(char::is_whitespace)
@@ -696,14 +771,24 @@ fn parse_inline_span(
             let inner = &src[i + 1..i + 1 + end_rel];
             let start = plain.len();
             let prev_hl_len = highlights.len();
-            parse_inline_span(inner, bold_color, bold, true, plain, highlights, links);
+            parse_inline_span(
+                inner,
+                InlineParseCtx {
+                    italic: true,
+                    allow_incomplete_links: false,
+                    ..ctx
+                },
+                plain,
+                highlights,
+                links,
+            );
             let end = plain.len();
             fill_span_gaps(
                 start,
                 end,
                 prev_hl_len,
                 HighlightStyle {
-                    color: bold.then_some(bold_color),
+                    color: ctx.bold.then_some(ctx.bold_color),
                     font_weight,
                     font_style: Some(FontStyle::Italic),
                     ..Default::default()
@@ -735,13 +820,15 @@ fn parse_inline_span(
             i += 1 + end_rel + 1;
             continue;
         }
-        let ch = src[i..].chars().next().unwrap();
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
         plain.push(ch);
         i += ch.len_utf8();
     }
 }
 
-fn parse_markdown_link(input: &str) -> Option<(&str, &str, usize)> {
+fn parse_markdown_link(input: &str, allow_incomplete: bool) -> Option<(&str, Option<&str>, usize)> {
     let rest = input.strip_prefix('[')?;
     let mut label_end = None;
     let mut i = 0;
@@ -777,12 +864,6 @@ fn parse_markdown_link(input: &str) -> Option<(&str, &str, usize)> {
             _ => {}
         }
     }
-    let url_end = url_end?;
-    let url = &url_start[..url_end];
-    if url.is_empty() {
-        return None;
-    }
-    let consumed = 1 + label_end + 1 + 1 + url_end + 1;
     let label = raw_label
         .strip_prefix('`')
         .and_then(|s| s.strip_suffix('`'))
@@ -792,7 +873,21 @@ fn parse_markdown_link(input: &str) -> Option<(&str, &str, usize)> {
                 .and_then(|s| s.strip_suffix("**"))
         })
         .unwrap_or(raw_label);
-    Some((label, url, consumed))
+
+    if let Some(url_end) = url_end {
+        let url = &url_start[..url_end];
+        if url.is_empty() {
+            return None;
+        }
+        let consumed = 1 + label_end + 1 + 1 + url_end + 1;
+        Some((label, Some(url), consumed))
+    } else if allow_incomplete && !label.is_empty() {
+        // Streaming link whose URL has started (`[label](partial...`) but `)` has not arrived yet:
+        // render `label` cleanly without flashing raw `(file:///...)` until the closing paren arrives.
+        Some((label, None, input.len()))
+    } else {
+        None
+    }
 }
 
 pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
@@ -1059,7 +1154,7 @@ pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
     }
 
     // Below last visible text block -> end of last block
-    let last = sorted.last().unwrap();
+    let last = sorted.last()?;
     Some(TextAnchor {
         item_id: last.item_id,
         offset: last.plain.len(),
@@ -1109,7 +1204,7 @@ mod tests {
         assert!(text_indices.len() >= 2);
         let first_id = model.items[text_indices[0]].id;
         let second_id = model.items[text_indices[1]].id;
-        let second_plain = plain_text_for_item(&model.items[text_indices[1]]).unwrap();
+        let second_plain = plain_text_for_item(&model.items[text_indices[1]]).expect("text block");
 
         let sel = ChatSelection {
             anchor: TextAnchor {
@@ -1155,5 +1250,31 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(&plain[links[0].range.clone()], "src/git.rs");
         assert_eq!(links[0].url, "file:///tmp/git.rs");
+    }
+
+    #[test]
+    fn hides_incomplete_streaming_link_url_until_closing_paren() {
+        let partial =
+            "- [acp_mock.rs](file:///workspace/crates/aera-agent-chat/src/acp_mock.rs#L85-L14";
+        let (plain_stream, hl_stream, links_stream) =
+            parse_markdown_inline_with_links_streaming(partial, v::c(v::TEXT), v::c(v::FG), true);
+        assert_eq!(plain_stream, "- acp_mock.rs");
+        assert!(links_stream.is_empty());
+        assert_eq!(hl_stream.len(), 1);
+        assert_eq!(hl_stream[0].0, 2..plain_stream.len());
+
+        // Finished messages never hide unclosed links, and spaces invalidate partial link URLs.
+        let (plain_done, _, _) =
+            parse_markdown_inline_with_links_streaming(partial, v::c(v::TEXT), v::c(v::FG), false);
+        assert_eq!(plain_done, partial);
+
+        let with_space = "- [foo](not a url";
+        let (plain_space, _, _) = parse_markdown_inline_with_links_streaming(
+            with_space,
+            v::c(v::TEXT),
+            v::c(v::FG),
+            true,
+        );
+        assert_eq!(plain_space, with_space);
     }
 }

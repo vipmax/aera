@@ -21,7 +21,7 @@ use crate::chat_view::{
 };
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
 use crate::selection::{
-    ResolvedSelection, SelectableText, TrackRowBounds, parse_markdown_inline_with_links,
+    ResolvedSelection, SelectableText, TrackRowBounds, parse_markdown_inline_with_links_streaming,
 };
 use crate::text_input::{INLINE_IMAGE_FALLBACK_SIZE, fit_inline_image_size};
 use crate::theme_vesper as v;
@@ -317,12 +317,14 @@ impl ChatView {
         &self,
         item: &ChatBlockItem,
         is_heading: bool,
+        allow_incomplete_links: bool,
         base_color: Hsla,
         bold_color: Hsla,
     ) -> CachedTextRender {
         let mut cache = self.text_render_cache.borrow_mut();
         if let Some(entry) = cache.get(&item.id)
             && entry.is_heading == is_heading
+            && entry.allow_incomplete_links == allow_incomplete_links
             && entry.base_color == base_color
             && entry.bold_color == bold_color
             && entry.source == item.markdown
@@ -336,14 +338,19 @@ impl ChatView {
         if cache.len() > self.model.items.len() + 64 {
             cache.clear();
         }
-        let (plain_str, highlights, links) =
-            parse_markdown_inline_with_links(&item.markdown, base_color, bold_color);
+        let (plain_str, highlights, links) = parse_markdown_inline_with_links_streaming(
+            &item.markdown,
+            base_color,
+            bold_color,
+            allow_incomplete_links,
+        );
         let plain: SharedString = plain_str.into();
         cache.insert(
             item.id,
             CachedTextBlock {
                 source: item.markdown.clone(),
                 is_heading,
+                allow_incomplete_links,
                 base_color,
                 bold_color,
                 plain: plain.clone(),
@@ -403,8 +410,14 @@ impl ChatView {
         } else {
             (px(13.5), px(20.5), FontWeight::NORMAL, v::c(v::TEXT))
         };
-        let (plain, base_hl, links) =
-            self.cached_text_render(item, is_heading, base_color, v::c(v::FG));
+        let allow_incomplete_links = self.model.is_streaming && idx + 1 == self.model.items.len();
+        let (plain, base_hl, links) = self.cached_text_render(
+            item,
+            is_heading,
+            allow_incomplete_links,
+            base_color,
+            v::c(v::FG),
+        );
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, plain.len()));
         let styled = StyledText::new(plain.clone()).with_highlights(base_hl);
         let selectable = SelectableText::new(
@@ -796,6 +809,17 @@ impl ChatView {
             .pb(px(24.))
             .flex()
             .flex_col()
+            .when_some(self.pending_permission.as_ref(), |d, perm| {
+                d.child(
+                    div()
+                        .w_full()
+                        .pl(px(text_pl))
+                        .pr(px(12.))
+                        .pt(px(4.))
+                        .pb(px(14.))
+                        .child(self.render_permission_card(perm, cx)),
+                )
+            })
             .child(
                 div()
                     .relative()

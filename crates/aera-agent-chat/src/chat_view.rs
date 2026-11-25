@@ -23,7 +23,8 @@ use gpui::{
 };
 
 use crate::acp_client::{
-    AcpCommand, AcpEvent, AcpLaunchConfig, PermissionOptionChoice, run_acp_connection,
+    AcpCommand, AcpEvent, AcpLaunchConfig, PermissionKind, PermissionOptionChoice,
+    run_acp_connection,
 };
 use crate::acp_mock;
 use crate::blocks_ui::AuraState;
@@ -86,6 +87,8 @@ pub(crate) struct ConfigMenuState {
 #[derive(Clone, Debug)]
 pub struct PendingPermission {
     pub title: String,
+    pub tool_kind: Option<String>,
+    pub detail: Option<String>,
     pub options: Vec<PermissionOptionChoice>,
     pub reply: async_channel::Sender<Option<String>>,
 }
@@ -117,6 +120,7 @@ pub(crate) const CHAT_LIST_OVERDRAW: Pixels = px(120.);
 pub(crate) struct CachedTextBlock {
     pub(crate) source: String,
     pub(crate) is_heading: bool,
+    pub(crate) allow_incomplete_links: bool,
     pub(crate) base_color: Hsla,
     pub(crate) bold_color: Hsla,
     pub(crate) plain: SharedString,
@@ -182,10 +186,21 @@ pub struct ChatView {
     pending_replay_clear: bool,
     replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
     acp_cmd_tx: Option<async_channel::Sender<AcpCommand>>,
-    pending_permission: Option<PendingPermission>,
+    pub(crate) pending_permission: Option<PendingPermission>,
     mock_stream_task: Option<gpui::Task<()>>,
     _acp_tasks: Vec<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl std::fmt::Debug for ChatView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatView")
+            .field("agent_id", &self.agent_id)
+            .field("agent_label", &self.agent_label)
+            .field("items", &self.model.items.len())
+            .field("is_streaming", &self.model.is_streaming)
+            .finish_non_exhaustive()
+    }
 }
 
 fn tool_multibuffer_theme() -> aera_multibuffer::MultiBufferTheme {
@@ -581,14 +596,23 @@ impl ChatView {
             }
             AcpEvent::PermissionPrompt {
                 title,
+                tool_kind,
+                detail,
                 options,
                 reply,
             } => {
+                let at_bottom = self.is_at_bottom();
                 self.pending_permission = Some(PendingPermission {
                     title,
+                    tool_kind,
+                    detail,
                     options,
                     reply,
                 });
+                if at_bottom {
+                    self.follow_tail_on_overflow = true;
+                }
+                self.remeasure_composer_row();
             }
             AcpEvent::ConfigOptionsUpdated(opts) => {
                 self.model.config_options = opts;
@@ -613,21 +637,35 @@ impl ChatView {
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
                 self.acp_cmd_tx = None;
-                self.pending_permission = None;
+                if self.pending_permission.take().is_some() {
+                    self.remeasure_composer_row();
+                }
             }
         }
         cx.notify();
     }
 
+    pub(crate) fn remeasure_composer_row(&self) {
+        let idx = self.model.items.len();
+        if idx < self.list_state.item_count() {
+            self.apply_ops(vec![ListOp::Remeasure(idx..idx + 1)]);
+        }
+    }
+
     pub fn respond_permission(&mut self, option_id: Option<String>, cx: &mut Context<Self>) {
         if let Some(perm) = self.pending_permission.take() {
             let _ = perm.reply.try_send(option_id);
+            self.remeasure_composer_row();
             cx.notify();
         }
     }
 
     pub fn cancel_turn(&mut self, cx: &mut Context<Self>) {
         self.last_escape_at = None;
+        if let Some(perm) = self.pending_permission.take() {
+            let _ = perm.reply.try_send(None);
+            self.remeasure_composer_row();
+        }
         if let Some(tx) = &self.acp_cmd_tx {
             let _ = tx.try_send(AcpCommand::Cancel);
         }
@@ -1403,7 +1441,7 @@ impl ChatView {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(v::c(v::FG))
-                            .child("📁 aera-rust-gpui"),
+                            .child("📁 aera"),
                     )
                     .child(div().w(px(1.)).h(px(14.)).bg(v::c(v::BORDER)))
                     .child(
@@ -1590,101 +1628,304 @@ impl ChatView {
     }
 }
 
+pub(crate) fn should_stack_permission_options(options: &[PermissionOptionChoice]) -> bool {
+    if options.len() > 3 {
+        return true;
+    }
+    let total_chars: usize = options.iter().map(|opt| opt.name.chars().count()).sum();
+    total_chars > 64 || options.iter().any(|opt| opt.name.chars().count() > 26)
+}
+
+pub(crate) fn primary_allow_option_index(options: &[PermissionOptionChoice]) -> Option<usize> {
+    options
+        .iter()
+        .position(|opt| opt.kind == PermissionKind::AllowOnce)
+        .or_else(|| {
+            options
+                .iter()
+                .position(|opt| opt.kind == PermissionKind::AllowAlways)
+        })
+        .or_else(|| {
+            options
+                .iter()
+                .position(|opt| opt.kind == PermissionKind::Other)
+        })
+}
+
 impl ChatView {
-    fn render_permission_banner(
+    pub(crate) fn render_permission_card(
         &self,
         perm: &PendingPermission,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let title = SharedString::from(perm.title.clone());
+        let stacked = should_stack_permission_options(&perm.options);
+        let primary_ix = primary_allow_option_index(&perm.options);
+        let has_reject_option = perm.options.iter().any(|opt| {
+            matches!(
+                opt.kind,
+                PermissionKind::RejectOnce | PermissionKind::RejectAlways
+            )
+        });
+        let dismiss_label = if has_reject_option { "Dismiss" } else { "Deny" };
+
+        let options_el = if stacked {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .children(perm.options.iter().enumerate().map(|(ix, opt)| {
+                    let option_id = opt.option_id.clone();
+                    let label = SharedString::from(opt.name.clone());
+                    let is_primary = primary_ix == Some(ix);
+                    let is_reject = matches!(
+                        opt.kind,
+                        PermissionKind::RejectOnce | PermissionKind::RejectAlways
+                    );
+                    let (badge_bg, badge_border, badge_fg) = if is_primary {
+                        (v::c(v::EDIT_PILL_BG), v::c(0x4A3423), v::c(v::PEACH))
+                    } else if is_reject {
+                        (v::c(v::SURFACE), v::c(v::BORDER), v::c(v::RED))
+                    } else {
+                        (v::c(v::SURFACE), v::c(v::BORDER), v::c(v::MUTED))
+                    };
+                    div()
+                        .id(("perm-opt", ix))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(7.))
+                        .bg(v::c(v::CONTROL))
+                        .border_1()
+                        .border_color(if is_primary {
+                            v::c(0x3D2E22)
+                        } else {
+                            v::c(v::BORDER)
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(if is_reject {
+                                v::c(0x241717)
+                            } else {
+                                v::c(v::HOVER)
+                            })
+                            .border_color(if is_reject {
+                                v::c(0x472626)
+                            } else {
+                                v::c(0x3A3A3A)
+                            })
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.respond_permission(Some(option_id.clone()), cx);
+                            }),
+                        )
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .mt(px(1.))
+                                .w(px(18.))
+                                .h(px(18.))
+                                .flex_shrink_0()
+                                .rounded(px(5.))
+                                .bg(badge_bg)
+                                .border_1()
+                                .border_color(badge_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge_fg)
+                                .child(format!("{}", ix + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .line_height(px(17.5))
+                                .text_color(if is_reject {
+                                    v::c(v::MUTED)
+                                } else {
+                                    v::c(v::TEXT)
+                                })
+                                .child(label),
+                        )
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .children(perm.options.iter().enumerate().map(|(ix, opt)| {
+                    let option_id = opt.option_id.clone();
+                    let label = SharedString::from(opt.name.clone());
+                    let is_primary = primary_ix == Some(ix);
+                    let is_reject = matches!(
+                        opt.kind,
+                        PermissionKind::RejectOnce | PermissionKind::RejectAlways
+                    );
+                    let (bg, border, fg, hover_bg, hover_fg) = if is_primary {
+                        (
+                            v::c(v::PEACH),
+                            v::c(v::PEACH),
+                            v::c(v::BG),
+                            gpui::rgb(0xFFD7B5).into(),
+                            v::c(v::BG),
+                        )
+                    } else if is_reject {
+                        (
+                            v::c(v::CONTROL),
+                            v::c(v::BORDER),
+                            v::c(v::MUTED),
+                            v::c(0x281A1A),
+                            v::c(v::RED),
+                        )
+                    } else {
+                        (
+                            v::c(v::CONTROL),
+                            v::c(v::BORDER),
+                            v::c(v::FG),
+                            v::c(v::HOVER),
+                            v::c(v::FG),
+                        )
+                    };
+                    div()
+                        .id(("perm-opt", ix))
+                        .px(px(11.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .text_color(fg)
+                        .text_size(px(12.))
+                        .font_weight(if is_primary {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.respond_permission(Some(option_id.clone()), cx);
+                            }),
+                        )
+                        .child(label)
+                }))
+                .into_any_element()
+        };
+
         div()
             .w_full()
-            .px(px(14.))
-            .py(px(10.))
+            .rounded(px(10.))
             .bg(v::c(v::SURFACE))
-            .border_t_1()
+            .border_1()
             .border_color(v::c(v::BORDER))
+            .px(px(12.))
+            .py(px(10.))
             .flex()
             .flex_col()
             .gap(px(8.))
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(v::c(v::FG))
-                            .child("Permission Required"),
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(v::c(v::PEACH)))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(v::c(v::MUTED))
+                                    .child("Permission Required"),
+                            )
+                            .when_some(perm.tool_kind.as_ref(), |d, kind| {
+                                d.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(v::c(v::CONTROL))
+                                        .border_1()
+                                        .border_color(v::c(v::BORDER))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(v::c(v::DIM))
+                                        .child(kind.clone()),
+                                )
+                            }),
                     )
                     .child(
                         div()
+                            .id("perm-cancel")
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(5.))
                             .text_size(px(11.5))
-                            .text_color(v::c(v::MUTED))
-                            .truncate()
-                            .child(title),
+                            .text_color(v::c(v::DIM))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(v::c(0x281A1A)).text_color(v::c(v::RED)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.respond_permission(None, cx);
+                                }),
+                            )
+                            .child(dismiss_label),
                     ),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .children(perm.options.iter().enumerate().map(|(ix, opt)| {
-                        let option_id = opt.option_id.clone();
-                        let label = SharedString::from(opt.name.clone());
-                        let bg = if opt.is_allow {
-                            v::c(v::PEACH)
-                        } else {
-                            v::c(v::CONTROL)
-                        };
-                        let fg = if opt.is_allow {
-                            v::c(v::BG)
-                        } else {
-                            v::c(v::FG)
-                        };
-                        div()
-                            .id(("perm-opt", ix))
-                            .px(px(10.))
-                            .py(px(4.))
-                            .rounded(px(6.))
-                            .bg(bg)
-                            .text_color(fg)
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.respond_permission(Some(option_id.clone()), cx);
-                                }),
-                            )
-                            .child(label)
-                    }))
-                    .child(
-                        div()
-                            .id("perm-cancel")
-                            .px(px(10.))
-                            .py(px(4.))
-                            .rounded(px(6.))
-                            .bg(v::c(v::CONTROL))
-                            .text_color(v::c(v::MUTED))
-                            .text_size(px(12.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(v::c(v::HOVER)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.respond_permission(None, cx);
-                                }),
-                            )
-                            .child("Deny"),
-                    ),
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .line_height(px(18.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(v::c(v::FG))
+                    .child(title),
             )
+            .when_some(perm.detail.as_ref(), |d, detail| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(9.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(v::c(v::BG))
+                        .border_1()
+                        .border_color(v::c(v::BORDER))
+                        .font(gpui::font("Menlo"))
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(v::c(v::MUTED))
+                        .child(detail.clone()),
+                )
+            })
+            .child(options_el)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     }
 
     fn init_search(cx: &mut Context<Self>) -> (ChatSearchState, Subscription) {
@@ -2134,8 +2375,5 @@ impl Render for ChatView {
                         d.child(self.render_avatar_popover(pop, cx))
                     }),
             )
-            .when_some(self.pending_permission.as_ref(), |d, perm| {
-                d.child(self.render_permission_banner(perm, cx))
-            })
     }
 }

@@ -117,8 +117,6 @@ pub struct GraphRow {
 }
 
 /// Generates graph rows with node positions, pass-through lines, and curves.
-///
-/// Mirrors `GitGraphLayoutEngine.buildLayout` from `anydiff-swift`.
 pub fn build_graph_layout(commits: &[GitCommit], include_working_changes: bool) -> Vec<GraphRow> {
     if commits.is_empty() && !include_working_changes {
         return Vec::new();

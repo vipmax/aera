@@ -265,6 +265,7 @@ impl ContextUsage {
     }
 }
 
+#[derive(Debug)]
 pub struct ChatSessionModel {
     pub items: Vec<ChatBlockItem>,
     pub is_streaming: bool,
@@ -2620,7 +2621,7 @@ mod tests {
         use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, TextContent};
 
         let mut model = ChatSessionModel::default();
-        model.begin_user_and_agent_turn("шево шево");
+        model.begin_user_and_agent_turn("тестовый запрос");
 
         let make_chunk = |text: &str| {
             SessionNotification::new(
@@ -2631,8 +2632,8 @@ mod tests {
             )
         };
 
-        model.apply_acp_notification(make_chunk("Ты написал «два агента бро» — расска"));
-        model.apply_acp_notification(make_chunk("жи поподробнее:\n"));
+        model.apply_acp_notification(make_chunk("Привет: проверка «стриминга» — расска"));
+        model.apply_acp_notification(make_chunk("жи подробнее:\n"));
         model.apply_acp_notification(make_chunk("- Вариант 1\n- Вариант 2"));
         model.finish_acp_turn("end_turn");
 
@@ -2646,7 +2647,7 @@ mod tests {
         assert_eq!(
             agent_texts,
             vec![
-                "Ты написал «два агента бро» — расскажи поподробнее:",
+                "Привет: проверка «стриминга» — расскажи подробнее:",
                 "• Вариант 1",
                 "• Вариант 2",
             ]
