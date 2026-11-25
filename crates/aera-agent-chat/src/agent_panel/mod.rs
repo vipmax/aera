@@ -42,7 +42,8 @@ const REFRESH_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 const PERSON_CIRCLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#A0A0A0" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="6.2" r="2"/><path d="M4.5 12.6a4.2 4.2 0 0 1 7 0"/></svg>"##;
 const CHEVRON_DOWN_MUTED_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#A0A0A0" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6L8 10.5L12.5 6"/></svg>"##;
 const CHEVRON_RIGHT_MUTED_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#666666" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8L6 12.5"/></svg>"##;
-const PLUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#A0A0A0" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.25V12.75"/><path d="M3.25 8H12.75"/></svg>"##;
+const HEADER_CHEVRON_DOWN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6L8 10.5L12.5 6"/></svg>"##;
+const PLUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.25V12.75"/><path d="M3.25 8H12.75"/></svg>"##;
 const ARROW_UP_DARK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#FFFFFF" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.2V3.8"/><path d="M4.3 7.5L8 3.8L11.7 7.5"/></svg>"##;
 const CLOSE_SVG: &[u8] = include_bytes!("../../../../assets/icons/close.svg");
 const TRASH_SVG: &[u8] = br##"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><path d="M2.75 4.25h10.5"/><path d="M6 4.25V2.75a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 .75.75v1.5"/><path d="M4.25 4.25l.6 8.25a1 1 0 0 0 1 .92h4.3a1 1 0 0 0 1-.92l.6-8.25"/><path d="M6.75 7v3.75M9.25 7v3.75"/></svg>"##;
@@ -203,7 +204,6 @@ pub struct AgentPanel {
     person_icon: Arc<Image>,
     chevron_down_icon: Arc<Image>,
     chevron_right_icon: Arc<Image>,
-    pub(super) plus_icon: Arc<Image>,
     arrow_up_icon: Arc<Image>,
     _search_sub: Subscription,
     _sessions_search_sub: Subscription,
@@ -316,7 +316,6 @@ impl AgentPanel {
                 ImageFormat::Svg,
                 CHEVRON_RIGHT_MUTED_SVG.to_vec(),
             )),
-            plus_icon: Arc::new(Image::from_bytes(ImageFormat::Svg, PLUS_SVG.to_vec())),
             arrow_up_icon: Arc::new(Image::from_bytes(
                 ImageFormat::Svg,
                 ARROW_UP_DARK_SVG.to_vec(),
@@ -357,14 +356,18 @@ impl AgentPanel {
 
     /// Renders the compact model/config selector, context ring, stop/send, and `+` button
     /// for the panel header.
-    pub fn render_header_selector(&self, accent: Hsla, cx: &App) -> Option<AnyElement> {
+    pub fn render_header_selector(
+        &self,
+        accent: Hsla,
+        icon_color: Hsla,
+        cx: &App,
+    ) -> Option<AnyElement> {
         let id = self.active_session?;
         let session = self.store.read(cx).get(id)?;
         let chat = session.chat.clone();
         let chat_ref = chat.read(cx);
         let has_config_options = !chat_ref.model.config_options.is_empty();
         let label = chat_ref.model.selected_model_label().to_string();
-        let chevron = chat_ref.chevron_down.clone();
         let is_streaming = chat_ref.model.is_streaming;
         let can_send = chat_ref.can_send(cx);
         let context_usage = chat_ref.model.context_usage;
@@ -378,7 +381,6 @@ impl AgentPanel {
         let chat_for_menu = chat.clone();
         let chat_for_action = chat.clone();
         let panel_for_new = self.self_handle.clone();
-        let plus_icon = self.plus_icon.clone();
         let arrow_up_icon = self.arrow_up_icon.clone();
 
         let model_selector = if chat_ref.is_connecting && !has_config_options {
@@ -430,7 +432,13 @@ impl AgentPanel {
                         .inset_0(),
                     )
                     .child(div().truncate().child(label))
-                    .child(img(chevron).w(px(11.)).h(px(11.)).flex_shrink_0())
+                    .child(
+                        svg()
+                            .data(HEADER_CHEVRON_DOWN_SVG)
+                            .size(px(11.))
+                            .flex_shrink_0()
+                            .text_color(icon_color),
+                    )
                     .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         let b = bounds_for_click.get();
@@ -479,7 +487,7 @@ impl AgentPanel {
                             }
                         }
                         if let Ok(path) = track.build() {
-                            window.paint_path(path, v::c(v::MUTED).opacity(0.25));
+                            window.paint_path(path, icon_color.opacity(0.35));
                         }
 
                         if context_pct > 0 {
@@ -502,7 +510,7 @@ impl AgentPanel {
                                 }
                             }
                             if let Ok(path) = arc.build() {
-                                window.paint_path(path, v::c(v::MUTED).opacity(0.85));
+                                window.paint_path(path, icon_color);
                             }
                         }
                     },
@@ -592,7 +600,13 @@ impl AgentPanel {
             .cursor(CursorStyle::PointingHand)
             .hover(|s| s.bg(v::c(v::HOVER)))
             .tooltip(|_, cx| HeaderTooltip::new("New Agent Session", cx))
-            .child(img(plus_icon).w(px(12.)).h(px(12.)))
+            .child(
+                svg()
+                    .data(PLUS_SVG)
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .text_color(icon_color),
+            )
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 if let Some(panel) = panel_for_new.upgrade() {
@@ -2337,7 +2351,10 @@ mod tests {
         let first_id = window.update(|window, cx| {
             let id = {
                 let p = panel.read(cx);
-                assert!(p.render_header_selector(v::c(v::PEACH), cx).is_some());
+                assert!(
+                    p.render_header_selector(v::c(v::PEACH), v::c(v::DIM), cx)
+                        .is_some()
+                );
                 p.active_session_id().expect("active session")
             };
             let session = store.read(cx).get(id).expect("session");

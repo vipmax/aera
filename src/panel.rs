@@ -222,7 +222,7 @@ impl PanelView {
                         el.child(render_icon(
                             Icon::ChevronDown,
                             11.0,
-                            theme.gutter_foreground,
+                            theme.fold_placeholder_foreground,
                         ))
                     })
             })

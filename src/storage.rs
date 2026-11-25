@@ -1,15 +1,28 @@
 //! SQLite persistence in `~/aera/aera.db`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
-use aera_agent_chat::{SavedAgentSession, extract_search_snippet};
+use aera_agent_chat::{
+    BlockKind, ChatBlockItem, SavedAgentSession, decode_base64, encode_base64,
+    extract_search_snippet,
+};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use rusqlite::{Connection, Result, params, params_from_iter};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::content::PanelContent;
 use crate::layout::{DEFAULT_SIDE_WIDTH, MIN_SIDE_WIDTH};
+
+const DATA_TYPE_GZIP: &str = "gzip";
 
 /// Default location of the SQLite database (`~/aera/aera.db`).
 pub fn default_db_path() -> Option<PathBuf> {
@@ -32,6 +45,7 @@ impl Database {
             return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(err)));
         }
         let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
     }
@@ -61,13 +75,54 @@ impl Database {
                 title         TEXT NOT NULL,
                 message_count INTEGER NOT NULL DEFAULT 0,
                 prompt_count  INTEGER NOT NULL DEFAULT 0,
-                items_json    TEXT NOT NULL,
+                items_json    TEXT NOT NULL DEFAULT '',
+                data_type     TEXT NOT NULL DEFAULT 'json',
+                data          BLOB,
+                search_text   TEXT NOT NULL DEFAULT '',
                 created_at    INTEGER NOT NULL,
                 updated_at    INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS agent_session_images (
+                hash      TEXT PRIMARY KEY,
+                mime_type TEXT NOT NULL,
+                data      BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS agent_session_image_refs (
+                session_id TEXT NOT NULL,
+                image_hash TEXT NOT NULL,
+                PRIMARY KEY (session_id, image_hash)
+            );
             CREATE INDEX IF NOT EXISTS idx_agent_sessions_cwd_updated
-                ON agent_sessions (cwd, updated_at DESC);",
+                ON agent_sessions (cwd, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_session_image_refs_hash
+                ON agent_session_image_refs (image_hash);",
         )?;
+
+        let mut existing_cols = HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(agent_sessions)")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let col_name: String = row.get(1)?;
+                existing_cols.insert(col_name);
+            }
+        }
+        if !existing_cols.contains("data_type") {
+            conn.execute(
+                "ALTER TABLE agent_sessions ADD COLUMN data_type TEXT NOT NULL DEFAULT 'json'",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("data") {
+            conn.execute("ALTER TABLE agent_sessions ADD COLUMN data BLOB", [])?;
+        }
+        if !existing_cols.contains("search_text") {
+            conn.execute(
+                "ALTER TABLE agent_sessions ADD COLUMN search_text TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+
         Ok(Self { conn })
     }
 
@@ -243,21 +298,26 @@ impl Database {
         Ok(sessions)
     }
 
-    /// Loads serialized `items_json` for a single persisted agent session on demand.
+    /// Loads serialized `items_json` for a single persisted agent session on demand,
+    /// decompressing gzip payloads and rehydrating deduplicated image blobs from `aera.db`.
     pub fn load_agent_session_items(&self, id: &str) -> Result<Option<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT items_json FROM agent_sessions WHERE id = ?1")?;
+            .prepare("SELECT items_json, data_type, data FROM agent_sessions WHERE id = ?1")?;
         let mut rows = stmt.query(params![id])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some(row.get(0)?))
-        } else {
-            Ok(None)
-        }
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let items_json: String = row.get(0)?;
+        let data_type: String = row.get(1)?;
+        let data: Option<Vec<u8>> = row.get(2)?;
+
+        let json = decode_session_json(items_json, &data_type, data.as_deref())?;
+        rehydrate_session_images(&self.conn, json).map(Some)
     }
 
     /// Searches persisted sessions in SQLite and returns `(session_id, snippet)` pairs
-    /// without retaining `items_json` in memory.
+    /// without loading image blobs or keeping `items_json` in memory.
     pub fn search_agent_session_snippets(
         &self,
         cwds: &[String],
@@ -275,9 +335,14 @@ impl Database {
             conditions.push(format!("cwd IN ({placeholders})"));
             args.extend(cwds.iter().cloned());
         }
-        // SQLite `lower()` only folds ASCII characters; scan rows for non-ASCII queries.
+        // SQLite `lower()` only folds ASCII characters; non-ASCII queries filter on `search_text` in Rust.
         if query_lower.is_ascii() {
-            conditions.push("instr(lower(items_json), ?) > 0".to_string());
+            conditions.push(
+                "((data_type = 'json' AND instr(lower(items_json), ?) > 0) \
+                  OR (data_type != 'json' AND instr(lower(search_text), ?) > 0))"
+                    .to_string(),
+            );
+            args.push(query_lower.to_string());
             args.push(query_lower.to_string());
         }
         let where_clause = if conditions.is_empty() {
@@ -286,7 +351,8 @@ impl Database {
             format!("WHERE {}", conditions.join(" AND "))
         };
         let sql = format!(
-            "SELECT id, items_json FROM agent_sessions {where_clause} ORDER BY updated_at DESC"
+            "SELECT id, items_json, data_type, data, search_text \
+             FROM agent_sessions {where_clause} ORDER BY updated_at DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(args.iter()))?;
@@ -294,21 +360,65 @@ impl Database {
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let items_json: String = row.get(1)?;
-            if let Some(snippet) = extract_search_snippet(&items_json, query_lower) {
+            let data_type: String = row.get(2)?;
+            let data: Option<Vec<u8>> = row.get(3)?;
+            let search_text: String = row.get(4)?;
+
+            if data_type == DATA_TYPE_GZIP && !search_text.to_lowercase().contains(query_lower) {
+                continue;
+            }
+            let json = decode_session_json(items_json, &data_type, data.as_deref())?;
+            if let Some(snippet) = extract_search_snippet(&json, query_lower) {
                 matches.push((id, snippet));
             }
         }
         Ok(matches)
     }
 
-    /// Inserts or updates a persisted agent session.
+    /// Inserts or updates a persisted agent session, compressing the JSON payload with gzip
+    /// and deduplicating embedded images into `agent_session_images`.
     pub fn upsert_agent_session(&mut self, session: &SavedAgentSession) -> Result<()> {
-        self.conn.execute(
+        let prepared = prepare_session_payload(&session.items_json)?;
+        let tx = self.conn.transaction()?;
+
+        if !prepared.images.is_empty() {
+            let mut img_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO agent_session_images (hash, mime_type, data)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (hash, mime_type, bytes) in &prepared.images {
+                img_stmt.execute(params![hash, mime_type, bytes])?;
+            }
+        }
+
+        let deleted_refs = tx.execute(
+            "DELETE FROM agent_session_image_refs WHERE session_id = ?1",
+            params![session.id],
+        )?;
+        if !prepared.image_refs.is_empty() {
+            let mut ref_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO agent_session_image_refs (session_id, image_hash)
+                 VALUES (?1, ?2)",
+            )?;
+            for hash in &prepared.image_refs {
+                ref_stmt.execute(params![session.id, hash])?;
+            }
+        }
+        if deleted_refs > 0 {
+            tx.execute(
+                "DELETE FROM agent_session_images
+                 WHERE hash NOT IN (SELECT image_hash FROM agent_session_image_refs)",
+                [],
+            )?;
+        }
+
+        tx.execute(
             "INSERT INTO agent_sessions (
                 id, agent_id, agent_name, profile, cwd, title,
-                message_count, prompt_count, items_json, created_at, updated_at
+                message_count, prompt_count, items_json, data_type, data, search_text,
+                created_at, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 agent_id      = excluded.agent_id,
                 agent_name    = excluded.agent_name,
@@ -317,7 +427,10 @@ impl Database {
                 title         = excluded.title,
                 message_count = excluded.message_count,
                 prompt_count  = excluded.prompt_count,
-                items_json    = excluded.items_json,
+                items_json    = '',
+                data_type     = excluded.data_type,
+                data          = excluded.data,
+                search_text   = excluded.search_text,
                 updated_at    = excluded.updated_at",
             params![
                 session.id,
@@ -328,19 +441,356 @@ impl Database {
                 session.title,
                 i64::try_from(session.message_count).unwrap_or(i64::MAX),
                 i64::try_from(session.prompt_count).unwrap_or(i64::MAX),
-                session.items_json,
+                DATA_TYPE_GZIP,
+                prepared.compressed_json,
+                prepared.search_text,
                 session.created_at,
                 session.updated_at,
             ],
         )?;
-        Ok(())
+        tx.commit()
     }
 
-    /// Deletes a persisted agent session by id.
+    /// Deletes a persisted agent session by id and prunes unreferenced image blobs.
     pub fn delete_agent_session(&mut self, id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM agent_sessions WHERE id = ?1", params![id])?;
-        Ok(())
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM agent_sessions WHERE id = ?1", params![id])?;
+        let deleted_refs = tx.execute(
+            "DELETE FROM agent_session_image_refs WHERE session_id = ?1",
+            params![id],
+        )?;
+        if deleted_refs > 0 {
+            tx.execute(
+                "DELETE FROM agent_session_images
+                 WHERE hash NOT IN (SELECT image_hash FROM agent_session_image_refs)",
+                [],
+            )?;
+        }
+        tx.commit()
+    }
+}
+
+enum SessionDbCmd {
+    Upsert(SavedAgentSession),
+    Delete(String),
+    Load {
+        cwds: Vec<String>,
+        reply: mpsc::SyncSender<Vec<SavedAgentSession>>,
+    },
+    LoadItems {
+        id: String,
+        reply: mpsc::SyncSender<Option<String>>,
+    },
+    SearchSnippets {
+        cwds: Vec<String>,
+        query_lower: String,
+        reply: mpsc::SyncSender<Vec<(String, String)>>,
+    },
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// Asynchronous background session persistence handle backed by a dedicated SQLite worker thread.
+///
+/// Writes (`upsert_agent_session`, `delete_agent_session`) are queued without blocking the UI,
+/// while reads and `flush` act as FIFO barriers over the same thread.
+#[derive(Clone, Debug)]
+pub struct AgentSessionDb {
+    tx: mpsc::Sender<SessionDbCmd>,
+}
+
+impl AgentSessionDb {
+    /// Opens a background session database worker on `path`.
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Database::open(path)?;
+        Ok(Self::from_database(db))
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        let db = Database::open_in_memory()?;
+        Ok(Self::from_database(db))
+    }
+
+    fn from_database(mut db: Database) -> Self {
+        let (tx, rx) = mpsc::channel::<SessionDbCmd>();
+        let spawn_res = std::thread::Builder::new()
+            .name("aera-session-db".to_string())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        SessionDbCmd::Upsert(session) => {
+                            let _ = db.upsert_agent_session(&session);
+                        }
+                        SessionDbCmd::Delete(id) => {
+                            let _ = db.delete_agent_session(&id);
+                        }
+                        SessionDbCmd::Load { cwds, reply } => {
+                            let rows = db.load_agent_sessions(&cwds).unwrap_or_default();
+                            let _ = reply.send(rows);
+                        }
+                        SessionDbCmd::LoadItems { id, reply } => {
+                            let items = db.load_agent_session_items(&id).ok().flatten();
+                            let _ = reply.send(items);
+                        }
+                        SessionDbCmd::SearchSnippets {
+                            cwds,
+                            query_lower,
+                            reply,
+                        } => {
+                            let snippets = db
+                                .search_agent_session_snippets(&cwds, &query_lower)
+                                .unwrap_or_default();
+                            let _ = reply.send(snippets);
+                        }
+                        SessionDbCmd::Flush(reply) => {
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+            });
+        if spawn_res.is_err() {
+            // If thread creation fails, dropping `rx` makes callers degrade cleanly to no-op/empty.
+        }
+        Self { tx }
+    }
+
+    pub fn upsert_agent_session(&self, session: SavedAgentSession) {
+        let _ = self.tx.send(SessionDbCmd::Upsert(session));
+    }
+
+    pub fn delete_agent_session(&self, id: String) {
+        let _ = self.tx.send(SessionDbCmd::Delete(id));
+    }
+
+    pub fn load_agent_sessions(&self, cwds: &[String]) -> Vec<SavedAgentSession> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(SessionDbCmd::Load {
+                cwds: cwds.to_vec(),
+                reply,
+            })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
+    pub fn load_agent_session_items(&self, id: &str) -> Option<String> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(SessionDbCmd::LoadItems {
+                id: id.to_string(),
+                reply,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        rx.recv().ok().flatten()
+    }
+
+    pub fn search_agent_session_snippets(
+        &self,
+        cwds: &[String],
+        query_lower: &str,
+    ) -> Vec<(String, String)> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(SessionDbCmd::SearchSnippets {
+                cwds: cwds.to_vec(),
+                query_lower: query_lower.to_string(),
+                reply,
+            })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
+    /// Blocks until every previously queued write has been committed to SQLite.
+    pub fn flush(&self) {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self.tx.send(SessionDbCmd::Flush(reply)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+}
+
+struct PreparedSessionPayload {
+    compressed_json: Vec<u8>,
+    search_text: String,
+    images: Vec<(String, String, Vec<u8>)>,
+    image_refs: Vec<String>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn compress_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(bytes)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    encoder
+        .finish()
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
+fn decompress_gzip(bytes: &[u8]) -> Result<String> {
+    let mut decoder = GzDecoder::new(bytes);
+    let mut out = String::new();
+    decoder
+        .read_to_string(&mut out)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    Ok(out)
+}
+
+fn decode_session_json(items_json: String, data_type: &str, data: Option<&[u8]>) -> Result<String> {
+    if data_type == DATA_TYPE_GZIP {
+        let Some(blob) = data else {
+            return Ok("[]".to_string());
+        };
+        decompress_gzip(blob)
+    } else {
+        Ok(items_json)
+    }
+}
+
+fn extract_items_search_text(items: &[ChatBlockItem]) -> String {
+    let mut out = String::new();
+    for item in items {
+        if item.kind == BlockKind::Loading {
+            continue;
+        }
+        for part in [
+            item.markdown.as_str(),
+            item.raw_text.as_str(),
+            item.tool_title.as_str(),
+        ] {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(trimmed);
+            }
+        }
+        for plan in &item.plan_lines {
+            let trimmed = plan.text.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(trimmed);
+            }
+        }
+    }
+    out
+}
+
+fn prepare_session_payload(items_json: &str) -> Result<PreparedSessionPayload> {
+    let Ok(mut items) = serde_json::from_str::<Vec<ChatBlockItem>>(items_json) else {
+        return Ok(PreparedSessionPayload {
+            compressed_json: compress_gzip(items_json.as_bytes())?,
+            search_text: items_json.to_string(),
+            images: Vec::new(),
+            image_refs: Vec::new(),
+        });
+    };
+
+    let search_text = extract_items_search_text(&items);
+    let mut seen_blobs = HashSet::new();
+    let mut seen_refs = HashSet::new();
+    let mut images = Vec::new();
+    let mut image_refs = Vec::new();
+
+    for item in &mut items {
+        if let Some(ref mut persisted) = item.image_data {
+            if !persisted.data.is_empty()
+                && let Some(raw_bytes) = decode_base64(&persisted.data)
+                && !raw_bytes.is_empty()
+            {
+                let hash = sha256_hex(&raw_bytes);
+                if seen_blobs.insert(hash.clone()) {
+                    images.push((hash.clone(), persisted.mime_type.clone(), raw_bytes));
+                }
+                if seen_refs.insert(hash.clone()) {
+                    image_refs.push(hash.clone());
+                }
+                persisted.hash = Some(hash);
+                persisted.data.clear();
+            } else if let Some(ref hash) = persisted.hash
+                && seen_refs.insert(hash.clone())
+            {
+                image_refs.push(hash.clone());
+            }
+        }
+    }
+
+    let compact_json = serde_json::to_string(&items)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let compressed_json = compress_gzip(compact_json.as_bytes())?;
+
+    Ok(PreparedSessionPayload {
+        compressed_json,
+        search_text,
+        images,
+        image_refs,
+    })
+}
+
+fn rehydrate_session_images(conn: &Connection, json: String) -> Result<String> {
+    if !json.contains("\"hash\"") {
+        return Ok(json);
+    }
+    let Ok(mut items) = serde_json::from_str::<Vec<ChatBlockItem>>(&json) else {
+        return Ok(json);
+    };
+    let mut cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut modified = false;
+    let mut stmt = conn.prepare_cached("SELECT data FROM agent_session_images WHERE hash = ?1")?;
+
+    for item in &mut items {
+        if let Some(ref mut persisted) = item.image_data
+            && persisted.data.is_empty()
+            && let Some(ref hash) = persisted.hash
+        {
+            let b64 = if let Some(cached) = cache.get(hash) {
+                cached.clone()
+            } else {
+                let mut rows = stmt.query(params![hash])?;
+                let encoded = if let Some(row) = rows.next()? {
+                    let bytes: Vec<u8> = row.get(0)?;
+                    Some(encode_base64(&bytes))
+                } else {
+                    None
+                };
+                cache.insert(hash.clone(), encoded.clone());
+                encoded
+            };
+            if let Some(encoded) = b64 {
+                persisted.data = encoded;
+                modified = true;
+            }
+        }
+    }
+
+    if modified {
+        serde_json::to_string(&items)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+    } else {
+        Ok(json)
     }
 }
 
@@ -381,6 +831,8 @@ struct StoredPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aera_agent_chat::PersistedImage;
+    use aera_agent_chat::model::AuthorRole;
 
     #[test]
     fn empty_database_returns_none() {
@@ -581,5 +1033,243 @@ mod tests {
             .expect("cyrillic search");
         assert_eq!(cyrillic.len(), 1);
         assert_eq!(cyrillic[0].0, "sess-search");
+    }
+
+    fn make_session_with_image(id: &str, text: &str, raw_image: &[u8]) -> SavedAgentSession {
+        let items = vec![
+            ChatBlockItem {
+                id: 1,
+                kind: BlockKind::Text,
+                turn_id: 1,
+                group_id: 0,
+                author: AuthorRole::User,
+                is_first_in_turn: true,
+                is_last_in_turn: false,
+                markdown: text.to_string(),
+                raw_text: text.to_string(),
+                code_lang: String::new(),
+                tool_id: String::new(),
+                tool_title: String::new(),
+                tool_status: String::new(),
+                tool_detail: String::new(),
+                tool_diffs: Vec::new(),
+                plan_lines: Vec::new(),
+                image: None,
+                image_size: None,
+                image_data: None,
+                expanded: false,
+            },
+            ChatBlockItem {
+                id: 2,
+                kind: BlockKind::Image,
+                turn_id: 1,
+                group_id: 0,
+                author: AuthorRole::User,
+                is_first_in_turn: false,
+                is_last_in_turn: true,
+                markdown: String::new(),
+                raw_text: "[image]".to_string(),
+                code_lang: String::new(),
+                tool_id: String::new(),
+                tool_title: String::new(),
+                tool_status: String::new(),
+                tool_detail: String::new(),
+                tool_diffs: Vec::new(),
+                plan_lines: Vec::new(),
+                image: None,
+                image_size: Some((100, 80)),
+                image_data: Some(PersistedImage {
+                    data: encode_base64(raw_image),
+                    mime_type: "image/png".to_string(),
+                    hash: None,
+                }),
+                expanded: false,
+            },
+        ];
+        SavedAgentSession {
+            id: id.to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/repo-img".to_string(),
+            title: text.to_string(),
+            message_count: 2,
+            prompt_count: 1,
+            items_json: serde_json::to_string(&items).expect("serialize items"),
+            created_at: 100,
+            updated_at: 200,
+        }
+    }
+
+    #[test]
+    fn compresses_sessions_deduplicates_images_and_prunes_on_delete() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let fake_png = b"\x89PNG\r\n\x1a\nPAYLOAD_IMAGE_BYTES_123456".to_vec();
+        let b64_prefix = &encode_base64(&fake_png)[..12];
+
+        let s1 = make_session_with_image("sess-img-1", "Check screenshot alpha", &fake_png);
+        let s2 = make_session_with_image("sess-img-2", "Check screenshot beta", &fake_png);
+        db.upsert_agent_session(&s1).expect("upsert s1");
+        db.upsert_agent_session(&s2).expect("upsert s2");
+
+        // Verify stored row uses gzip compression and strips inline base64 from agent_sessions.
+        let (items_json, data_type, blob_len, search_text): (String, String, usize, String) = db
+            .conn
+            .query_row(
+                "SELECT items_json, data_type, length(data), search_text
+                 FROM agent_sessions WHERE id = 'sess-img-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("query row");
+        assert_eq!(items_json, "");
+        assert_eq!(data_type, DATA_TYPE_GZIP);
+        assert!(blob_len > 0);
+        assert!(search_text.contains("Check screenshot alpha"));
+        assert!(!search_text.contains(b64_prefix));
+
+        // Searching never matches base64 payload, only text.
+        assert_eq!(
+            db.search_agent_session_snippets(&[], &b64_prefix.to_lowercase())
+                .expect("search b64"),
+            Vec::new()
+        );
+        let found = db
+            .search_agent_session_snippets(&[], "alpha")
+            .expect("search alpha");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "sess-img-1");
+
+        // Both sessions share a single deduplicated blob in `agent_session_images`.
+        let img_count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM agent_session_images", [], |r| {
+                r.get(0)
+            })
+            .expect("count images");
+        let ref_count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM agent_session_image_refs", [], |r| {
+                r.get(0)
+            })
+            .expect("count refs");
+        assert_eq!(img_count, 1);
+        assert_eq!(ref_count, 2);
+
+        // Loading rehydrates the base64 payload transparently.
+        let loaded_json = db
+            .load_agent_session_items("sess-img-1")
+            .expect("load items")
+            .expect("session exists");
+        let restored: Vec<ChatBlockItem> =
+            serde_json::from_str(&loaded_json).expect("parse restored");
+        let img_item = restored
+            .iter()
+            .find(|b| b.kind == BlockKind::Image)
+            .expect("image item");
+        let persisted = img_item.image_data.as_ref().expect("persisted image");
+        assert_eq!(persisted.data, encode_base64(&fake_png));
+        assert!(persisted.hash.is_some());
+
+        // Deleting first session retains shared blob; deleting second prunes it.
+        db.delete_agent_session("sess-img-1").expect("delete s1");
+        let img_count_after_first: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM agent_session_images", [], |r| {
+                r.get(0)
+            })
+            .expect("count images after first delete");
+        assert_eq!(img_count_after_first, 1);
+
+        db.delete_agent_session("sess-img-2").expect("delete s2");
+        let img_count_after_second: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM agent_session_images", [], |r| {
+                r.get(0)
+            })
+            .expect("count images after second delete");
+        assert_eq!(img_count_after_second, 0);
+    }
+
+    #[test]
+    fn migrates_and_reads_legacy_uncompressed_json_sessions() {
+        let legacy_conn = Connection::open_in_memory().expect("open legacy");
+        legacy_conn
+            .execute_batch(
+                "CREATE TABLE agent_sessions (
+                    id            TEXT PRIMARY KEY,
+                    agent_id      TEXT NOT NULL,
+                    agent_name    TEXT NOT NULL,
+                    profile       TEXT NOT NULL,
+                    cwd           TEXT NOT NULL,
+                    title         TEXT NOT NULL,
+                    message_count INTEGER NOT NULL DEFAULT 0,
+                    prompt_count  INTEGER NOT NULL DEFAULT 0,
+                    items_json    TEXT NOT NULL,
+                    created_at    INTEGER NOT NULL,
+                    updated_at    INTEGER NOT NULL
+                );",
+            )
+            .expect("create legacy table");
+
+        let legacy_items = serde_json::json!([{
+            "id": 1,
+            "kind": "Text",
+            "turn_id": 1,
+            "group_id": 0,
+            "author": "User",
+            "is_first_in_turn": true,
+            "is_last_in_turn": true,
+            "markdown": "Legacy row payload",
+            "raw_text": "Legacy row payload",
+            "code_lang": "",
+            "tool_id": "",
+            "tool_title": "",
+            "tool_status": "",
+            "tool_detail": "",
+            "plan_lines": [],
+            "image_size": null,
+            "expanded": false
+        }])
+        .to_string();
+
+        legacy_conn
+            .execute(
+                "INSERT INTO agent_sessions VALUES
+                 ('legacy-1', 'mock', 'Mock', 'Default', '/tmp/legacy', 'Legacy', 1, 1, ?1, 10, 20)",
+                params![legacy_items],
+            )
+            .expect("insert legacy row");
+
+        let db = Database::init(legacy_conn).expect("migrate legacy db");
+        assert!(
+            db.load_agent_session_items("legacy-1")
+                .expect("load legacy")
+                .is_some()
+        );
+        let hits = db
+            .search_agent_session_snippets(&[], "legacy row")
+            .expect("search legacy");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "legacy-1");
+    }
+
+    #[test]
+    fn session_db_worker_flushes_writes_before_reads_and_quit() {
+        let worker = AgentSessionDb::open_in_memory().expect("worker db");
+        let sess = make_session_with_image("worker-1", "Queued session text", b"abc123");
+        worker.upsert_agent_session(sess);
+        worker.flush();
+
+        let loaded = worker
+            .load_agent_session_items("worker-1")
+            .expect("load from worker");
+        assert!(loaded.contains("Queued session text"));
+        let hits = worker.search_agent_session_snippets(&[], "queued session");
+        assert_eq!(hits.len(), 1);
+
+        worker.delete_agent_session("worker-1".to_string());
+        worker.flush();
+        assert!(worker.load_agent_session_items("worker-1").is_none());
     }
 }

@@ -11,7 +11,9 @@ use crate::avatar_settings::{
     load_avatar_image_from_path,
 };
 
-use agent_client_protocol::v1::schema::{ContentBlock, ImageContent, SessionId, TextContent};
+use agent_client_protocol::v1::schema::{
+    ContentBlock, ImageContent, SessionId, SessionUpdate, TextContent,
+};
 use gpui::{
     Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
     Focusable as _, FontWeight, HighlightStyle, Hsla, Image, ImageFormat, IntoElement, KeyBinding,
@@ -518,24 +520,45 @@ impl ChatView {
                 let label = agent_name.unwrap_or_else(|| "ACP".to_string());
                 self.model.status_text = format!("Connected · {label}");
                 if !self.replay_buffer.is_empty() {
-                    let was_scrolled_up = !self.is_at_bottom();
-                    let saved_top = was_scrolled_up.then(|| self.list_state.logical_scroll_top());
-                    let (exp_groups, exp_tools) = self.model.expanded_state_snapshot();
-                    let saved_diffs = self.model.tool_diffs_snapshot();
-                    let _ = self.model.clear_for_replay();
-                    for notif in std::mem::take(&mut self.replay_buffer) {
-                        let _ = self.model.apply_acp_notification(notif);
-                    }
-                    self.model.restore_tool_diffs(&saved_diffs);
-                    let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
-                    let count = self.model.items.len();
-                    self.apply_ops(vec![ListOp::Reset(count)]);
-                    if let Some(mut top) = saved_top {
-                        if top.item_ix > count {
-                            top.item_ix = count;
-                            top.offset_in_item = px(0.);
+                    let has_replayed_history = self.replay_buffer.iter().any(|n| {
+                        matches!(
+                            n.update,
+                            SessionUpdate::UserMessageChunk(_)
+                                | SessionUpdate::AgentMessageChunk(_)
+                                | SessionUpdate::AgentThoughtChunk(_)
+                                | SessionUpdate::ToolCall(_)
+                                | SessionUpdate::ToolCallUpdate(_)
+                                | SessionUpdate::Plan(_)
+                        )
+                    });
+                    if has_replayed_history {
+                        let was_scrolled_up = !self.is_at_bottom();
+                        let saved_top =
+                            was_scrolled_up.then(|| self.list_state.logical_scroll_top());
+                        let (exp_groups, exp_tools) = self.model.expanded_state_snapshot();
+                        let saved_diffs = self.model.tool_diffs_snapshot();
+                        let saved_user_images = self.model.user_images_snapshot();
+                        let _ = self.model.clear_for_replay();
+                        for notif in std::mem::take(&mut self.replay_buffer) {
+                            let _ = self.model.apply_acp_notification(notif);
                         }
-                        self.list_state.scroll_to(top);
+                        self.model.restore_tool_diffs(&saved_diffs);
+                        self.model.restore_user_images(&saved_user_images);
+                        let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
+                        let count = self.model.items.len();
+                        self.apply_ops(vec![ListOp::Reset(count)]);
+                        if let Some(mut top) = saved_top {
+                            if top.item_ix > count {
+                                top.item_ix = count;
+                                top.offset_in_item = px(0.);
+                            }
+                            self.list_state.scroll_to(top);
+                        }
+                    } else {
+                        for notif in std::mem::take(&mut self.replay_buffer) {
+                            let ops = self.model.apply_acp_notification(notif);
+                            self.apply_ops(ops);
+                        }
                     }
                 }
             }
@@ -1181,7 +1204,7 @@ impl ChatView {
                 .map(|part| match part {
                     PromptPart::Text(text) => ContentBlock::Text(TextContent::new(text)),
                     PromptPart::Image(img) => ContentBlock::Image(ImageContent::new(
-                        encode_base64(&img.bytes),
+                        crate::model::encode_base64(&img.bytes),
                         img.mime_type,
                     )),
                 })
@@ -2115,28 +2138,4 @@ impl Render for ChatView {
                 d.child(self.render_permission_banner(perm, cx))
             })
     }
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }

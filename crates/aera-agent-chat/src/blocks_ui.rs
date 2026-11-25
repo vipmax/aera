@@ -23,6 +23,7 @@ use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
 use crate::selection::{
     ResolvedSelection, SelectableText, TrackRowBounds, parse_markdown_inline_with_links,
 };
+use crate::text_input::{INLINE_IMAGE_FALLBACK_SIZE, fit_inline_image_size};
 use crate::theme_vesper as v;
 
 fn normalize_code_language(lang: &str) -> &'static str {
@@ -896,14 +897,8 @@ fn render_image_block(item: &ChatBlockItem) -> AnyElement {
     let Some(image) = &item.image else {
         return div().into_any_element();
     };
-    let (w, h) = item.image_size.unwrap_or((320, 180));
-    let max_w = 320.0_f32;
-    let max_h = 200.0_f32;
-    let scale = (max_w / w.max(1) as f32)
-        .min(max_h / h.max(1) as f32)
-        .min(1.0);
-    let disp_w = (w.max(1) as f32 * scale).round();
-    let disp_h = (h.max(1) as f32 * scale).round();
+    let (w, h) = item.image_size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
+    let (disp_w, disp_h) = fit_inline_image_size(w, h);
 
     div()
         .w(px(disp_w))

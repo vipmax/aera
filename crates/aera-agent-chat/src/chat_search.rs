@@ -208,6 +208,7 @@ mod tests {
             plan_lines: Vec::new(),
             image: None,
             image_size: None,
+            image_data: None,
             expanded: false,
         }
     }

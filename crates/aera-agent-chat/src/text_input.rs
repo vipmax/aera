@@ -1,5 +1,5 @@
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,32 @@ use smallvec::SmallVec;
 use crate::theme_vesper as v;
 
 pub const INLINE_IMAGE_MARKER: char = '\u{FFFC}';
+pub const INLINE_IMAGE_MAX_W: f32 = 440.0;
+pub const INLINE_IMAGE_MAX_H: f32 = 280.0;
+pub const INLINE_IMAGE_FALLBACK_SIZE: (u32, u32) = (440, 248);
+/// Anthropic / Zed pixel bound per dimension before upstream encoding.
+pub const INLINE_IMAGE_MAX_DIM: u32 = 1568;
+/// Hard cap on binary image payload size (5 MiB), matching Zed.
+pub const INLINE_IMAGE_MAX_BYTES: usize = 5 * 1024 * 1024;
+const MAX_IMAGE_DOWNSCALE_PASSES: usize = 8;
+
+#[derive(Clone, Debug)]
+pub struct NormalizedInlineImage {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub format: ImageFormat,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn fit_inline_image_size(width: u32, height: u32) -> (f32, f32) {
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let scale = (INLINE_IMAGE_MAX_W / w)
+        .min(INLINE_IMAGE_MAX_H / h)
+        .min(1.0);
+    ((w * scale).round(), (h * scale).round())
+}
 
 #[derive(Clone, Debug)]
 pub struct InlineImage {
@@ -285,14 +311,44 @@ impl PromptInput {
     pub fn insert_image_paths(
         &mut self,
         paths: &ExternalPaths,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for path in paths.paths() {
-            if let Some((bytes, mime, fmt)) = read_image_file(path) {
-                self.insert_image_bytes(bytes, mime, fmt, window, cx);
-            }
+        let specs: Vec<(PathBuf, &'static str, ImageFormat)> = paths
+            .paths()
+            .iter()
+            .filter_map(|path| {
+                image_spec_from_path(path).map(|(mime, fmt)| (path.clone(), mime, fmt))
+            })
+            .collect();
+        if specs.is_empty() {
+            return;
         }
+        cx.spawn(async move |this, cx| {
+            let normalized = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::with_capacity(specs.len());
+                    for (path, mime, fmt) in specs {
+                        if let Ok(bytes) = std::fs::read(&path)
+                            && let Some(img) = normalize_inline_image(bytes, mime, fmt)
+                        {
+                            out.push(img);
+                        }
+                    }
+                    out
+                })
+                .await;
+            if normalized.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |input, cx| {
+                for img in normalized {
+                    input.insert_normalized_image(img, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn insert_image_bytes(
@@ -303,10 +359,21 @@ impl PromptInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (width, height) = image::load_from_memory(&bytes)
-            .map(|d| (d.width().max(1), d.height().max(1)))
-            .unwrap_or((320, 180));
-        let gpui_image = Arc::new(Image::from_bytes(format, bytes.clone()));
+        let _ = window;
+        if let Some(normalized) = normalize_inline_image(bytes, mime_type, format) {
+            self.insert_normalized_image(normalized, cx);
+        }
+    }
+
+    fn insert_normalized_image(
+        &mut self,
+        normalized: NormalizedInlineImage,
+        cx: &mut Context<Self>,
+    ) {
+        let gpui_image = Arc::new(Image::from_bytes(
+            normalized.format,
+            normalized.bytes.clone(),
+        ));
         let id = self.next_image_id;
         self.next_image_id += 1;
 
@@ -325,10 +392,10 @@ impl PromptInput {
 
         let inline_img = InlineImage {
             id,
-            bytes,
-            mime_type: mime_type.to_string(),
-            width,
-            height,
+            bytes: normalized.bytes,
+            mime_type: normalized.mime_type,
+            width: normalized.width,
+            height: normalized.height,
             gpui_image,
         };
         self.images
@@ -342,7 +409,6 @@ impl PromptInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.reset_cursor_blink();
-        let _ = window;
         cx.notify();
     }
 
@@ -767,24 +833,42 @@ impl PromptInput {
         for entry in item.entries() {
             match entry {
                 ClipboardEntry::Image(img) => {
-                    let mime = match img.format() {
-                        ImageFormat::Jpeg => "image/jpeg",
-                        ImageFormat::Webp => "image/webp",
-                        ImageFormat::Gif => "image/gif",
-                        _ => "image/png",
-                    };
-                    self.insert_image_bytes(img.bytes().to_vec(), mime, img.format(), window, cx);
+                    let bytes = img.bytes().to_vec();
+                    let format = img.format();
+                    let mime = canonical_mime_for_format(format, "image/png");
+                    let is_fast_small = bytes.len() <= INLINE_IMAGE_MAX_BYTES
+                        && image::ImageReader::new(std::io::Cursor::new(&bytes))
+                            .with_guessed_format()
+                            .ok()
+                            .and_then(|r| r.into_dimensions().ok())
+                            .is_some_and(|(w, h)| {
+                                w <= INLINE_IMAGE_MAX_DIM && h <= INLINE_IMAGE_MAX_DIM
+                            });
+                    if is_fast_small {
+                        self.insert_image_bytes(bytes, &mime, format, window, cx);
+                    } else {
+                        cx.spawn(async move |this, cx| {
+                            let normalized = cx
+                                .background_executor()
+                                .spawn(async move { normalize_inline_image(bytes, &mime, format) })
+                                .await;
+                            if let Some(normalized) = normalized {
+                                let _ = this.update(cx, |input, cx| {
+                                    input.insert_normalized_image(normalized, cx);
+                                });
+                            }
+                        })
+                        .detach();
+                    }
                     return;
                 }
                 ClipboardEntry::ExternalPaths(paths) => {
-                    let mut inserted = false;
-                    for path in paths.paths() {
-                        if let Some((bytes, mime, fmt)) = read_image_file(path) {
-                            self.insert_image_bytes(bytes, mime, fmt, window, cx);
-                            inserted = true;
-                        }
-                    }
-                    if inserted {
+                    if paths
+                        .paths()
+                        .iter()
+                        .any(|path| image_spec_from_path(path).is_some())
+                    {
+                        self.insert_image_paths(paths, window, cx);
                         return;
                     }
                 }
@@ -882,17 +966,124 @@ impl PromptInput {
     }
 }
 
-fn read_image_file(path: &Path) -> Option<(Vec<u8>, &'static str, ImageFormat)> {
+fn image_spec_from_path(path: &Path) -> Option<(&'static str, ImageFormat)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let (mime, fmt) = match ext.as_str() {
-        "png" => ("image/png", ImageFormat::Png),
-        "jpg" | "jpeg" => ("image/jpeg", ImageFormat::Jpeg),
-        "webp" => ("image/webp", ImageFormat::Webp),
-        "gif" => ("image/gif", ImageFormat::Gif),
-        _ => return None,
+    match ext.as_str() {
+        "png" => Some(("image/png", ImageFormat::Png)),
+        "jpg" | "jpeg" => Some(("image/jpeg", ImageFormat::Jpeg)),
+        "webp" => Some(("image/webp", ImageFormat::Webp)),
+        "gif" => Some(("image/gif", ImageFormat::Gif)),
+        _ => None,
+    }
+}
+
+fn canonical_mime_for_format(format: ImageFormat, fallback: &str) -> String {
+    match format {
+        ImageFormat::Png => "image/png".to_string(),
+        ImageFormat::Jpeg => "image/jpeg".to_string(),
+        ImageFormat::Webp => "image/webp".to_string(),
+        ImageFormat::Gif => "image/gif".to_string(),
+        ImageFormat::Svg => "image/svg+xml".to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+fn encode_png_bytes(img: &image::DynamicImage) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+pub fn normalize_inline_image(
+    bytes: Vec<u8>,
+    mime_type: &str,
+    format: ImageFormat,
+) -> Option<NormalizedInlineImage> {
+    normalize_inline_image_with_limit(
+        bytes,
+        mime_type,
+        format,
+        INLINE_IMAGE_MAX_DIM,
+        INLINE_IMAGE_MAX_BYTES,
+    )
+}
+
+fn normalize_inline_image_with_limit(
+    bytes: Vec<u8>,
+    mime_type: &str,
+    format: ImageFormat,
+    max_dim: u32,
+    max_bytes: usize,
+) -> Option<NormalizedInlineImage> {
+    if bytes.is_empty() {
+        return None;
+    }
+
+    if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()
+        && let Ok((w, h)) = reader.into_dimensions()
+        && w <= max_dim
+        && h <= max_dim
+        && bytes.len() <= max_bytes
+    {
+        return Some(NormalizedInlineImage {
+            bytes,
+            mime_type: canonical_mime_for_format(format, mime_type),
+            format,
+            width: w.max(1),
+            height: h.max(1),
+        });
+    }
+
+    let decoded = match image::load_from_memory(&bytes) {
+        Ok(img) => img,
+        Err(_) => {
+            if bytes.len() <= max_bytes && matches!(format, ImageFormat::Gif | ImageFormat::Svg) {
+                return Some(NormalizedInlineImage {
+                    bytes,
+                    mime_type: canonical_mime_for_format(format, mime_type),
+                    format,
+                    width: INLINE_IMAGE_FALLBACK_SIZE.0,
+                    height: INLINE_IMAGE_FALLBACK_SIZE.1,
+                });
+            }
+            return None;
+        }
     };
-    let bytes = std::fs::read(path).ok()?;
-    Some((bytes, mime, fmt))
+
+    let mut processed = if decoded.width() > max_dim || decoded.height() > max_dim {
+        decoded.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+
+    let mut encoded_png = encode_png_bytes(&processed)?;
+    for _pass in 0..MAX_IMAGE_DOWNSCALE_PASSES {
+        if encoded_png.len() <= max_bytes {
+            break;
+        }
+        let width = processed.width();
+        let height = processed.height();
+        if width <= 1 || height <= 1 {
+            break;
+        }
+        let new_width = (width.saturating_mul(85).saturating_add(50) / 100).max(1);
+        let new_height = (height.saturating_mul(85).saturating_add(50) / 100).max(1);
+        processed = processed.resize(new_width, new_height, image::imageops::FilterType::Triangle);
+        encoded_png = encode_png_bytes(&processed)?;
+    }
+
+    if encoded_png.len() > max_bytes {
+        return None;
+    }
+
+    Some(NormalizedInlineImage {
+        bytes: encoded_png,
+        mime_type: "image/png".to_string(),
+        format: ImageFormat::Png,
+        width: processed.width().max(1),
+        height: processed.height().max(1),
+    })
 }
 
 impl EntityInputHandler for PromptInput {
@@ -1435,13 +1626,8 @@ impl Render for PromptInput {
                     image_ix,
                 } => {
                     if let Some(inline_img) = self.images.get(image_ix) {
-                        let max_w = 320.0_f32;
-                        let max_h = 200.0_f32;
-                        let w = inline_img.width.max(1) as f32;
-                        let h = inline_img.height.max(1) as f32;
-                        let scale = (max_w / w).min(max_h / h).min(1.0);
-                        let disp_w = (w * scale).round();
-                        let disp_h = (h * scale).round();
+                        let (disp_w, disp_h) =
+                            fit_inline_image_size(inline_img.width, inline_img.height);
                         let img_id = inline_img.id;
                         children.push(
                             div()
@@ -1538,5 +1724,92 @@ impl Render for PromptInput {
             .flex_col()
             .gap(px(6.))
             .children(children)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        INLINE_IMAGE_MAX_DIM, INLINE_IMAGE_MAX_H, INLINE_IMAGE_MAX_W, fit_inline_image_size,
+        normalize_inline_image, normalize_inline_image_with_limit,
+    };
+    use gpui::ImageFormat;
+
+    fn encode_test_png(w: u32, h: u32, noisy: bool) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(w, h, |x, y| {
+            if noisy {
+                let r = ((x.wrapping_mul(73) ^ y.wrapping_mul(151)) & 0xFF) as u8;
+                let g = ((x.wrapping_mul(197) ^ y.wrapping_mul(37)) & 0xFF) as u8;
+                let b = ((x.wrapping_mul(29) ^ y.wrapping_mul(211)) & 0xFF) as u8;
+                image::Rgba([r, g, b, 255])
+            } else {
+                image::Rgba([255, 199, 153, 255])
+            }
+        });
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encode test png");
+        out
+    }
+
+    fn encode_test_jpeg(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([120, 180, 240]));
+        let mut out = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut out),
+            image::ImageFormat::Jpeg,
+        )
+        .expect("encode test jpeg");
+        out
+    }
+
+    #[test]
+    fn fit_inline_image_size_preserves_aspect_and_caps_bounds() {
+        assert_eq!(fit_inline_image_size(200, 100), (200.0, 100.0));
+        assert_eq!(fit_inline_image_size(880, 140), (INLINE_IMAGE_MAX_W, 70.0));
+        assert_eq!(
+            fit_inline_image_size(560, 560),
+            (INLINE_IMAGE_MAX_H, INLINE_IMAGE_MAX_H)
+        );
+        assert_eq!(fit_inline_image_size(0, 0), (1.0, 1.0));
+    }
+
+    #[test]
+    fn normalize_keeps_small_images_untouched_and_downscales_oversized_dimensions() {
+        let jpeg = encode_test_jpeg(320, 180);
+        let kept = normalize_inline_image(jpeg.clone(), "image/jpeg", ImageFormat::Jpeg)
+            .expect("small jpeg should pass through");
+        assert_eq!(kept.bytes, jpeg);
+        assert_eq!(kept.mime_type, "image/jpeg");
+        assert_eq!(kept.format, ImageFormat::Jpeg);
+        assert_eq!((kept.width, kept.height), (320, 180));
+
+        let big_png = encode_test_png(3136, 1568, false);
+        let resized = normalize_inline_image(big_png, "image/png", ImageFormat::Png)
+            .expect("oversized png should downscale");
+        assert_eq!((resized.width, resized.height), (INLINE_IMAGE_MAX_DIM, 784));
+        assert_eq!(resized.mime_type, "image/png");
+    }
+
+    #[test]
+    fn normalize_iteratively_downscales_to_satisfy_byte_cap() {
+        let noisy_png = encode_test_png(240, 240, true);
+        let raw_len = noisy_png.len();
+        assert!(raw_len > 20_000);
+
+        let capped = normalize_inline_image_with_limit(
+            noisy_png.clone(),
+            "image/png",
+            ImageFormat::Png,
+            1568,
+            raw_len / 2,
+        )
+        .expect("should shrink under half byte budget within 8 passes");
+        assert!(capped.bytes.len() <= raw_len / 2);
+        assert!(capped.width < 240 && capped.height < 240);
+
+        let impossible =
+            normalize_inline_image_with_limit(noisy_png, "image/png", ImageFormat::Png, 1568, 64);
+        assert!(impossible.is_none());
     }
 }

@@ -73,6 +73,7 @@ dependencies = [
  "aera-multibuffer",
  "aera-terminal",
  "async-channel",
+ "flate2",
  "gpui",
  "gpui_platform",
  "notify",
@@ -82,6 +83,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

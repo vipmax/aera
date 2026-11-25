@@ -41,7 +41,7 @@ use crate::history_view::{
 use crate::icons::Icon;
 use crate::layout::{DIVIDER_WIDTH, Layout, PanelId};
 use crate::panel::{EventHandler, PanelEvent, PanelView};
-use crate::storage::{Database, default_db_path};
+use crate::storage::{AgentSessionDb, Database, default_db_path};
 use crate::theme::Theme;
 use crate::watcher::{RepoWatchEvent, RepoWatcher};
 use crate::widgets::{ActionChip, IconButton};
@@ -245,6 +245,8 @@ pub struct AeraApp {
     #[expect(dead_code, reason = "kept alive to hold window bounds subscription")]
     window_bounds_sub: gpui::Subscription,
     window_bounds_task: Option<gpui::Task<()>>,
+    #[expect(dead_code, reason = "kept alive to hold app quit flush subscription")]
+    quit_sub: gpui::Subscription,
 }
 
 impl AeraApp {
@@ -272,6 +274,8 @@ impl AeraApp {
             recent_projects.truncate(20);
         }
 
+        let session_db = default_db_path().and_then(|p| AgentSessionDb::open(&p).ok());
+        let session_db_for_store = session_db.clone();
         let agent_store = cx.new(|cx| {
             let mut store = AgentSessionStore::new_with_settings(
                 initial_settings,
@@ -296,48 +300,36 @@ impl AeraApp {
                     is_main: false,
                 })
             });
-            let shared_db = default_db_path()
-                .and_then(|p| Database::open(&p).ok())
-                .map(|db| Arc::new(std::sync::Mutex::new(db)));
-            let db_for_load = shared_db.clone();
-            let db_for_items = shared_db.clone();
-            let db_for_search = shared_db.clone();
-            let db_for_save = shared_db.clone();
-            let db_for_delete = shared_db;
+            let db_for_load = session_db_for_store.clone();
+            let db_for_items = session_db_for_store.clone();
+            let db_for_search = session_db_for_store.clone();
+            let db_for_save = session_db_for_store.clone();
+            let db_for_delete = session_db_for_store;
             store.set_session_persistence(
                 SessionPersistenceCallbacks {
                     load: Arc::new(move |cwds| {
                         db_for_load
                             .as_ref()
-                            .and_then(|m| m.lock().ok())
-                            .and_then(|db| db.load_agent_sessions(cwds).ok())
-                            .unwrap_or_default()
+                            .map_or_default(|db| db.load_agent_sessions(cwds))
                     }),
                     load_items: Arc::new(move |id| {
                         db_for_items
                             .as_ref()
-                            .and_then(|m| m.lock().ok())
-                            .and_then(|db| db.load_agent_session_items(id).ok().flatten())
+                            .and_then(|db| db.load_agent_session_items(id))
                     }),
                     search_snippets: Arc::new(move |cwds, query| {
                         db_for_search
                             .as_ref()
-                            .and_then(|m| m.lock().ok())
-                            .and_then(|db| db.search_agent_session_snippets(cwds, query).ok())
-                            .unwrap_or_default()
+                            .map_or_default(|db| db.search_agent_session_snippets(cwds, query))
                     }),
                     save: Arc::new(move |session: &SavedAgentSession| {
-                        if let Some(m) = db_for_save.as_ref()
-                            && let Ok(mut db) = m.lock()
-                        {
-                            let _ = db.upsert_agent_session(session);
+                        if let Some(db) = db_for_save.as_ref() {
+                            db.upsert_agent_session(session.clone());
                         }
                     }),
                     delete: Arc::new(move |id: &str| {
-                        if let Some(m) = db_for_delete.as_ref()
-                            && let Ok(mut db) = m.lock()
-                        {
-                            let _ = db.delete_agent_session(id);
+                        if let Some(db) = db_for_delete.as_ref() {
+                            db.delete_agent_session(id.to_string());
                         }
                     }),
                 },
@@ -547,6 +539,17 @@ impl AeraApp {
             watcher_task,
             window_bounds_sub,
             window_bounds_task: None,
+            quit_sub: cx.on_app_quit(move |this, cx| {
+                this.agent_store.update(cx, |store, cx| {
+                    store.persist_pending_sessions(cx);
+                });
+                let db = session_db.clone();
+                cx.background_executor().spawn(async move {
+                    if let Some(db) = db {
+                        db.flush();
+                    }
+                })
+            }),
         };
         if app.repo_root.is_some() {
             app.load_history_commits(true, cx);
@@ -1890,7 +1893,11 @@ impl AeraApp {
                 } else {
                     panel = panel.title("");
                 }
-                if let Some(selector) = agent.render_header_selector(self.theme.accent.into(), cx) {
+                if let Some(selector) = agent.render_header_selector(
+                    self.theme.accent.into(),
+                    self.theme.fold_placeholder_foreground.into(),
+                    cx,
+                ) {
                     panel = panel.header_extra(selector);
                 }
             } else if state.content == Some(PanelContent::Editor)

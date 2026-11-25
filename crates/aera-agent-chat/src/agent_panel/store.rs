@@ -539,6 +539,28 @@ impl AgentSessionStore {
         }
     }
 
+    pub fn persist_pending_sessions(&mut self, cx: &mut Context<Self>) {
+        let dirty_ids: Vec<usize> = self
+            .sessions
+            .iter()
+            .filter_map(|s| {
+                let count = s
+                    .chat
+                    .read(cx)
+                    .model
+                    .items
+                    .iter()
+                    .filter(|item| item.kind != crate::model::BlockKind::Loading)
+                    .count();
+                (s.persistent_id.is_some() && count > 0 && count != s.last_persisted_count)
+                    .then_some(s.id)
+            })
+            .collect();
+        for id in dirty_ids {
+            self.persist_session_by_id(id, cx);
+        }
+    }
+
     pub fn set_project_worktrees(
         &mut self,
         repo_name: String,

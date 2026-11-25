@@ -201,7 +201,25 @@ pub struct ChatBlockItem {
     #[serde(skip)]
     pub image: Option<Arc<gpui::Image>>,
     pub image_size: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_data: Option<PersistedImage>,
     pub expanded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedImage {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedUserTurnImages {
+    pub text_signature: String,
+    pub insert_before_text: bool,
+    pub images: Vec<ChatBlockItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -341,6 +359,17 @@ impl ChatSessionModel {
             max_id = max_id.max(item.id);
             max_turn = max_turn.max(item.turn_id);
             max_group = max_group.max(item.group_id);
+            if item.kind == BlockKind::Image
+                && item.image.is_none()
+                && let Some(ref persisted) = item.image_data
+            {
+                let (decoded, measured) =
+                    decode_persisted_image(&persisted.data, &persisted.mime_type);
+                item.image = decoded;
+                if item.image_size.is_none() {
+                    item.image_size = measured;
+                }
+            }
             for line in &mut item.plan_lines {
                 line.mark = if line.done {
                     "✓"
@@ -491,6 +520,255 @@ impl ChatSessionModel {
         }
     }
 
+    pub fn user_images_snapshot(&self) -> Vec<SavedUserTurnImages> {
+        let mut turns = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.items.len() {
+            let turn_id = self.items[idx].turn_id;
+            let author = self.items[idx].author.clone();
+            let start = idx;
+            while idx < self.items.len() && self.items[idx].turn_id == turn_id {
+                idx += 1;
+            }
+            if author != AuthorRole::User {
+                continue;
+            }
+            let slice = &self.items[start..idx];
+            let mut text_parts = Vec::new();
+            let mut images = Vec::new();
+            let mut first_image_pos: Option<usize> = None;
+            let mut first_text_pos: Option<usize> = None;
+            for (pos, item) in slice.iter().enumerate() {
+                if item.kind == BlockKind::Image {
+                    if item.image.is_some() || item.image_data.is_some() {
+                        if first_image_pos.is_none() {
+                            first_image_pos = Some(pos);
+                        }
+                        images.push(item.clone());
+                    }
+                } else {
+                    let trimmed = item.raw_text.trim();
+                    if !trimmed.is_empty() {
+                        if first_text_pos.is_none() {
+                            first_text_pos = Some(pos);
+                        }
+                        text_parts.push(trimmed.to_string());
+                    }
+                }
+            }
+            turns.push(SavedUserTurnImages {
+                text_signature: text_parts.join("\n"),
+                insert_before_text: match (first_image_pos, first_text_pos) {
+                    (Some(i), Some(t)) => i < t,
+                    _ => true,
+                },
+                images,
+            });
+        }
+        turns
+    }
+
+    pub fn restore_user_images(&mut self, saved_turns: &[SavedUserTurnImages]) {
+        if !saved_turns.iter().any(|t| !t.images.is_empty()) {
+            return;
+        }
+
+        #[derive(Debug)]
+        struct ReplayedUserTurn {
+            turn_id: i32,
+            start_idx: usize,
+            end_idx: usize,
+            text_signature: String,
+            has_images: bool,
+        }
+
+        let mut replayed = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.items.len() {
+            let turn_id = self.items[idx].turn_id;
+            let author = self.items[idx].author.clone();
+            let start = idx;
+            while idx < self.items.len() && self.items[idx].turn_id == turn_id {
+                idx += 1;
+            }
+            if author != AuthorRole::User {
+                continue;
+            }
+            let slice = &self.items[start..idx];
+            let has_images = slice.iter().any(|b| b.kind == BlockKind::Image);
+            let text_signature = slice
+                .iter()
+                .filter(|b| b.kind != BlockKind::Image)
+                .map(|b| b.raw_text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            replayed.push(ReplayedUserTurn {
+                turn_id,
+                start_idx: start,
+                end_idx: idx,
+                text_signature,
+                has_images,
+            });
+        }
+
+        // Map each saved user turn index -> Option<replayed user turn index>.
+        let mut saved_to_replayed: Vec<Option<usize>> = vec![None; saved_turns.len()];
+        let mut replayed_used = vec![false; replayed.len()];
+
+        // Pass 1: pair replayed turns that already have images so they are never duplicated.
+        for (s_ix, saved) in saved_turns.iter().enumerate() {
+            if saved.images.is_empty() {
+                continue;
+            }
+            if let Some(r) = replayed.get(s_ix)
+                && !replayed_used[s_ix]
+                && r.has_images
+                && (saved.text_signature == r.text_signature || saved.text_signature.is_empty())
+            {
+                saved_to_replayed[s_ix] = Some(s_ix);
+                replayed_used[s_ix] = true;
+                continue;
+            }
+            if !saved.text_signature.is_empty()
+                && let Some(r_ix) = replayed.iter().enumerate().position(|(r_ix, r)| {
+                    !replayed_used[r_ix] && r.has_images && r.text_signature == saved.text_signature
+                })
+            {
+                saved_to_replayed[s_ix] = Some(r_ix);
+                replayed_used[r_ix] = true;
+            }
+        }
+
+        // Pass 2: match remaining saved turns monotonically by text signature.
+        let mut cursor = 0usize;
+        for (s_ix, saved) in saved_turns.iter().enumerate() {
+            if saved_to_replayed[s_ix].is_some() || saved.text_signature.is_empty() {
+                if let Some(r_ix) = saved_to_replayed[s_ix] {
+                    cursor = cursor.max(r_ix + 1);
+                }
+                continue;
+            }
+            if let Some(r_ix) = (cursor..replayed.len()).find(|&r_ix| {
+                !replayed_used[r_ix] && replayed[r_ix].text_signature == saved.text_signature
+            }) {
+                saved_to_replayed[s_ix] = Some(r_ix);
+                replayed_used[r_ix] = true;
+                cursor = r_ix + 1;
+            }
+        }
+
+        // Pass 3: positional fallback when user turn counts match or an unmatched turn sits between bounds.
+        if saved_turns.len() == replayed.len() {
+            for s_ix in 0..saved_turns.len() {
+                if saved_to_replayed[s_ix].is_none() && !replayed_used[s_ix] {
+                    saved_to_replayed[s_ix] = Some(s_ix);
+                    replayed_used[s_ix] = true;
+                }
+            }
+        } else {
+            for s_ix in 0..saved_turns.len() {
+                if saved_to_replayed[s_ix].is_some() || saved_turns[s_ix].images.is_empty() {
+                    continue;
+                }
+                let lower = saved_to_replayed[..s_ix]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .max()
+                    .map_or(0, |r| r + 1);
+                let upper = saved_to_replayed[s_ix + 1..]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .min()
+                    .unwrap_or(replayed.len());
+                if let Some(r_ix) =
+                    (lower..upper).find(|&r_ix| !replayed_used[r_ix] && !replayed[r_ix].has_images)
+                {
+                    saved_to_replayed[s_ix] = Some(r_ix);
+                    replayed_used[r_ix] = true;
+                }
+            }
+        }
+
+        // Build list of insertions `(insert_idx, turn_id, images)` and apply from back to front.
+        let mut insertions: Vec<(usize, i32, Vec<ChatBlockItem>)> = Vec::new();
+        for (s_ix, saved) in saved_turns.iter().enumerate() {
+            if saved.images.is_empty() {
+                continue;
+            }
+            if let Some(r_ix) = saved_to_replayed[s_ix] {
+                let target = &replayed[r_ix];
+                if target.has_images {
+                    continue;
+                }
+                let insert_idx = if saved.insert_before_text {
+                    target.start_idx
+                } else {
+                    target.end_idx
+                };
+                insertions.push((insert_idx, target.turn_id, saved.images.clone()));
+            } else {
+                // Image-only turn omitted by ACP replay: insert right before the next matched user turn,
+                // or at index 0 if before all turns, or after the previous matched user turn's reply.
+                let next_r = saved_to_replayed[s_ix + 1..]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .min();
+                let insert_idx = if let Some(r_ix) = next_r {
+                    replayed[r_ix].start_idx
+                } else if saved_to_replayed[..s_ix].iter().flatten().next().is_none() {
+                    0
+                } else {
+                    self.items.len()
+                };
+                let turn_id = self.next_turn_id;
+                self.next_turn_id += 1;
+                insertions.push((insert_idx, turn_id, saved.images.clone()));
+            }
+        }
+
+        if insertions.is_empty() {
+            return;
+        }
+
+        // Stable sort descending by `insert_idx` so splicing back-to-front preserves indices.
+        insertions.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (insert_idx, turn_id, mut imgs) in insertions {
+            for img_item in &mut imgs {
+                img_item.id = self.alloc_id();
+                img_item.turn_id = turn_id;
+                if img_item.image.is_none()
+                    && let Some(ref persisted) = img_item.image_data
+                {
+                    let (decoded, measured) =
+                        decode_persisted_image(&persisted.data, &persisted.mime_type);
+                    img_item.image = decoded;
+                    if img_item.image_size.is_none() {
+                        img_item.image_size = measured;
+                    }
+                }
+            }
+            self.items.splice(insert_idx..insert_idx, imgs);
+        }
+
+        self.recompute_turn_boundaries();
+        self.rebuild_tool_and_group_indices();
+    }
+
+    fn recompute_turn_boundaries(&mut self) {
+        let len = self.items.len();
+        for i in 0..len {
+            let turn_id = self.items[i].turn_id;
+            let first = i == 0 || self.items[i - 1].turn_id != turn_id;
+            let last = i + 1 == len || self.items[i + 1].turn_id != turn_id;
+            self.items[i].is_first_in_turn = first;
+            self.items[i].is_last_in_turn = last;
+        }
+    }
+
     pub fn expanded_state_snapshot(&self) -> (Vec<i32>, Vec<String>) {
         let mut groups = Vec::new();
         let mut tools = Vec::new();
@@ -630,6 +908,7 @@ impl ChatSessionModel {
                         plan_lines: Vec::new(),
                         image: None,
                         image_size: None,
+                        image_data: None,
                         expanded: false,
                     };
                     self.push_block(item, &mut ops);
@@ -655,6 +934,11 @@ impl ChatSessionModel {
                         plan_lines: Vec::new(),
                         image: Some(img.gpui_image.clone()),
                         image_size: Some((img.width, img.height)),
+                        image_data: Some(PersistedImage {
+                            data: encode_base64(&img.bytes),
+                            mime_type: img.mime_type.clone(),
+                            hash: None,
+                        }),
                         expanded: false,
                     };
                     self.push_block(item, &mut ops);
@@ -686,6 +970,7 @@ impl ChatSessionModel {
             plan_lines: Vec::new(),
             image: None,
             image_size: None,
+            image_data: None,
             expanded: false,
         };
         let loading_idx = self.push_block(loading_item, &mut ops);
@@ -998,10 +1283,19 @@ impl ChatSessionModel {
             SessionUpdate::UserMessageChunk(chunk) => {
                 self.begin_turn(AuthorRole::User);
                 self.clear_active_tool_group();
-                let text = extract_text_from_block(&chunk.content);
-                for block in split_markdown_blocks(&text) {
-                    let item = self.make_text_block(AuthorRole::User, block);
-                    self.push_block(item, &mut ops);
+                match &chunk.content {
+                    ContentBlock::Image(img) => {
+                        let item =
+                            self.make_image_block(AuthorRole::User, &img.data, &img.mime_type);
+                        self.push_block(item, &mut ops);
+                    }
+                    _ => {
+                        let text = extract_text_from_block(&chunk.content);
+                        for block in split_markdown_blocks(&text) {
+                            let item = self.make_text_block(AuthorRole::User, block);
+                            self.push_block(item, &mut ops);
+                        }
+                    }
                 }
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
@@ -1036,6 +1330,7 @@ impl ChatSessionModel {
                         plan_lines: Vec::new(),
                         image: None,
                         image_size: None,
+                        image_data: None,
                         expanded: false,
                     };
                     let idx = self.push_block(item, &mut ops);
@@ -1045,6 +1340,15 @@ impl ChatSessionModel {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 self.begin_turn(AuthorRole::Agent);
                 self.clear_active_tool_group();
+                if let ContentBlock::Image(img) = &chunk.content {
+                    self.active_msg_key = None;
+                    self.active_msg_start_idx = None;
+                    self.active_msg_len = 0;
+                    self.active_markdown_buf.clear();
+                    let item = self.make_image_block(AuthorRole::Agent, &img.data, &img.mime_type);
+                    self.push_block(item, &mut ops);
+                    return ops;
+                }
                 let text = extract_text_from_block(&chunk.content);
                 let msg_key = chunk
                     .message_id
@@ -1167,6 +1471,7 @@ impl ChatSessionModel {
                     plan_lines: Vec::new(),
                     image: None,
                     image_size: None,
+                    image_data: None,
                     expanded: false,
                 };
 
@@ -1216,6 +1521,7 @@ impl ChatSessionModel {
                         plan_lines: Vec::new(),
                         image: None,
                         image_size: None,
+                        image_data: None,
                         expanded: false,
                     };
                     let header_idx = self.push_block(header, &mut ops);
@@ -1311,6 +1617,7 @@ impl ChatSessionModel {
                         plan_lines,
                         image: None,
                         image_size: None,
+                        image_data: None,
                         expanded: true,
                     };
                     let idx = self.push_block(item, &mut ops);
@@ -1331,6 +1638,37 @@ impl ChatSessionModel {
             _ => {}
         }
         ops
+    }
+
+    fn make_image_block(&mut self, role: AuthorRole, data: &str, mime_type: &str) -> ChatBlockItem {
+        let id = self.alloc_id();
+        let (image, image_size) = decode_persisted_image(data, mime_type);
+        ChatBlockItem {
+            id,
+            kind: BlockKind::Image,
+            turn_id: self.current_turn_id,
+            group_id: 0,
+            author: role,
+            is_first_in_turn: false,
+            is_last_in_turn: true,
+            markdown: String::new(),
+            raw_text: "[image]".to_string(),
+            code_lang: String::new(),
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            tool_diffs: Vec::new(),
+            plan_lines: Vec::new(),
+            image,
+            image_size,
+            image_data: Some(PersistedImage {
+                data: data.to_string(),
+                mime_type: mime_type.to_string(),
+                hash: None,
+            }),
+            expanded: false,
+        }
     }
 
     fn make_text_block(
@@ -1364,6 +1702,7 @@ impl ChatSessionModel {
             plan_lines: Vec::new(),
             image: None,
             image_size: None,
+            image_data: None,
             expanded: false,
         }
     }
@@ -2098,6 +2437,112 @@ fn snippet_from_text(text: &str, query_lower: &str) -> Option<String> {
     Some(out)
 }
 
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let payload = input
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,").map(|(_, b)| b))
+        .unwrap_or(input);
+    let mut out = Vec::with_capacity(payload.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in payload.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn image_format_from_mime_and_bytes(mime_type: &str, bytes: &[u8]) -> gpui::ImageFormat {
+    let mime_base = mime_type
+        .split(';')
+        .next()
+        .unwrap_or(mime_type)
+        .trim()
+        .to_ascii_lowercase();
+    match mime_base.as_str() {
+        "image/png" => gpui::ImageFormat::Png,
+        "image/jpeg" | "image/jpg" => gpui::ImageFormat::Jpeg,
+        "image/webp" => gpui::ImageFormat::Webp,
+        "image/gif" => gpui::ImageFormat::Gif,
+        "image/svg+xml" => gpui::ImageFormat::Svg,
+        _ => match image::guess_format(bytes) {
+            Ok(image::ImageFormat::Jpeg) => gpui::ImageFormat::Jpeg,
+            Ok(image::ImageFormat::WebP) => gpui::ImageFormat::Webp,
+            Ok(image::ImageFormat::Gif) => gpui::ImageFormat::Gif,
+            _ => gpui::ImageFormat::Png,
+        },
+    }
+}
+
+fn decode_persisted_image(
+    data: &str,
+    mime_type: &str,
+) -> (Option<Arc<gpui::Image>>, Option<(u32, u32)>) {
+    let Some(bytes) = decode_base64(data) else {
+        return (None, None);
+    };
+    if bytes.is_empty() {
+        return (None, None);
+    }
+    let resolved_mime = if mime_type.trim().is_empty() {
+        data.strip_prefix("data:")
+            .and_then(|rest| rest.split_once(";base64,").map(|(m, _)| m))
+            .unwrap_or("")
+    } else {
+        mime_type
+    };
+    let fmt = image_format_from_mime_and_bytes(resolved_mime, &bytes);
+    let size = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .map(|(w, h)| (w.max(1), h.max(1)))
+        .or_else(|| {
+            image::load_from_memory(&bytes)
+                .ok()
+                .map(|d| (d.width().max(1), d.height().max(1)))
+        });
+    let img = Arc::new(gpui::Image::from_bytes(fmt, bytes));
+    (Some(img), size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2335,5 +2780,161 @@ mod tests {
             group_title,
             "worked (2 reads, 2 shells, 2 edits, 2 searches, 2 fetches, 2 tools)"
         );
+    }
+
+    fn tiny_png_bytes() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 199, 153, 255]));
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encode tiny png");
+        out
+    }
+
+    #[test]
+    fn serialize_and_restore_preserves_image_blocks() {
+        use crate::text_input::InlineImage;
+
+        let png = tiny_png_bytes();
+        let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
+        let mut model = ChatSessionModel::default();
+        model.begin_user_parts_and_agent_turn(&[
+            PromptPart::Text("Look at screenshot".to_string()),
+            PromptPart::Image(InlineImage {
+                id: 1,
+                bytes: png.clone(),
+                mime_type: "image/png".to_string(),
+                width: 4,
+                height: 2,
+                gpui_image: gpui_img,
+            }),
+        ]);
+        model.finish_acp_turn("end_turn");
+
+        let json = model.serialize_items();
+        let mut restored = ChatSessionModel::default();
+        let _ = restored.restore_items(&json);
+
+        let img_block = restored
+            .items
+            .iter()
+            .find(|b| b.kind == BlockKind::Image)
+            .expect("restored image block");
+        assert!(
+            img_block.image.is_some(),
+            "gpui image should be decoded on restore"
+        );
+        assert_eq!(img_block.image_size, Some((4, 2)));
+        assert_eq!(
+            img_block.image_data.as_ref().map(|d| d.mime_type.as_str()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed() {
+        use crate::text_input::InlineImage;
+        use agent_client_protocol::v1::schema::{
+            ContentBlock, ContentChunk, ImageContent, SessionId, TextContent,
+        };
+
+        let png = tiny_png_bytes();
+        let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
+        let sid = SessionId::new("s-img");
+
+        // Build model with two user turns containing images: turn 1 (text+image) and turn 2 (image-only)
+        let mut model = ChatSessionModel::default();
+        model.begin_user_parts_and_agent_turn(&[
+            PromptPart::Text("first prompt".to_string()),
+            PromptPart::Image(InlineImage {
+                id: 1,
+                bytes: png.clone(),
+                mime_type: "image/png".to_string(),
+                width: 4,
+                height: 2,
+                gpui_image: gpui_img.clone(),
+            }),
+        ]);
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("first reply"),
+            ))),
+        ));
+        model.finish_acp_turn("end_turn");
+
+        model.begin_user_parts_and_agent_turn(&[PromptPart::Image(InlineImage {
+            id: 2,
+            bytes: png.clone(),
+            mime_type: "image/png".to_string(),
+            width: 4,
+            height: 2,
+            gpui_image: gpui_img,
+        })]);
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("second reply"),
+            ))),
+        ));
+        model.finish_acp_turn("end_turn");
+
+        // Case A: ACP replay drops images (only sends text for turn 1, skips turn 2 user chunk completely)
+        let snapshot = model.user_images_snapshot();
+        let _ = model.clear_for_replay();
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("first prompt"),
+            ))),
+        ));
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("first reply"),
+            ))),
+        ));
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("second reply"),
+            ))),
+        ));
+        model.restore_user_images(&snapshot);
+
+        let img_count = model
+            .items
+            .iter()
+            .filter(|b| b.kind == BlockKind::Image && b.image.is_some())
+            .count();
+        assert_eq!(img_count, 2, "both omitted user images should be restored");
+
+        // Case B: ACP replay includes ContentBlock::Image for turn 1 -> no duplicates!
+        let _ = model.clear_for_replay();
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("first prompt"),
+            ))),
+        ));
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Image(
+                ImageContent::new(encode_base64(&png), "image/png"),
+            ))),
+        ));
+        model.apply_acp_notification(SessionNotification::new(
+            sid,
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("first reply"),
+            ))),
+        ));
+        model.restore_user_images(&snapshot);
+
+        let img_count_after_replayed = model
+            .items
+            .iter()
+            .filter(|b| b.kind == BlockKind::Image && b.image.is_some())
+            .count();
+        assert_eq!(img_count_after_replayed, 2);
     }
 }
