@@ -281,7 +281,18 @@ impl BlockTerminalSession {
         self.stream_buffer.clear();
         self.is_alternate_buffer_active = false;
 
-        let pty = PtySession::spawn(&self.current_directory, 100, 30, self.event_tx.clone());
+        #[cfg(unix)]
+        let extra_env = [("PAGER", "cat"), ("GIT_PAGER", "cat")];
+        #[cfg(not(unix))]
+        let extra_env = [("GIT_PAGER", "cat")];
+
+        let pty = PtySession::spawn_with_env(
+            &self.current_directory,
+            100,
+            30,
+            self.event_tx.clone(),
+            &extra_env,
+        );
         if let Ok(pty) = pty {
             let p1 = &self.prompt_marker[..10];
             let p2 = &self.prompt_marker[10..];
@@ -290,6 +301,7 @@ impl BlockTerminalSession {
             let init_script = format!(
                 "{{\n\
                 stty -echo 2>/dev/null; \
+                export PAGER=cat GIT_PAGER=cat; \
                 unsetopt prompt_cr prompt_sp 2>/dev/null; \
                 setopt chase_links 2>/dev/null; \
                 __sm='{s1}''{s2}'; \
@@ -398,7 +410,8 @@ impl BlockTerminalSession {
         if self.is_shell_ready && self.active_block_id.is_none() {
             self.dispatch_command(block_id, trimmed);
         } else {
-            self.pending_commands.push_back((block_id, trimmed.to_owned()));
+            self.pending_commands
+                .push_back((block_id, trimmed.to_owned()));
         }
     }
 
@@ -539,7 +552,8 @@ impl BlockTerminalSession {
 
                 let after_marker = prompt_pos + self.prompt_marker.len();
                 if let Some(newline_rel) = self.stream_buffer[after_marker..].find('\n') {
-                    let meta = self.stream_buffer[after_marker..after_marker + newline_rel].to_owned();
+                    let meta =
+                        self.stream_buffer[after_marker..after_marker + newline_rel].to_owned();
                     self.stream_buffer.drain(..after_marker + newline_rel + 1);
                     self.handle_prompt_meta(&meta);
                     continue;
@@ -549,19 +563,38 @@ impl BlockTerminalSession {
                 break;
             }
 
-            // Avoid splitting a partial marker at the tail of stream_buffer.
-            let max_marker_len = self.prompt_marker.len().max(self.start_marker.len());
-            if self.stream_buffer.len() > max_marker_len {
-                let safe_end = self.floor_char_boundary(self.stream_buffer.len() - max_marker_len);
-                if safe_end > 0 {
-                    let ready: String = self.stream_buffer.drain(..safe_end).collect();
-                    if self.is_shell_ready && self.has_seen_start_marker {
-                        self.append_to_active_block(&ready);
-                    }
+            // Flush everything up to any partial prefix of start/prompt markers at the tail.
+            let safe_end = self.safe_flush_end_index();
+            if safe_end > 0 {
+                let ready: String = self.stream_buffer.drain(..safe_end).collect();
+                if self.is_shell_ready && self.has_seen_start_marker {
+                    self.append_to_active_block(&ready);
                 }
             }
             break;
         }
+    }
+
+    fn safe_flush_end_index(&self) -> usize {
+        if self.stream_buffer.is_empty()
+            || matches!(self.stream_buffer.as_str(), "\r" | "\n" | "\r\n")
+        {
+            return 0;
+        }
+        let mut safe_end = self.stream_buffer.len();
+        for marker in [&self.prompt_marker, &self.start_marker] {
+            let max_overlap = marker.len().min(self.stream_buffer.len());
+            let tail_start = self.floor_char_boundary(self.stream_buffer.len() - max_overlap);
+            for (rel_idx, _) in self.stream_buffer[tail_start..].char_indices() {
+                let idx = tail_start + rel_idx;
+                let suffix = &self.stream_buffer[idx..];
+                if marker.starts_with(suffix) {
+                    safe_end = safe_end.min(idx);
+                    break;
+                }
+            }
+        }
+        safe_end
     }
 
     fn floor_char_boundary(&self, mut idx: usize) -> usize {

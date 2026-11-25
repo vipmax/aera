@@ -39,8 +39,13 @@ aera-terminal = { workspace = true }
 notify = "8"
 async-channel = "2.5"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage"] }
+objc2-foundation = { version = "0.3", features = ["NSData"] }
+
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 missing_debug_implementations = "warn"
 unused_must_use = "deny"
 
@@ -53,6 +58,10 @@ todo = "warn"
 # Pedantic lints that are pure noise for UI code.
 must_use_candidate = "allow"
 module_name_repetitions = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+type_complexity = "allow"
+struct_field_names = "allow"
 # 0xRRGGBB colour literals are conventional and must stay six digits.
 unreadable_literal = "allow"
 
@@ -60,3 +69,15 @@ unreadable_literal = "allow"
 lto = false
 codegen-units = 16
 strip = true
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+opt-level = "s"
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false

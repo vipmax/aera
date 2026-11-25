@@ -234,32 +234,35 @@ pub fn build_graph_layout(commits: &[GitCommit], include_working_changes: bool) 
             lanes[node_lane] = None;
         } else if reachable_parents.len() == 1 {
             let p0 = reachable_parents[0];
-            if let Some(existing_parent_lane) =
-                lanes.iter().position(|e| e.as_deref() == Some(p0))
+            if let Some(existing_parent_lane) = lanes.iter().position(|e| e.as_deref() == Some(p0))
             {
-                if existing_parent_lane < node_lane {
-                    outbound.push(GraphSegment {
-                        from_lane: node_lane,
-                        to_lane: existing_parent_lane,
-                        color_index: node_color,
-                        is_dashed: false,
-                    });
-                    lanes[node_lane] = None;
-                } else if existing_parent_lane == node_lane {
-                    outbound.push(GraphSegment {
-                        from_lane: node_lane,
-                        to_lane: node_lane,
-                        color_index: node_color,
-                        is_dashed: false,
-                    });
-                } else {
-                    lanes[node_lane] = Some(p0.to_string());
-                    outbound.push(GraphSegment {
-                        from_lane: node_lane,
-                        to_lane: node_lane,
-                        color_index: node_color,
-                        is_dashed: false,
-                    });
+                match existing_parent_lane.cmp(&node_lane) {
+                    std::cmp::Ordering::Less => {
+                        outbound.push(GraphSegment {
+                            from_lane: node_lane,
+                            to_lane: existing_parent_lane,
+                            color_index: node_color,
+                            is_dashed: false,
+                        });
+                        lanes[node_lane] = None;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        outbound.push(GraphSegment {
+                            from_lane: node_lane,
+                            to_lane: node_lane,
+                            color_index: node_color,
+                            is_dashed: false,
+                        });
+                    }
+                    std::cmp::Ordering::Greater => {
+                        lanes[node_lane] = Some(p0.to_string());
+                        outbound.push(GraphSegment {
+                            from_lane: node_lane,
+                            to_lane: node_lane,
+                            color_index: node_color,
+                            is_dashed: false,
+                        });
+                    }
                 }
             } else {
                 lanes[node_lane] = Some(p0.to_string());
@@ -402,7 +405,9 @@ pub fn read_single_commit(
     if !out.status.success() || out.stdout.is_empty() {
         return None;
     }
-    parse_log_bytes(&out.stdout, &refs_by_hash).into_iter().next()
+    parse_log_bytes(&out.stdout, &refs_by_hash)
+        .into_iter()
+        .next()
 }
 
 /// Fast search of Git commits across history by commit message.
@@ -451,13 +456,12 @@ pub fn calculate_graph_rows_with_search(
     // Clean query in case user pasted a GitHub commit URL
     let clean_query = trimmed
         .rsplit_once("/commit/")
-        .map(|(_, tail)| {
+        .map_or(trimmed, |(_, tail)| {
             tail.split(['/', '?', '#'])
                 .next()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(trimmed)
-        })
-        .unwrap_or(trimmed);
+        });
 
     let clean_lower = clean_query.to_ascii_lowercase();
     let mut filtered: Vec<GitCommit> = commits
@@ -618,14 +622,11 @@ pub fn fetch_refs_by_commit_hash(repo_root: &Path) -> HashMap<String, Vec<GitRef
             GitRefType::LocalBranch
         };
 
-        result
-            .entry(hash.to_string())
-            .or_default()
-            .push(GitRef {
-                name: full_name.to_string(),
-                short_name: short_name.to_string(),
-                ref_type,
-            });
+        result.entry(hash.to_string()).or_default().push(GitRef {
+            name: full_name.to_string(),
+            short_name: short_name.to_string(),
+            ref_type,
+        });
     }
 
     for refs in result.values_mut() {
@@ -636,10 +637,7 @@ pub fn fetch_refs_by_commit_hash(repo_root: &Path) -> HashMap<String, Vec<GitRef
 }
 
 /// Parses raw `git log` bytes formatted with `0x1e` record separator and `0x1f` field separator.
-pub fn parse_log_bytes(
-    data: &[u8],
-    refs_by_hash: &HashMap<String, Vec<GitRef>>,
-) -> Vec<GitCommit> {
+pub fn parse_log_bytes(data: &[u8], refs_by_hash: &HashMap<String, Vec<GitRef>>) -> Vec<GitCommit> {
     let mut commits = Vec::new();
     for record in data.split(|&b| b == 0x1e) {
         if record.is_empty() {
@@ -699,12 +697,10 @@ fn parse_commit_record(
 
     let body = fields
         .get(8)
-        .map(|b| b.trim_matches(['\r', '\n']).to_string())
-        .unwrap_or_default();
+        .map_or_default(|b| b.trim_matches(['\r', '\n']).to_string());
 
-    let (files_changed, additions, deletions) = fields
-        .get(9)
-        .map_or((0, 0, 0), |s| parse_shortstat(s));
+    let (files_changed, additions, deletions) =
+        fields.get(9).map_or((0, 0, 0), |s| parse_shortstat(s));
 
     let refs = refs_by_hash.get(&hash).cloned().unwrap_or_default();
 
@@ -733,15 +729,26 @@ fn parse_shortstat(text: &str) -> (usize, usize, usize) {
     for part in text.split(',') {
         let trimmed = part.trim();
         if trimmed.contains("file") {
-            if let Some(num) = trimmed.split_whitespace().next().and_then(|s| s.parse().ok()) {
+            if let Some(num) = trimmed
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+            {
                 files = num;
             }
         } else if trimmed.contains("insertion") {
-            if let Some(num) = trimmed.split_whitespace().next().and_then(|s| s.parse().ok()) {
+            if let Some(num) = trimmed
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+            {
                 adds = num;
             }
         } else if trimmed.contains("deletion")
-            && let Some(num) = trimmed.split_whitespace().next().and_then(|s| s.parse().ok())
+            && let Some(num) = trimmed
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
         {
             dels = num;
         }
@@ -800,11 +807,7 @@ pub fn format_popover_date(timestamp: i64, formatted_date: &str, now_secs: i64) 
 
 /// Converts `"23 Nov 2026, 16:33"` -> `"Nov 23, 2026"`.
 fn short_calendar_date(formatted_date: &str) -> String {
-    let date_part = formatted_date
-        .split(',')
-        .next()
-        .map(str::trim)
-        .unwrap_or("");
+    let date_part = formatted_date.split(',').next().map_or("", str::trim);
     let mut parts = date_part.split_whitespace();
     if let (Some(day), Some(month), Some(year)) = (parts.next(), parts.next(), parts.next()) {
         format!("{month} {day}, {year}")

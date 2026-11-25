@@ -3,11 +3,11 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, FontWeight, HighlightStyle,
-    Image, ImageFormat, MouseButton, StyledText, div, font, img, prelude::*, pulsating_between,
-    px, rgb,
+    Hsla, Image, ImageFormat, MouseButton, SharedString, StyledText, div, font, img, prelude::*,
+    pulsating_between, px,
 };
 
-use crate::aura::render_agent_aura_with_fade;
+use crate::aura::{AURA_BREATHE_DURATION_MS, render_agent_aura_with_fade};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuraState {
@@ -16,12 +16,115 @@ pub enum AuraState {
     Fading,
 }
 use crate::avatar_settings::AvatarPopoverTab;
-use crate::chat_view::{ChatView, ReviewDiffsRequested, StickyAvatarState};
+use crate::chat_view::{
+    CachedCodeBlock, CachedTextBlock, ChatView, ReviewDiffsRequested, StickyAvatarState,
+};
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
 use crate::selection::{
     ResolvedSelection, SelectableText, TrackRowBounds, parse_markdown_inline_with_links,
 };
 use crate::theme_vesper as v;
+
+fn normalize_code_language(lang: &str) -> &'static str {
+    let trimmed = lang.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "rust" | "rs" => "rust",
+        "swift" => "swift",
+        "typescript" | "ts" | "tsx" => "typescript",
+        "javascript" | "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "python" | "py" => "python",
+        "go" | "golang" => "go",
+        "c" => "c",
+        "cpp" | "c++" | "cc" | "cxx" => "cpp",
+        "java" => "java",
+        "kotlin" | "kt" => "kotlin",
+        "ruby" | "rb" => "ruby",
+        "shell" | "sh" | "bash" | "zsh" => "shell",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "html" => "html",
+        "css" | "scss" | "sass" | "less" => "css",
+        "markdown" | "md" => "markdown",
+        "diff" | "patch" => "diff",
+        "" => "plaintext",
+        _ => aera_multibuffer::SyntaxHighlighter::detect_language(&format!("code.{trimmed}")),
+    }
+}
+
+fn token_highlight_style(
+    token: aera_multibuffer::TokenType,
+    theme: &aera_multibuffer::MultiBufferTheme,
+) -> HighlightStyle {
+    use aera_multibuffer::TokenType;
+    let color = match token {
+        TokenType::Plain => v::c(v::TEXT),
+        TokenType::Keyword => theme.syn_keyword.into(),
+        TokenType::Type => theme.syn_type.into(),
+        TokenType::Function => theme.syn_function.into(),
+        TokenType::String => theme.syn_string.into(),
+        TokenType::Number => theme.syn_number.into(),
+        TokenType::Comment => theme.syn_comment.into(),
+        TokenType::Property => theme.syn_property.into(),
+        TokenType::Operator => theme.syn_operator.into(),
+        TokenType::Punctuation => theme.syn_punctuation.into(),
+    };
+    HighlightStyle {
+        color: Some(color),
+        ..Default::default()
+    }
+}
+
+fn highlight_code_block(
+    raw: &str,
+    code_lang: &str,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let lang = normalize_code_language(code_lang);
+    let theme = aera_multibuffer::MultiBufferTheme::vesper();
+    let default_style = HighlightStyle {
+        color: Some(v::c(v::TEXT)),
+        ..Default::default()
+    };
+
+    let mut out = Vec::new();
+    let mut line_start = 0;
+    for line_with_nl in raw.split_inclusive('\n') {
+        let line_content = line_with_nl.trim_end_matches(['\n', '\r']);
+        let spans = aera_multibuffer::SyntaxHighlighter::tokenize(line_content, lang);
+        let mut cursor = 0;
+        for span in spans {
+            let start = span.range.start.min(line_content.len());
+            let end = span.range.end.min(line_content.len());
+            if start > cursor {
+                out.push((line_start + cursor..line_start + start, default_style));
+            }
+            if end > start {
+                out.push((
+                    line_start + start..line_start + end,
+                    token_highlight_style(span.token_type, &theme),
+                ));
+                cursor = end;
+            }
+        }
+        if cursor < line_with_nl.len() {
+            out.push((
+                line_start + cursor..line_start + line_with_nl.len(),
+                default_style,
+            ));
+        }
+        line_start += line_with_nl.len();
+    }
+    out
+}
+
+type CachedTextRender = (
+    SharedString,
+    Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    Vec<crate::selection::MarkdownLink>,
+);
 
 impl ChatView {
     pub fn render_avatar(&self, role: &AuthorRole, cx: &mut Context<Self>) -> AnyElement {
@@ -158,10 +261,10 @@ impl ChatView {
                 .child("Thinking...")
                 .with_animation(
                     ("agent-loading-pulse", item.id),
-                    Animation::new(Duration::from_millis(1200))
+                    Animation::new(Duration::from_millis(AURA_BREATHE_DURATION_MS))
                         .repeat_synced()
-                        .with_easing(pulsating_between(0.45, 0.92)),
-                    |el, alpha| el.opacity(alpha),
+                        .with_easing(pulsating_between(0.0, 1.0)),
+                    |el, t| el.opacity(0.35 + 0.60 * t),
                 )
                 .into_any_element(),
         };
@@ -187,18 +290,14 @@ impl ChatView {
                     .w_full()
                     .when(enforce_avatar_min_h, |d| d.min_h(px(av)))
                     .when(show_inline_avatar, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .child(self.render_avatar_with_aura(
-                                    &item.author,
-                                    aura_state,
-                                    format!("chat-inline-aura-{}", item.turn_id),
-                                    cx,
-                                )),
-                        )
+                        d.child(div().absolute().left_0().top_0().child(
+                            self.render_avatar_with_aura(
+                                &item.author,
+                                aura_state,
+                                format!("chat-inline-aura-{}", item.turn_id),
+                                cx,
+                            ),
+                        ))
                     })
                     .child(
                         div()
@@ -211,6 +310,84 @@ impl ChatView {
                     ),
             );
         TrackRowBounds::new(idx, self.rendered_row_bounds.clone(), row_div).into_any_element()
+    }
+
+    fn cached_text_render(
+        &self,
+        item: &ChatBlockItem,
+        is_heading: bool,
+        base_color: Hsla,
+        bold_color: Hsla,
+    ) -> CachedTextRender {
+        let mut cache = self.text_render_cache.borrow_mut();
+        if let Some(entry) = cache.get(&item.id)
+            && entry.is_heading == is_heading
+            && entry.base_color == base_color
+            && entry.bold_color == bold_color
+            && entry.source == item.markdown
+        {
+            return (
+                entry.plain.clone(),
+                entry.highlights.clone(),
+                entry.links.clone(),
+            );
+        }
+        if cache.len() > self.model.items.len() + 64 {
+            cache.clear();
+        }
+        let (plain_str, highlights, links) =
+            parse_markdown_inline_with_links(&item.markdown, base_color, bold_color);
+        let plain: SharedString = plain_str.into();
+        cache.insert(
+            item.id,
+            CachedTextBlock {
+                source: item.markdown.clone(),
+                is_heading,
+                base_color,
+                bold_color,
+                plain: plain.clone(),
+                highlights: highlights.clone(),
+                links: links.clone(),
+            },
+        );
+        (plain, highlights, links)
+    }
+
+    fn cached_code_render(
+        &self,
+        item: &ChatBlockItem,
+    ) -> (
+        SharedString,
+        SharedString,
+        Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    ) {
+        let mut cache = self.code_render_cache.borrow_mut();
+        if let Some(entry) = cache.get(&item.id)
+            && entry.code_lang == item.code_lang
+            && entry.raw_text.as_ref() == item.raw_text
+        {
+            return (
+                entry.raw_text.clone(),
+                entry.lang_upper.clone(),
+                entry.highlights.clone(),
+            );
+        }
+        if cache.len() > self.model.items.len() + 64 {
+            cache.clear();
+        }
+        let raw_text: SharedString = item.raw_text.clone().into();
+        let lang_upper: SharedString = item.code_lang.to_uppercase().into();
+        let highlights = highlight_code_block(&item.raw_text, &item.code_lang);
+        cache.insert(
+            item.id,
+            CachedCodeBlock {
+                raw_text: raw_text.clone(),
+                code_lang: item.code_lang.clone(),
+                lang_upper: lang_upper.clone(),
+                highlights: highlights.clone(),
+            },
+        );
+        (raw_text, lang_upper, highlights)
     }
 
     fn render_text_block(
@@ -226,14 +403,14 @@ impl ChatView {
             (px(13.5), px(20.5), FontWeight::NORMAL, v::c(v::TEXT))
         };
         let (plain, base_hl, links) =
-            parse_markdown_inline_with_links(&item.markdown, base_color, v::c(v::FG));
+            self.cached_text_render(item, is_heading, base_color, v::c(v::FG));
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, plain.len()));
         let styled = StyledText::new(plain.clone()).with_highlights(base_hl);
         let selectable = SelectableText::new(
             styled,
             item.id,
             idx,
-            plain.into(),
+            plain,
             links,
             sel_range,
             self.rendered_texts.clone(),
@@ -258,26 +435,15 @@ impl ChatView {
         resolved_sel: Option<ResolvedSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let raw = item.raw_text.clone();
-        let lang = item.code_lang.to_uppercase();
-        let base_hl = if raw.is_empty() {
-            Vec::new()
-        } else {
-            vec![(
-                0..raw.len(),
-                HighlightStyle {
-                    color: Some(v::c(v::TEXT)),
-                    ..Default::default()
-                },
-            )]
-        };
+        let (raw, lang, base_hl) = self.cached_code_render(item);
+        let raw_for_copy = raw.clone();
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));
         let styled = StyledText::new(raw.clone()).with_highlights(base_hl);
         let selectable = SelectableText::new(
             styled,
             item.id,
             idx,
-            raw.clone().into(),
+            raw,
             Vec::new(),
             sel_range,
             self.rendered_texts.clone(),
@@ -312,7 +478,9 @@ impl ChatView {
                                 cx.stop_propagation();
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(raw.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    raw_for_copy.to_string(),
+                                ));
                                 this.show_toast("Code copied", cx);
                             })),
                     ),
@@ -336,6 +504,42 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let expanded = item.expanded;
+        let is_active = self.model.is_tool_group_active(item.group_id);
+        let display_title = tool_group_display_title(&item.tool_title, is_active);
+        let header_content = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(
+                div()
+                    .ml(px(-3.))
+                    .flex_shrink_0()
+                    .child(self.render_chevron(expanded)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .font(font("Menlo"))
+                    .text_size(px(12.))
+                    .text_color(v::c(if is_active { v::MUTED } else { v::DIM }))
+                    .truncate()
+                    .child(display_title),
+            );
+        let header_el: AnyElement = if is_active {
+            header_content
+                .with_animation(
+                    ("tool-group-pulse", item.id),
+                    Animation::new(Duration::from_millis(AURA_BREATHE_DURATION_MS))
+                        .repeat_synced()
+                        .with_easing(pulsating_between(0.0, 1.0)),
+                    |el, t| el.opacity(0.35 + 0.60 * t),
+                )
+                .into_any_element()
+        } else {
+            header_content.into_any_element()
+        };
         div()
             .id(("tg", item.id))
             .w_full()
@@ -343,20 +547,11 @@ impl ChatView {
             .rounded(px(6.))
             .flex()
             .items_center()
-            .gap(px(5.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_expanded(idx, cx);
             }))
-            .child(div().ml(px(-3.)).child(self.render_chevron(expanded)))
-            .child(
-                div()
-                    .font(font("Menlo"))
-                    .text_size(px(12.))
-                    .text_color(v::c(v::DIM))
-                    .truncate()
-                    .child(item.tool_title.clone()),
-            )
+            .child(header_el)
             .into_any_element()
     }
 
@@ -367,7 +562,6 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let expanded = item.expanded;
-        let in_progress = item.tool_status == "in_progress";
         let indented = item.group_id > 0;
         let (badge_bg, badge_fg) = match item.code_lang.as_str() {
             "Read" => (v::READ_PILL_BG, v::MINT),
@@ -378,16 +572,17 @@ impl ChatView {
         let pill_icon = tool_pill_icon(&item.code_lang);
         let has_diffs = !item.tool_diffs.is_empty();
         let has_body = has_diffs || !item.tool_detail.is_empty();
-        let (added_lines, deleted_lines) = if has_diffs {
-            diff_stats(&item.tool_diffs)
-        } else {
-            (0, 0)
-        };
-        let header_title = if has_diffs {
+        let (added_lines, deleted_lines) = item
+            .tool_diffs
+            .iter()
+            .fold((0usize, 0usize), |(a, d), diff| {
+                (a + diff.added_lines, d + diff.deleted_lines)
+            });
+        let header_title = single_line_header(&if has_diffs {
             diff_header_label(&item.tool_diffs, &item.tool_title)
         } else {
             item.tool_title.clone()
-        };
+        });
 
         div()
             .id(("tc", item.id))
@@ -447,6 +642,7 @@ impl ChatView {
                                     .text_size(px(12.))
                                     .when(has_diffs, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .text_color(v::c(if has_diffs { v::FG } else { v::MUTED }))
+                                    .whitespace_nowrap()
                                     .truncate()
                                     .child(header_title),
                             )
@@ -483,7 +679,7 @@ impl ChatView {
                                                             .font(font("Menlo"))
                                                             .text_size(px(11.5))
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(0x4ade80))
+                                                            .text_color(self.tool_mb_theme.fg_added)
                                                             .child(format!("+{added_lines}")),
                                                     )
                                                 })
@@ -493,23 +689,15 @@ impl ChatView {
                                                             .font(font("Menlo"))
                                                             .text_size(px(11.5))
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(0xf87171))
+                                                            .text_color(
+                                                                self.tool_mb_theme.fg_deleted,
+                                                            )
                                                             .child(format!("-{deleted_lines}")),
                                                     )
                                                 }),
                                         )
                                     })
-                                    .when(in_progress, |d| {
-                                        d.child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(v::c(v::RUN_PILL_FG))
-                                                .child("⋯"),
-                                        )
-                                    })
-                                    .when(has_body, |d| {
-                                        d.child(self.render_chevron(expanded))
-                                    }),
+                                    .when(has_body, |d| d.child(self.render_chevron(expanded))),
                             ),
                     )
                     .when(expanded && has_body, |d| {
@@ -568,8 +756,9 @@ impl ChatView {
                             .min_w_0()
                             .text_size(px(12.))
                             .text_color(v::c(v::MUTED))
+                            .whitespace_nowrap()
                             .truncate()
-                            .child(item.tool_title.clone()),
+                            .child(single_line_header(&item.tool_title)),
                     )
                     .child(self.render_chevron(expanded)),
             )
@@ -631,6 +820,45 @@ impl ChatView {
         TrackRowBounds::new(row_idx, self.rendered_row_bounds.clone(), composer_div)
             .into_any_element()
     }
+}
+
+fn single_line_header(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(256));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.len() >= 256 {
+            break;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn tool_group_display_title(tool_title: &str, is_active: bool) -> String {
+    if is_active {
+        if let Some(rest) = tool_title.strip_prefix("worked ") {
+            return format!("working {rest}");
+        }
+        if tool_title == "worked" {
+            return "working".to_string();
+        }
+    } else if let Some(rest) = tool_title.strip_prefix("working ") {
+        return format!("worked {rest}");
+    } else if tool_title == "working" {
+        return "worked".to_string();
+    }
+    tool_title.to_string()
 }
 
 fn tool_pill_icon(kind: &str) -> Arc<Image> {
@@ -781,7 +1009,9 @@ impl ChatView {
         let cache_key_len = if has_diffs {
             item.tool_diffs
                 .iter()
-                .map(|d| d.path.len() + d.old_text.as_deref().map_or(0, str::len) + d.new_text.len())
+                .map(|d| {
+                    d.path.len() + d.old_text.as_deref().map_or(0, str::len) + d.new_text.len()
+                })
                 .sum::<usize>()
                 + 1
         } else {
@@ -790,34 +1020,34 @@ impl ChatView {
         let file_label = extract_file_label(&item.tool_title, &item.code_lang);
 
         let mut cache = self.tool_multibuffers.borrow_mut();
-        let (view, total_display_lines) = if let Some((cached_len, entity)) = cache.get_mut(&item.id)
-        {
-            if *cached_len != cache_key_len {
+        let (view, total_display_lines) =
+            if let Some((cached_len, entity)) = cache.get_mut(&item.id) {
+                if *cached_len != cache_key_len {
+                    let dm = if has_diffs {
+                        build_tool_diff_display_map(&item.tool_diffs)
+                    } else {
+                        build_tool_display_map(&file_label, &detail)
+                    };
+                    let lines = dm.total_display_lines();
+                    entity.update(cx, |v, cx| v.set_display_map(dm, cx));
+                    *cached_len = cache_key_len;
+                    (entity.clone(), lines)
+                } else {
+                    let lines = entity.read(cx).display_map.total_display_lines();
+                    (entity.clone(), lines)
+                }
+            } else {
                 let dm = if has_diffs {
                     build_tool_diff_display_map(&item.tool_diffs)
                 } else {
                     build_tool_display_map(&file_label, &detail)
                 };
                 let lines = dm.total_display_lines();
-                entity.update(cx, |v, cx| v.set_display_map(dm, cx));
-                *cached_len = cache_key_len;
-                (entity.clone(), lines)
-            } else {
-                let lines = entity.read(cx).display_map.total_display_lines();
-                (entity.clone(), lines)
-            }
-        } else {
-            let dm = if has_diffs {
-                build_tool_diff_display_map(&item.tool_diffs)
-            } else {
-                build_tool_display_map(&file_label, &detail)
+                let theme = self.tool_mb_theme.clone();
+                let entity = cx.new(|cx| aera_multibuffer::MultiBufferView::new(dm, theme, cx));
+                cache.insert(item.id, (cache_key_len, entity.clone()));
+                (entity, lines)
             };
-            let lines = dm.total_display_lines();
-            let theme = self.tool_mb_theme.clone();
-            let entity = cx.new(|cx| aera_multibuffer::MultiBufferView::new(dm, theme, cx));
-            cache.insert(item.id, (cache_key_len, entity.clone()));
-            (entity, lines)
-        };
 
         let line_h = self.tool_mb_theme.line_height;
         let height = (total_display_lines as f32 * line_h).clamp(line_h, 320.0);
@@ -847,215 +1077,13 @@ fn diff_header_label(diffs: &[ToolDiff], fallback: &str) -> String {
     }
 }
 
-fn diff_stats(diffs: &[ToolDiff]) -> (usize, usize) {
-    let mut added = 0usize;
-    let mut deleted = 0usize;
-    for d in diffs {
-        let (_, a, del) = compute_diff_hunk(d.old_text.as_deref(), &d.new_text);
-        added += a;
-        deleted += del;
-    }
-    (added, deleted)
-}
-
-fn split_lines(s: &str) -> Vec<&str> {
-    if s.is_empty() {
-        return Vec::new();
-    }
-    s.lines().collect()
-}
-
-fn compute_diff_hunk(
-    old_text: Option<&str>,
-    new_text: &str,
-) -> (aera_multibuffer::DiffHunk, usize, usize) {
-    use aera_multibuffer::{DiffHunk, DiffLine, DiffLineKind};
-
-    let new_lines = split_lines(new_text);
-    let Some(old_str) = old_text else {
-        let lines: Vec<DiffLine> = new_lines
-            .iter()
-            .enumerate()
-            .map(|(i, t)| DiffLine {
-                kind: DiffLineKind::Added,
-                text: (*t).to_string(),
-                old_lineno: None,
-                new_lineno: Some(i + 1),
-                word_diff_ranges: None,
-            })
-            .collect();
-        let added = lines.len();
-        return (
-            DiffHunk {
-                old_range: 1..1,
-                new_range: 1..(added + 1),
-                lines,
-            },
-            added,
-            0,
-        );
-    };
-
-    let old_lines = split_lines(old_str);
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-
-    let mut suffix = 0usize;
-    while suffix < (old_lines.len() - prefix)
-        && suffix < (new_lines.len() - prefix)
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let ctx = 3usize;
-    let ctx_start = prefix.saturating_sub(ctx);
-    let old_mid_end = old_lines.len() - suffix;
-    let new_mid_end = new_lines.len() - suffix;
-    let ctx_end_old = (old_mid_end + ctx).min(old_lines.len());
-
-    let mut lines = Vec::new();
-    let mut added = 0usize;
-    let mut deleted = 0usize;
-
-    for (i, &t) in old_lines[ctx_start..prefix].iter().enumerate() {
-        let ln = ctx_start + i + 1;
-        lines.push(DiffLine {
-            kind: DiffLineKind::Unchanged,
-            text: t.to_string(),
-            old_lineno: Some(ln),
-            new_lineno: Some(ln),
-            word_diff_ranges: None,
-        });
-    }
-
-    let old_mid = &old_lines[prefix..old_mid_end];
-    let new_mid = &new_lines[prefix..new_mid_end];
-
-    if old_mid.len() * new_mid.len() <= 250_000 {
-        let m = old_mid.len();
-        let n = new_mid.len();
-        let mut dp = vec![0u32; (m + 1) * (n + 1)];
-        let w = n + 1;
-        for i in (0..m).rev() {
-            for j in (0..n).rev() {
-                dp[i * w + j] = if old_mid[i] == new_mid[j] {
-                    dp[(i + 1) * w + (j + 1)] + 1
-                } else {
-                    dp[(i + 1) * w + j].max(dp[i * w + (j + 1)])
-                };
-            }
-        }
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < m && j < n {
-            if old_mid[i] == new_mid[j] {
-                lines.push(DiffLine {
-                    kind: DiffLineKind::Unchanged,
-                    text: old_mid[i].to_string(),
-                    old_lineno: Some(prefix + i + 1),
-                    new_lineno: Some(prefix + j + 1),
-                    word_diff_ranges: None,
-                });
-                i += 1;
-                j += 1;
-            } else if dp[(i + 1) * w + j] >= dp[i * w + (j + 1)] {
-                lines.push(DiffLine {
-                    kind: DiffLineKind::Deleted,
-                    text: old_mid[i].to_string(),
-                    old_lineno: Some(prefix + i + 1),
-                    new_lineno: None,
-                    word_diff_ranges: None,
-                });
-                deleted += 1;
-                i += 1;
-            } else {
-                lines.push(DiffLine {
-                    kind: DiffLineKind::Added,
-                    text: new_mid[j].to_string(),
-                    old_lineno: None,
-                    new_lineno: Some(prefix + j + 1),
-                    word_diff_ranges: None,
-                });
-                added += 1;
-                j += 1;
-            }
-        }
-        while i < m {
-            lines.push(DiffLine {
-                kind: DiffLineKind::Deleted,
-                text: old_mid[i].to_string(),
-                old_lineno: Some(prefix + i + 1),
-                new_lineno: None,
-                word_diff_ranges: None,
-            });
-            deleted += 1;
-            i += 1;
-        }
-        while j < n {
-            lines.push(DiffLine {
-                kind: DiffLineKind::Added,
-                text: new_mid[j].to_string(),
-                old_lineno: None,
-                new_lineno: Some(prefix + j + 1),
-                word_diff_ranges: None,
-            });
-            added += 1;
-            j += 1;
-        }
-    } else {
-        for (i, &t) in old_mid.iter().enumerate() {
-            lines.push(DiffLine {
-                kind: DiffLineKind::Deleted,
-                text: t.to_string(),
-                old_lineno: Some(prefix + i + 1),
-                new_lineno: None,
-                word_diff_ranges: None,
-            });
-            deleted += 1;
-        }
-        for (j, &t) in new_mid.iter().enumerate() {
-            lines.push(DiffLine {
-                kind: DiffLineKind::Added,
-                text: t.to_string(),
-                old_lineno: None,
-                new_lineno: Some(prefix + j + 1),
-                word_diff_ranges: None,
-            });
-            added += 1;
-        }
-    }
-
-    let suffix_ctx = ctx_end_old - old_mid_end;
-    for k in 0..suffix_ctx {
-        lines.push(DiffLine {
-            kind: DiffLineKind::Unchanged,
-            text: old_lines[old_mid_end + k].to_string(),
-            old_lineno: Some(old_mid_end + k + 1),
-            new_lineno: Some(new_mid_end + k + 1),
-            word_diff_ranges: None,
-        });
-    }
-
-    aera_multibuffer::process_word_diffs(&mut lines);
-    let hunk = DiffHunk {
-        old_range: (ctx_start + 1)..(ctx_end_old + 1),
-        new_range: (ctx_start + 1)..(new_mid_end + suffix_ctx + 1),
-        lines,
-    };
-    (hunk, added, deleted)
-}
-
 fn build_diff_multibuffer(diffs: &[ToolDiff]) -> (aera_multibuffer::MultiBuffer, usize, usize) {
     let mut mb = aera_multibuffer::MultiBuffer::new();
     let mut total_added = 0usize;
     let mut total_deleted = 0usize;
     for diff in diffs {
-        let (hunk, added, deleted) = compute_diff_hunk(diff.old_text.as_deref(), &diff.new_text);
+        let (hunk, added, deleted) =
+            aera_multibuffer::compute_diff_hunk(diff.old_text.as_deref(), &diff.new_text);
         total_added += added;
         total_deleted += deleted;
         let line_count = hunk.lines.len();
@@ -1093,7 +1121,11 @@ pub fn build_review_display_map(
     diffs: &[ToolDiff],
 ) -> (Arc<aera_multibuffer::DisplayMap>, usize, usize) {
     let (mb, added, deleted) = build_diff_multibuffer(diffs);
-    (Arc::new(aera_multibuffer::DisplayMap::new(mb)), added, deleted)
+    (
+        Arc::new(aera_multibuffer::DisplayMap::new(mb)),
+        added,
+        deleted,
+    )
 }
 
 fn extract_file_label(tool_title: &str, code_lang: &str) -> String {
@@ -1113,10 +1145,7 @@ fn extract_file_label(tool_title: &str, code_lang: &str) -> String {
     }
 }
 
-fn build_tool_display_map(
-    file_label: &str,
-    detail: &str,
-) -> Arc<aera_multibuffer::DisplayMap> {
+fn build_tool_display_map(file_label: &str, detail: &str) -> Arc<aera_multibuffer::DisplayMap> {
     let mut mb = aera_multibuffer::MultiBuffer::new();
     let buf = aera_multibuffer::Buffer::from_text(file_label, detail);
     let line_count = buf.line_count();
@@ -1132,4 +1161,36 @@ fn build_tool_display_map(
         ));
     }
     Arc::new(aera_multibuffer::DisplayMap::new_headless(mb))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{single_line_header, tool_group_display_title};
+
+    #[test]
+    fn single_line_header_collapses_newlines_and_whitespace() {
+        assert_eq!(
+            single_line_header(
+                "python3 - <<'PY'\nfrom pathlib import Path\n\nroot = Path(\"/a\")\nPY"
+            ),
+            "python3 - <<'PY' from pathlib import Path root = Path(\"/a\") PY"
+        );
+        assert_eq!(single_line_header("  \n\t  ls -la \r\n "), "ls -la");
+    }
+
+    #[test]
+    fn tool_group_title_switches_between_working_and_worked() {
+        assert_eq!(
+            tool_group_display_title("worked (1 shell, 2 reads)", true),
+            "working (1 shell, 2 reads)"
+        );
+        assert_eq!(
+            tool_group_display_title("worked (1 shell, 2 reads)", false),
+            "worked (1 shell, 2 reads)"
+        );
+        assert_eq!(
+            tool_group_display_title("working (9 shells)", false),
+            "worked (9 shells)"
+        );
+    }
 }

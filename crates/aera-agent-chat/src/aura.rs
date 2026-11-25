@@ -17,6 +17,7 @@ use crate::theme_vesper as v;
 const TEX_SIZE: u32 = 96;
 const FRAME_COUNT: usize = 60;
 const PEAK_RADIUS: f32 = 0.56;
+pub const AURA_BREATHE_DURATION_MS: u64 = 2400;
 
 const PRIMARY_COLORS: [[f32; 3]; 4] = [
     hex_rgb(v::PEACH),
@@ -162,62 +163,50 @@ pub fn render_agent_aura_with_fade(
     let primary_img = primary_aura_image().clone();
     let secondary_img = secondary_aura_image().clone();
 
-    let primary_layer = div()
-        .absolute()
-        .inset_0()
-        .with_animation(
-            id_primary,
-            Animation::new(Duration::from_millis(3000)).repeat_synced(),
-            move |el, delta| {
-                let frame = ((delta * FRAME_COUNT as f32).floor() as usize) % FRAME_COUNT;
-                let img = primary_img.clone();
-                el.child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            let _ = window.paint_image(
-                                bounds,
-                                bounds,
-                                Corners::default(),
-                                img.clone(),
-                                frame,
-                                false,
-                            );
-                        },
-                    )
-                    .size_full(),
+    let primary_layer = div().absolute().inset_0().with_animation(
+        id_primary,
+        Animation::new(Duration::from_millis(3000)).repeat_synced(),
+        move |el, delta| {
+            let frame = ((delta * FRAME_COUNT as f32).floor() as usize) % FRAME_COUNT;
+            let img = primary_img.clone();
+            el.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let _ = window.paint_image(
+                            bounds,
+                            bounds,
+                            Corners::default(),
+                            img.clone(),
+                            frame,
+                            false,
+                        );
+                    },
                 )
-            },
-        );
+                .size_full(),
+            )
+        },
+    );
 
-    let secondary_layer = div()
-        .absolute()
-        .inset_0()
-        .with_animation(
-            id_secondary,
-            Animation::new(Duration::from_millis(4700)).repeat_synced(),
-            move |el, delta| {
-                let frame = ((delta * FRAME_COUNT as f32).floor() as usize) % FRAME_COUNT;
-                let img = secondary_img.clone();
-                el.child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            let b = scaled_bounds(bounds, 0.98);
-                            let _ = window.paint_image(
-                                b,
-                                b,
-                                Corners::default(),
-                                img.clone(),
-                                frame,
-                                false,
-                            );
-                        },
-                    )
-                    .size_full(),
+    let secondary_layer = div().absolute().inset_0().with_animation(
+        id_secondary,
+        Animation::new(Duration::from_millis(4700)).repeat_synced(),
+        move |el, delta| {
+            let frame = ((delta * FRAME_COUNT as f32).floor() as usize) % FRAME_COUNT;
+            let img = secondary_img.clone();
+            el.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let b = scaled_bounds(bounds, 0.98);
+                        let _ =
+                            window.paint_image(b, b, Corners::default(), img.clone(), frame, false);
+                    },
                 )
-            },
-        );
+                .size_full(),
+            )
+        },
+    );
 
     let aura = div()
         .absolute()
@@ -229,7 +218,7 @@ pub fn render_agent_aura_with_fade(
         .child(secondary_layer)
         .with_animation(
             id_breathe,
-            Animation::new(Duration::from_millis(2400))
+            Animation::new(Duration::from_millis(AURA_BREATHE_DURATION_MS))
                 .repeat_synced()
                 .with_easing(pulsating_between(0.0, 1.0)),
             move |el, t| {
@@ -250,9 +239,11 @@ pub fn render_agent_aura_with_fade(
             .absolute()
             .inset_0()
             .child(aura)
-            .with_animation(fade_id, Animation::new(Duration::from_millis(450)), |el, t| {
-                el.opacity((1.0 - t).max(0.0))
-            })
+            .with_animation(
+                fade_id,
+                Animation::new(Duration::from_millis(450)),
+                |el, t| el.opacity((1.0 - t).max(0.0)),
+            )
             .into_any_element()
     } else {
         aura.into_any_element()

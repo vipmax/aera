@@ -34,6 +34,17 @@ impl PtySession {
         rows: u16,
         event_tx: async_channel::Sender<PtyEvent>,
     ) -> Result<Self, String> {
+        Self::spawn_with_env(working_dir, cols, rows, event_tx, &[])
+    }
+
+    /// Spawns an interactive shell in `working_dir` with initial `(cols, rows)` and extra env vars.
+    pub fn spawn_with_env(
+        working_dir: &Path,
+        cols: u16,
+        rows: u16,
+        event_tx: async_channel::Sender<PtyEvent>,
+        extra_env: &[(&str, &str)],
+    ) -> Result<Self, String> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -52,6 +63,9 @@ impl PtySession {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
 
         let child = pair
             .slave
@@ -79,7 +93,9 @@ impl PtySession {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            if event_tx.send_blocking(PtyEvent::Output(buf[..n].to_vec())).is_err()
+                            if event_tx
+                                .send_blocking(PtyEvent::Output(buf[..n].to_vec()))
+                                .is_err()
                             {
                                 break;
                             }

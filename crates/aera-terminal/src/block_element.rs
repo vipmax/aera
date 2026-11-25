@@ -470,7 +470,12 @@ impl TerminalScrollState {
         let mut out = String::new();
         let mut first_line = true;
 
-        for (b_idx, block) in blocks.iter().enumerate().take(end_block + 1).skip(start.block_idx) {
+        for (b_idx, block) in blocks
+            .iter()
+            .enumerate()
+            .take(end_block + 1)
+            .skip(start.block_idx)
+        {
             if block.is_collapsed || block.lines.is_empty() {
                 continue;
             }
@@ -553,7 +558,10 @@ fn compute_block_ranges(blocks: &[TerminalBlock]) -> (Vec<BlockRange>, f64) {
 #[inline]
 fn collapse_btn_bounds(header_bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(
-        point(header_bounds.origin.x + px(8.0), header_bounds.origin.y + px(5.0)),
+        point(
+            header_bounds.origin.x + px(8.0),
+            header_bounds.origin.y + px(5.0),
+        ),
         size(px(18.0), px(18.0)),
     )
 }
@@ -641,7 +649,8 @@ pub struct TerminalBlocksElement<V: 'static> {
 
 impl<V: 'static> std::fmt::Debug for TerminalBlocksElement<V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TerminalBlocksElement").finish_non_exhaustive()
+        f.debug_struct("TerminalBlocksElement")
+            .finish_non_exhaustive()
     }
 }
 
@@ -777,9 +786,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             }
             let is_pixel_delta = matches!(event.delta, ScrollDelta::Pixels(_));
             let (mut delta_x, mut delta_y) = match event.delta {
-                ScrollDelta::Pixels(pt) => {
-                    (f64::from(f32::from(pt.x)), f64::from(f32::from(pt.y)))
-                }
+                ScrollDelta::Pixels(pt) => (f64::from(f32::from(pt.x)), f64::from(f32::from(pt.y))),
                 ScrollDelta::Lines(pt) => (
                     f64::from(pt.x * LINE_HEIGHT * 3.0),
                     f64::from(pt.y * LINE_HEIGHT * 3.0),
@@ -896,8 +903,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     };
                     state.last_scroll_activity = Some(Instant::now());
                     let progress = (state.current_scroll_y / max_scroll_y).clamp(0.0, 1.0);
-                    let thumb_top =
-                        f64::from(f32::from(bounds.origin.y)) + progress * track_travel;
+                    let thumb_top = f64::from(f32::from(bounds.origin.y)) + progress * track_travel;
                     let thumb_bounds = Bounds::new(
                         point(track_x, px(thumb_top as f32)),
                         size(px(SCROLLBAR_WIDTH), px(thumb_h as f32)),
@@ -907,8 +913,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                         state.is_dragging_scrollbar = true;
                         state.scrollbar_drag_offset_y = ev_y - thumb_top;
                     } else {
-                        let click_y =
-                            ev_y - f64::from(f32::from(bounds.origin.y)) - thumb_h / 2.0;
+                        let click_y = ev_y - f64::from(f32::from(bounds.origin.y)) - thumb_h / 2.0;
                         let ratio = (click_y / track_travel).clamp(0.0, 1.0);
                         let next_pos = ratio * max_scroll_y;
                         state.target_scroll_y = next_pos;
@@ -939,7 +944,9 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 view_down.update(cx, |this, cx| {
                     cx.stop_propagation();
                     match kind {
-                        HeaderButtonKind::Collapse => on_toggle_collapse(this, block_id, window, cx),
+                        HeaderButtonKind::Collapse => {
+                            on_toggle_collapse(this, block_id, window, cx)
+                        }
                         HeaderButtonKind::Copy => on_copy_block(this, block_id, window, cx),
                     }
                 });
@@ -981,8 +988,10 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                         match event.click_count {
                             2 => {
                                 let range = word_range_at(&line_text, pt.col);
-                                let base_start = TerminalPoint::new(pt.block_idx, pt.line_idx, range.start);
-                                let base_end = TerminalPoint::new(pt.block_idx, pt.line_idx, range.end);
+                                let base_start =
+                                    TerminalPoint::new(pt.block_idx, pt.line_idx, range.start);
+                                let base_end =
+                                    TerminalPoint::new(pt.block_idx, pt.line_idx, range.end);
                                 state.selection = Some(TerminalSelection {
                                     anchor: base_start,
                                     head: base_end,
@@ -995,7 +1004,11 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                             n if n >= 3 => {
                                 state.selection = Some(TerminalSelection {
                                     anchor: TerminalPoint::new(pt.block_idx, pt.line_idx, 0),
-                                    head: TerminalPoint::new(pt.block_idx, pt.line_idx, line_text.len()),
+                                    head: TerminalPoint::new(
+                                        pt.block_idx,
+                                        pt.line_idx,
+                                        line_text.len(),
+                                    ),
                                 });
                                 state.selection_mode = TerminalSelectionMode::Line {
                                     base_block: pt.block_idx,
@@ -1031,7 +1044,14 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 return;
             }
             let is_over_scrollbar = has_v_scroll && track_bounds.contains(&event.position);
-            let (current_scroll_y, current_scroll_x, is_selecting, anchor_pt, sel_mode, shape_cache) = {
+            let (
+                current_scroll_y,
+                current_scroll_x,
+                is_selecting,
+                anchor_pt,
+                sel_mode,
+                shape_cache,
+            ) = {
                 let v = view_move.read(cx);
                 let s = get_scroll_state(v);
                 (
@@ -1055,7 +1075,8 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     return;
                 }
                 if let Some(cache) = shape_cache {
-                    let doc_y = f64::from(f32::from(event.position.y - bounds.origin.y)) + current_scroll_y;
+                    let doc_y =
+                        f64::from(f32::from(event.position.y - bounds.origin.y)) + current_scroll_y;
                     let target_block = move_ranges.partition_point(|r| r.y_end <= doc_y);
                     let prefer_down = anchor_pt.is_none_or(|a| target_block >= a.block_idx);
                     let pt = {
@@ -1096,8 +1117,10 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                     base_end,
                                 } => {
                                     let word = word_range_at(&line_text, pt.col);
-                                    let w_start = TerminalPoint::new(pt.block_idx, pt.line_idx, word.start);
-                                    let w_end = TerminalPoint::new(pt.block_idx, pt.line_idx, word.end);
+                                    let w_start =
+                                        TerminalPoint::new(pt.block_idx, pt.line_idx, word.start);
+                                    let w_end =
+                                        TerminalPoint::new(pt.block_idx, pt.line_idx, word.end);
                                     if pt < base_start {
                                         TerminalSelection {
                                             anchor: base_end,
@@ -1123,29 +1146,46 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                     let Some(state) = get_scroll_state_mut(this) else {
                                         return;
                                     };
-                                    let sel = if (pt.block_idx, pt.line_idx) < (base_block, base_line) {
+                                    let sel = if (pt.block_idx, pt.line_idx)
+                                        < (base_block, base_line)
+                                    {
                                         TerminalSelection {
-                                            anchor: TerminalPoint::new(base_block, base_line, base_len),
+                                            anchor: TerminalPoint::new(
+                                                base_block, base_line, base_len,
+                                            ),
                                             head: TerminalPoint::new(pt.block_idx, pt.line_idx, 0),
                                         }
                                     } else {
                                         TerminalSelection {
                                             anchor: TerminalPoint::new(base_block, base_line, 0),
-                                            head: TerminalPoint::new(pt.block_idx, pt.line_idx, line_len),
+                                            head: TerminalPoint::new(
+                                                pt.block_idx,
+                                                pt.line_idx,
+                                                line_len,
+                                            ),
                                         }
                                     };
                                     state.selection = Some(sel);
                                     // Auto-scroll
                                     if event.position.y < bounds.origin.y {
-                                        let overscroll = f64::from(f32::from(bounds.origin.y - event.position.y));
-                                        let next_y = (state.current_scroll_y - overscroll.min(24.0)).max(0.0);
+                                        let overscroll = f64::from(f32::from(
+                                            bounds.origin.y - event.position.y,
+                                        ));
+                                        let next_y = (state.current_scroll_y
+                                            - overscroll.min(24.0))
+                                        .max(0.0);
                                         state.current_scroll_y = next_y;
                                         state.target_scroll_y = next_y;
-                                    } else if event.position.y > bounds.origin.y + bounds.size.height {
+                                    } else if event.position.y
+                                        > bounds.origin.y + bounds.size.height
+                                    {
                                         let overscroll = f64::from(f32::from(
-                                            event.position.y - (bounds.origin.y + bounds.size.height),
+                                            event.position.y
+                                                - (bounds.origin.y + bounds.size.height),
                                         ));
-                                        let next_y = (state.current_scroll_y + overscroll.min(24.0)).min(max_scroll_y);
+                                        let next_y = (state.current_scroll_y
+                                            + overscroll.min(24.0))
+                                        .min(max_scroll_y);
                                         state.current_scroll_y = next_y;
                                         state.target_scroll_y = next_y;
                                     }
@@ -1156,29 +1196,34 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                             };
                             state.selection = Some(next_sel);
                             if event.position.y < bounds.origin.y {
-                                let overscroll = f64::from(f32::from(bounds.origin.y - event.position.y));
-                                let next_y = (state.current_scroll_y - overscroll.min(24.0)).max(0.0);
+                                let overscroll =
+                                    f64::from(f32::from(bounds.origin.y - event.position.y));
+                                let next_y =
+                                    (state.current_scroll_y - overscroll.min(24.0)).max(0.0);
                                 state.current_scroll_y = next_y;
                                 state.target_scroll_y = next_y;
                             } else if event.position.y > bounds.origin.y + bounds.size.height {
                                 let overscroll = f64::from(f32::from(
                                     event.position.y - (bounds.origin.y + bounds.size.height),
                                 ));
-                                let next_y = (state.current_scroll_y + overscroll.min(24.0)).min(max_scroll_y);
+                                let next_y = (state.current_scroll_y + overscroll.min(24.0))
+                                    .min(max_scroll_y);
                                 state.current_scroll_y = next_y;
                                 state.target_scroll_y = next_y;
                             }
                             let text_left = bounds.origin.x + px(HORIZONTAL_PAD);
                             if event.position.x < text_left {
                                 let overscroll = f64::from(f32::from(text_left - event.position.x));
-                                let next_x = (state.current_scroll_x - overscroll.min(24.0)).max(0.0);
+                                let next_x =
+                                    (state.current_scroll_x - overscroll.min(24.0)).max(0.0);
                                 state.current_scroll_x = next_x;
                                 state.target_scroll_x = next_x;
                             } else if event.position.x > bounds.origin.x + bounds.size.width {
                                 let overscroll = f64::from(f32::from(
                                     event.position.x - (bounds.origin.x + bounds.size.width),
                                 ));
-                                let next_x = (state.current_scroll_x + overscroll.min(24.0)).min(max_scroll_x);
+                                let next_x = (state.current_scroll_x + overscroll.min(24.0))
+                                    .min(max_scroll_x);
                                 state.current_scroll_x = next_x;
                                 state.target_scroll_x = next_x;
                             }
@@ -1485,15 +1530,13 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
 
                     // Body lines
                     if !block.is_collapsed && !block.lines.is_empty() {
-                        let lines_y_start =
-                            range.y_start + f64::from(HEADER_HEIGHT + BODY_PAD_TOP);
+                        let lines_y_start = range.y_start + f64::from(HEADER_HEIGHT + BODY_PAD_TOP);
                         let first_line = ((viewport_top - lines_y_start) / f64::from(LINE_HEIGHT))
                             .floor()
                             .max(0.0) as usize;
-                        let last_line = ((viewport_bottom - lines_y_start)
-                            / f64::from(LINE_HEIGHT))
-                        .ceil()
-                        .max(0.0) as usize;
+                        let last_line = ((viewport_bottom - lines_y_start) / f64::from(LINE_HEIGHT))
+                            .ceil()
+                            .max(0.0) as usize;
                         let last_line = last_line.min(block.lines.len());
 
                         for line_idx in first_line..last_line {
@@ -1513,8 +1556,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                 );
                                 s
                             };
-                            max_visible_w =
-                                max_visible_w.max(f64::from(f32::from(shaped.width)));
+                            max_visible_w = max_visible_w.max(f64::from(f32::from(shaped.width)));
                             let sel_x_range = selection.and_then(|sel| {
                                 if sel.is_empty() {
                                     return None;
@@ -1561,9 +1603,9 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                 Vec::new()
                             };
                             let line_y = bounds.origin.y
-                                + px((lines_y_start
-                                    + line_idx as f64 * f64::from(LINE_HEIGHT)
-                                    - current_scroll_y) as f32);
+                                + px((lines_y_start + line_idx as f64 * f64::from(LINE_HEIGHT)
+                                    - current_scroll_y)
+                                    as f32);
                             prepared_lines.push(PreparedLine {
                                 y_top: line_y,
                                 shaped,
@@ -1628,10 +1670,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 }
                 if let Some((x1, x2)) = pl.sel_x_range {
                     window.paint_quad(fill(
-                        Bounds::new(
-                            point(text_origin_x + x1, pl.y_top),
-                            size(x2 - x1, line_h),
-                        ),
+                        Bounds::new(point(text_origin_x + x1, pl.y_top), size(x2 - x1, line_h)),
                         theme.selection_background,
                     ));
                 }
@@ -1711,9 +1750,12 @@ fn shape_terminal_line(
             underline: None,
             strikethrough: None,
         };
-        return window
-            .text_system()
-            .shape_line(SharedString::from(""), px(FONT_SIZE), &[run], None);
+        return window.text_system().shape_line(
+            SharedString::from(""),
+            px(FONT_SIZE),
+            &[run],
+            None,
+        );
     }
 
     let mut runs = Vec::with_capacity(line.spans.len());

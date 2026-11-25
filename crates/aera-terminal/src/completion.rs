@@ -97,7 +97,10 @@ pub fn complete(input: &str, cwd: &Path, history: &[String]) -> (Vec<CompletionI
         return (Vec::new(), 0);
     }
 
-    let token_start = input.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
+    let token_start = input
+        .char_indices()
+        .rfind(|(_, ch)| ch.is_whitespace())
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
     let token = &input[token_start..];
     let prefix = &input[..token_start];
     let is_first_token = prefix.trim().is_empty();
@@ -106,7 +109,9 @@ pub fn complete(input: &str, cwd: &Path, history: &[String]) -> (Vec<CompletionI
 
     if is_first_token {
         for cmd in history.iter().rev() {
-            if cmd.starts_with(input) && cmd != input && !items.iter().any(|i| i.insert_text == *cmd)
+            if cmd.starts_with(input)
+                && cmd != input
+                && !items.iter().any(|i| i.insert_text == *cmd)
             {
                 items.push(CompletionItem {
                     label: cmd.clone(),

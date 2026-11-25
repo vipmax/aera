@@ -29,8 +29,32 @@ const WINDOW_SIZE: (f32, f32) = (1160.0, 760.0);
 const WINDOW_MIN_SIZE: (f32, f32) = (720.0, 420.0);
 const TRAFFIC_LIGHT_POSITION: (f32, f32) = (14.0, 14.0);
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn set_macos_dock_icon() {
+    use objc2::{AnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    const ICON_BYTES: &[u8] = include_bytes!("../assets/app_icon_1024.png");
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(ICON_BYTES);
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    // SAFETY: `mtm` guarantees we are on the main AppKit thread and `image` is a valid NSImage.
+    unsafe {
+        NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image));
+    }
+}
+
 fn main() {
     application().run(|cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        set_macos_dock_icon();
+
         app::init(cx);
 
         let saved_bounds = storage::default_db_path()
@@ -38,15 +62,15 @@ fn main() {
             .and_then(|db| db.load_window_bounds().ok())
             .flatten()
             .filter(|b| {
-                b.x.is_finite()
-                    && b.y.is_finite()
-                    && b.width.is_finite()
-                    && b.height.is_finite()
+                b.x.is_finite() && b.y.is_finite() && b.width.is_finite() && b.height.is_finite()
             });
         let bounds = match saved_bounds {
             Some(b) => Bounds::new(
                 point(px(b.x), px(b.y)),
-                size(px(b.width.max(WINDOW_MIN_SIZE.0)), px(b.height.max(WINDOW_MIN_SIZE.1))),
+                size(
+                    px(b.width.max(WINDOW_MIN_SIZE.0)),
+                    px(b.height.max(WINDOW_MIN_SIZE.1)),
+                ),
             ),
             None => Bounds::centered(None, size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1)), cx),
         };

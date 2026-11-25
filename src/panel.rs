@@ -145,11 +145,11 @@ impl PanelView {
                 IconButton::new(
                     "close",
                     Icon::Close,
-                    theme.gutter_foreground,
+                    theme.fold_placeholder_foreground,
                     theme,
                     move |_, window, cx| on_event(&PanelEvent::ClearContent(id), window, cx),
                 )
-                .icon_size(12.0)
+                .icon_size(13.0)
                 .frame(22.0, 22.0, 5.0),
             )
             .when(self.show_back, |header| {
@@ -157,11 +157,11 @@ impl PanelView {
                     IconButton::new(
                         "back",
                         Icon::ChevronLeft,
-                        theme.gutter_foreground,
+                        theme.fold_placeholder_foreground,
                         theme,
                         move |_, window, cx| on_back(&PanelEvent::Back(id), window, cx),
                     )
-                    .icon_size(13.0)
+                    .icon_size(14.0)
                     .frame(22.0, 22.0, 5.0),
                 )
             })
@@ -219,7 +219,11 @@ impl PanelView {
                     })
                     .child(title)
                     .when(show_back, |el| {
-                        el.child(render_icon(Icon::ChevronDown, 11.0, theme.gutter_foreground))
+                        el.child(render_icon(
+                            Icon::ChevronDown,
+                            11.0,
+                            theme.gutter_foreground,
+                        ))
                     })
             })
             .when_some(header_extra, gpui::ParentElement::child)

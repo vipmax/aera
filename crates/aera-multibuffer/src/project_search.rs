@@ -212,7 +212,11 @@ fn compile_glob_list(raw: &str) -> Vec<Regex> {
         .collect()
 }
 
-fn merge_context_ranges(matched_rows: &[usize], total_lines: usize, ctx: usize) -> Vec<Range<usize>> {
+fn merge_context_ranges(
+    matched_rows: &[usize],
+    total_lines: usize,
+    ctx: usize,
+) -> Vec<Range<usize>> {
     let mut ranges: Vec<Range<usize>> = Vec::with_capacity(matched_rows.len());
     for &row in matched_rows {
         let start = row.saturating_sub(ctx);
@@ -292,8 +296,7 @@ fn collect_display_matches(
             is_truncated = true;
             break;
         }
-        if let Some(ResolvedDisplayLine::Code { text, .. }) =
-            display_map.resolve_display_line(row)
+        if let Some(ResolvedDisplayLine::Code { text, .. }) = display_map.resolve_display_line(row)
         {
             matcher.find_matches_in_line(text, row, &mut matches);
         }
@@ -525,6 +528,7 @@ pub fn search_project(root: &Path, query: &ProjectSearchQuery) -> ProjectSearchO
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};

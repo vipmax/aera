@@ -1,6 +1,6 @@
 //! History panel UI: topological Git graph, commit rows, details popover, and context menu.
 
-use std::sync::Arc;
+use std::rc::Rc;
 
 use aera_agent_chat::text_input::PromptInput;
 use aera_multibuffer::{MultiBuffer, MultiBufferView};
@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::git::GitChangedFile;
 use crate::history::{
-    CommitFileChange, GRAPH_PALETTE_SIZE, GraphRow, GitCommit, GitRef, GitRefType,
+    CommitFileChange, GRAPH_PALETTE_SIZE, GitCommit, GitRef, GitRefType, GraphRow,
     format_popover_date, format_relative_date, now_unix_seconds,
 };
 use crate::icons::{Icon, render_icon};
@@ -125,6 +125,10 @@ pub struct HistoryTooltip {
 }
 
 impl HistoryTooltip {
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "GPUI tooltip closures expect an AnyView directly"
+    )]
     pub fn new(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
         let text = text.into();
         cx.new(|_| Self { text }).into()
@@ -395,7 +399,7 @@ pub fn render_history_row(
     graph_visible: bool,
     now_secs: i64,
     theme: &'static Theme,
-    callbacks: Arc<HistoryRowCallbacks>,
+    callbacks: &Rc<HistoryRowCallbacks>,
 ) -> AnyElement {
     let selection_bg = theme.accent.alpha(0.18);
     let hover_bg = if is_selected {
@@ -425,12 +429,10 @@ pub fn render_history_row(
         } else {
             "Clean".to_string()
         };
-        let count_tooltip: SharedString = if working_changes_count == 1 {
-            "1 file changed".into()
-        } else if working_changes_count > 1 {
-            format!("{working_changes_count} files changed").into()
-        } else {
-            "Working tree clean".into()
+        let count_tooltip: SharedString = match working_changes_count {
+            0 => "Working tree clean".into(),
+            1 => "1 file changed".into(),
+            _ => format!("{working_changes_count} files changed").into(),
         };
 
         div()
@@ -514,7 +516,7 @@ pub fn render_history_row(
         let deletions = commit.deletions;
         let add_color = diff_add_color(theme);
         let del_color = diff_del_color(theme);
-        let cb_info = Arc::clone(&callbacks);
+        let cb_info = Rc::clone(callbacks);
         let commit_for_info = commit.clone();
         let refs_to_show: Vec<GitRef> = commit.refs.iter().take(2).cloned().collect();
 
@@ -661,17 +663,11 @@ pub fn render_history_row(
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |ev, window, cx| {
                                 cx.stop_propagation();
-                                let anchor = point(
-                                    ev.position().x - px(6.0),
-                                    ev.position().y + px(12.0),
-                                );
+                                let anchor =
+                                    point(ev.position().x - px(6.0), ev.position().y + px(12.0));
                                 (cb_info.on_show_details)(&commit_for_info, anchor, window, cx);
                             })
-                            .child(render_icon(
-                                Icon::Info,
-                                12.0,
-                                theme.foreground.alpha(0.45),
-                            )),
+                            .child(render_icon(Icon::Info, 12.0, theme.foreground.alpha(0.45))),
                     ),
             )
             .into_any_element()
@@ -679,8 +675,8 @@ pub fn render_history_row(
         div().flex_1().into_any_element()
     };
 
-    let cb_left = Arc::clone(&callbacks);
-    let cb_right = Arc::clone(&callbacks);
+    let cb_left = Rc::clone(callbacks);
+    let cb_right = Rc::clone(callbacks);
     let is_wc = row.is_working_changes;
     let commit_for_left = row.commit.clone();
     let commit_for_right = row.commit;
@@ -720,12 +716,15 @@ pub fn render_history_row(
                 (cb_left.on_select_commit)(commit, window, cx);
             }
         })
-        .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
-            if let Some(ref commit) = commit_for_right {
-                cx.stop_propagation();
-                (cb_right.on_context_menu)(commit, ev.position, window, cx);
-            }
-        })
+        .on_mouse_down(
+            MouseButton::Right,
+            move |ev: &MouseDownEvent, window, cx| {
+                if let Some(ref commit) = commit_for_right {
+                    cx.stop_propagation();
+                    (cb_right.on_context_menu)(commit, ev.position, window, cx);
+                }
+            },
+        )
         .into_any_element()
 }
 
@@ -740,7 +739,7 @@ pub struct CommitPopoverCallbacks {
 pub fn render_commit_detail_popover(
     state: &CommitDetailPopoverState,
     theme: &'static Theme,
-    callbacks: Arc<CommitPopoverCallbacks>,
+    callbacks: &Rc<CommitPopoverCallbacks>,
 ) -> AnyElement {
     let commit = &state.commit;
     let now_secs = now_unix_seconds();
@@ -754,20 +753,20 @@ pub fn render_commit_detail_popover(
     let add_color = diff_add_color(theme);
     let del_color = diff_del_color(theme);
 
-    let file_count = if !state.files.is_empty() {
-        state.files.len()
-    } else {
+    let file_count = if state.files.is_empty() {
         commit.files_changed
-    };
-    let total_adds = if !state.files.is_empty() {
-        state.files.iter().map(|f| f.additions).sum::<usize>()
     } else {
+        state.files.len()
+    };
+    let total_adds = if state.files.is_empty() {
         commit.additions
-    };
-    let total_dels = if !state.files.is_empty() {
-        state.files.iter().map(|f| f.deletions).sum::<usize>()
     } else {
+        state.files.iter().map(|f| f.additions).sum::<usize>()
+    };
+    let total_dels = if state.files.is_empty() {
         commit.deletions
+    } else {
+        state.files.iter().map(|f| f.deletions).sum::<usize>()
     };
 
     let full_message = if commit.body.is_empty() {
@@ -776,10 +775,10 @@ pub fn render_commit_detail_popover(
         format!("{}\n\n{}", commit.summary, commit.body)
     };
 
-    let cb_backdrop_left = Arc::clone(&callbacks);
-    let cb_backdrop_right = Arc::clone(&callbacks);
-    let cb_copy_hash = Arc::clone(&callbacks);
-    let cb_copy_msg = Arc::clone(&callbacks);
+    let cb_backdrop_left = Rc::clone(callbacks);
+    let cb_backdrop_right = Rc::clone(callbacks);
+    let cb_copy_hash = Rc::clone(callbacks);
+    let cb_copy_msg = Rc::clone(callbacks);
     let hash_to_copy = commit.hash.clone();
     let copied_hash = state.copied_hash;
     let copied_message = state.copied_message;
@@ -901,10 +900,9 @@ pub fn render_commit_detail_popover(
                                                                 } else {
                                                                     0.45
                                                                 })
-                                                                .group_hover(
-                                                                    "popover-hash",
-                                                                    |s| s.opacity(1.0),
-                                                                )
+                                                                .group_hover("popover-hash", |s| {
+                                                                    s.opacity(1.0)
+                                                                })
                                                                 .hover(|s| {
                                                                     s.bg(theme.button_hover_bg())
                                                                         .opacity(1.0)
@@ -935,9 +933,7 @@ pub fn render_commit_detail_popover(
                                                                     if state.copied_hash {
                                                                         add_color
                                                                     } else {
-                                                                        theme
-                                                                            .foreground
-                                                                            .alpha(0.65)
+                                                                        theme.foreground.alpha(0.65)
                                                                     },
                                                                 )),
                                                         ),
@@ -1014,7 +1010,11 @@ pub fn render_commit_detail_popover(
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor(CursorStyle::PointingHand)
-                                                .opacity(if state.copied_message { 1.0 } else { 0.4 })
+                                                .opacity(if state.copied_message {
+                                                    1.0
+                                                } else {
+                                                    0.4
+                                                })
                                                 .group_hover("popover-msg", |s| s.opacity(1.0))
                                                 .hover(|s| {
                                                     s.bg(theme.button_hover_bg()).opacity(1.0)
@@ -1132,7 +1132,7 @@ pub fn render_commit_detail_popover(
                                                 let dir_path = file.directory_path().to_string();
                                                 let file_path = file.path.clone();
                                                 let commit_clone = commit.clone();
-                                                let cb_file = Arc::clone(&callbacks);
+                                                let cb_file = Rc::clone(callbacks);
                                                 let adds = file.additions;
                                                 let dels = file.deletions;
 
@@ -1147,9 +1147,7 @@ pub fn render_commit_detail_popover(
                                                     .justify_between()
                                                     .gap(px(6.0))
                                                     .cursor(CursorStyle::PointingHand)
-                                                    .hover(|s| {
-                                                        s.bg(theme.foreground.alpha(0.06))
-                                                    })
+                                                    .hover(|s| s.bg(theme.foreground.alpha(0.06)))
                                                     .on_click(move |_, _, cx| {
                                                         (cb_file.on_select_file)(
                                                             &commit_clone,
@@ -1172,9 +1170,7 @@ pub fn render_commit_detail_popover(
                                                             .child(
                                                                 div()
                                                                     .text_size(px(11.0))
-                                                                    .font_weight(
-                                                                        FontWeight::MEDIUM,
-                                                                    )
+                                                                    .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(theme.foreground)
                                                                     .flex_shrink_0()
                                                                     .child(file_name),
@@ -1248,17 +1244,17 @@ pub struct CommitContextMenuCallbacks {
 pub fn render_commit_context_menu(
     menu: &CommitContextMenuState,
     theme: &'static Theme,
-    callbacks: Arc<CommitContextMenuCallbacks>,
+    callbacks: &Rc<CommitContextMenuCallbacks>,
 ) -> AnyElement {
     let commit = menu.commit.clone();
     let position = menu.position;
     let border_color = theme.gutter_foreground.alpha(0.28);
 
-    let cb_left = Arc::clone(&callbacks);
-    let cb_right = Arc::clone(&callbacks);
-    let cb_details = Arc::clone(&callbacks);
-    let cb_hash = Arc::clone(&callbacks);
-    let cb_msg = Arc::clone(&callbacks);
+    let cb_left = Rc::clone(callbacks);
+    let cb_right = Rc::clone(callbacks);
+    let cb_details = Rc::clone(callbacks);
+    let cb_hash = Rc::clone(callbacks);
+    let cb_msg = Rc::clone(callbacks);
 
     let commit_for_details = commit.clone();
     let hash = commit.hash.clone();
@@ -1309,11 +1305,7 @@ pub fn render_commit_context_menu(
                                 .hover(|s| s.bg(theme.button_hover_bg()))
                                 .child("View Commit Details...")
                                 .on_click(move |_, _, cx| {
-                                    (cb_details.on_view_details)(
-                                        &commit_for_details,
-                                        position,
-                                        cx,
-                                    );
+                                    (cb_details.on_view_details)(&commit_for_details, position, cx);
                                 }),
                         )
                         .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))

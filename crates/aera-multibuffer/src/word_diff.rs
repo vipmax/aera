@@ -24,14 +24,13 @@ struct Scratch {
     dp: Vec<u8>,
 }
 
+pub type WordDiffRanges = Option<Arc<[Range<usize>]>>;
+
 /// Computes intra-line word-level diff byte ranges for a pair of old and new lines.
 ///
 /// Returns `(old_diff_ranges, new_diff_ranges)` as `Option<Arc<[Range<usize>]>>`
 /// (with `None` when there are no ranges to highlight, avoiding heap allocations).
-pub fn diff_words(
-    old_text: &str,
-    new_text: &str,
-) -> (Option<Arc<[Range<usize>]>>, Option<Arc<[Range<usize>]>>) {
+pub fn diff_words(old_text: &str, new_text: &str) -> (WordDiffRanges, WordDiffRanges) {
     let mut scratch = Scratch::default();
     diff_words_with_scratch(old_text, new_text, &mut scratch)
 }
@@ -40,7 +39,7 @@ fn diff_words_with_scratch(
     old_text: &str,
     new_text: &str,
     scratch: &mut Scratch,
-) -> (Option<Arc<[Range<usize>]>>, Option<Arc<[Range<usize>]>>) {
+) -> (WordDiffRanges, WordDiffRanges) {
     if old_text == new_text {
         return (None, None);
     }
@@ -218,10 +217,7 @@ fn is_whitespace_or_empty(text: &str) -> bool {
     text.chars().all(char::is_whitespace)
 }
 
-fn diff_whitespace_lines(
-    old_text: &str,
-    new_text: &str,
-) -> (Option<Arc<[Range<usize>]>>, Option<Arc<[Range<usize>]>>) {
+fn diff_whitespace_lines(old_text: &str, new_text: &str) -> (WordDiffRanges, WordDiffRanges) {
     let mut prefix_bytes = 0;
     for (oc, nc) in old_text.chars().zip(new_text.chars()) {
         if oc == nc {
@@ -248,11 +244,13 @@ fn diff_whitespace_lines(
     let old_end = old_text.len() - old_suffix_bytes;
     let new_end = new_text.len() - new_suffix_bytes;
 
+    #[allow(clippy::single_range_in_vec_init)]
     let old_diffs = if prefix_bytes < old_end {
         Some(Arc::from([prefix_bytes..old_end]))
     } else {
         None
     };
+    #[allow(clippy::single_range_in_vec_init)]
     let new_diffs = if prefix_bytes < new_end {
         Some(Arc::from([prefix_bytes..new_end]))
     } else {
@@ -331,12 +329,12 @@ fn compute_lcs_into(a: &[Token], b: &[Token], dp: &mut Vec<u8>, lcs: &mut Vec<u3
     dp.clear();
     dp.resize(total_size, 0);
 
-    for i in 0..n {
+    for (i, a_tok) in a.iter().enumerate().take(n) {
         let row_offset = (i + 1) * stride;
         let prev_row_offset = i * stride;
-        let a_hash = a[i].hash;
-        for j in 0..m {
-            if a_hash == b[j].hash {
+        let a_hash = a_tok.hash;
+        for (j, b_tok) in b.iter().enumerate().take(m) {
+            if a_hash == b_tok.hash {
                 dp[row_offset + j + 1] = dp[prev_row_offset + j].wrapping_add(1);
             } else {
                 dp[row_offset + j + 1] = dp[prev_row_offset + j + 1].max(dp[row_offset + j]);
@@ -382,8 +380,8 @@ mod tests {
         let old = "let count = items.len();";
         let new = "let total = items.len();";
         let (old_ranges, new_ranges) = diff_words(old, new);
-        let old_ranges = old_ranges.unwrap();
-        let new_ranges = new_ranges.unwrap();
+        let old_ranges = old_ranges.expect("old ranges");
+        let new_ranges = new_ranges.expect("new ranges");
         assert_eq!(old_ranges.len(), 1);
         assert_eq!(new_ranges.len(), 1);
         assert_eq!(&old[old_ranges[0].clone()], "count");
@@ -395,8 +393,8 @@ mod tests {
         let old = "let msg = \"Привет 👋 мир\";";
         let new = "let msg = \"Привет 🚀 мир\";";
         let (old_ranges, new_ranges) = diff_words(old, new);
-        let old_ranges = old_ranges.unwrap();
-        let new_ranges = new_ranges.unwrap();
+        let old_ranges = old_ranges.expect("old ranges");
+        let new_ranges = new_ranges.expect("new ranges");
         assert_eq!(old_ranges.len(), 1);
         assert_eq!(new_ranges.len(), 1);
         assert_eq!(&old[old_ranges[0].clone()], "👋");
@@ -413,6 +411,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::single_range_in_vec_init)]
     fn test_whitespace_only_lines() {
         let (o1, n1) = diff_words("", "    ");
         assert!(o1.is_none());
@@ -445,8 +444,8 @@ mod tests {
             line(DiffLineKind::Unchanged, "}"),
         ];
         process_word_diffs(&mut single);
-        let del_r = single[1].word_diff_ranges.as_ref().unwrap();
-        let add_r = single[2].word_diff_ranges.as_ref().unwrap();
+        let del_r = single[1].word_diff_ranges.as_ref().expect("deleted diff");
+        let add_r = single[2].word_diff_ranges.as_ref().expect("added diff");
         assert_eq!(del_r.len(), 1);
         assert_eq!(add_r.len(), 1);
         assert_eq!(&single[1].text[del_r[0].clone()], "1");

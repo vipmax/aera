@@ -238,7 +238,7 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+        let (view, cx) = cx.add_window_view(ChatView::new);
 
         view.update(cx, |v, cx| {
             let mut b1 = make_block(100, BlockKind::Text);

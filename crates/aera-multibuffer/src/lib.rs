@@ -11,6 +11,7 @@ pub mod multibuffer;
 pub mod project_search;
 pub mod search;
 pub mod syntax;
+pub mod text_diff;
 pub mod theme;
 pub mod view;
 pub mod word_diff;
@@ -18,8 +19,8 @@ pub mod word_diff;
 use gpui::App;
 
 pub use display::{
-    CodeLineInfo, DisplayLine, DisplayLineItem, DisplayMap, ExcerptHeaderInfo,
-    ExcerptSliceRange, FoldGapInfo, ResolvedDisplayLine,
+    CodeLineInfo, DisplayLine, DisplayLineItem, DisplayMap, ExcerptHeaderInfo, ExcerptSliceRange,
+    FoldGapInfo, ResolvedDisplayLine,
 };
 pub use multibuffer::{
     Buffer, BufferId, BufferPoint, BufferStorage, DiffHunk, DiffLine, DiffLineKind, Excerpt,
@@ -29,6 +30,7 @@ pub use project_search::{
     ProjectSearchOutput, ProjectSearchQuery, search_project, update_project_search_files,
 };
 pub use syntax::{HighlightSpan, SyntaxHighlighter, TokenType};
+pub use text_diff::{compute_diff_hunk, diff_line_counts};
 pub use theme::MultiBufferTheme;
 pub use view::{DisplayPoint, MultiBufferEvent, MultiBufferView, Selection};
 pub use word_diff::{diff_words, process_word_diffs};

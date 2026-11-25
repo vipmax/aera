@@ -9,12 +9,14 @@ use std::path::PathBuf;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, LoadSessionRequest, NewSessionRequest,
-    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    CancelNotification, ClientCapabilities, ContentBlock, FileSystemCapabilities,
+    InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
     SessionConfigOption as AcpSchemaConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
-    SessionNotification, SetSessionConfigOptionRequest,
+    SessionNotification, SetSessionConfigOptionRequest, WriteTextFileRequest,
+    WriteTextFileResponse,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent};
 use futures::FutureExt as _;
@@ -60,6 +62,7 @@ pub enum AcpCommand {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum AcpEvent {
     Connected {
         session_id: SessionId,
@@ -67,6 +70,11 @@ pub enum AcpEvent {
         config_options: Vec<SessionConfigOption>,
     },
     Notification(SessionNotification),
+    FsWrite {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
     PermissionPrompt {
         title: String,
         options: Vec<PermissionOptionChoice>,
@@ -136,6 +144,7 @@ pub async fn run_acp_connection(
     let agent = AcpAgent::new(agent_cfg);
 
     let notif_tx = event_tx.clone();
+    let fs_tx = event_tx.clone();
     let perm_tx = event_tx.clone();
     let conn_tx = event_tx.clone();
 
@@ -144,6 +153,15 @@ pub async fn run_acp_connection(
         .name("aera")
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
+                if std::env::var_os("AERA_ACP_DEBUG").is_some()
+                    && matches!(
+                        notification.update,
+                        agent_client_protocol::v1::schema::SessionUpdate::ToolCall(_)
+                            | agent_client_protocol::v1::schema::SessionUpdate::ToolCallUpdate(_)
+                    )
+                {
+                    eprintln!("[AERA_ACP_DEBUG] {notification:?}");
+                }
                 let _ = notif_tx.send(AcpEvent::Notification(notification)).await;
                 Ok(())
             },
@@ -202,9 +220,50 @@ pub async fn run_acp_connection(
             },
             agent_client_protocol::on_receive_request!(),
         )
+        .on_receive_request(
+            async move |request: ReadTextFileRequest, responder, _cx| {
+                let raw = std::fs::read_to_string(&request.path).map_err(|err| {
+                    agent_client_protocol::Error::internal_error()
+                        .data(format!("Failed to read {}: {err}", request.path.display()))
+                })?;
+                let content = slice_file_lines(&raw, request.line, request.limit);
+                responder.respond(ReadTextFileResponse::new(content))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: WriteTextFileRequest, responder, _cx| {
+                let old_text = std::fs::read_to_string(&request.path).ok();
+                if let Some(parent) = request.path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&request.path, &request.content).map_err(|err| {
+                    agent_client_protocol::Error::internal_error()
+                        .data(format!("Failed to write {}: {err}", request.path.display()))
+                })?;
+                let _ = fs_tx
+                    .send(AcpEvent::FsWrite {
+                        path: request.path.to_string_lossy().to_string(),
+                        old_text,
+                        new_text: request.content,
+                    })
+                    .await;
+                responder.respond(WriteTextFileResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .connect_with(agent, |connection: ConnectionTo<Agent>| async move {
+            let capabilities = ClientCapabilities::new().fs(
+                FileSystemCapabilities::new()
+                    .read_text_file(true)
+                    .write_text_file(true),
+            );
             let init_resp = connection
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities),
+                )
                 .block_task()
                 .await?;
 
@@ -358,4 +417,20 @@ pub async fn run_acp_connection(
             .await;
     }
     let _ = event_tx.send(AcpEvent::Disconnected).await;
+}
+
+fn slice_file_lines(raw: &str, line: Option<u32>, limit: Option<u32>) -> String {
+    if line.is_none() && limit.is_none() {
+        return raw.to_string();
+    }
+    let start_idx = line.unwrap_or(1).saturating_sub(1) as usize;
+    let lines: Vec<&str> = raw.split_inclusive('\n').collect();
+    if start_idx >= lines.len() {
+        return String::new();
+    }
+    let end_idx = match limit {
+        Some(lim) => start_idx.saturating_add(lim as usize).min(lines.len()),
+        None => lines.len(),
+    };
+    lines[start_idx..end_idx].concat()
 }

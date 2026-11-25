@@ -86,7 +86,12 @@ pub struct InstalledAgent {
 
 impl InstalledAgent {
     pub fn display_name(&self) -> String {
-        if let Some(p) = self.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = self
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             format!("{} ({p})", self.name)
         } else {
             self.name.clone()
@@ -236,12 +241,8 @@ impl ACPRegistryAgentEntry {
         }
 
         if let Some(target) = self.current_platform_binary_target() {
-            let expected = expected_executable_path(
-                &default_bin_dir(),
-                &self.id,
-                &self.version,
-                &target.cmd,
-            );
+            let expected =
+                expected_executable_path(&default_bin_dir(), &self.id, &self.version, &target.cmd);
             return InstalledAgent {
                 id: self.id.clone(),
                 name: self.name.clone(),
@@ -519,14 +520,8 @@ pub async fn install_agent(
     progress_tx: Option<async_channel::Sender<f32>>,
 ) -> Result<InstalledAgent, String> {
     if let Some(target) = entry.current_platform_binary_target() {
-        let exe_path = install_binary(
-            base_bin_dir,
-            &entry.id,
-            &entry.version,
-            target,
-            progress_tx,
-        )
-        .await?;
+        let exe_path =
+            install_binary(base_bin_dir, &entry.id, &entry.version, target, progress_tx).await?;
         Ok(entry.to_installed_agent(Some(&exe_path)))
     } else if entry.distribution.npx.is_some() {
         if let Some(tx) = &progress_tx {
@@ -554,11 +549,7 @@ pub async fn install_binary(
         .await
         .map_err(|e| format!("Failed to create target directory: {e}"))?;
 
-    let archive_name = target
-        .archive
-        .rsplit('/')
-        .next()
-        .unwrap_or("archive.bin");
+    let archive_name = target.archive.rsplit('/').next().unwrap_or("archive.bin");
     let temp_archive = std::env::temp_dir().join(format!(
         "aera-acp-{}-{}-{}",
         std::process::id(),
@@ -706,14 +697,13 @@ fn find_executable(dir: &Path, cmd: &str) -> Option<PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.is_file() {
-                if path
+            } else if path.is_file()
+                && path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n == cleaned)
-                {
-                    return Some(path);
-                }
+            {
+                return Some(path);
             }
         }
     }
@@ -788,7 +778,10 @@ mod tests {
             vec!["-y", "@zed-industries/codex-acp", "--acp"]
         );
         assert!(installed_codex.is_npx);
-        assert_eq!(installed_codex.env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(
+            installed_codex.env.get("FOO").map(String::as_str),
+            Some("bar")
+        );
 
         let claude = &index.agents[1];
         let installed_claude = claude.to_installed_agent(Some(Path::new("/tmp/claude-acp")));

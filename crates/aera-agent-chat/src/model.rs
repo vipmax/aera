@@ -142,6 +142,41 @@ pub struct ToolDiff {
     #[serde(default)]
     pub old_text: Option<String>,
     pub new_text: String,
+    #[serde(default)]
+    pub added_lines: usize,
+    #[serde(default)]
+    pub deleted_lines: usize,
+}
+
+impl ToolDiff {
+    pub fn new(
+        path: impl Into<String>,
+        old_text: Option<String>,
+        new_text: impl Into<String>,
+    ) -> Self {
+        let new_text = new_text.into();
+        let (added_lines, deleted_lines) =
+            aera_multibuffer::diff_line_counts(old_text.as_deref(), &new_text);
+        Self {
+            path: path.into(),
+            old_text,
+            new_text,
+            added_lines,
+            deleted_lines,
+        }
+    }
+
+    fn backfill_line_counts(&mut self) {
+        if self.added_lines == 0
+            && self.deleted_lines == 0
+            && self.old_text.as_deref() != Some(self.new_text.as_str())
+        {
+            let (added, deleted) =
+                aera_multibuffer::diff_line_counts(self.old_text.as_deref(), &self.new_text);
+            self.added_lines = added;
+            self.deleted_lines = deleted;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +273,8 @@ pub struct ChatSessionModel {
     collapsed_groups: HashMap<i32, Vec<ChatBlockItem>>,
 
     tool_index_by_id: HashMap<String, usize>,
+    pending_edit_snapshots: HashMap<String, (std::path::PathBuf, Option<String>)>,
+    pending_fs_writes: Vec<(String, Option<String>, String)>,
     pub stress_batch: usize,
     pub stream_seq: u32,
     pub config_options: Vec<SessionConfigOption>,
@@ -269,6 +306,8 @@ impl Default for ChatSessionModel {
             active_group_counts: Vec::new(),
             collapsed_groups: HashMap::new(),
             tool_index_by_id: HashMap::new(),
+            pending_edit_snapshots: HashMap::new(),
+            pending_fs_writes: Vec::new(),
             stress_batch: 3,
             stream_seq: 1,
             config_options: default_mock_config_options(),
@@ -311,6 +350,9 @@ impl ChatSessionModel {
                     "○"
                 };
             }
+            for diff in &mut item.tool_diffs {
+                diff.backfill_line_counts();
+            }
         }
         self.items = items;
         self.next_item_id = max_id + 1;
@@ -352,6 +394,23 @@ impl ChatSessionModel {
             .rev()
             .find(|item| item.author == AuthorRole::Agent)
             .map(|item| item.turn_id)
+    }
+
+    pub fn is_tool_group_active(&self, group_id: i32) -> bool {
+        if !self.is_streaming {
+            return false;
+        }
+        if self.active_group_id == Some(group_id) {
+            return true;
+        }
+        if let Some(children) = self.collapsed_groups.get(&group_id) {
+            return children.iter().any(|c| c.tool_status == "in_progress");
+        }
+        self.items.iter().any(|c| {
+            c.kind == BlockKind::ToolCall
+                && c.group_id == group_id
+                && c.tool_status == "in_progress"
+        })
     }
 
     pub fn selected_model_label(&self) -> &str {
@@ -567,7 +626,7 @@ impl ChatSessionModel {
                         tool_title: String::new(),
                         tool_status: String::new(),
                         tool_detail: String::new(),
-            tool_diffs: Vec::new(),
+                        tool_diffs: Vec::new(),
                         plan_lines: Vec::new(),
                         image: None,
                         image_size: None,
@@ -592,7 +651,7 @@ impl ChatSessionModel {
                         tool_title: String::new(),
                         tool_status: String::new(),
                         tool_detail: String::new(),
-            tool_diffs: Vec::new(),
+                        tool_diffs: Vec::new(),
                         plan_lines: Vec::new(),
                         image: Some(img.gpui_image.clone()),
                         image_size: Some((img.width, img.height)),
@@ -856,11 +915,11 @@ impl ChatSessionModel {
 
         if has_turn_items {
             let prev_idx = self.items.len() - 1;
-            if let Some(prev) = self.items.get_mut(prev_idx) {
-                if prev.is_last_in_turn {
-                    prev.is_last_in_turn = false;
-                    ops.push(ListOp::Remeasure(prev_idx..prev_idx + 1));
-                }
+            if let Some(prev) = self.items.get_mut(prev_idx)
+                && prev.is_last_in_turn
+            {
+                prev.is_last_in_turn = false;
+                ops.push(ListOp::Remeasure(prev_idx..prev_idx + 1));
             }
         }
 
@@ -889,9 +948,48 @@ impl ChatSessionModel {
         let parts: Vec<String> = self
             .active_group_counts
             .iter()
-            .map(|(cat, count)| format!("{count} {cat}"))
+            .map(|(cat, count)| format!("{count} {}", pluralize_group_category(cat, *count)))
             .collect();
         format!("worked ({})", parts.join(", "))
+    }
+
+    pub fn apply_fs_write(
+        &mut self,
+        path: &str,
+        old_text: Option<String>,
+        new_text: String,
+    ) -> Vec<ListOp> {
+        let mut ops = Vec::new();
+        let diff = ToolDiff::new(path, old_text.clone(), new_text.clone());
+
+        for (idx, item) in self.items.iter_mut().enumerate().rev() {
+            if item.kind == BlockKind::ToolCall
+                && item.code_lang == "Edit"
+                && item.tool_diffs.is_empty()
+                && paths_match_loose(&item.tool_title, path)
+            {
+                self.pending_edit_snapshots.remove(&item.tool_id);
+                item.tool_diffs = vec![diff];
+                ops.push(ListOp::Remeasure(idx..idx + 1));
+                return ops;
+            }
+        }
+        for children in self.collapsed_groups.values_mut() {
+            for item in children.iter_mut().rev() {
+                if item.code_lang == "Edit"
+                    && item.tool_diffs.is_empty()
+                    && paths_match_loose(&item.tool_title, path)
+                {
+                    self.pending_edit_snapshots.remove(&item.tool_id);
+                    item.tool_diffs = vec![diff];
+                    return ops;
+                }
+            }
+        }
+
+        self.pending_fs_writes
+            .push((path.to_string(), old_text, new_text));
+        ops
     }
 
     pub fn apply_acp_notification(&mut self, notif: SessionNotification) -> Vec<ListOp> {
@@ -1018,11 +1116,36 @@ impl ChatSessionModel {
                     tc.raw_input.as_ref(),
                     tc.raw_output.as_ref(),
                 );
-                let tool_diffs = extract_tool_diffs(
+                let mut tool_diffs = extract_tool_diffs(
                     &tc.content,
                     &tc.locations,
                     tc.raw_input.as_ref(),
+                    tc.raw_output.as_ref(),
                 );
+                let resolved_title = resolve_tool_title(
+                    &badge,
+                    &tc.title,
+                    &tc.locations,
+                    tc.raw_input.as_ref(),
+                    tc.raw_output.as_ref(),
+                );
+                if badge == "Edit" && tool_diffs.is_empty() {
+                    if let Some(pos) = self
+                        .pending_fs_writes
+                        .iter()
+                        .rposition(|(p, _, _)| paths_match_loose(&resolved_title, p))
+                    {
+                        let (path, old_text, new_text) = self.pending_fs_writes.remove(pos);
+                        tool_diffs.push(ToolDiff::new(path, old_text, new_text));
+                    } else if status != "completed"
+                        && let Some(full_path) =
+                            extract_full_path(&tc.locations, tc.raw_input.as_ref())
+                    {
+                        let before = std::fs::read_to_string(&full_path).ok();
+                        self.pending_edit_snapshots
+                            .insert(tool_id.clone(), (full_path, before));
+                    }
+                }
                 let id = self.alloc_id();
 
                 let mut new_item = ChatBlockItem {
@@ -1034,10 +1157,10 @@ impl ChatSessionModel {
                     is_first_in_turn: false,
                     is_last_in_turn: true,
                     markdown: String::new(),
-                    raw_text: format!("{} — {}\n{}", badge, tc.title, detail),
+                    raw_text: format!("{} — {}\n{}", badge, resolved_title, detail),
                     code_lang: badge,
                     tool_id: tool_id.clone(),
-                    tool_title: tc.title,
+                    tool_title: resolved_title,
                     tool_status: status,
                     tool_detail: detail,
                     tool_diffs,
@@ -1052,11 +1175,11 @@ impl ChatSessionModel {
                     self.bump_group_count(&cat);
                     let updated_title = self.format_group_title();
 
-                    if let Some(header_idx) = self.active_group_header_idx {
-                        if let Some(header) = self.items.get_mut(header_idx) {
-                            header.tool_title = updated_title;
-                            ops.push(ListOp::Remeasure(header_idx..header_idx + 1));
-                        }
+                    if let Some(header_idx) = self.active_group_header_idx
+                        && let Some(header) = self.items.get_mut(header_idx)
+                    {
+                        header.tool_title = updated_title;
+                        ops.push(ListOp::Remeasure(header_idx..header_idx + 1));
                     }
 
                     if let Some(collapsed) = self.collapsed_groups.get_mut(&gid) {
@@ -1089,7 +1212,7 @@ impl ChatSessionModel {
                         tool_title: group_title,
                         tool_status: String::new(),
                         tool_detail: String::new(),
-            tool_diffs: Vec::new(),
+                        tool_diffs: Vec::new(),
                         plan_lines: Vec::new(),
                         image: None,
                         image_size: None,
@@ -1104,16 +1227,23 @@ impl ChatSessionModel {
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 let tool_id = update.tool_call_id.0.to_string();
-                if let Some(&idx) = self.tool_index_by_id.get(&tool_id) {
-                    if let Some(item) = self.items.get_mut(idx) {
-                        apply_tool_update_fields(item, update.fields);
-                        ops.push(ListOp::Remeasure(idx..idx + 1));
-                        return ops;
-                    }
+                let snapshot = if matches!(update.fields.status, Some(ToolCallStatus::Completed)) {
+                    self.pending_edit_snapshots.remove(&tool_id)
+                } else {
+                    None
+                };
+                if let Some(&idx) = self.tool_index_by_id.get(&tool_id)
+                    && let Some(item) = self.items.get_mut(idx)
+                {
+                    apply_tool_update_fields(item, update.fields);
+                    maybe_apply_snapshot_diff(item, snapshot);
+                    ops.push(ListOp::Remeasure(idx..idx + 1));
+                    return ops;
                 }
                 for children in self.collapsed_groups.values_mut() {
                     if let Some(item) = children.iter_mut().find(|c| c.tool_id == tool_id) {
                         apply_tool_update_fields(item, update.fields);
+                        maybe_apply_snapshot_diff(item, snapshot);
                         break;
                     }
                 }
@@ -1177,7 +1307,7 @@ impl ChatSessionModel {
                         tool_title: "Execution Plan".to_string(),
                         tool_status: status.to_string(),
                         tool_detail: String::new(),
-            tool_diffs: Vec::new(),
+                        tool_diffs: Vec::new(),
                         plan_lines,
                         image: None,
                         image_size: None,
@@ -1192,13 +1322,11 @@ impl ChatSessionModel {
                     self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
                 }
             }
-            SessionUpdate::UsageUpdate(usage) => {
-                if usage.size > 0 {
-                    self.context_usage = Some(ContextUsage {
-                        used: usage.used,
-                        total: usage.size,
-                    });
-                }
+            SessionUpdate::UsageUpdate(usage) if usage.size > 0 => {
+                self.context_usage = Some(ContextUsage {
+                    used: usage.used,
+                    total: usage.size,
+                });
             }
             _ => {}
         }
@@ -1241,10 +1369,69 @@ impl ChatSessionModel {
     }
 }
 
-fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCallUpdateFields) {
-    if let Some(title) = fields.title {
-        item.tool_title = title;
+fn paths_match_loose(title_or_path: &str, full_path: &str) -> bool {
+    if title_or_path == full_path {
+        return true;
     }
+    let a = short_file_label(title_or_path.split(':').next().unwrap_or(title_or_path));
+    let b = short_file_label(full_path);
+    !a.is_empty() && a == b
+}
+
+fn extract_full_path(
+    locations: &[ToolCallLocation],
+    raw_input: Option<&serde_json::Value>,
+) -> Option<std::path::PathBuf> {
+    if let Some(loc) = locations.first()
+        && !loc.path.as_os_str().is_empty()
+    {
+        return Some(loc.path.clone());
+    }
+    if let Some(serde_json::Value::Object(map)) = raw_input
+        && let Some(p) = first_json_str(
+            map,
+            &[
+                "path",
+                "file_path",
+                "filePath",
+                "TargetFile",
+                "target_file",
+                "target_path",
+                "file",
+                "AbsolutePath",
+                "absolute_path",
+            ],
+        )
+    {
+        return Some(std::path::PathBuf::from(p));
+    }
+    None
+}
+
+fn maybe_apply_snapshot_diff(
+    item: &mut ChatBlockItem,
+    snapshot: Option<(std::path::PathBuf, Option<String>)>,
+) {
+    if !item.tool_diffs.is_empty() {
+        return;
+    }
+    let Some((path, old_text)) = snapshot else {
+        return;
+    };
+    let Ok(new_text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    if old_text.as_deref() == Some(new_text.as_str()) {
+        return;
+    }
+    item.tool_diffs = vec![ToolDiff::new(
+        path.to_string_lossy().to_string(),
+        old_text,
+        new_text,
+    )];
+}
+
+fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCallUpdateFields) {
     if let Some(kind) = fields.kind {
         item.code_lang = tool_kind_badge(kind).to_string();
     }
@@ -1253,13 +1440,26 @@ fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCallUpdateFiel
     }
     let content_slice = fields.content.as_deref().unwrap_or(&[]);
     let loc_slice = fields.locations.as_deref().unwrap_or(&[]);
+    let next_title = fields.title.as_deref().unwrap_or(&item.tool_title);
+    item.tool_title = resolve_tool_title(
+        &item.code_lang,
+        next_title,
+        loc_slice,
+        fields.raw_input.as_ref(),
+        fields.raw_output.as_ref(),
+    );
     let updated_detail = format_tool_detail(
         content_slice,
         loc_slice,
         fields.raw_input.as_ref(),
         fields.raw_output.as_ref(),
     );
-    let updated_diffs = extract_tool_diffs(content_slice, loc_slice, fields.raw_input.as_ref());
+    let updated_diffs = extract_tool_diffs(
+        content_slice,
+        loc_slice,
+        fields.raw_input.as_ref(),
+        fields.raw_output.as_ref(),
+    );
     if !updated_diffs.is_empty() {
         item.tool_diffs = updated_diffs;
     }
@@ -1272,7 +1472,161 @@ fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCallUpdateFiel
     }
 }
 
-fn first_json_str(map: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
+fn sanitize_server_title(raw: &str) -> Option<&str> {
+    let title = raw.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let lower = title.to_ascii_lowercase();
+    if lower.starts_with("running ") || lower.starts_with("executing ") {
+        return None;
+    }
+    Some(title)
+}
+
+fn short_file_label(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn extract_path_and_lines(
+    locations: &[ToolCallLocation],
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+) -> Option<String> {
+    let mut name = locations
+        .first()
+        .map(|l| short_file_label(&l.path.to_string_lossy()))
+        .filter(|s| !s.is_empty());
+    let mut start: Option<u64> = locations.first().and_then(|l| l.line.map(u64::from));
+    let mut end: Option<u64> = None;
+
+    for payload in [raw_input, raw_output].into_iter().flatten() {
+        if let serde_json::Value::Object(map) = payload {
+            if name.is_none()
+                && let Some(path) = first_json_str(
+                    map,
+                    &[
+                        "path",
+                        "file_path",
+                        "filePath",
+                        "TargetFile",
+                        "target_file",
+                        "target_path",
+                        "file",
+                        "AbsolutePath",
+                        "absolute_path",
+                        "filename",
+                        "fileName",
+                        "uri",
+                        "directory_path",
+                        "directoryPath",
+                        "directory",
+                        "dir",
+                        "cwd",
+                        "SearchDirectory",
+                        "search_directory",
+                        "searchDirectory",
+                    ],
+                )
+            {
+                let label = short_file_label(&path);
+                if !label.is_empty() {
+                    name = Some(label);
+                }
+            }
+            if start.is_none() {
+                start = map
+                    .get("StartLine")
+                    .or_else(|| map.get("start_line"))
+                    .or_else(|| map.get("startLine"))
+                    .or_else(|| map.get("line"))
+                    .or_else(|| map.get("offset"))
+                    .and_then(serde_json::Value::as_u64);
+            }
+            if end.is_none() {
+                end = map
+                    .get("EndLine")
+                    .or_else(|| map.get("end_line"))
+                    .or_else(|| map.get("endLine"))
+                    .and_then(serde_json::Value::as_u64)
+                    .or_else(|| {
+                        let limit = map.get("limit").and_then(serde_json::Value::as_u64)?;
+                        start.map(|s| s.saturating_add(limit.saturating_sub(1)))
+                    });
+            }
+        }
+    }
+
+    let name = name?;
+    Some(match (start, end) {
+        (Some(s), Some(e)) if e > s => format!("{name}:{s}-{e}"),
+        (Some(s), _) => format!("{name}:{s}"),
+        _ => name,
+    })
+}
+
+fn extract_tool_desc(
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+) -> Option<String> {
+    for payload in [raw_input, raw_output].into_iter().flatten() {
+        if let serde_json::Value::Object(map) = payload
+            && let Some(desc) = first_json_str(
+                map,
+                &[
+                    "description",
+                    "Description",
+                    "Instruction",
+                    "instruction",
+                    "toolSummary",
+                    "summary",
+                    "title",
+                    "label",
+                    "prompt",
+                    "query",
+                    "Query",
+                    "pattern",
+                    "Pattern",
+                    "searchTerm",
+                    "search_term",
+                ],
+            )
+        {
+            return Some(desc);
+        }
+    }
+    None
+}
+
+fn resolve_tool_title(
+    badge: &str,
+    raw_title: &str,
+    locations: &[ToolCallLocation],
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+) -> String {
+    if matches!(badge, "Read" | "Edit" | "Delete" | "Move" | "Search")
+        && let Some(path_label) = extract_path_and_lines(locations, raw_input, raw_output)
+    {
+        return path_label;
+    }
+
+    if let Some(cleaned) = sanitize_server_title(raw_title) {
+        return cleaned.to_string();
+    }
+
+    extract_tool_desc(raw_input, raw_output).unwrap_or_else(|| raw_title.to_string())
+}
+
+fn first_json_str(
+    map: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<String> {
     keys.iter()
         .find_map(|k| map.get(*k).and_then(|v| v.as_str()))
         .map(str::to_string)
@@ -1282,15 +1636,16 @@ fn extract_tool_diffs(
     contents: &[ToolCallContent],
     locations: &[ToolCallLocation],
     raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
 ) -> Vec<ToolDiff> {
     let mut diffs: Vec<ToolDiff> = contents
         .iter()
         .filter_map(|c| match c {
-            ToolCallContent::Diff(diff) => Some(ToolDiff {
-                path: diff.path.to_string_lossy().to_string(),
-                old_text: diff.old_text.clone(),
-                new_text: diff.new_text.clone(),
-            }),
+            ToolCallContent::Diff(diff) => Some(ToolDiff::new(
+                diff.path.to_string_lossy().to_string(),
+                diff.old_text.clone(),
+                diff.new_text.clone(),
+            )),
             _ => None,
         })
         .collect();
@@ -1298,9 +1653,60 @@ fn extract_tool_diffs(
         return diffs;
     }
 
-    let Some(serde_json::Value::Object(map)) = raw_input else {
-        return diffs;
+    let loc_path = locations
+        .first()
+        .map(|l| l.path.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    for payload in [raw_input, raw_output].into_iter().flatten() {
+        extract_diffs_from_json(payload, &loc_path, &mut diffs, 0);
+        if !diffs.is_empty() {
+            return diffs;
+        }
+    }
+
+    for c in contents {
+        if let ToolCallContent::Content(inner) = c {
+            let text = extract_text_from_block(&inner.content);
+            if let Some(parsed) = parse_unified_diff(&text, &loc_path) {
+                diffs.extend(parsed);
+            }
+        }
+    }
+    diffs
+}
+
+fn extract_diffs_from_json(
+    val: &serde_json::Value,
+    fallback_path: &str,
+    diffs: &mut Vec<ToolDiff>,
+    depth: u8,
+) {
+    if depth > 3 {
+        return;
+    }
+    let serde_json::Value::Object(map) = val else {
+        if let serde_json::Value::String(s) = val {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed_json) = serde_json::from_str::<serde_json::Value>(trimmed)
+            {
+                extract_diffs_from_json(&parsed_json, fallback_path, diffs, depth + 1);
+                if !diffs.is_empty() {
+                    return;
+                }
+            }
+            if let Some(parsed) = parse_unified_diff(s, fallback_path) {
+                diffs.extend(parsed);
+            }
+        } else if let serde_json::Value::Array(arr) = val {
+            for item in arr {
+                extract_diffs_from_json(item, fallback_path, diffs, depth + 1);
+            }
+        }
+        return;
     };
+
     let path = first_json_str(
         map,
         &[
@@ -1312,30 +1718,52 @@ fn extract_tool_diffs(
             "AbsolutePath",
         ],
     )
-    .or_else(|| {
-        locations
-            .first()
-            .map(|l| l.path.to_string_lossy().to_string())
-    })
-    .unwrap_or_default();
+    .unwrap_or_else(|| fallback_path.to_string());
 
-    if let Some(chunks) = map.get("ReplacementChunks").and_then(|v| v.as_array()) {
-        for chunk in chunks {
-            if let Some(cmap) = chunk.as_object() {
-                let old_text = first_json_str(cmap, &["TargetContent", "target_content", "old_string"]);
-                if let Some(new_text) =
-                    first_json_str(cmap, &["ReplacementContent", "replacement_content", "new_string"])
-                {
-                    diffs.push(ToolDiff {
-                        path: path.clone(),
-                        old_text,
-                        new_text,
-                    });
+    for array_key in ["ReplacementChunks", "edits", "changes"] {
+        if let Some(chunks) = map.get(array_key).and_then(|v| v.as_array()) {
+            for chunk in chunks {
+                if let Some(cmap) = chunk.as_object() {
+                    let chunk_path = first_json_str(cmap, &["path", "file_path", "file"])
+                        .unwrap_or_else(|| path.clone());
+                    let old_text = first_json_str(
+                        cmap,
+                        &[
+                            "TargetContent",
+                            "target_content",
+                            "old_string",
+                            "oldText",
+                            "old_text",
+                            "old_content",
+                        ],
+                    );
+                    if let Some(new_text) = first_json_str(
+                        cmap,
+                        &[
+                            "ReplacementContent",
+                            "replacement_content",
+                            "new_string",
+                            "newText",
+                            "new_text",
+                            "new_content",
+                        ],
+                    ) {
+                        diffs.push(ToolDiff::new(chunk_path, old_text, new_text));
+                    }
                 }
             }
+            if !diffs.is_empty() {
+                return;
+            }
         }
-        if !diffs.is_empty() {
-            return diffs;
+    }
+
+    for diff_key in ["diff", "patch", "fileDiff", "unified_diff"] {
+        if let Some(diff_str) = map.get(diff_key).and_then(|v| v.as_str())
+            && let Some(parsed) = parse_unified_diff(diff_str, &path)
+        {
+            diffs.extend(parsed);
+            return;
         }
     }
 
@@ -1376,13 +1804,57 @@ fn extract_tool_diffs(
     if let Some(new_text) = new_text
         && (old_text.is_some() || !path.is_empty())
     {
-        diffs.push(ToolDiff {
-            path,
-            old_text,
-            new_text,
-        });
+        diffs.push(ToolDiff::new(path, old_text, new_text));
+        return;
     }
-    diffs
+
+    for nested_key in [
+        "result", "data", "output", "metadata", "payload", "response",
+    ] {
+        if let Some(nested) = map.get(nested_key) {
+            extract_diffs_from_json(nested, &path, diffs, depth + 1);
+            if !diffs.is_empty() {
+                return;
+            }
+        }
+    }
+}
+
+fn parse_unified_diff(text: &str, fallback_path: &str) -> Option<Vec<ToolDiff>> {
+    if !text.contains("@@")
+        && !(text.contains("\n- ")
+            || text.contains("\n+ ")
+            || text.contains("\n-") && text.contains("\n+"))
+    {
+        return None;
+    }
+    let mut has_diff_markers = false;
+    let mut path = fallback_path.to_string();
+    let mut old_lines = Vec::new();
+    let mut new_lines = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let cleaned = rest.strip_prefix("b/").unwrap_or(rest).trim();
+            if !cleaned.is_empty() && cleaned != "/dev/null" {
+                path = cleaned.to_string();
+            }
+            has_diff_markers = true;
+        } else if line.starts_with("--- ") || line.starts_with("@@") {
+            has_diff_markers = true;
+        } else if let Some(rest) = line.strip_prefix('-') {
+            old_lines.push(rest);
+        } else if let Some(rest) = line.strip_prefix('+') {
+            new_lines.push(rest);
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            old_lines.push(rest);
+            new_lines.push(rest);
+        }
+    }
+    if !has_diff_markers || (old_lines.is_empty() && new_lines.is_empty()) {
+        return None;
+    }
+    let old_text = (!old_lines.is_empty()).then(|| old_lines.join("\n"));
+    Some(vec![ToolDiff::new(path, old_text, new_lines.join("\n"))])
 }
 
 fn extract_text_from_block(block: &ContentBlock) -> String {
@@ -1416,7 +1888,26 @@ fn tool_kind_group_label(kind: ToolKind) -> &'static str {
         ToolKind::Edit => "edit",
         ToolKind::Search => "search",
         ToolKind::Fetch => "fetch",
-        _ => "tools",
+        _ => "tool",
+    }
+}
+
+fn pluralize_group_category(category: &str, count: usize) -> String {
+    if count == 1 {
+        return match category {
+            "tools" => "tool".to_string(),
+            _ => category.to_string(),
+        };
+    }
+    match category {
+        "shell" => "shells".to_string(),
+        "read" => "reads".to_string(),
+        "edit" => "edits".to_string(),
+        "search" => "searches".to_string(),
+        "fetch" => "fetches".to_string(),
+        "tool" | "tools" => "tools".to_string(),
+        other if other.ends_with('s') => other.to_string(),
+        other => format!("{other}s"),
     }
 }
 
@@ -1535,6 +2026,78 @@ fn format_tool_detail(
     sections.join("\n\n")
 }
 
+/// Searches serialized session `items_json` for `query_lower` (already lowercased)
+/// across user/agent message text and tool titles, returning a single-line snippet.
+pub fn extract_search_snippet(items_json: &str, query_lower: &str) -> Option<String> {
+    if query_lower.is_empty() || items_json.is_empty() {
+        return None;
+    }
+    if !items_json.to_lowercase().contains(query_lower) {
+        return None;
+    }
+    let items: Vec<ChatBlockItem> = serde_json::from_str(items_json).ok()?;
+    for item in &items {
+        if item.kind == BlockKind::Loading {
+            continue;
+        }
+        let candidates = [
+            item.markdown.as_str(),
+            item.raw_text.as_str(),
+            item.tool_title.as_str(),
+        ];
+        for text in candidates {
+            if let Some(snippet) = snippet_from_text(text, query_lower) {
+                return Some(snippet);
+            }
+        }
+        for plan in &item.plan_lines {
+            if let Some(snippet) = snippet_from_text(&plan.text, query_lower) {
+                return Some(snippet);
+            }
+        }
+    }
+    None
+}
+
+fn snippet_from_text(text: &str, query_lower: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let byte_pos = lower.find(query_lower)?;
+    let match_char_idx = lower[..byte_pos].chars().count();
+    let query_char_len = query_lower.chars().count();
+
+    let chars: Vec<char> = text.chars().collect();
+    if match_char_idx >= chars.len() {
+        return None;
+    }
+    let start_char = match_char_idx.saturating_sub(24);
+    let end_char = (match_char_idx + query_char_len + 44).min(chars.len());
+
+    let mut slice: String = chars[start_char..end_char]
+        .iter()
+        .map(|&c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    slice = slice.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let mut out = String::new();
+    if start_char > 0 {
+        out.push('…');
+    }
+    out.push_str(&slice);
+    if end_char < chars.len() {
+        out.push('…');
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1546,8 +2109,8 @@ mod tests {
         let group_idx = model
             .items
             .iter()
-            .position(|b| b.kind == BlockKind::ToolGroup && b.tool_title == "worked (9 shell)")
-            .expect("worked (9 shell) group should exist");
+            .position(|b| b.kind == BlockKind::ToolGroup && b.tool_title == "worked (9 shells)")
+            .expect("worked (9 shells) group should exist");
         assert!(model.items[group_idx].is_first_in_turn);
         assert!(!model.items[group_idx].expanded);
 
@@ -1667,70 +2230,110 @@ mod tests {
         let snip = extract_search_snippet(&json, "мультибуффера").expect("should match cyrillic");
         assert!(snip.contains("мультибуффера"));
     }
-}
 
-/// Searches serialized session `items_json` for `query_lower` (already lowercased)
-/// across user/agent message text and tool titles, returning a single-line snippet.
-pub fn extract_search_snippet(items_json: &str, query_lower: &str) -> Option<String> {
-    if query_lower.is_empty() || items_json.is_empty() {
-        return None;
-    }
-    if !items_json.to_lowercase().contains(query_lower) {
-        return None;
-    }
-    let items: Vec<ChatBlockItem> = serde_json::from_str(items_json).ok()?;
-    for item in &items {
-        if item.kind == BlockKind::Loading {
-            continue;
-        }
-        let candidates = [
-            item.markdown.as_str(),
-            item.raw_text.as_str(),
-            item.tool_title.as_str(),
-        ];
-        for text in candidates {
-            if let Some(snippet) = snippet_from_text(text, query_lower) {
-                return Some(snippet);
-            }
-        }
-        for plan in &item.plan_lines {
-            if let Some(snippet) = snippet_from_text(&plan.text, query_lower) {
-                return Some(snippet);
-            }
-        }
-    }
-    None
-}
+    #[test]
+    fn tool_group_active_tracks_streaming_and_completion() {
+        use agent_client_protocol::v1::schema::{
+            ContentBlock, ContentChunk, SessionId, TextContent, ToolCall, ToolCallStatus,
+            ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+        };
 
-fn snippet_from_text(text: &str, query_lower: &str) -> Option<String> {
-    if text.trim().is_empty() {
-        return None;
-    }
-    let lower = text.to_lowercase();
-    let byte_pos = lower.find(query_lower)?;
-    let match_char_idx = lower[..byte_pos].chars().count();
-    let query_char_len = query_lower.chars().count();
+        let mut model = ChatSessionModel::default();
+        let sid = SessionId::new("s1");
+        model.begin_user_and_agent_turn("check tools");
 
-    let chars: Vec<char> = text.chars().collect();
-    if match_char_idx >= chars.len() {
-        return None;
-    }
-    let start_char = match_char_idx.saturating_sub(24);
-    let end_char = (match_char_idx + query_char_len + 44).min(chars.len());
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::ToolCall(
+                ToolCall::new("t1", "ls")
+                    .kind(ToolKind::Execute)
+                    .status(ToolCallStatus::InProgress),
+            ),
+        ));
+        let gid = model
+            .items
+            .iter()
+            .find(|b| b.kind == BlockKind::ToolGroup)
+            .expect("tool group exists")
+            .group_id;
+        assert!(model.is_tool_group_active(gid));
 
-    let mut slice: String = chars[start_char..end_char]
-        .iter()
-        .map(|&c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
-        .collect();
-    slice = slice.split_whitespace().collect::<Vec<_>>().join(" ");
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "t1",
+                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+            )),
+        ));
+        assert!(model.is_tool_group_active(gid));
 
-    let mut out = String::new();
-    if start_char > 0 {
-        out.push('…');
+        model.apply_acp_notification(SessionNotification::new(
+            sid,
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("Done."),
+            ))),
+        ));
+        assert!(!model.is_tool_group_active(gid));
+
+        model.finish_acp_turn("end_turn");
+        assert!(!model.is_tool_group_active(gid));
     }
-    out.push_str(&slice);
-    if end_char < chars.len() {
-        out.push('…');
+
+    #[test]
+    fn tool_group_title_pluralizes_categories_by_count() {
+        use agent_client_protocol::v1::schema::{SessionId, ToolCall, ToolCallStatus, ToolKind};
+
+        let mut model = ChatSessionModel::default();
+        let sid = SessionId::new("s1");
+        model.begin_user_and_agent_turn("check pluralization");
+
+        let push_tool = |model: &mut ChatSessionModel, id: &str, kind: ToolKind| {
+            model.apply_acp_notification(SessionNotification::new(
+                sid.clone(),
+                SessionUpdate::ToolCall(
+                    ToolCall::new(id.to_string(), id.to_string())
+                        .kind(kind)
+                        .status(ToolCallStatus::Completed),
+                ),
+            ));
+        };
+
+        push_tool(&mut model, "r1", ToolKind::Read);
+        push_tool(&mut model, "s1", ToolKind::Execute);
+        push_tool(&mut model, "e1", ToolKind::Edit);
+        push_tool(&mut model, "q1", ToolKind::Search);
+        push_tool(&mut model, "f1", ToolKind::Fetch);
+        push_tool(&mut model, "o1", ToolKind::Other);
+
+        let group_title = model
+            .items
+            .iter()
+            .find(|b| b.kind == BlockKind::ToolGroup)
+            .expect("singular group")
+            .tool_title
+            .clone();
+        assert_eq!(
+            group_title,
+            "worked (1 read, 1 shell, 1 edit, 1 search, 1 fetch, 1 tool)"
+        );
+
+        push_tool(&mut model, "r2", ToolKind::Read);
+        push_tool(&mut model, "s2", ToolKind::Execute);
+        push_tool(&mut model, "e2", ToolKind::Edit);
+        push_tool(&mut model, "q2", ToolKind::Search);
+        push_tool(&mut model, "f2", ToolKind::Fetch);
+        push_tool(&mut model, "o2", ToolKind::Other);
+
+        let group_title = model
+            .items
+            .iter()
+            .find(|b| b.kind == BlockKind::ToolGroup)
+            .expect("plural group")
+            .tool_title
+            .clone();
+        assert_eq!(
+            group_title,
+            "worked (2 reads, 2 shells, 2 edits, 2 searches, 2 fetches, 2 tools)"
+        );
     }
-    Some(out)
 }

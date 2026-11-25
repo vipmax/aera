@@ -268,31 +268,35 @@ impl TerminalScreen {
     }
 
     fn scroll_up_region(&mut self, count: usize) {
-        let top = self.scroll_top.min(self.rows - 1);
-        let bottom = self.scroll_bottom.min(self.rows - 1);
+        let top = self.scroll_top.min(self.rows.saturating_sub(1));
+        let bottom = self.scroll_bottom.min(self.rows.saturating_sub(1));
         if top >= bottom {
             return;
         }
+        let count = count.min(bottom - top + 1);
         let blank = self.erase_cell();
         for _ in 0..count {
             let removed = self.lines.remove(top);
             if top == 0 && !self.is_alternate_buffer {
                 self.push_scrollback(removed);
             }
-            self.lines.insert(bottom, TerminalLine::new_with(self.cols, blank));
+            self.lines
+                .insert(bottom, TerminalLine::new_with(self.cols, blank));
         }
     }
 
     fn scroll_down_region(&mut self, count: usize) {
-        let top = self.scroll_top.min(self.rows - 1);
-        let bottom = self.scroll_bottom.min(self.rows - 1);
+        let top = self.scroll_top.min(self.rows.saturating_sub(1));
+        let bottom = self.scroll_bottom.min(self.rows.saturating_sub(1));
         if top >= bottom {
             return;
         }
+        let count = count.min(bottom - top + 1);
         let blank = self.erase_cell();
         for _ in 0..count {
             self.lines.remove(bottom);
-            self.lines.insert(top, TerminalLine::new_with(self.cols, blank));
+            self.lines
+                .insert(top, TerminalLine::new_with(self.cols, blank));
         }
     }
 
@@ -438,7 +442,9 @@ impl TerminalScreen {
         match mode {
             5 => {
                 let idx = *sub.get(2)?;
-                Some(TerminalColor::Indexed(u8::try_from(idx.min(255)).unwrap_or(0)))
+                Some(TerminalColor::Indexed(
+                    u8::try_from(idx.min(255)).unwrap_or(0),
+                ))
             }
             2 => {
                 // ITU T.416 allows either 38:2:cs:r:g:b (len >= 6) or 38:2:r:g:b (len == 5)
@@ -457,12 +463,16 @@ impl TerminalScreen {
         }
     }
 
-    fn parse_extended_color<'a>(iter: &mut impl Iterator<Item = &'a [u16]>) -> Option<TerminalColor> {
+    fn parse_extended_color<'a>(
+        iter: &mut impl Iterator<Item = &'a [u16]>,
+    ) -> Option<TerminalColor> {
         let mode = iter.next()?[0];
         match mode {
             5 => {
                 let idx = iter.next()?[0];
-                Some(TerminalColor::Indexed(u8::try_from(idx.min(255)).unwrap_or(0)))
+                Some(TerminalColor::Indexed(
+                    u8::try_from(idx.min(255)).unwrap_or(0),
+                ))
             }
             2 => {
                 let r = iter.next()?[0];
@@ -557,7 +567,8 @@ impl Perform for TerminalScreen {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if params.len() >= 2 && (params[0] == b"0" || params[0] == b"2")
+        if params.len() >= 2
+            && (params[0] == b"0" || params[0] == b"2")
             && let Ok(title) = std::str::from_utf8(params[1])
         {
             self.title = title.to_owned();
@@ -603,7 +614,11 @@ impl Perform for TerminalScreen {
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
-        let first = params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0);
+        let first = params
+            .iter()
+            .next()
+            .and_then(|p| p.first().copied())
+            .unwrap_or(0);
         let p1 = |default: usize| -> usize {
             let val = usize::from(first);
             if val == 0 { default } else { val }
@@ -620,7 +635,11 @@ impl Perform for TerminalScreen {
         if intermediates == b"?$" && action == 'p' {
             let status: u8 = match first {
                 1 => {
-                    if self.application_cursor_keys { 1 } else { 2 }
+                    if self.application_cursor_keys {
+                        1
+                    } else {
+                        2
+                    }
                 }
                 9 => {
                     if matches!(self.mouse_tracking_mode, MouseTrackingMode::X10) {
@@ -630,10 +649,18 @@ impl Perform for TerminalScreen {
                     }
                 }
                 25 => {
-                    if self.cursor_visible { 1 } else { 2 }
+                    if self.cursor_visible {
+                        1
+                    } else {
+                        2
+                    }
                 }
                 47 | 1047 | 1049 => {
-                    if self.is_alternate_buffer { 1 } else { 2 }
+                    if self.is_alternate_buffer {
+                        1
+                    } else {
+                        2
+                    }
                 }
                 1000 => {
                     if matches!(self.mouse_tracking_mode, MouseTrackingMode::Normal) {
@@ -664,10 +691,18 @@ impl Perform for TerminalScreen {
                     }
                 }
                 2004 => {
-                    if self.bracketed_paste { 1 } else { 2 }
+                    if self.bracketed_paste {
+                        1
+                    } else {
+                        2
+                    }
                 }
                 2026 => {
-                    if self.synchronized_output { 1 } else { 2 }
+                    if self.synchronized_output {
+                        1
+                    } else {
+                        2
+                    }
                 }
                 _ => 0,
             };
@@ -884,7 +919,8 @@ impl Perform for TerminalScreen {
             'X' => {
                 let blank = self.erase_cell();
                 let count = p1(1).min(self.cols - self.cursor_x);
-                for cell in &mut self.lines[self.cursor_y].cells[self.cursor_x..self.cursor_x + count]
+                for cell in
+                    &mut self.lines[self.cursor_y].cells[self.cursor_x..self.cursor_x + count]
                 {
                     *cell = blank;
                 }

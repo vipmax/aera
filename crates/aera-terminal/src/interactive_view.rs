@@ -199,11 +199,7 @@ impl InteractiveState {
         if out.is_empty() { None } else { Some(out) }
     }
 
-    pub fn point_to_grid(
-        &self,
-        pos: Point<Pixels>,
-        screen: &TerminalScreen,
-    ) -> GridPoint {
+    pub fn point_to_grid(&self, pos: Point<Pixels>, screen: &TerminalScreen) -> GridPoint {
         let rel_x = (f32::from(pos.x - self.last_bounds.origin.x) - 6.0).max(0.0);
         let rel_y = (f32::from(pos.y - self.last_bounds.origin.y) - 4.0).max(0.0);
         let col = (rel_x / self.cell_width()).floor() as usize;
@@ -236,10 +232,7 @@ impl InteractiveState {
 }
 
 /// Encodes a GPUI [`KeyDownEvent`] into VT100/xterm bytes.
-pub fn encode_key_event(
-    event: &KeyDownEvent,
-    application_cursor_keys: bool,
-) -> Option<Vec<u8>> {
+pub fn encode_key_event(event: &KeyDownEvent, application_cursor_keys: bool) -> Option<Vec<u8>> {
     let ks = &event.keystroke;
     let mods = &ks.modifiers;
 
@@ -376,6 +369,7 @@ pub fn render_interactive_terminal<V: 'static>(
             row_cursor_col,
             is_focused,
             theme,
+            font_size,
             &term_font,
         ));
     }
@@ -410,9 +404,7 @@ pub fn render_interactive_terminal<V: 'static>(
             MouseButton::Middle,
             cx.listener(move |this, ev, window, cx| on_mouse_down(this, ev, window, cx)),
         )
-        .on_mouse_move(
-            cx.listener(move |this, ev, window, cx| on_mouse_move(this, ev, window, cx)),
-        )
+        .on_mouse_move(cx.listener(move |this, ev, window, cx| on_mouse_move(this, ev, window, cx)))
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(move |this, ev, window, cx| on_mouse_up(this, ev, window, cx)),
@@ -450,7 +442,9 @@ pub fn render_interactive_terminal<V: 'static>(
                         }
                         for (row_idx, row) in prepared_rows.iter().enumerate() {
                             let y = origin_y + px(row_idx as f32 * line_height);
-                            if y + line_h < bounds.origin.y || y > bounds.origin.y + bounds.size.height {
+                            if y + line_h < bounds.origin.y
+                                || y > bounds.origin.y + bounds.size.height
+                            {
                                 continue;
                             }
 
@@ -544,13 +538,11 @@ pub fn render_interactive_terminal<V: 'static>(
                     let track_h = (vp_f - 8.0).max(12.0);
                     let thumb_h = (track_h * (visible_rows as f32 / total)).clamp(24.0, track_h);
                     let max_travel = (track_h - thumb_h).max(0.0);
-                    let ratio = 1.0 - (scroll_offset as f32 / scrollback_len as f32).clamp(0.0, 1.0);
+                    let ratio =
+                        1.0 - (scroll_offset as f32 / scrollback_len as f32).clamp(0.0, 1.0);
                     let top_off = ratio * max_travel;
                     let thumb_bounds = Bounds::new(
-                        point(
-                            bounds.right() - px(6.0),
-                            bounds.top() + px(4.0 + top_off),
-                        ),
+                        point(bounds.right() - px(6.0), bounds.top() + px(4.0 + top_off)),
                         size(px(4.0), px(thumb_h)),
                     );
                     window.paint_quad(quad(
@@ -576,6 +568,7 @@ struct PreparedGridRow {
     cursor_char: Option<char>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_grid_row(
     cells_opt: Option<&[TerminalCell]>,
     global_line: usize,
@@ -583,6 +576,7 @@ fn prepare_grid_row(
     cursor_col: Option<usize>,
     is_focused: bool,
     theme: TerminalTheme,
+    font_size: f32,
     term_font: &gpui::Font,
 ) -> PreparedGridRow {
     let Some(cells) = cells_opt else {
@@ -598,13 +592,12 @@ fn prepare_grid_row(
 
     let mut hasher = DefaultHasher::new();
     theme.is_dark.hash(&mut hasher);
+    font_size.to_bits().hash(&mut hasher);
 
     let mut text = String::with_capacity(cells.len());
     let mut runs: Vec<TextRun> = Vec::new();
     let mut bg_quads: Vec<(usize, usize, gpui::Hsla)> = Vec::new();
-    let cursor_char = cursor_col
-        .and_then(|c| cells.get(c))
-        .map(|cell| cell.ch);
+    let cursor_char = cursor_col.and_then(|c| cells.get(c)).map(|cell| cell.ch);
 
     let mut col = 0usize;
     while col < cells.len() {
@@ -629,15 +622,9 @@ fn prepare_grid_row(
         }
 
         let (mut fg, bg) = if cell.attrs.inverse {
-            (
-                theme.resolve(cell.bg, false),
-                theme.resolve(cell.fg, true),
-            )
+            (theme.resolve(cell.bg, false), theme.resolve(cell.fg, true))
         } else {
-            (
-                theme.resolve(cell.fg, true),
-                theme.resolve(cell.bg, false),
-            )
+            (theme.resolve(cell.fg, true), theme.resolve(cell.bg, false))
         };
         if cell.attrs.dim {
             fg = fg.alpha(0.6);
@@ -708,11 +695,7 @@ fn prepare_grid_row(
     }
 }
 
-fn is_cell_selected(
-    line: usize,
-    col: usize,
-    selection: Option<(GridPoint, GridPoint)>,
-) -> bool {
+fn is_cell_selected(line: usize, col: usize, selection: Option<(GridPoint, GridPoint)>) -> bool {
     let Some((start, end)) = selection else {
         return false;
     };

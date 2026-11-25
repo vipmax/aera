@@ -376,16 +376,16 @@ mod tests {
 
         out.clear();
         let q_chars: Vec<char> = "привет".chars().collect();
-        find_case_insensitive_ascii_or_utf8(
-            "Привет мир ПРИВЕТ",
-            "привет",
-            &q_chars,
-            7,
-            &mut out,
-        );
+        find_case_insensitive_ascii_or_utf8("Привет мир ПРИВЕТ", "привет", &q_chars, 7, &mut out);
         assert_eq!(out.len(), 2);
-        assert_eq!(&"Привет мир ПРИВЕТ"[out[0].start_col..out[0].end_col], "Привет");
-        assert_eq!(&"Привет мир ПРИВЕТ"[out[1].start_col..out[1].end_col], "ПРИВЕТ");
+        assert_eq!(
+            &"Привет мир ПРИВЕТ"[out[0].start_col..out[0].end_col],
+            "Привет"
+        );
+        assert_eq!(
+            &"Привет мир ПРИВЕТ"[out[1].start_col..out[1].end_col],
+            "ПРИВЕТ"
+        );
 
         out.clear();
         find_case_insensitive_ascii_or_utf8("aaa", "aa", &[], 0, &mut out);

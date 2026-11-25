@@ -133,10 +133,7 @@ pub fn resolve_environment(env: &BTreeMap<String, String>) -> BTreeMap<String, S
             val.clone()
         };
 
-        if key.ends_with("_HOME")
-            || key.ends_with("_DIR")
-            || expanded.contains("/aera/profiles/")
-        {
+        if key.ends_with("_HOME") || key.ends_with("_DIR") || expanded.contains("/aera/profiles/") {
             let _ = fs::create_dir_all(&expanded);
         }
 

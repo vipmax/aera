@@ -8,7 +8,7 @@ use crate::text_input;
 fn test_gpui_chat_renders_scrolls_and_toggles_group(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+    let (view, cx) = cx.add_window_view(ChatView::new);
 
     cx.update(|window, cx| {
         let focus = view.read(cx).input_state.focus_handle(cx);
@@ -19,20 +19,20 @@ fn test_gpui_chat_renders_scrolls_and_toggles_group(cx: &mut TestAppContext) {
         assert!(initial_len > 20);
         assert!(view.read(cx).is_at_bottom());
 
-        // Collapse `worked (9 shell)` and verify ListState & model shrink cleanly
+        // Expand `worked (9 shells)` and verify ListState & model grow cleanly, then collapse back
         let group_ix = view
             .read(cx)
             .model
             .items
             .iter()
-            .position(|b| b.kind == BlockKind::ToolGroup && b.tool_title == "worked (9 shell)")
-            .expect("worked (9 shell) exists");
+            .position(|b| b.kind == BlockKind::ToolGroup && b.tool_title == "worked (9 shells)")
+            .expect("worked (9 shells) exists");
 
         view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
         window.draw(cx).clear(cx);
-        assert_eq!(view.read(cx).model.items.len(), initial_len - 9);
+        assert_eq!(view.read(cx).model.items.len(), initial_len + 9);
 
-        // Expand back
+        // Collapse back
         view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
         window.draw(cx).clear(cx);
         assert_eq!(view.read(cx).model.items.len(), initial_len);
@@ -77,13 +77,13 @@ fn test_gpui_chat_renders_scrolls_and_toggles_group(cx: &mut TestAppContext) {
                     state.sticky_y
                 };
 
-                if let Some((prev_tid, prev_y)) = prev_pos {
-                    if prev_tid == tid {
-                        assert!(
-                            y <= prev_y + px(0.5),
-                            "avatar for turn {tid} jumped downward from {prev_y:?} to {y:?}"
-                        );
-                    }
+                if let Some((prev_tid, prev_y)) = prev_pos
+                    && prev_tid == tid
+                {
+                    assert!(
+                        y <= prev_y + px(0.5),
+                        "avatar for turn {tid} jumped downward from {prev_y:?} to {y:?}"
+                    );
                 }
                 prev_pos = Some((tid, y));
             }
@@ -94,8 +94,9 @@ fn test_gpui_chat_renders_scrolls_and_toggles_group(cx: &mut TestAppContext) {
             window.draw(cx).clear(cx);
         }
 
-        // Scroll to bottom -> collapse & re-expand near bottom -> no blank tail / invalid offset
+        // Expand, scroll to bottom -> collapse near bottom -> no blank tail / invalid offset
         view.update(cx, |v, cx| {
+            v.toggle_expanded(group_ix, cx);
             v.scroll_to_end();
             cx.notify();
         });
@@ -132,11 +133,18 @@ fn test_cross_block_mouse_selection_and_copy(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+    let (view, cx) = cx.add_window_view(ChatView::new);
     let (first_pt, second_pt) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
+        let vp = view.read(cx).list_state.viewport_bounds();
         let blocks = view.read(cx).rendered_texts.borrow();
-        let mut sorted: Vec<_> = blocks.iter().collect();
+        let mut sorted: Vec<_> = blocks
+            .iter()
+            .filter(|b| {
+                let y = b.bounds.center().y;
+                y > vp.top() + px(2.) && y < vp.bottom() - px(2.) && b.bounds.size.width > px(44.)
+            })
+            .collect();
         sorted.sort_by_key(|b| b.idx);
         assert!(sorted.len() >= 2, "expected >=2 visible text blocks");
         let a = sorted[0].bounds;
@@ -209,7 +217,7 @@ fn test_double_click_and_drag_selects_by_words(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+    let (view, cx) = cx.add_window_view(ChatView::new);
     let (p1, p2) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let blocks = view.read(cx).rendered_texts.borrow();
@@ -251,7 +259,7 @@ fn test_autoscroll_while_selecting_past_viewport_edges(cx: &mut TestAppContext) 
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+    let (view, cx) = cx.add_window_view(ChatView::new);
     let (start_pt, above_vp, below_vp, scroll_before_up) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let blocks = view.read(cx).rendered_texts.borrow();
@@ -313,7 +321,7 @@ fn test_sticky_avatar_survives_toggle_expanded_at_bottom(cx: &mut TestAppContext
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+    let (view, cx) = cx.add_window_view(ChatView::new);
     let thought_ix = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         view.update(cx, |v, cx| {
@@ -394,15 +402,24 @@ fn test_1000_tool_calls_scroll_and_collapse(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+    let (view, cx) = cx.add_window_view(ChatView::new);
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         view.update(cx, |v, cx| v.append_stress_tools(1000, cx));
         window.draw(cx).clear(cx);
 
+        let group_ix = view
+            .read(cx)
+            .model
+            .items
+            .iter()
+            .rposition(|b| b.kind == BlockKind::ToolGroup)
+            .expect("1000-tool group present");
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+
         let count = view.read(cx).model.items.len();
         assert!(count > 1000);
-        assert!(view.read(cx).is_at_bottom());
 
         // Scroll into the middle of the 1000 tool calls -> sticky avatar stays active
         let mid_ix = count - 500;
@@ -417,13 +434,6 @@ fn test_1000_tool_calls_scroll_and_collapse(cx: &mut TestAppContext) {
         assert!(view.read(cx).compute_sticky_avatar().is_sticking);
 
         // Collapse the 1000-tool group cleanly
-        let group_ix = view
-            .read(cx)
-            .model
-            .items
-            .iter()
-            .rposition(|b| b.kind == BlockKind::ToolGroup)
-            .expect("1000-tool group present");
         view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
         window.draw(cx).clear(cx);
         assert_eq!(view.read(cx).model.items.len(), count - 1000);
@@ -435,7 +445,7 @@ fn test_double_escape_stops_streaming_agent(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+    let (view, cx) = cx.add_window_view(ChatView::new);
     cx.update(|window, cx| {
         let focus = view.read(cx).input_state.focus_handle(cx);
         window.focus(&focus, cx);
@@ -455,5 +465,186 @@ fn test_double_escape_stops_streaming_agent(cx: &mut TestAppContext) {
         let v = view.read(cx);
         assert!(!v.model.is_streaming, "escape must stop the agent");
         assert!(v.toast.is_none());
+    });
+}
+
+#[gpui::test]
+fn test_expand_and_collapse_short_chat_tool_group_has_no_scroll_jump_or_top_void(
+    cx: &mut TestAppContext,
+) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut model = crate::model::ChatSessionModel::default();
+        let sid = model.session_id.clone();
+        model.begin_user_and_agent_turn("check short chat");
+        for i in 0..10 {
+            let tid = format!("short-t-{i}");
+            model.apply_acp_notification(
+                agent_client_protocol::v1::schema::SessionNotification::new(
+                    sid.clone(),
+                    agent_client_protocol::v1::schema::SessionUpdate::ToolCall(
+                        agent_client_protocol::v1::schema::ToolCall::new(tid, format!("cmd {i}"))
+                            .kind(agent_client_protocol::v1::schema::ToolKind::Execute)
+                            .status(agent_client_protocol::v1::schema::ToolCallStatus::Completed),
+                    ),
+                ),
+            );
+        }
+        model.finish_acp_turn("end_turn");
+        let mut view = ChatView::new(window, cx);
+        view.model = model;
+        let total = view.model.items.len() + 1;
+        view.list_state =
+            gpui::ListState::new(total, gpui::ListAlignment::Top, px(400.)).measure_all();
+        view.is_top_aligned = true;
+        view
+    });
+
+    let group_ix = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).current_scroll_y(), px(0.));
+        view.read(cx)
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind == BlockKind::ToolGroup)
+            .expect("tool group present")
+    });
+
+    // Expanding a collapsed group in a short chat must not yank scroll to bottom.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+        assert_eq!(
+            view.read(cx).current_scroll_y(),
+            px(0.),
+            "expanding tool group from top must not yank scroll downward"
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(
+            view.read(cx).current_scroll_y(),
+            px(0.),
+            "scroll must remain at top after deferred draw"
+        );
+    });
+
+    // Collapsing it back must keep row 0 flush at viewport top with zero blank void.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+        let vp = view.read(cx).list_state.viewport_bounds();
+        let row0 = view
+            .read(cx)
+            .row_bounds(0)
+            .expect("row 0 must be rendered immediately at top");
+        assert!(
+            (row0.origin.y - vp.origin.y).abs() <= px(1.),
+            "row 0 jumped downward leaving top void: row0={:?}, vp={:?}",
+            row0.origin.y,
+            vp.origin.y
+        );
+        assert_eq!(view.read(cx).current_scroll_y(), px(0.));
+    });
+}
+
+#[gpui::test]
+fn test_multiline_run_command_renders_as_single_line_row(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut model = crate::model::ChatSessionModel::default();
+        let sid = model.session_id.clone();
+        model.begin_user_and_agent_turn("run multiline python");
+        model.apply_acp_notification(
+            agent_client_protocol::v1::schema::SessionNotification::new(
+                sid.clone(),
+                agent_client_protocol::v1::schema::SessionUpdate::ToolCall(
+                    agent_client_protocol::v1::schema::ToolCall::new("sl-1", "ls -la")
+                        .kind(agent_client_protocol::v1::schema::ToolKind::Execute)
+                        .status(agent_client_protocol::v1::schema::ToolCallStatus::Completed),
+                ),
+            ),
+        );
+        model.apply_acp_notification(
+            agent_client_protocol::v1::schema::SessionNotification::new(
+                sid.clone(),
+                agent_client_protocol::v1::schema::SessionUpdate::ToolCall(
+                    agent_client_protocol::v1::schema::ToolCall::new(
+                        "ml-1",
+                        "python3 - <<'PY'\nfrom pathlib import Path\n\nroot = Path(\"/tmp/a\")\nprint(root)\nPY",
+                    )
+                    .kind(agent_client_protocol::v1::schema::ToolKind::Execute)
+                    .status(agent_client_protocol::v1::schema::ToolCallStatus::Completed),
+                ),
+            ),
+        );
+        model.apply_acp_notification(
+            agent_client_protocol::v1::schema::SessionNotification::new(
+                sid,
+                agent_client_protocol::v1::schema::SessionUpdate::ToolCall(
+                    agent_client_protocol::v1::schema::ToolCall::new("sl-2", "pwd")
+                        .kind(agent_client_protocol::v1::schema::ToolKind::Execute)
+                        .status(agent_client_protocol::v1::schema::ToolCallStatus::Completed),
+                ),
+            ),
+        );
+        model.finish_acp_turn("end_turn");
+        let mut view = ChatView::new(window, cx);
+        view.model = model;
+        let total = view.model.items.len() + 1;
+        view.list_state =
+            gpui::ListState::new(total, gpui::ListAlignment::Top, px(400.)).measure_all();
+        view.is_top_aligned = true;
+        view
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let group_ix = view
+            .read(cx)
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind == BlockKind::ToolGroup)
+            .expect("tool group present");
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+
+        let sl_ix = view
+            .read(cx)
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind == BlockKind::ToolCall && b.tool_id == "sl-1")
+            .expect("single-line tool call present");
+        let ml_ix = view
+            .read(cx)
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind == BlockKind::ToolCall && b.tool_id == "ml-1")
+            .expect("multiline tool call present");
+        let sl_h = view
+            .read(cx)
+            .row_bounds(sl_ix)
+            .expect("sl bounds")
+            .size
+            .height;
+        let ml_h = view
+            .read(cx)
+            .row_bounds(ml_ix)
+            .expect("ml bounds")
+            .size
+            .height;
+        assert_eq!(
+            ml_h, sl_h,
+            "multiline tool command header height {ml_h:?} should match single-line {sl_h:?}"
+        );
     });
 }

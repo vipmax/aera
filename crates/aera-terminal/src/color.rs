@@ -89,7 +89,13 @@ impl TerminalTheme {
             let r = c / 36;
             let g = (c % 36) / 6;
             let b = c % 6;
-            let to_u8 = |v: u8| if v == 0 { 0.0 } else { f32::from(55 + v * 40) / 255.0 };
+            let to_u8 = |v: u8| {
+                if v == 0 {
+                    0.0
+                } else {
+                    f32::from(55 + v * 40) / 255.0
+                }
+            };
             return Rgba {
                 r: to_u8(r),
                 g: to_u8(g),

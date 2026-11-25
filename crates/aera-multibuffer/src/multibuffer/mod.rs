@@ -79,10 +79,7 @@ impl MultiBuffer {
         new_buffers: Vec<Buffer>,
         new_excerpts: Vec<Excerpt>,
     ) {
-        let old_first_idx = self
-            .excerpts
-            .iter()
-            .position(|e| e.file_path == file_path);
+        let old_first_idx = self.excerpts.iter().position(|e| e.file_path == file_path);
         let insertion_index = old_first_idx.unwrap_or_else(|| {
             self.excerpts
                 .iter()
@@ -110,8 +107,7 @@ impl MultiBuffer {
         }
 
         let clamped_idx = insertion_index.min(self.excerpts.len());
-        self.excerpts
-            .splice(clamped_idx..clamped_idx, new_excerpts);
+        self.excerpts.splice(clamped_idx..clamped_idx, new_excerpts);
         self.version = self.version.wrapping_add(1);
     }
 
@@ -205,21 +201,13 @@ impl MultiBuffer {
     }
 
     /// Expands the excerpt at the given index upwards and/or downwards.
-    pub fn expand_excerpt(
-        &mut self,
-        excerpt_idx: usize,
-        up: usize,
-        down: usize,
-    ) -> (usize, usize) {
+    pub fn expand_excerpt(&mut self, excerpt_idx: usize, up: usize, down: usize) -> (usize, usize) {
         if excerpt_idx >= self.excerpts.len() {
             return (0, 0);
         }
 
         let buffer_id = self.excerpts[excerpt_idx].buffer_id;
-        let buf_line_count = self
-            .buffers
-            .get(&buffer_id)
-            .map_or(0, Buffer::line_count);
+        let buf_line_count = self.buffers.get(&buffer_id).map_or(0, Buffer::line_count);
 
         let mut added_up = 0;
         let mut added_down = 0;
@@ -303,15 +291,16 @@ impl MultiBuffer {
             if let Some(last) = merged.last_mut()
                 && last.file_path == excerpt.file_path
                 && last.buffer_id == excerpt.buffer_id
+                && last.hunk.is_none()
+                && excerpt.hunk.is_none()
+                && last.is_collapsed == excerpt.is_collapsed
             {
-                let gap = excerpt
-                    .buffer_range
-                    .start
-                    .saturating_sub(last.buffer_range.end);
-                if gap <= 2 {
+                let disjoint = excerpt.buffer_range.start > last.buffer_range.end.saturating_add(2)
+                    || last.buffer_range.start > excerpt.buffer_range.end.saturating_add(2);
+                if !disjoint {
+                    let combined_start = last.buffer_range.start.min(excerpt.buffer_range.start);
                     let combined_end = last.buffer_range.end.max(excerpt.buffer_range.end);
-                    last.buffer_range = last.buffer_range.start..combined_end;
-                    last.hunk = None;
+                    last.buffer_range = combined_start..combined_end;
                     continue;
                 }
             }
@@ -390,13 +379,7 @@ mod tests {
     #[test]
     fn test_multibuffer_expand_and_collapse() {
         let mut mb = MultiBuffer::new();
-        let b = Buffer::new(
-            "test.rs",
-            (0..10).map(|i| i.to_string()).collect(),
-            1,
-            0,
-            0,
-        );
+        let b = Buffer::new("test.rs", (0..10).map(|i| i.to_string()).collect(), 1, 0, 0);
         let b_id = mb.add_buffer(b);
         mb.add_excerpt(Excerpt::new(
             b_id,
@@ -429,13 +412,7 @@ mod tests {
     #[test]
     fn test_merge_adjacent_excerpts() {
         let mut mb = MultiBuffer::new();
-        let b = Buffer::new(
-            "test.rs",
-            (0..20).map(|i| i.to_string()).collect(),
-            1,
-            0,
-            0,
-        );
+        let b = Buffer::new("test.rs", (0..20).map(|i| i.to_string()).collect(), 1, 0, 0);
         let b_id = mb.add_buffer(b);
         mb.add_excerpt(Excerpt::new(
             b_id,
@@ -457,6 +434,64 @@ mod tests {
         mb.merge_adjacent_excerpts();
         assert_eq!(mb.excerpts.len(), 1);
         assert_eq!(mb.excerpts[0].buffer_range, 2..10);
+
+        // Out-of-order overlapping excerpts preserve the earliest start line,
+        // and differing collapse states or diff hunks are never merged.
+        let mut mb2 = MultiBuffer::new();
+        let b2 = Buffer::new("diff.rs", (0..20).map(|i| i.to_string()).collect(), 1, 0, 0);
+        let b2_id = mb2.add_buffer(b2);
+        mb2.add_excerpt(Excerpt::new(
+            b2_id,
+            "diff.rs",
+            FileDiffStatus::Modified,
+            6..10,
+            None,
+            true,
+        ));
+        mb2.add_excerpt(Excerpt::new(
+            b2_id,
+            "diff.rs",
+            FileDiffStatus::Modified,
+            2..7,
+            None,
+            false,
+        ));
+        mb2.merge_adjacent_excerpts();
+        assert_eq!(mb2.excerpts.len(), 1);
+        assert_eq!(mb2.excerpts[0].buffer_range, 2..10);
+
+        let mut mb3 = MultiBuffer::new();
+        let b3 = Buffer::new("hunk.rs", vec!["a".into(), "b".into()], 1, 0, 0);
+        let b3_id = mb3.add_buffer(b3);
+        let hunk = DiffHunk {
+            old_range: 1..2,
+            new_range: 1..2,
+            lines: vec![DiffLine {
+                old_lineno: Some(1),
+                new_lineno: Some(1),
+                kind: DiffLineKind::Unchanged,
+                text: "a".into(),
+                word_diff_ranges: None,
+            }],
+        };
+        mb3.add_excerpt(Excerpt::new(
+            b3_id,
+            "hunk.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            Some(hunk.clone()),
+            true,
+        ));
+        mb3.add_excerpt(Excerpt::new(
+            b3_id,
+            "hunk.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            Some(hunk),
+            false,
+        ));
+        mb3.merge_adjacent_excerpts();
+        assert_eq!(mb3.excerpts.len(), 2);
     }
 
     #[test]
@@ -469,9 +504,30 @@ mod tests {
         let id2 = mb.add_buffer(b2);
         let id3 = mb.add_buffer(b3);
 
-        mb.add_excerpt(Excerpt::new(id1, "a.rs", FileDiffStatus::Modified, 0..2, None, true));
-        mb.add_excerpt(Excerpt::new(id2, "b.rs", FileDiffStatus::Modified, 0..1, None, true));
-        mb.add_excerpt(Excerpt::new(id3, "c.rs", FileDiffStatus::Modified, 0..1, None, true));
+        mb.add_excerpt(Excerpt::new(
+            id1,
+            "a.rs",
+            FileDiffStatus::Modified,
+            0..2,
+            None,
+            true,
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id2,
+            "b.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            None,
+            true,
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id3,
+            "c.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            None,
+            true,
+        ));
 
         let b2_new = Buffer::new("b.rs", vec!["b_new_1".into(), "b_new_2".into()], 1, 2, 1);
         let id2_new = b2_new.id;

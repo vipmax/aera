@@ -136,7 +136,6 @@ impl AgentPanel {
             ))
     }
 
-
     pub(super) fn flash_work_in_scrollbar(&mut self, cx: &mut Context<Self>) {
         self.work_in_scroll.visible = true;
         self.work_in_scroll.seq = self.work_in_scroll.seq.wrapping_add(1);
@@ -179,7 +178,11 @@ impl AgentPanel {
         cx.notify();
     }
 
-    pub(super) fn render_work_in_menu(&self, anchor: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_work_in_menu(
+        &self,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let store = self.store.read(cx);
         let repo_name = if store.repo_name().is_empty() {
             "Project".to_string()
@@ -199,7 +202,10 @@ impl AgentPanel {
             .filter(|w| {
                 query.is_empty()
                     || w.branch.to_ascii_lowercase().contains(&query)
-                    || w.path.to_string_lossy().to_ascii_lowercase().contains(&query)
+                    || w.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&query)
             })
             .collect();
         let current_target = store.work_in_target().cloned();
@@ -616,39 +622,40 @@ impl AgentPanel {
                                 )
                             })
                             .when(!is_editing, |d| {
-                                let profile_rows = group.profiles.iter().enumerate().map(|(ix, p)| {
-                                    let is_selected = p.id == selected_id;
-                                    let label = SharedString::from(p.profile_display_name());
-                                    let p_id = p.id.clone();
-                                    let r_id = root_id.clone();
-                                    div()
-                                        .id(("profile-menu-item", ix))
-                                        .w_full()
-                                        .px(px(8.))
-                                        .py(px(5.))
-                                        .rounded(px(6.))
-                                        .hover(|s| s.bg(v::c(v::HOVER)))
-                                        .cursor(CursorStyle::PointingHand)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .text_size(px(12.5))
-                                        .text_color(v::c(v::FG))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.store.update(cx, |store, cx| {
-                                                store.select_profile(&r_id, &p_id, cx);
-                                            });
-                                            this.close_profile_menu(cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .w(px(12.))
-                                                .text_size(px(11.5))
-                                                .text_color(v::c(v::PEACH))
-                                                .child(if is_selected { "✓" } else { "" }),
-                                        )
-                                        .child(div().truncate().child(label))
-                                });
+                                let profile_rows =
+                                    group.profiles.iter().enumerate().map(|(ix, p)| {
+                                        let is_selected = p.id == selected_id;
+                                        let label = SharedString::from(p.profile_display_name());
+                                        let p_id = p.id.clone();
+                                        let r_id = root_id.clone();
+                                        div()
+                                            .id(("profile-menu-item", ix))
+                                            .w_full()
+                                            .px(px(8.))
+                                            .py(px(5.))
+                                            .rounded(px(6.))
+                                            .hover(|s| s.bg(v::c(v::HOVER)))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .text_size(px(12.5))
+                                            .text_color(v::c(v::FG))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.store.update(cx, |store, cx| {
+                                                    store.select_profile(&r_id, &p_id, cx);
+                                                });
+                                                this.close_profile_menu(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(12.))
+                                                    .text_size(px(11.5))
+                                                    .text_color(v::c(v::PEACH))
+                                                    .child(if is_selected { "✓" } else { "" }),
+                                            )
+                                            .child(div().truncate().child(label))
+                                    });
 
                                 let target_id_rename = selected_id.clone();
                                 let current_name_rename = selected_profile_name.clone();
@@ -688,14 +695,16 @@ impl AgentPanel {
                                                 .cursor(CursorStyle::PointingHand)
                                                 .text_size(px(12.5))
                                                 .text_color(v::c(v::FG))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.enter_rename_profile_mode(
-                                                        target_id_rename.clone(),
-                                                        current_name_rename.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.enter_rename_profile_mode(
+                                                            target_id_rename.clone(),
+                                                            current_name_rename.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
                                                 .child("Rename Profile…"),
                                         )
                                         .child(
@@ -723,6 +732,4 @@ impl AgentPanel {
             ))
             .into_any_element()
     }
-
-
 }

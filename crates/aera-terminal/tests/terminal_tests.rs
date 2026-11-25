@@ -63,11 +63,27 @@ fn ansi_parser_handles_sgr_and_cr() {
 fn completion_suggests_commands_and_subcommands() {
     let (items, from) = complete("ca", Path::new("."), &[]);
     assert_eq!(from, 0);
-    assert!(items.iter().any(|i| i.label == "cargo" && i.kind == CompletionKind::Command));
+    assert!(
+        items
+            .iter()
+            .any(|i| i.label == "cargo" && i.kind == CompletionKind::Command)
+    );
 
     let (subs, sub_from) = complete("git st", Path::new("."), &[]);
     assert_eq!(sub_from, 4);
-    assert!(subs.iter().any(|i| i.label == "status" && i.kind == CompletionKind::Subcommand));
+    assert!(
+        subs.iter()
+            .any(|i| i.label == "status" && i.kind == CompletionKind::Subcommand)
+    );
+
+    // Multi-byte Unicode whitespace (NBSP is 2 bytes in UTF-8) must not panic.
+    let (nbsp_subs, nbsp_from) = complete("git\u{00A0}st", Path::new("."), &[]);
+    assert_eq!(nbsp_from, 5);
+    assert!(
+        nbsp_subs
+            .iter()
+            .any(|i| i.label == "status" && i.kind == CompletionKind::Subcommand)
+    );
 }
 
 #[test]
@@ -259,6 +275,11 @@ fn terminal_screen_scrolling_erase_and_resize() {
     assert_eq!(screen.cols, 12);
     assert_eq!(screen.rows, 5);
     assert_eq!(screen.lines.len(), 5);
+
+    // Oversized scroll counts must clamp to the scroll region height.
+    parser.advance(&mut screen, b"\x1b[65535S\x1b[65535T");
+    assert_eq!(screen.lines.len(), 5);
+    assert!(screen.scrollback.len() <= 6);
 }
 
 #[test]
@@ -266,7 +287,11 @@ fn completion_covers_history_and_filesystem_paths() {
     let history = vec!["cargo check".to_owned(), "cargo test -p aera".to_owned()];
     let (items, from) = complete("carg", Path::new("."), &history);
     assert_eq!(from, 0);
-    assert!(items.iter().any(|i| i.label == "cargo test -p aera" && i.kind == CompletionKind::History));
+    assert!(
+        items
+            .iter()
+            .any(|i| i.label == "cargo test -p aera" && i.kind == CompletionKind::History)
+    );
 
     let (path_items, path_from) = complete("ls src/", Path::new("."), &[]);
     assert_eq!(path_from, 3);
@@ -280,8 +305,14 @@ fn interactive_key_and_mouse_encoding() {
         is_held: false,
         prefer_character_input: false,
     };
-    assert_eq!(encode_key_event(&ev_up, false).as_deref(), Some(b"\x1b[A".as_slice()));
-    assert_eq!(encode_key_event(&ev_up, true).as_deref(), Some(b"\x1bOA".as_slice()));
+    assert_eq!(
+        encode_key_event(&ev_up, false).as_deref(),
+        Some(b"\x1b[A".as_slice())
+    );
+    assert_eq!(
+        encode_key_event(&ev_up, true).as_deref(),
+        Some(b"\x1bOA".as_slice())
+    );
 
     let ev_ctrl_c = KeyDownEvent {
         keystroke: Keystroke {
@@ -295,7 +326,10 @@ fn interactive_key_and_mouse_encoding() {
         is_held: false,
         prefer_character_input: false,
     };
-    assert_eq!(encode_key_event(&ev_ctrl_c, false).as_deref(), Some(b"\x03".as_slice()));
+    assert_eq!(
+        encode_key_event(&ev_ctrl_c, false).as_deref(),
+        Some(b"\x03".as_slice())
+    );
 
     let sgr_press = encode_mouse_event(
         TermMouseButton::Left,
@@ -711,4 +745,35 @@ fn screen_handles_rep_bce_zero_width_and_sync_output() {
             b"\x1b[?62;22c".to_vec(),
         ]
     );
+}
+
+#[test]
+fn block_session_flushes_trailing_output_without_marker_delay_and_handles_split_prompt() {
+    let mut session = BlockTerminalSession::new_headless(PathBuf::from("."));
+    let (start_marker, prompt_marker) = {
+        let (s, p) = session.markers();
+        (s.to_owned(), p.to_owned())
+    };
+    session.handle_pty_event(PtyEvent::Output(
+        format!("{prompt_marker}:0:/tmp\n").into_bytes(),
+    ));
+
+    session.execute("interactive-prompt");
+    // Unterminated output without marker prefix must flush immediately (even < marker len).
+    session.handle_pty_event(PtyEvent::Output(
+        format!("{start_marker}\nPassword: ").into_bytes(),
+    ));
+    assert_eq!(session.blocks[0].plain_output(), "Password: ");
+
+    // Trailing partial prefix of prompt_marker is held back until the rest arrives.
+    let split_at = prompt_marker.len() / 2;
+    let partial = format!("ok\n{}", &prompt_marker[..split_at]);
+    session.handle_pty_event(PtyEvent::Output(partial.into_bytes()));
+    assert_eq!(session.blocks[0].status, BlockStatus::Running);
+    assert_eq!(session.blocks[0].plain_output(), "Password: ok");
+
+    let rest = format!("{}:0:/tmp\n", &prompt_marker[split_at..]);
+    session.handle_pty_event(PtyEvent::Output(rest.into_bytes()));
+    assert_eq!(session.blocks[0].status, BlockStatus::Success);
+    assert_eq!(session.blocks[0].plain_output(), "Password: ok");
 }

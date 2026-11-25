@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use aera_agent_chat::SavedAgentSession;
-use rusqlite::{Connection, Result, params};
+use aera_agent_chat::{SavedAgentSession, extract_search_snippet};
+use rusqlite::{Connection, Result, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::content::PanelContent;
@@ -138,9 +138,7 @@ impl Database {
 
     /// Loads all saved agent settings (`key -> value`).
     pub fn load_agent_settings(&self) -> Result<BTreeMap<String, String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT key, value FROM agent_settings")?;
+        let mut stmt = self.conn.prepare("SELECT key, value FROM agent_settings")?;
         let mut rows = stmt.query([])?;
         let mut settings = BTreeMap::new();
 
@@ -204,22 +202,28 @@ impl Database {
         self.save_app_state("window_bounds", &json)
     }
 
-    /// Loads saved agent sessions ordered by most recently updated first.
+    /// Loads saved agent sessions metadata (without `items_json`), most recently updated first.
     /// When `cwds` is non-empty, filters to sessions whose `cwd` matches any entry in `cwds`.
     pub fn load_agent_sessions(&self, cwds: &[String]) -> Result<Vec<SavedAgentSession>> {
-        let mut stmt = self.conn.prepare(
+        let where_clause = if cwds.is_empty() {
+            String::new()
+        } else {
+            let placeholders = std::iter::repeat_n("?", cwds.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("WHERE cwd IN ({placeholders})")
+        };
+        let sql = format!(
             "SELECT id, agent_id, agent_name, profile, cwd, title,
-                    message_count, prompt_count, items_json, created_at, updated_at
+                    message_count, prompt_count, created_at, updated_at
              FROM agent_sessions
-             ORDER BY updated_at DESC",
-        )?;
-        let mut rows = stmt.query([])?;
+             {where_clause}
+             ORDER BY updated_at DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(cwds.iter()))?;
         let mut sessions = Vec::new();
         while let Some(row) = rows.next()? {
-            let cwd: String = row.get(4)?;
-            if !cwds.is_empty() && !cwds.iter().any(|c| c == &cwd) {
-                continue;
-            }
             let msg_count: i64 = row.get(6)?;
             let prompt_count: i64 = row.get(7)?;
             sessions.push(SavedAgentSession {
@@ -227,16 +231,74 @@ impl Database {
                 agent_id: row.get(1)?,
                 agent_name: row.get(2)?,
                 profile: row.get(3)?,
-                cwd,
+                cwd: row.get(4)?,
                 title: row.get(5)?,
                 message_count: usize::try_from(msg_count).unwrap_or(0),
                 prompt_count: usize::try_from(prompt_count).unwrap_or(0),
-                items_json: row.get(8)?,
-                created_at: row.get(9)?,
-                updated_at: row.get(10)?,
+                items_json: String::new(),
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
             });
         }
         Ok(sessions)
+    }
+
+    /// Loads serialized `items_json` for a single persisted agent session on demand.
+    pub fn load_agent_session_items(&self, id: &str) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT items_json FROM agent_sessions WHERE id = ?1")?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Searches persisted sessions in SQLite and returns `(session_id, snippet)` pairs
+    /// without retaining `items_json` in memory.
+    pub fn search_agent_session_snippets(
+        &self,
+        cwds: &[String],
+        query_lower: &str,
+    ) -> Result<Vec<(String, String)>> {
+        if query_lower.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conditions = Vec::new();
+        let mut args: Vec<String> = Vec::new();
+        if !cwds.is_empty() {
+            let placeholders = std::iter::repeat_n("?", cwds.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            conditions.push(format!("cwd IN ({placeholders})"));
+            args.extend(cwds.iter().cloned());
+        }
+        // SQLite `lower()` only folds ASCII characters; scan rows for non-ASCII queries.
+        if query_lower.is_ascii() {
+            conditions.push("instr(lower(items_json), ?) > 0".to_string());
+            args.push(query_lower.to_string());
+        }
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT id, items_json FROM agent_sessions {where_clause} ORDER BY updated_at DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(args.iter()))?;
+        let mut matches = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let items_json: String = row.get(1)?;
+            if let Some(snippet) = extract_search_snippet(&items_json, query_lower) {
+                matches.push((id, snippet));
+            }
+        }
+        Ok(matches)
     }
 
     /// Inserts or updates a persisted agent session.
@@ -452,13 +514,72 @@ mod tests {
         let repo_a = db
             .load_agent_sessions(&["/tmp/repo-a".to_string()])
             .expect("load a");
-        assert_eq!(repo_a, vec![s1.clone()]);
+        let mut s1_meta = s1.clone();
+        s1_meta.items_json.clear();
+        let mut s2_meta = s2.clone();
+        s2_meta.items_json.clear();
+        assert_eq!(repo_a, vec![s1_meta.clone()]);
 
         let all = db.load_agent_sessions(&[]).expect("load all");
-        assert_eq!(all, vec![s2.clone(), s1]);
+        assert_eq!(all, vec![s2_meta, s1_meta]);
+        assert_eq!(
+            db.load_agent_session_items("sess-1").expect("load items"),
+            Some("[]".to_string())
+        );
 
         db.delete_agent_session("sess-2").expect("delete s2");
         let after_del = db.load_agent_sessions(&[]).expect("after del");
         assert_eq!(after_del.len(), 1);
+    }
+
+    #[test]
+    fn searches_agent_session_snippets_in_sqlite() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let items = serde_json::json!([{
+            "id": 1,
+            "kind": "Text",
+            "turn_id": 1,
+            "group_id": 0,
+            "author": "Agent",
+            "is_first_in_turn": true,
+            "is_last_in_turn": true,
+            "markdown": "Привет, проверяем поиск по кириллице и multibuffer",
+            "raw_text": "",
+            "code_lang": "",
+            "tool_id": "",
+            "tool_title": "",
+            "tool_status": "",
+            "tool_detail": "",
+            "plan_lines": [],
+            "image_size": null,
+            "expanded": false
+        }])
+        .to_string();
+        let sess = SavedAgentSession {
+            id: "sess-search".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/repo-a".to_string(),
+            title: "Search test".to_string(),
+            message_count: 1,
+            prompt_count: 1,
+            items_json: items,
+            created_at: 100,
+            updated_at: 200,
+        };
+        db.upsert_agent_session(&sess).expect("insert");
+
+        let ascii = db
+            .search_agent_session_snippets(&["/tmp/repo-a".to_string()], "multibuffer")
+            .expect("ascii search");
+        assert_eq!(ascii.len(), 1);
+        assert_eq!(ascii[0].0, "sess-search");
+
+        let cyrillic = db
+            .search_agent_session_snippets(&[], "кириллице")
+            .expect("cyrillic search");
+        assert_eq!(cyrillic.len(), 1);
+        assert_eq!(cyrillic[0].0, "sess-search");
     }
 }

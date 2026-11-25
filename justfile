@@ -1,0 +1,132 @@
+set shell := ["zsh", "-euo", "pipefail", "-c"]
+
+# List available recipes.
+default:
+    @just --list
+
+# Run aera with release optimizations and debug symbols for tracing.
+dev:
+    cargo run --profile profiling
+
+# Build the release binary (or another Cargo profile, e.g. `just build dist`).
+build profile="release":
+    cargo build --profile {{profile}}
+
+# Build and package Aera.app and a .dmg installer into dist/.
+package profile="dist" sign="-":
+    #!/usr/bin/env zsh
+    set -euo pipefail
+
+    cargo build --profile "{{profile}}"
+
+    bin="target/{{profile}}/aera"
+    icon="assets/AppIcon.icns"
+    if [[ ! -x "$bin" ]]; then
+        printf 'Missing binary at %s\n' "$bin" >&2
+        exit 1
+    fi
+    if [[ ! -f "$icon" ]]; then
+        printf 'Missing app icon at %s\n' "$icon" >&2
+        exit 1
+    fi
+
+    version="$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+    version="${version:-0.1.0}"
+    arch="$(uname -m)"
+
+    app_dir="dist/Aera.app"
+    contents_dir="$app_dir/Contents"
+    macos_dir="$contents_dir/MacOS"
+    resources_dir="$contents_dir/Resources"
+
+    rm -rf "$app_dir"
+    mkdir -p "$macos_dir" "$resources_dir"
+
+    cp "$bin" "$macos_dir/aera"
+    chmod 755 "$macos_dir/aera"
+    cp "$icon" "$resources_dir/AppIcon.icns"
+    printf 'APPL????' > "$contents_dir/PkgInfo"
+
+    cat > "$contents_dir/Info.plist" <<EOF
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>CFBundleDevelopmentRegion</key>
+        <string>en</string>
+        <key>CFBundleDisplayName</key>
+        <string>Aera</string>
+        <key>CFBundleExecutable</key>
+        <string>aera</string>
+        <key>CFBundleIconFile</key>
+        <string>AppIcon</string>
+        <key>CFBundleIdentifier</key>
+        <string>dev.aera.app</string>
+        <key>CFBundleInfoDictionaryVersion</key>
+        <string>6.0</string>
+        <key>CFBundleName</key>
+        <string>Aera</string>
+        <key>CFBundlePackageType</key>
+        <string>APPL</string>
+        <key>CFBundleShortVersionString</key>
+        <string>${version}</string>
+        <key>CFBundleVersion</key>
+        <string>${version}</string>
+        <key>LSApplicationCategoryType</key>
+        <string>public.app-category.developer-tools</string>
+        <key>LSMinimumSystemVersion</key>
+        <string>13.0</string>
+        <key>NSHighResolutionCapable</key>
+        <true/>
+        <key>NSSupportsAutomaticGraphicsSwitching</key>
+        <true/>
+    </dict>
+    </plist>
+    EOF
+
+    plutil -lint "$contents_dir/Info.plist" >/dev/null
+    codesign --force --deep --sign "{{sign}}" "$app_dir"
+
+    dmg_path="dist/Aera-${version}-macos-${arch}.dmg"
+    dmg_stage="tmp/dmg-stage"
+    rm -rf "$dmg_stage" "$dmg_path"
+    mkdir -p "$dmg_stage"
+    cp -R "$app_dir" "$dmg_stage/Aera.app"
+    ln -s /Applications "$dmg_stage/Applications"
+    hdiutil create -volname "Aera" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_path" >/dev/null
+    rm -rf "$dmg_stage"
+
+    printf 'App: %s\n' "$app_dir"
+    printf 'DMG: %s\n' "$dmg_path"
+
+# Attach Instruments (xctrace) to a running aera process and record a trace.
+trace duration="20s" template="Time Profiler":
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    app_pid="$(pgrep -n -x aera || true)"
+    if [[ -z "$app_pid" ]]; then
+        printf 'No running aera process found. Run: just dev\n' >&2
+        exit 1
+    fi
+    app_cmd="$(ps -p "$app_pid" -o args= 2>/dev/null || true)"
+    if [[ "$app_cmd" == *"/target/release/aera"* ]]; then
+        printf 'Warning: attached to stripped release binary (%s); function names may be missing. Prefer: just dev\n' "$app_cmd" >&2
+    fi
+    mkdir -p tmp/traces
+    trace_file="tmp/traces/aera-trace-$(date +%Y%m%d-%H%M%S).trace"
+    printf 'Recording %s (%s) for PID %s...\n' "{{template}}" "{{duration}}" "$app_pid"
+    xcrun xctrace record --no-prompt \
+        --template "{{template}}" \
+        --time-limit "{{duration}}" \
+        --output "$trace_file" \
+        --attach "$app_pid"
+    printf 'Trace: %s\n' "$trace_file"
+    if [[ "{{template}}" == "Time Profiler" ]]; then
+        xml_file="${trace_file%.trace}.xml"
+        xcrun xctrace export \
+            --input "$trace_file" \
+            --xpath '/trace-toc/run[@number="1"]/data/table[@schema="time-profile"]' \
+            --output "$xml_file"
+        printf 'XML:   %s\n' "$xml_file"
+    fi
+    printf 'Open:  open -a /Applications/Xcode.app/Contents/Applications/Instruments.app %q\n' "$trace_file"

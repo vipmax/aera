@@ -4,8 +4,7 @@ use gpui::{ClipboardItem, Context, MouseDownEvent, MouseMoveEvent, Pixels, Point
 
 use crate::chat_view::{ChatView, ClearSelection, CopySelection};
 use crate::selection::{
-    ChatSelection, TextAnchor, hit_test_blocks, hit_test_direct, plain_text_for_item,
-    word_range_at,
+    ChatSelection, TextAnchor, hit_test_blocks, hit_test_direct, plain_text_for_item, word_range_at,
 };
 
 #[derive(Clone, Copy)]
@@ -31,7 +30,12 @@ impl ChatView {
         }
     }
 
-    pub fn clear_selection(&mut self, _: &ClearSelection, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn clear_selection(
+        &mut self,
+        _: &ClearSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.search.open {
             self.last_escape_at = None;
             self.close_find(window, cx);

@@ -294,8 +294,7 @@ impl FileTreeState {
         let trimmed = self.search_query.trim().to_ascii_lowercase();
         if !trimmed.is_empty() {
             if let Some(ref root) = self.root_dir {
-                self.visible_rows =
-                    search_cached_only(root, &trimmed, &self.folder_children_cache);
+                self.visible_rows = search_cached_only(root, &trimmed, &self.folder_children_cache);
             }
             return;
         }
@@ -590,11 +589,8 @@ mod tests {
     use super::*;
 
     fn make_temp_tree(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "aera-files-test-{}-{}",
-            name,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("aera-files-test-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src/nested")).expect("create nested dirs");
         std::fs::create_dir_all(dir.join("assets")).expect("create assets dir");
@@ -700,7 +696,11 @@ mod tests {
         assert_eq!(rows[0].level, 0);
 
         assert!(tree.set_search_query("").is_none());
-        assert!(tree.visible_rows().iter().any(|r| r.entry.name == "Cargo.toml"));
+        assert!(
+            tree.visible_rows()
+                .iter()
+                .any(|r| r.entry.name == "Cargo.toml")
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

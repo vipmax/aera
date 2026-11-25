@@ -159,15 +159,14 @@ pub fn load_branch_metadata(repo_root: &Path) -> GitBranchMetadata {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| {
+        .map_or_else(Vec::new, |o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
                 .map(ToOwned::to_owned)
                 .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
 
     let worktrees = Command::new("git")
         .args(["worktree", "list", "--porcelain"])
@@ -175,8 +174,9 @@ pub fn load_branch_metadata(repo_root: &Path) -> GitBranchMetadata {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_worktrees_porcelain(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
+        .map_or_else(Vec::new, |o| {
+            parse_worktrees_porcelain(&String::from_utf8_lossy(&o.stdout))
+        });
 
     GitBranchMetadata {
         current_branch,
@@ -250,7 +250,13 @@ pub fn create_worktree(
         .unwrap_or_else(|| "repo".to_string());
     let sanitized_branch: String = branch
         .chars()
-        .map(|c| if c == '/' || c == '\\' || c == ' ' { '-' } else { c })
+        .map(|c| {
+            if c == '/' || c == '\\' || c == ' ' {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect();
     let target_dir = PathBuf::from(home)
         .join("aera")
@@ -299,11 +305,7 @@ pub fn create_worktree(
 }
 
 /// Removes a linked git worktree at `worktree_path`.
-pub fn remove_worktree(
-    repo_root: &Path,
-    worktree_path: &Path,
-    force: bool,
-) -> Result<(), String> {
+pub fn remove_worktree(repo_root: &Path, worktree_path: &Path, force: bool) -> Result<(), String> {
     let mut args = vec!["worktree", "remove"];
     if force {
         args.push("--force");
@@ -355,10 +357,11 @@ pub fn load_file_diff(repo_root: &Path, rel_path: &str, collapsed: bool) -> Sing
                 out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
             });
 
-        if is_untracked && let Ok(out) = Command::new("git")
-            .args(["diff", "--no-index", "--", "/dev/null", rel_path])
-            .current_dir(repo_root)
-            .output()
+        if is_untracked
+            && let Ok(out) = Command::new("git")
+                .args(["diff", "--no-index", "--", "/dev/null", rel_path])
+                .current_dir(repo_root)
+                .output()
         {
             raw_bytes = out.stdout;
         }
@@ -454,14 +457,34 @@ fn is_ignored_path(repo_path: &Path, rel_path: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+fn parse_diff_git_header(rest: &str) -> (&str, &str) {
+    if let Some(after_a) = rest.strip_prefix("a/") {
+        for (idx, _) in after_a.match_indices(" b/") {
+            let old_p = &after_a[..idx];
+            let new_p = &after_a[idx + 3..];
+            if old_p == new_p {
+                return (old_p, new_p);
+            }
+        }
+        if let Some((old_p, new_p)) = after_a.rsplit_once(" b/") {
+            return (old_p, new_p);
+        }
+    }
+    if let Some((old_raw, new_raw)) = rest.rsplit_once(" b/") {
+        return (old_raw.trim_start_matches("a/"), new_raw);
+    }
+    let mut parts = rest.split_whitespace();
+    let old_p = parts.next().unwrap_or("").trim_start_matches("a/");
+    let new_p = parts.next().unwrap_or("").trim_start_matches("b/");
+    (old_p, new_p)
+}
+
 fn query_check_ignore(repo_path: &Path, raw_bytes: &[u8]) -> HashSet<String> {
     let mut paths = Vec::new();
     for line in raw_bytes.split(|&b| b == b'\n') {
         if let Some(rest) = line.strip_prefix(b"diff --git ") {
             let line_str = std::str::from_utf8(rest).unwrap_or("");
-            let mut parts = line_str.split_whitespace();
-            let old_p = parts.next().unwrap_or("").trim_start_matches("a/");
-            let new_p = parts.next().unwrap_or("").trim_start_matches("b/");
+            let (old_p, new_p) = parse_diff_git_header(line_str);
             if !old_p.is_empty() && old_p != "/dev/null" {
                 paths.push(old_p);
             }
@@ -510,6 +533,7 @@ struct CurrentFile {
     change_status: GitChangeStatus,
     additions: usize,
     deletions: usize,
+    in_hunk: bool,
     lines: Vec<String>,
     hunks: Vec<DiffHunk>,
     cur_hunk_lines: Vec<DiffLine>,
@@ -525,6 +549,7 @@ impl CurrentFile {
             change_status: GitChangeStatus::Modified,
             additions: 0,
             deletions: 0,
+            in_hunk: false,
             lines: Vec::new(),
             hunks: Vec::new(),
             cur_hunk_lines: Vec::new(),
@@ -604,9 +629,7 @@ pub fn parse_diff_bytes(
                 prev.flush_into(&mut mb, &mut changed_files, default_collapsed);
             }
 
-            let mut parts = rest.split_whitespace();
-            let old_p = parts.next().unwrap_or("").trim_start_matches("a/");
-            let new_p = parts.next().unwrap_or("").trim_start_matches("b/");
+            let (old_p, new_p) = parse_diff_git_header(rest);
             let display = if !new_p.is_empty() && new_p != "/dev/null" {
                 new_p
             } else {
@@ -625,26 +648,27 @@ pub fn parse_diff_bytes(
             continue;
         };
 
-        if line.starts_with("new file mode") {
-            f.status = FileDiffStatus::Added;
-            f.change_status = GitChangeStatus::Added;
-        } else if line.starts_with("deleted file mode") {
-            f.status = FileDiffStatus::Deleted;
-            f.change_status = GitChangeStatus::Deleted;
-        } else if line.starts_with("rename from ") {
-            f.status = FileDiffStatus::Renamed;
-            f.change_status = GitChangeStatus::Renamed;
-        } else if line.starts_with("@@ ") {
+        if line.starts_with("@@ ") {
             f.flush_hunk();
+            f.in_hunk = true;
             if let Some((old_start, new_start)) = parse_hunk_header(line) {
                 old_line_num = old_start as usize;
                 new_line_num = new_start as usize;
                 f.cur_old_range = old_line_num..old_line_num;
                 f.cur_new_range = new_line_num..new_line_num;
             }
-        } else if let Some(added) = line.strip_prefix('+')
-            && !line.starts_with("+++")
-        {
+        } else if !f.in_hunk {
+            if line.starts_with("new file mode") {
+                f.status = FileDiffStatus::Added;
+                f.change_status = GitChangeStatus::Added;
+            } else if line.starts_with("deleted file mode") {
+                f.status = FileDiffStatus::Deleted;
+                f.change_status = GitChangeStatus::Deleted;
+            } else if line.starts_with("rename from ") {
+                f.status = FileDiffStatus::Renamed;
+                f.change_status = GitChangeStatus::Renamed;
+            }
+        } else if let Some(added) = line.strip_prefix('+') {
             let text = added.to_string();
             f.additions += 1;
             f.lines.push(text.clone());
@@ -656,9 +680,7 @@ pub fn parse_diff_bytes(
                 word_diff_ranges: None,
             });
             new_line_num += 1;
-        } else if let Some(deleted) = line.strip_prefix('-')
-            && !line.starts_with("---")
-        {
+        } else if let Some(deleted) = line.strip_prefix('-') {
             let text = deleted.to_string();
             f.deletions += 1;
             f.lines.push(text.clone());
@@ -758,14 +780,55 @@ index 1234567..89abcdef 100644
  }
 ";
         let (mb, _) = parse_diff_bytes(diff, &HashSet::new(), false);
-        let hunk = mb.excerpts[0].hunk.as_ref().unwrap();
+        let hunk = mb.excerpts[0].hunk.as_ref().expect("hunk exists");
         let del = &hunk.lines[1];
         let add = &hunk.lines[2];
-        let del_ranges = del.word_diff_ranges.as_ref().unwrap();
-        let add_ranges = add.word_diff_ranges.as_ref().unwrap();
+        let del_ranges = del.word_diff_ranges.as_ref().expect("del word diff ranges");
+        let add_ranges = add.word_diff_ranges.as_ref().expect("add word diff ranges");
         assert_eq!(del_ranges.len(), 1);
         assert_eq!(add_ranges.len(), 1);
         assert_eq!(&del.text[del_ranges[0].clone()], "count");
         assert_eq!(&add.text[add_ranges[0].clone()], "total");
+    }
+
+    #[test]
+    fn parses_diff_paths_with_spaces() {
+        let diff = b"\
+diff --git a/docs/my notes b/draft.txt b/docs/my notes b/draft.txt
+index 1234567..89abcdef 100644
+--- a/docs/my notes b/draft.txt
++++ b/docs/my notes b/draft.txt
+@@ -1,1 +1,2 @@
+ hello
++world
+";
+        let (mb, files) = parse_diff_bytes(diff, &HashSet::new(), false);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "docs/my notes b/draft.txt");
+        assert_eq!(mb.excerpts[0].file_path, "docs/my notes b/draft.txt");
+    }
+
+    #[test]
+    fn parses_hunk_lines_starting_with_triple_plus_or_minus() {
+        let diff = b"\
+diff --git a/README.md b/README.md
+index 1234567..89abcdef 100644
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,2 @@
+--- old heading
++++ b/nested/diff
+ context
+";
+        let (mb, files) = parse_diff_bytes(diff, &HashSet::new(), false);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].additions, 1);
+        assert_eq!(files[0].deletions, 1);
+        let hunk = mb.excerpts[0].hunk.as_ref().expect("hunk exists");
+        assert_eq!(hunk.lines.len(), 3);
+        assert_eq!(hunk.lines[0].kind, DiffLineKind::Deleted);
+        assert_eq!(hunk.lines[0].text, "-- old heading");
+        assert_eq!(hunk.lines[1].kind, DiffLineKind::Added);
+        assert_eq!(hunk.lines[1].text, "++ b/nested/diff");
     }
 }

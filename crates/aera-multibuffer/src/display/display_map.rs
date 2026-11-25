@@ -1,5 +1,5 @@
 use super::display_line::{CodeLineInfo, DisplayLine, ExcerptHeaderInfo, FoldGapInfo};
-use crate::multibuffer::{DiffLineKind, FileDiffStatus, MultiBuffer, MultiBufferRow};
+use crate::multibuffer::{DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer, MultiBufferRow};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -159,28 +159,28 @@ impl DisplayMap {
         let mut locations = Vec::with_capacity(multi_buffer.excerpts.len());
         let mut running_display_idx = 0;
         let mut running_mb_row = 0;
-        let total_excerpts = multi_buffer.excerpts.len();
+        let valid_excerpts: Vec<(usize, &Excerpt)> = multi_buffer
+            .excerpts
+            .iter()
+            .enumerate()
+            .filter(|(_, ex)| multi_buffer.buffer(ex.buffer_id).is_some())
+            .collect();
+        let total_valid = valid_excerpts.len();
 
-        for (excerpt_idx, excerpt) in multi_buffer.excerpts.iter().enumerate() {
-            let Some(_buffer) = multi_buffer.buffer(excerpt.buffer_id) else {
-                continue;
-            };
-
+        for (pos, &(excerpt_idx, excerpt)) in valid_excerpts.iter().enumerate() {
             let is_first_excerpt_of_file = excerpt.is_file_start
-                || excerpt_idx == 0
-                || (excerpt_idx > 0
-                    && multi_buffer.excerpts[excerpt_idx - 1].file_path != excerpt.file_path);
+                || pos == 0
+                || valid_excerpts[pos - 1].1.file_path != excerpt.file_path;
 
-            let is_last_excerpt_of_file = (excerpt_idx == total_excerpts - 1)
-                || (excerpt_idx + 1 < total_excerpts
-                    && multi_buffer.excerpts[excerpt_idx + 1].file_path != excerpt.file_path);
+            let is_last_excerpt_of_file = (pos + 1 == total_valid)
+                || valid_excerpts[pos + 1].1.file_path != excerpt.file_path;
 
             let top_hidden = 0;
 
             let bottom_hidden = if is_last_excerpt_of_file {
                 0
             } else {
-                let next_excerpt = &multi_buffer.excerpts[excerpt_idx + 1];
+                let next_excerpt = valid_excerpts[pos + 1].1;
                 next_excerpt
                     .buffer_range
                     .start
@@ -189,7 +189,9 @@ impl DisplayMap {
 
             let has_header = show_headers && is_first_excerpt_of_file;
             let has_top_gap = false;
-            let has_bottom_gap = !excerpt.is_collapsed && !is_last_excerpt_of_file;
+            let has_bottom_gap = !excerpt.is_collapsed
+                && !is_last_excerpt_of_file
+                && (excerpt.hunk.is_some() || bottom_hidden > 0);
 
             let code_count = if excerpt.is_collapsed {
                 0
@@ -283,9 +285,7 @@ impl DisplayMap {
                 cur += 1;
             }
 
-            if loc.code_line_count > 0
-                && line_idx >= cur
-                && line_idx < (cur + loc.code_line_count)
+            if loc.code_line_count > 0 && line_idx >= cur && line_idx < (cur + loc.code_line_count)
             {
                 let offset = line_idx - cur;
                 let (diff_kind, text, old_lineno, new_lineno, word_diff_ranges) =
@@ -359,8 +359,9 @@ impl DisplayMap {
             let Some(buffer) = self.multi_buffer.buffer(excerpt.buffer_id) else {
                 continue;
             };
-            let code_start =
-                loc.display_range.start + usize::from(loc.has_header) + usize::from(loc.has_top_gap);
+            let code_start = loc.display_range.start
+                + usize::from(loc.has_header)
+                + usize::from(loc.has_top_gap);
             let code_end = code_start + loc.code_line_count;
             let from = start_row.max(code_start);
             let to = (end_row + 1).min(code_end);
@@ -369,7 +370,9 @@ impl DisplayMap {
                 let text = if let Some(ref hunk) = excerpt.hunk {
                     hunk.lines.get(offset).map_or("", |hl| hl.text.as_str())
                 } else {
-                    buffer.line(excerpt.buffer_range.start + offset).unwrap_or("")
+                    buffer
+                        .line(excerpt.buffer_range.start + offset)
+                        .unwrap_or("")
                 };
                 f(row, text);
             }
@@ -580,7 +583,10 @@ mod tests {
 
         assert!(matches!(
             dm.resolve_display_line(0),
-            Some(ResolvedDisplayLine::Header { file_path: "file1.rs", .. })
+            Some(ResolvedDisplayLine::Header {
+                file_path: "file1.rs",
+                ..
+            })
         ));
         assert!(matches!(
             dm.resolve_display_line(1),
@@ -597,5 +603,35 @@ mod tests {
 
         let visible = dm.visible_lines(1..4);
         assert_eq!(visible.len(), 3);
+
+        // Contiguous non-hunk excerpts (bottom_hidden == 0) must not emit a FoldGap.
+        let mut mb_adj = MultiBuffer::new();
+        let b_adj = Buffer::new(
+            "adj.rs",
+            (0..6).map(|i| format!("line {i}")).collect(),
+            1,
+            0,
+            0,
+        );
+        let b_adj_id = mb_adj.add_buffer(b_adj);
+        mb_adj.add_excerpt(Excerpt::new(
+            b_adj_id,
+            "adj.rs",
+            FileDiffStatus::Unmodified,
+            0..3,
+            None,
+            true,
+        ));
+        mb_adj.add_excerpt(Excerpt::new(
+            b_adj_id,
+            "adj.rs",
+            FileDiffStatus::Unmodified,
+            3..6,
+            None,
+            false,
+        ));
+        let dm_adj = DisplayMap::new(mb_adj);
+        assert!(!dm_adj.excerpt_locations[0].has_bottom_gap);
+        assert_eq!(dm_adj.total_display_lines(), 7);
     }
 }

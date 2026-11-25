@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, GlobalElementId, Image, ImageFormat, InspectorElementId, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style,
-    TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, img, point,
-    prelude::*, px, relative, rgba, size,
+    Focusable, GlobalElementId, Image, ImageFormat, InspectorElementId, KeyBinding, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions,
+    div, fill, img, point, prelude::*, px, relative, rgba, size,
 };
 use smallvec::SmallVec;
 
@@ -111,6 +111,12 @@ struct UndoSnapshot {
 
 const MAX_UNDO_HISTORY: usize = 200;
 
+type SegmentLayoutEntry = (
+    Range<usize>,
+    Arc<SmallVec<[WrappedLine; 1]>>,
+    Bounds<Pixels>,
+);
+
 pub struct PromptInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -120,7 +126,7 @@ pub struct PromptInput {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
-    segment_layouts: Vec<(Range<usize>, Arc<SmallVec<[WrappedLine; 1]>>, Bounds<Pixels>)>,
+    segment_layouts: Vec<SegmentLayoutEntry>,
     is_selecting: bool,
     cursor_visible: bool,
     last_activity_at: Instant,
@@ -443,10 +449,9 @@ impl PromptInput {
                     let h = line.size(line_height).height;
                     if rel_y <= cur_y + h || ix + 1 == lines.len() {
                         let local_y = (rel_y - cur_y).clamp(px(0.), h);
-                        let local_ix = match line.closest_index_for_position(
-                            point(rel_x, local_y),
-                            line_height,
-                        ) {
+                        let local_ix = match line
+                            .closest_index_for_position(point(rel_x, local_y), line_height)
+                        {
                             Ok(i) | Err(i) => i,
                         };
                         return (byte_acc + local_ix).min(range.end);
@@ -611,11 +616,7 @@ impl PromptInput {
         }
     }
 
-    fn cursor_screen_pos(
-        &self,
-        offset: usize,
-        line_height: Pixels,
-    ) -> Option<(Pixels, Pixels)> {
+    fn cursor_screen_pos(&self, offset: usize, line_height: Pixels) -> Option<(Pixels, Pixels)> {
         for (range, lines, bounds) in &self.segment_layouts {
             if offset >= range.start && offset <= range.end {
                 let mut cur_y = bounds.top();
@@ -648,12 +649,22 @@ impl PromptInput {
         self.select_to(next, cx);
     }
 
-    fn select_to_prev_word(&mut self, _: &SelectToPrevWord, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_to_prev_word(
+        &mut self,
+        _: &SelectToPrevWord,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let prev = self.prev_word_boundary(self.cursor_offset());
         self.select_to(prev, cx);
     }
 
-    fn select_to_next_word(&mut self, _: &SelectToNextWord, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_to_next_word(
+        &mut self,
+        _: &SelectToNextWord,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let next = self.next_word_boundary(self.cursor_offset());
         self.select_to(next, cx);
     }
@@ -787,8 +798,7 @@ impl PromptInput {
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            let text = self.content[self.selected_range.clone()]
-                .replace(INLINE_IMAGE_MARKER, "");
+            let text = self.content[self.selected_range.clone()].replace(INLINE_IMAGE_MARKER, "");
             if !text.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
@@ -797,8 +807,7 @@ impl PromptInput {
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            let text = self.content[self.selected_range.clone()]
-                .replace(INLINE_IMAGE_MARKER, "");
+            let text = self.content[self.selected_range.clone()].replace(INLINE_IMAGE_MARKER, "");
             if !text.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
@@ -1074,11 +1083,11 @@ impl Element for TextSegmentElement {
         let line_height = window.line_height();
 
         let (display_text, color): (SharedString, gpui::Hsla) = if self.show_placeholder {
-            (input.placeholder.clone(), v::c(v::DIM).into())
+            (input.placeholder.clone(), v::c(v::DIM))
         } else {
             (
                 input.content[self.byte_range.clone()].to_string().into(),
-                v::c(v::TEXT).into(),
+                v::c(v::TEXT),
             )
         };
 
@@ -1096,36 +1105,43 @@ impl Element for TextSegmentElement {
             strikethrough: None,
         };
 
-        let layout_id = window.request_measured_layout(style, move |known, available, window, _| {
-            let wrap_width = known
-                .width
-                .or(match available.width {
-                    gpui::AvailableSpace::Definite(w) => Some(w),
-                    _ => None,
-                })
-                .unwrap_or(px(400.))
-                .max(px(40.));
+        let layout_id =
+            window.request_measured_layout(style, move |known, available, window, _| {
+                let wrap_width = known
+                    .width
+                    .or(match available.width {
+                        gpui::AvailableSpace::Definite(w) => Some(w),
+                        _ => None,
+                    })
+                    .unwrap_or(px(400.))
+                    .max(px(40.));
 
-            let shaped = if text_len == 0 {
-                SmallVec::new()
-            } else {
-                window
-                    .text_system()
-                    .shape_text(display_text.clone(), font_size, &[run.clone()], Some(wrap_width), None)
-                    .unwrap_or_default()
-            };
+                let shaped = if text_len == 0 {
+                    SmallVec::new()
+                } else {
+                    window
+                        .text_system()
+                        .shape_text(
+                            display_text.clone(),
+                            font_size,
+                            std::slice::from_ref(&run),
+                            Some(wrap_width),
+                            None,
+                        )
+                        .unwrap_or_default()
+                };
 
-            let total_h: Pixels = if shaped.is_empty() {
-                line_height
-            } else {
-                shaped
-                    .iter()
-                    .map(|l| l.size(line_height).height.max(line_height))
-                    .fold(px(0.), |a, b| a + b)
-            };
-            let _ = &byte_range;
-            size(wrap_width, total_h)
-        });
+                let total_h: Pixels = if shaped.is_empty() {
+                    line_height
+                } else {
+                    shaped
+                        .iter()
+                        .map(|l| l.size(line_height).height.max(line_height))
+                        .fold(px(0.), |a, b| a + b)
+                };
+                let _ = &byte_range;
+                size(wrap_width, total_h)
+            });
 
         (layout_id, ())
     }
@@ -1149,7 +1165,7 @@ impl Element for TextSegmentElement {
             let run = TextRun {
                 len: input.placeholder.len(),
                 font: window.text_style().font(),
-                color: v::c(v::DIM).into(),
+                color: v::c(v::DIM),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -1178,7 +1194,7 @@ impl Element for TextSegmentElement {
                             runs.push(TextRun {
                                 len: overlap_start - seg_range.start,
                                 font: window.text_style().font(),
-                                color: v::c(v::TEXT).into(),
+                                color: v::c(v::TEXT),
                                 background_color: None,
                                 underline: None,
                                 strikethrough: None,
@@ -1187,11 +1203,11 @@ impl Element for TextSegmentElement {
                         runs.push(TextRun {
                             len: overlap_end - overlap_start,
                             font: window.text_style().font(),
-                            color: v::c(v::TEXT).into(),
+                            color: v::c(v::TEXT),
                             background_color: None,
                             underline: Some(UnderlineStyle {
                                 thickness: px(1.),
-                                color: Some(v::c(v::TEXT).into()),
+                                color: Some(v::c(v::TEXT)),
                                 wavy: false,
                             }),
                             strikethrough: None,
@@ -1200,7 +1216,7 @@ impl Element for TextSegmentElement {
                             runs.push(TextRun {
                                 len: seg_range.end - overlap_end,
                                 font: window.text_style().font(),
-                                color: v::c(v::TEXT).into(),
+                                color: v::c(v::TEXT),
                                 background_color: None,
                                 underline: None,
                                 strikethrough: None,
@@ -1212,7 +1228,7 @@ impl Element for TextSegmentElement {
                     runs.push(TextRun {
                         len: slice.len(),
                         font: window.text_style().font(),
-                        color: v::c(v::TEXT).into(),
+                        color: v::c(v::TEXT),
                         background_color: None,
                         underline: None,
                         strikethrough: None,
@@ -1295,7 +1311,9 @@ impl Element for TextSegmentElement {
 
                 if cursor.is_none() && cursor_off >= line_start && cursor_off <= line_end {
                     let local = cursor_off - line_start;
-                    let pt = line.position_for_index(local, line_height).unwrap_or_default();
+                    let pt = line
+                        .position_for_index(local, line_height)
+                        .unwrap_or_default();
                     cursor = Some(fill(
                         Bounds::new(
                             point(bounds.left() + pt.x, cur_y + pt.y),

@@ -212,6 +212,7 @@ pub struct AeraApp {
     worktree_creating: bool,
     worktree_error: Option<String>,
     pub(crate) repo_root: Option<PathBuf>,
+    repo_generation: u64,
     git_files: Vec<GitChangedFile>,
     multi_buffer: MultiBuffer,
     display_map: Arc<DisplayMap>,
@@ -239,9 +240,10 @@ pub struct AeraApp {
     recent_projects_scroll_handle: gpui::ScrollHandle,
     recent_projects_scrollbar_visible: bool,
     recent_projects_scrollbar_seq: usize,
-    _repo_watcher: Option<RepoWatcher>,
-    _watcher_task: Option<gpui::Task<()>>,
-    _window_bounds_sub: gpui::Subscription,
+    repo_watcher: Option<RepoWatcher>,
+    watcher_task: Option<gpui::Task<()>>,
+    #[expect(dead_code, reason = "kept alive to hold window bounds subscription")]
+    window_bounds_sub: gpui::Subscription,
     window_bounds_task: Option<gpui::Task<()>>,
 }
 
@@ -285,8 +287,7 @@ impl AeraApp {
             store.set_worktree_creator(|base_root| {
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() % 100_000)
-                    .unwrap_or(1);
+                    .map_or(1, |d| d.as_secs() % 100_000);
                 let branch = format!("agent-{ts}");
                 let path = crate::git::create_worktree(base_root, &branch, None)?;
                 Ok(WorktreeOption {
@@ -295,24 +296,46 @@ impl AeraApp {
                     is_main: false,
                 })
             });
+            let shared_db = default_db_path()
+                .and_then(|p| Database::open(&p).ok())
+                .map(|db| Arc::new(std::sync::Mutex::new(db)));
+            let db_for_load = shared_db.clone();
+            let db_for_items = shared_db.clone();
+            let db_for_search = shared_db.clone();
+            let db_for_save = shared_db.clone();
+            let db_for_delete = shared_db;
             store.set_session_persistence(
                 SessionPersistenceCallbacks {
-                    load: Arc::new(|cwds| {
-                        default_db_path()
-                            .and_then(|p| Database::open(&p).ok())
+                    load: Arc::new(move |cwds| {
+                        db_for_load
+                            .as_ref()
+                            .and_then(|m| m.lock().ok())
                             .and_then(|db| db.load_agent_sessions(cwds).ok())
                             .unwrap_or_default()
                     }),
-                    save: Arc::new(|session: &SavedAgentSession| {
-                        if let Some(path) = default_db_path()
-                            && let Ok(mut db) = Database::open(&path)
+                    load_items: Arc::new(move |id| {
+                        db_for_items
+                            .as_ref()
+                            .and_then(|m| m.lock().ok())
+                            .and_then(|db| db.load_agent_session_items(id).ok().flatten())
+                    }),
+                    search_snippets: Arc::new(move |cwds, query| {
+                        db_for_search
+                            .as_ref()
+                            .and_then(|m| m.lock().ok())
+                            .and_then(|db| db.search_agent_session_snippets(cwds, query).ok())
+                            .unwrap_or_default()
+                    }),
+                    save: Arc::new(move |session: &SavedAgentSession| {
+                        if let Some(m) = db_for_save.as_ref()
+                            && let Ok(mut db) = m.lock()
                         {
                             let _ = db.upsert_agent_session(session);
                         }
                     }),
-                    delete: Arc::new(|id: &str| {
-                        if let Some(path) = default_db_path()
-                            && let Ok(mut db) = Database::open(&path)
+                    delete: Arc::new(move |id: &str| {
+                        if let Some(m) = db_for_delete.as_ref()
+                            && let Ok(mut db) = m.lock()
                         {
                             let _ = db.delete_agent_session(id);
                         }
@@ -330,9 +353,7 @@ impl AeraApp {
         )
         .detach();
 
-        let repo_root = project_path
-            .as_deref()
-            .and_then(crate::git::find_repo_root);
+        let repo_root = project_path.as_deref().and_then(crate::git::find_repo_root);
         let empty_mb = MultiBuffer::new();
         let display_map = Arc::new(DisplayMap::new(empty_mb.clone()));
         let theme = Theme::default_theme();
@@ -356,6 +377,9 @@ impl AeraApp {
                     })
                     .await;
                 let _ = this.update(cx, |app, cx| {
+                    if app.repo_generation != 0 {
+                        return;
+                    }
                     app.branch_metadata = meta;
                     app.sync_agent_store_worktrees(cx);
                     app.apply_repo_snapshot(snapshot, cx);
@@ -394,7 +418,9 @@ impl AeraApp {
         })
         .detach();
         let mut files_tree = FileTreeState::default();
-        if let Some(root_to_load) = files_tree.set_root(project_path.clone().or_else(|| repo_root.clone())) {
+        if let Some(root_to_load) =
+            files_tree.set_root(project_path.clone().or_else(|| repo_root.clone()))
+        {
             let root_gen = files_tree.root_generation();
             let root_dir_opt = files_tree.root_dir().map(Path::to_path_buf);
             cx.spawn(async move |this, cx| {
@@ -412,7 +438,8 @@ impl AeraApp {
             .detach();
         }
 
-        let project_path_input = cx.new(|cx| PromptInput::new("~/path/to/project or /Users/...", cx));
+        let project_path_input =
+            cx.new(|cx| PromptInput::new("~/path/to/project or /Users/...", cx));
         cx.observe(&project_path_input, |_, _, cx| cx.notify())
             .detach();
         cx.subscribe(&project_path_input, |this, _, _: &SubmitPrompt, cx| {
@@ -427,9 +454,12 @@ impl AeraApp {
         let new_worktree_branch_input = cx.new(|cx| PromptInput::new("New branch name...", cx));
         cx.observe(&new_worktree_branch_input, |_, _, cx| cx.notify())
             .detach();
-        cx.subscribe(&new_worktree_branch_input, |this, _, _: &SubmitPrompt, cx| {
-            this.create_new_worktree(cx);
-        })
+        cx.subscribe(
+            &new_worktree_branch_input,
+            |this, _, _: &SubmitPrompt, cx| {
+                this.create_new_worktree(cx);
+            },
+        )
         .detach();
 
         let new_worktree_base_input = cx.new(|cx| PromptInput::new("Base ref (optional)", cx));
@@ -440,7 +470,7 @@ impl AeraApp {
         })
         .detach();
 
-        let _window_bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+        let window_bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
             if window.is_fullscreen() {
                 return;
             }
@@ -485,6 +515,7 @@ impl AeraApp {
             worktree_creating: false,
             worktree_error: None,
             repo_root,
+            repo_generation: 0,
             git_files: Vec::new(),
             multi_buffer: empty_mb,
             display_map,
@@ -512,9 +543,9 @@ impl AeraApp {
             recent_projects_scroll_handle: gpui::ScrollHandle::new(),
             recent_projects_scrollbar_visible: false,
             recent_projects_scrollbar_seq: 0,
-            _repo_watcher: repo_watcher,
-            _watcher_task: watcher_task,
-            _window_bounds_sub,
+            repo_watcher,
+            watcher_task,
+            window_bounds_sub,
             window_bounds_task: None,
         };
         if app.repo_root.is_some() {
@@ -560,10 +591,9 @@ impl AeraApp {
                         &mut this.changes_scrollbar_visible,
                         this.changes_scrollbar_seq,
                     ),
-                    ScrollbarKind::Files => (
-                        &mut this.files_scrollbar_visible,
-                        this.files_scrollbar_seq,
-                    ),
+                    ScrollbarKind::Files => {
+                        (&mut this.files_scrollbar_visible, this.files_scrollbar_seq)
+                    }
                     ScrollbarKind::History => (
                         &mut this.history.scrollbar_visible,
                         this.history.scrollbar_seq,
@@ -590,6 +620,8 @@ impl AeraApp {
         let Some(root) = self.repo_root.clone() else {
             return;
         };
+        self.repo_generation = self.repo_generation.wrapping_add(1);
+        let generation = self.repo_generation;
         let target = self.comparison_target.clone();
         cx.spawn(async move |this, cx| {
             let (snapshot, meta) = cx
@@ -602,6 +634,9 @@ impl AeraApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.repo_generation != generation {
+                    return;
+                }
                 app.branch_metadata = meta;
                 app.apply_repo_snapshot(snapshot, cx);
             });
@@ -728,11 +763,7 @@ impl AeraApp {
         if paths.is_empty() {
             return;
         }
-        let Some(base) = self
-            .repo_root
-            .clone()
-            .or_else(|| self.project_path.clone())
-        else {
+        let Some(base) = self.repo_root.clone().or_else(|| self.project_path.clone()) else {
             return;
         };
         let root_gen = self.files_tree.root_generation();
@@ -841,6 +872,8 @@ impl AeraApp {
                     }
                 }
                 self.load_history_commits(false, cx);
+                self.repo_generation = self.repo_generation.wrapping_add(1);
+                let generation = self.repo_generation;
                 let target = self.comparison_target.clone();
                 cx.spawn(async move |this, cx| {
                     let (snapshot, meta) = cx
@@ -853,6 +886,9 @@ impl AeraApp {
                         })
                         .await;
                     let _ = this.update(cx, |app, cx| {
+                        if app.repo_generation != generation {
+                            return;
+                        }
                         app.branch_metadata = meta;
                         app.apply_repo_snapshot(snapshot, cx);
                     });
@@ -872,6 +908,7 @@ impl AeraApp {
                     self.reload_repo(cx);
                     return;
                 }
+                let generation = self.repo_generation;
                 let collapsed_flags: Vec<(String, bool)> = paths
                     .into_iter()
                     .map(|p| {
@@ -895,6 +932,9 @@ impl AeraApp {
                         .await;
 
                     let _ = this.update(cx, |app, cx| {
+                        if app.repo_generation != generation {
+                            return;
+                        }
                         app.apply_file_updates(updates, cx);
                     });
                 })
@@ -1035,7 +1075,10 @@ impl AeraApp {
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
-                .spawn(async move { load_clean_file_buffer(&full_path_buf, &rel_path_owned).map(|res| (rel_path_owned, res)) })
+                .spawn(async move {
+                    load_clean_file_buffer(&full_path_buf, &rel_path_owned)
+                        .map(|res| (rel_path_owned, res))
+                })
                 .await;
 
             let Some((rel_path, (buffer, excerpt))) = loaded else {
@@ -1266,9 +1309,7 @@ impl AeraApp {
                 PathBuf::from(&raw)
             }
         } else if raw == "~" {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(&raw))
+            std::env::var_os("HOME").map_or_else(|| PathBuf::from(&raw), PathBuf::from)
         } else {
             PathBuf::from(&raw)
         };
@@ -1319,9 +1360,11 @@ impl AeraApp {
         self.set_files_root(Some(resolved.clone()), cx);
 
         let new_repo_root = crate::git::find_repo_root(&resolved);
-        self.repo_root = new_repo_root.clone();
-        self._repo_watcher = None;
-        self._watcher_task = None;
+        self.repo_root.clone_from(&new_repo_root);
+        self.repo_generation = self.repo_generation.wrapping_add(1);
+        let generation = self.repo_generation;
+        self.repo_watcher = None;
+        self.watcher_task = None;
 
         let term_cwd = self.terminal_cwd();
         for terminal_panel in self.terminal_panels.iter().flatten() {
@@ -1342,6 +1385,9 @@ impl AeraApp {
                     })
                     .await;
                 let _ = this.update(cx, |app, cx| {
+                    if app.repo_generation != generation {
+                        return;
+                    }
                     app.branch_metadata = meta;
                     app.sync_agent_store_worktrees(cx);
                     app.apply_repo_snapshot(snapshot, cx);
@@ -1352,8 +1398,8 @@ impl AeraApp {
             self.load_history_commits(true, cx);
 
             if let Some((watcher, rx)) = RepoWatcher::start(root) {
-                self._repo_watcher = Some(watcher);
-                self._watcher_task = Some(cx.spawn(async move |this, cx| {
+                self.repo_watcher = Some(watcher);
+                self.watcher_task = Some(cx.spawn(async move |this, cx| {
                     while let Ok(event) = rx.recv().await {
                         let _ = this.update(cx, |app, cx| {
                             app.handle_repo_watch_event(event, cx);
@@ -1385,12 +1431,16 @@ impl AeraApp {
             window.focus(&focus, cx);
             if let Some(ref root) = self.repo_root {
                 let root_clone = root.clone();
+                let generation = self.repo_generation;
                 cx.spawn(async move |this, cx| {
                     let meta = cx
                         .background_executor()
                         .spawn(async move { crate::git::load_branch_metadata(&root_clone) })
                         .await;
                     let _ = this.update(cx, |app, cx| {
+                        if app.repo_generation != generation {
+                            return;
+                        }
                         app.branch_metadata = meta;
                         cx.notify();
                     });
@@ -1443,8 +1493,15 @@ impl AeraApp {
         self.set_files_root(Some(resolved.clone()), cx);
 
         self.repo_root = Some(resolved.clone());
-        self._repo_watcher = None;
-        self._watcher_task = None;
+        self.repo_generation = self.repo_generation.wrapping_add(1);
+        let generation = self.repo_generation;
+        self.repo_watcher = None;
+        self.watcher_task = None;
+
+        for terminal_panel in self.terminal_panels.iter().flatten() {
+            let cwd = resolved.clone();
+            terminal_panel.update(cx, |tp, _| tp.set_working_dir(cwd));
+        }
 
         let root_clone = resolved.clone();
         cx.spawn(async move |this, cx| {
@@ -1458,7 +1515,11 @@ impl AeraApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.repo_generation != generation {
+                    return;
+                }
                 app.branch_metadata = meta;
+                app.sync_agent_store_worktrees(cx);
                 app.apply_repo_snapshot(snapshot, cx);
             });
         })
@@ -1467,8 +1528,8 @@ impl AeraApp {
         self.load_history_commits(true, cx);
 
         if let Some((watcher, rx)) = RepoWatcher::start(resolved) {
-            self._repo_watcher = Some(watcher);
-            self._watcher_task = Some(cx.spawn(async move |this, cx| {
+            self.repo_watcher = Some(watcher);
+            self.watcher_task = Some(cx.spawn(async move |this, cx| {
                 while let Ok(event) = rx.recv().await {
                     let _ = this.update(cx, |app, cx| {
                         app.handle_repo_watch_event(event, cx);
@@ -1514,9 +1575,7 @@ impl AeraApp {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    crate::git::create_worktree(&root, &branch, base.as_deref())
-                })
+                .spawn(async move { crate::git::create_worktree(&root, &branch, base.as_deref()) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.worktree_creating = false;
@@ -1912,11 +1971,7 @@ impl AeraApp {
         row
     }
 
-    fn open_review_diffs(
-        &mut self,
-        diffs: &[aera_agent_chat::ToolDiff],
-        cx: &mut Context<Self>,
-    ) {
+    fn open_review_diffs(&mut self, diffs: &[aera_agent_chat::ToolDiff], cx: &mut Context<Self>) {
         if diffs.is_empty() {
             return;
         }
@@ -2475,7 +2530,7 @@ impl AeraApp {
                             IconButton::new(
                                 ("changes-search-close", panel_id.index()),
                                 Icon::Close,
-                                theme.gutter_foreground,
+                                theme.fold_placeholder_foreground,
                                 theme,
                                 cx.listener(|this, _, window, cx| {
                                     this.toggle_changes_search(window, cx);
@@ -2553,140 +2608,133 @@ impl AeraApp {
                                     let deletions = file.deletions;
                                     let app_handle = app_entity.clone();
 
-                                    div()
-                                        .w_full()
-                                        .px(px(4.0))
-                                        .py(px(0.5))
-                                        .child(
-                                            div()
-                                                .id(("change-row", row_idx))
-                                                .h(px(34.0))
-                                                .w_full()
-                                                .px(px(6.0))
-                                                .rounded(px(6.0))
-                                                .bg(row_bg)
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_1p5()
-                                                .cursor(CursorStyle::PointingHand)
-                                                .hover(move |style| style.bg(hover_bg))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .w(px(12.0))
-                                                                .flex_shrink_0()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .text_xs()
-                                                                .font_weight(gpui::FontWeight::BOLD)
-                                                                .text_color(badge_color)
-                                                                .child(file.status.badge()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .justify_center()
-                                                                .child(
+                                    div().w_full().px(px(4.0)).py(px(0.5)).child(
+                                        div()
+                                            .id(("change-row", row_idx))
+                                            .h(px(34.0))
+                                            .w_full()
+                                            .px(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(row_bg)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1p5()
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(move |style| style.bg(hover_bg))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .w(px(12.0))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(badge_color)
+                                                            .child(file.status.badge()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .justify_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(theme.foreground)
+                                                                    .overflow_hidden()
+                                                                    .text_ellipsis()
+                                                                    .whitespace_nowrap()
+                                                                    .child(file_name),
+                                                            )
+                                                            .when_some(dir_name, |col, dir| {
+                                                                col.child(
                                                                     div()
-                                                                        .text_xs()
-                                                                        .font_weight(
-                                                                            gpui::FontWeight::SEMIBOLD,
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(
+                                                                            theme.gutter_foreground,
                                                                         )
-                                                                        .text_color(theme.foreground)
                                                                         .overflow_hidden()
                                                                         .text_ellipsis()
                                                                         .whitespace_nowrap()
-                                                                        .child(file_name),
+                                                                        .child(dir),
                                                                 )
-                                                                .when_some(dir_name, |col, dir| {
-                                                                    col.child(
-                                                                        div()
-                                                                            .text_size(px(10.5))
-                                                                            .text_color(
-                                                                                theme.gutter_foreground,
-                                                                            )
-                                                                            .overflow_hidden()
-                                                                            .text_ellipsis()
-                                                                            .whitespace_nowrap()
-                                                                            .child(dir),
-                                                                    )
-                                                                }),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .pr(px(14.0))
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .text_xs()
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .when(additions > 0, |el| {
-                                                            el.child(
-                                                                div()
-                                                                    .text_color(gpui::rgb(0x99ffe4))
-                                                                    .child(format!("+{additions}")),
-                                                            )
-                                                        })
-                                                        .when(deletions > 0, |el| {
-                                                            el.child(
-                                                                div()
-                                                                    .text_color(gpui::rgb(0xff8080))
-                                                                    .child(format!("-{deletions}")),
-                                                            )
-                                                        }),
-                                                )
-                                                .on_click(move |_, _, cx| {
-                                                    app_handle.update(cx, |this, cx| {
-                                                        this.workspace
-                                                            .select_item(panel_id, orig_idx);
-                                                        if this.review_state.is_none()
-                                                            && let Some(commit_diff) =
-                                                                &this.commit_diff
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .pr(px(14.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .when(additions > 0, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_color(gpui::rgb(0x99ffe4))
+                                                                .child(format!("+{additions}")),
+                                                        )
+                                                    })
+                                                    .when(deletions > 0, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_color(gpui::rgb(0xff8080))
+                                                                .child(format!("-{deletions}")),
+                                                        )
+                                                    }),
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                app_handle.update(cx, |this, cx| {
+                                                    this.workspace.select_item(panel_id, orig_idx);
+                                                    if this.review_state.is_none()
+                                                        && let Some(commit_diff) = &this.commit_diff
+                                                    {
+                                                        if let Some(f) =
+                                                            commit_diff.files.get(orig_idx)
+                                                            && let Some(excerpt_idx) = commit_diff
+                                                                .multi_buffer
+                                                                .excerpts
+                                                                .iter()
+                                                                .position(|ex| {
+                                                                    ex.file_path == f.path
+                                                                })
                                                         {
-                                                            if let Some(f) =
-                                                                commit_diff.files.get(orig_idx)
-                                                                && let Some(excerpt_idx) =
-                                                                    commit_diff
-                                                                        .multi_buffer
-                                                                        .excerpts
-                                                                        .iter()
-                                                                        .position(|ex| {
-                                                                            ex.file_path == f.path
-                                                                        })
-                                                            {
-                                                                commit_diff.view.update(
-                                                                    cx,
-                                                                    |view, cx| {
-                                                                        view.scroll_to_excerpt(
-                                                                            excerpt_idx,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                            }
-                                                        } else if let Some(f) =
-                                                            this.git_files.get(orig_idx)
-                                                        {
-                                                            let p = f.path.clone();
-                                                            this.scroll_editors_to_file(&p, cx);
+                                                            commit_diff.view.update(
+                                                                cx,
+                                                                |view, cx| {
+                                                                    view.scroll_to_excerpt(
+                                                                        excerpt_idx,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
                                                         }
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        )
+                                                    } else if let Some(f) =
+                                                        this.git_files.get(orig_idx)
+                                                    {
+                                                        let p = f.path.clone();
+                                                        this.scroll_editors_to_file(&p, cx);
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
                                 })
                                 .collect()
                         },
@@ -2793,7 +2841,11 @@ impl AeraApp {
             )
     }
 
-    fn render_files_search_bar(&self, panel_id: PanelId, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_files_search_bar(
+        &self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let theme = self.theme;
         let border_color = theme.gutter_foreground.alpha(0.22);
         div()
@@ -2829,7 +2881,7 @@ impl AeraApp {
                         IconButton::new(
                             ("files-search-close", panel_id.index()),
                             Icon::Close,
-                            theme.gutter_foreground,
+                            theme.fold_placeholder_foreground,
                             theme,
                             cx.listener(|this, _, window, cx| {
                                 this.toggle_files_search(window, cx);
@@ -2901,8 +2953,8 @@ impl AeraApp {
                                     } else {
                                         git_status_map.get(&rel_path).copied()
                                     };
-                                    let is_open =
-                                        !row.entry.is_directory && open_file_paths.contains(&rel_path);
+                                    let is_open = !row.entry.is_directory
+                                        && open_file_paths.contains(&rel_path);
                                     let is_selected = !row.entry.is_directory
                                         && selected_file_path.as_deref() == Some(rel_path.as_str());
                                     render_file_tree_row(
@@ -3015,12 +3067,8 @@ impl AeraApp {
                 app.history.is_loading_more = false;
                 app.history.has_more = new_commits.len() >= HISTORY_BATCH_SIZE;
 
-                let mut existing: HashSet<String> = app
-                    .history
-                    .commits
-                    .iter()
-                    .map(|c| c.hash.clone())
-                    .collect();
+                let mut existing: HashSet<String> =
+                    app.history.commits.iter().map(|c| c.hash.clone()).collect();
                 for commit in new_commits {
                     if existing.insert(commit.hash.clone()) {
                         app.history.commits.push(commit);
@@ -3146,13 +3194,12 @@ impl AeraApp {
                 if app.commit_diff_generation != diff_gen {
                     return;
                 }
-                let (additions, deletions) =
-                    snapshot
-                        .files
-                        .iter()
-                        .fold((0usize, 0usize), |(adds, dels), f| {
-                            (adds + f.additions, dels + f.deletions)
-                        });
+                let (additions, deletions) = snapshot
+                    .files
+                    .iter()
+                    .fold((0usize, 0usize), |(adds, dels), f| {
+                        (adds + f.additions, dels + f.deletions)
+                    });
                 let dm = Arc::new(DisplayMap::new(snapshot.multi_buffer.clone()));
                 let theme = app.multibuffer_theme.clone();
                 let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx));
@@ -3414,7 +3461,7 @@ impl AeraApp {
                         IconButton::new(
                             ("history-search-close", panel_id.index()),
                             Icon::Close,
-                            theme.gutter_foreground,
+                            theme.fold_placeholder_foreground,
                             theme,
                             cx.listener(|this, _, window, cx| {
                                 this.toggle_history_search(window, cx);
@@ -3474,10 +3521,7 @@ impl AeraApp {
             let total_rows = rows.len();
             let app_entity = cx.entity().clone();
             let scroll_for_canvas = scroll_handle.clone();
-            let selected_commit_hash = self
-                .commit_diff
-                .as_ref()
-                .map(|cd| cd.commit.hash.clone());
+            let selected_commit_hash = self.commit_diff.as_ref().map(|cd| cd.commit.hash.clone());
             let working_changes_count = self.git_files.len();
             let graph_visible = self.history.graph_visible;
             let has_more = self.history.has_more;
@@ -3489,7 +3533,7 @@ impl AeraApp {
             let app_commit = app_entity.clone();
             let app_details = app_entity.clone();
             let app_menu = app_entity.clone();
-            let callbacks = Arc::new(HistoryRowCallbacks {
+            let callbacks = Rc::new(HistoryRowCallbacks {
                 on_select_working_changes: Box::new(move |_, cx| {
                     app_wc.update(cx, AeraApp::select_working_changes);
                 }),
@@ -3562,7 +3606,7 @@ impl AeraApp {
                                         graph_visible,
                                         now_secs,
                                         theme,
-                                        Arc::clone(&callbacks),
+                                        &callbacks,
                                     )
                                 })
                                 .collect()
@@ -3609,7 +3653,10 @@ impl AeraApp {
             .filter(|w| {
                 query.is_empty()
                     || w.branch.to_ascii_lowercase().contains(&query)
-                    || w.path.to_string_lossy().to_ascii_lowercase().contains(&query)
+                    || w.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&query)
             })
             .cloned()
             .collect();
@@ -4572,7 +4619,7 @@ impl Render for AeraApp {
             let app_hash = cx.entity().clone();
             let app_msg = cx.entity().clone();
             let app_file = cx.entity().clone();
-            let callbacks = Arc::new(CommitPopoverCallbacks {
+            let callbacks = Rc::new(CommitPopoverCallbacks {
                 on_close: Box::new(move |cx| {
                     app_close.update(cx, AeraApp::close_commit_detail_popover);
                 }),
@@ -4591,7 +4638,7 @@ impl Render for AeraApp {
                     });
                 }),
             });
-            render_commit_detail_popover(popover, self.theme, callbacks)
+            render_commit_detail_popover(popover, self.theme, &callbacks)
         });
 
         let context_menu_element = self.history.context_menu.as_ref().map(|menu| {
@@ -4599,7 +4646,7 @@ impl Render for AeraApp {
             let app_details = cx.entity().clone();
             let app_hash = cx.entity().clone();
             let app_msg = cx.entity().clone();
-            let callbacks = Arc::new(CommitContextMenuCallbacks {
+            let callbacks = Rc::new(CommitContextMenuCallbacks {
                 on_dismiss: Box::new(move |cx| {
                     app_dismiss.update(cx, AeraApp::close_commit_context_menu);
                 }),
@@ -4619,7 +4666,7 @@ impl Render for AeraApp {
                     app_msg.update(cx, AeraApp::close_commit_context_menu);
                 }),
             });
-            render_commit_context_menu(menu, self.theme, callbacks)
+            render_commit_context_menu(menu, self.theme, &callbacks)
         });
 
         div()
@@ -4874,9 +4921,10 @@ fn render_file_tree_row(
                         theme,
                     )),
             )
-            .when(!is_dir && (visuals.is_open || visuals.git_status.is_some()), |el| {
-                el.child(render_file_row_badges(visuals, theme))
-            })
+            .when(
+                !is_dir && (visuals.is_open || visuals.git_status.is_some()),
+                |el| el.child(render_file_row_badges(visuals, theme)),
+            )
             .on_click(move |_, _, cx| {
                 app_handle.update(cx, |this, cx| {
                     if is_dir {

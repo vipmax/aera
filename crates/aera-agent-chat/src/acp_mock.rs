@@ -310,7 +310,7 @@ pub fn stress_tools_notifications(
                 SessionUpdate::ToolCall(
                     ToolCall::new(
                         format!("s1k-{batch_seq}-{i}"),
-                        &format!("Read src/chunk_{}.rs", i % 64),
+                        format!("Read src/chunk_{}.rs", i % 64),
                     )
                     .name("read_file")
                     .kind(ToolKind::Read)
@@ -323,7 +323,7 @@ pub fn stress_tools_notifications(
                 SessionUpdate::ToolCall(
                     ToolCall::new(
                         format!("s1k-{batch_seq}-{i}"),
-                        &format!("Edit src/chunk_{}.rs — optimize layout", i % 64),
+                        format!("Edit src/chunk_{}.rs — optimize layout", i % 64),
                     )
                     .name("edit_file")
                     .kind(ToolKind::Edit)
@@ -342,7 +342,7 @@ pub fn stress_tools_notifications(
                 SessionUpdate::ToolCall(
                     ToolCall::new(
                         format!("s1k-{batch_seq}-{i}"),
-                        &format!("sed -n '1,40p' src/blocks_ui.rs # step {}", i + 1),
+                        format!("sed -n '1,40p' src/blocks_ui.rs # step {}", i + 1),
                     )
                     .name("shell")
                     .kind(ToolKind::Execute)

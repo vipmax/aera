@@ -31,7 +31,9 @@ impl std::fmt::Debug for RepoWatcher {
 
 impl RepoWatcher {
     pub fn start(repo_root: PathBuf) -> Option<(Self, async_channel::Receiver<RepoWatchEvent>)> {
-        let canonical_root = repo_root.canonicalize().unwrap_or_else(|_| repo_root.clone());
+        let canonical_root = repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| repo_root.clone());
         let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<Event>>();
         let (out_tx, out_rx) = async_channel::unbounded::<RepoWatchEvent>();
 
@@ -40,9 +42,7 @@ impl RepoWatcher {
         })
         .ok()?;
 
-        watcher
-            .watch(&repo_root, RecursiveMode::Recursive)
-            .ok()?;
+        watcher.watch(&repo_root, RecursiveMode::Recursive).ok()?;
 
         let handle = std::thread::Builder::new()
             .name("aera-repo-watcher".into())

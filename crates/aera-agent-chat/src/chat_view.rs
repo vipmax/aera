@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -13,9 +14,10 @@ use crate::avatar_settings::{
 use agent_client_protocol::v1::schema::{ContentBlock, ImageContent, SessionId, TextContent};
 use gpui::{
     Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
-    Focusable as _, FontWeight, Image, ImageFormat, IntoElement, KeyBinding, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, Pixels, Point, SharedString, Subscription,
-    Window, WindowControlArea, actions, anchored, deferred, div, list, prelude::*, px,
+    Focusable as _, FontWeight, HighlightStyle, Hsla, Image, ImageFormat, IntoElement, KeyBinding,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, Pixels, Point, SharedString,
+    Subscription, Window, WindowControlArea, actions, anchored, deferred, div, list, prelude::*,
+    px,
 };
 
 use crate::acp_client::{
@@ -26,7 +28,9 @@ use crate::blocks_ui::AuraState;
 use crate::chat_search::{ChatSearchResults, ChatSearchState, recompute_matches};
 use crate::chat_selection::SelectionMode;
 use crate::model::{AuthorRole, ChatSessionModel, ListOp};
-use crate::selection::{ChatSelection, PostListSync, PrepaintReset, RenderedTextBlock};
+use crate::selection::{
+    ChatSelection, MarkdownLink, PostListSync, PrepaintReset, RenderedTextBlock,
+};
 use crate::text_input::{Down, Newline, PromptInput, PromptPart, Submit, SubmitPrompt, Up};
 use crate::theme_vesper as v;
 
@@ -104,6 +108,27 @@ pub struct ReviewDiffsRequested {
 
 impl EventEmitter<ReviewDiffsRequested> for ChatView {}
 
+pub type RenderedRowBounds = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
+
+pub(crate) const CHAT_LIST_OVERDRAW: Pixels = px(120.);
+
+pub(crate) struct CachedTextBlock {
+    pub(crate) source: String,
+    pub(crate) is_heading: bool,
+    pub(crate) base_color: Hsla,
+    pub(crate) bold_color: Hsla,
+    pub(crate) plain: SharedString,
+    pub(crate) highlights: Vec<(Range<usize>, HighlightStyle)>,
+    pub(crate) links: Vec<MarkdownLink>,
+}
+
+pub(crate) struct CachedCodeBlock {
+    pub(crate) raw_text: SharedString,
+    pub(crate) code_lang: String,
+    pub(crate) lang_upper: SharedString,
+    pub(crate) highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
+
 pub struct ChatView {
     pub model: ChatSessionModel,
     pub list_state: ListState,
@@ -116,7 +141,7 @@ pub struct ChatView {
     pub drag_pos: Option<Point<Pixels>>,
     pub autoscroll_active: bool,
     pub rendered_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
-    pub rendered_row_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
+    pub rendered_row_bounds: RenderedRowBounds,
     pub(crate) last_render_sticky: StickyAvatarState,
     pub last_render_scrolled_up: bool,
     pub agent_avatar: Arc<Image>,
@@ -144,8 +169,11 @@ pub struct ChatView {
     pub(crate) tool_multibuffers:
         RefCell<BTreeMap<u64, (usize, Entity<aera_multibuffer::MultiBufferView>)>>,
     pub(crate) tool_mb_theme: Arc<aera_multibuffer::MultiBufferTheme>,
+    pub(crate) text_render_cache: RefCell<HashMap<u64, CachedTextBlock>>,
+    pub(crate) code_render_cache: RefCell<HashMap<u64, CachedCodeBlock>>,
     show_titlebar: bool,
-    is_top_aligned: bool,
+    pub(crate) is_top_aligned: bool,
+    follow_tail_on_overflow: bool,
     scroll_handler_attached: bool,
     pub is_connecting: bool,
     pub connecting_tick: u8,
@@ -192,7 +220,8 @@ impl ChatView {
         self.apply_ops(vec![op]);
         if !self.model.items.is_empty() {
             let total = self.model.items.len() + 1;
-            self.list_state = ListState::new(total, ListAlignment::Bottom, px(400.)).measure_all();
+            self.list_state =
+                ListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW).measure_all();
             self.is_top_aligned = false;
             self.scroll_handler_attached = false;
         }
@@ -255,7 +284,8 @@ impl ChatView {
         model.load_initial_demo();
 
         let total_rows = model.items.len() + 1;
-        let list_state = ListState::new(total_rows, ListAlignment::Bottom, px(400.)).measure_all();
+        let list_state =
+            ListState::new(total_rows, ListAlignment::Bottom, CHAT_LIST_OVERDRAW).measure_all();
 
         let input_state = cx.new(|cx| PromptInput::new("Ask anything…", cx));
 
@@ -312,8 +342,11 @@ impl ChatView {
             saved_config_options: BTreeMap::new(),
             tool_multibuffers: RefCell::new(BTreeMap::new()),
             tool_mb_theme: Arc::new(tool_multibuffer_theme()),
+            text_render_cache: RefCell::new(HashMap::new()),
+            code_render_cache: RefCell::new(HashMap::new()),
             show_titlebar: true,
             is_top_aligned: false,
+            follow_tail_on_overflow: false,
             scroll_handler_attached: false,
             is_connecting: false,
             connecting_tick: 0,
@@ -327,17 +360,13 @@ impl ChatView {
         }
     }
 
-    pub fn new_acp(
-        config: AcpLaunchConfig,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new_acp(config: AcpLaunchConfig, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut model = ChatSessionModel::default();
         model.config_options.clear();
         model.context_usage = None;
         model.status_text = "Connecting…".to_string();
 
-        let list_state = ListState::new(1, ListAlignment::Top, px(400.)).measure_all();
+        let list_state = ListState::new(1, ListAlignment::Top, CHAT_LIST_OVERDRAW).measure_all();
 
         let input_state = cx.new(|cx| PromptInput::new("Ask anything…", cx));
         let sub_submit = cx.subscribe(&input_state, |this, _, _: &SubmitPrompt, cx| {
@@ -433,8 +462,11 @@ impl ChatView {
             saved_config_options: BTreeMap::new(),
             tool_multibuffers: RefCell::new(BTreeMap::new()),
             tool_mb_theme: Arc::new(tool_multibuffer_theme()),
+            text_render_cache: RefCell::new(HashMap::new()),
+            code_render_cache: RefCell::new(HashMap::new()),
             show_titlebar: false,
             is_top_aligned: true,
+            follow_tail_on_overflow: false,
             scroll_handler_attached: false,
             is_connecting: true,
             connecting_tick: 0,
@@ -514,6 +546,14 @@ impl ChatView {
                     return;
                 }
                 let ops = self.model.apply_acp_notification(notif);
+                self.apply_ops(ops);
+            }
+            AcpEvent::FsWrite {
+                path,
+                old_text,
+                new_text,
+            } => {
+                let ops = self.model.apply_fs_write(&path, old_text, new_text);
                 self.apply_ops(ops);
             }
             AcpEvent::PermissionPrompt {
@@ -606,11 +646,7 @@ impl ChatView {
         }
     }
 
-    fn start_aura_fade_if_needed(
-        &mut self,
-        prev_active_turn: Option<i32>,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_aura_fade_if_needed(&mut self, prev_active_turn: Option<i32>, cx: &mut Context<Self>) {
         let Some(turn_id) = prev_active_turn else {
             return;
         };
@@ -861,12 +897,19 @@ impl ChatView {
         }
         if self.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
             let total = self.model.items.len() + 1;
+            let prev_top = self.list_state.logical_scroll_top();
+            let follow_tail = self.model.is_streaming || self.follow_tail_on_overflow;
+            self.follow_tail_on_overflow = false;
             let bottom_state =
-                ListState::new(total, ListAlignment::Bottom, px(400.)).measure_all();
+                ListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW).measure_all();
             self.list_state = bottom_state;
             self.is_top_aligned = false;
             self.attach_scroll_handler(cx);
-            self.scroll_to_end();
+            if follow_tail {
+                self.scroll_to_end();
+            } else {
+                self.list_state.scroll_to(prev_top);
+            }
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
@@ -878,8 +921,10 @@ impl ChatView {
             && self.list_state.max_offset_for_scrollbar().y <= px(0.)
         {
             let total = self.model.items.len() + 1;
-            self.list_state = ListState::new(total, ListAlignment::Top, px(400.)).measure_all();
+            self.list_state =
+                ListState::new(total, ListAlignment::Top, CHAT_LIST_OVERDRAW).measure_all();
             self.is_top_aligned = true;
+            self.follow_tail_on_overflow = false;
             self.attach_scroll_handler(cx);
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
@@ -887,6 +932,7 @@ impl ChatView {
             });
             return;
         }
+        self.follow_tail_on_overflow = false;
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
 
@@ -898,7 +944,7 @@ impl ChatView {
         }
     }
 
-    pub fn apply_ops(&self, ops: Vec<ListOp>) {
+    pub fn apply_ops_raw(&self, ops: Vec<ListOp>) {
         for op in ops {
             match op {
                 ListOp::Splice { range, count } => self.list_state.splice(range, count),
@@ -912,9 +958,17 @@ impl ChatView {
                         self.list_state.scroll_to(prev_top);
                     }
                 }
-                ListOp::Reset(count) => self.list_state.reset(count + 1),
+                ListOp::Reset(count) => {
+                    self.text_render_cache.borrow_mut().clear();
+                    self.code_render_cache.borrow_mut().clear();
+                    self.list_state.reset(count + 1);
+                }
             }
         }
+    }
+
+    pub fn apply_ops(&self, ops: Vec<ListOp>) {
+        self.apply_ops_raw(ops);
     }
 
     pub fn current_scroll_y(&self) -> Pixels {
@@ -938,6 +992,7 @@ impl ChatView {
     }
 
     pub fn scroll_to_end(&mut self) {
+        self.follow_tail_on_overflow = true;
         let total = self.model.items.len() + 1;
         if self.list_state.viewport_bounds().size.height > px(1.) {
             // For `ListAlignment::Bottom`, setting scrollbar offset to bottom clears
@@ -975,8 +1030,16 @@ impl ChatView {
     pub fn toggle_expanded(&mut self, idx: usize, cx: &mut Context<Self>) {
         let old_list_count = self.model.items.len() + 1;
         let top = self.list_state.logical_scroll_top();
+        let prev_max_y = self.list_state.max_offset_for_scrollbar().y;
+        let vp = self.list_state.viewport_bounds();
+        let was_expanded = self.model.items.get(idx).is_some_and(|b| b.expanded);
+        let idx_in_view = self
+            .rendered_row_bounds
+            .borrow()
+            .iter()
+            .any(|&(row_ix, _)| row_ix == idx);
+
         let anchor = if top.item_ix >= old_list_count {
-            let vp = self.list_state.viewport_bounds();
             self.rendered_row_bounds
                 .borrow()
                 .iter()
@@ -989,10 +1052,62 @@ impl ChatView {
             None
         };
 
+        // Estimate height removed when collapsing so we can switch from `ListAlignment::Bottom`
+        // to `ListAlignment::Top` synchronously before painting, avoiding a 1-frame top void.
+        let estimated_removed_h = if !self.is_top_aligned && was_expanded && vp.size.height > px(1.)
+        {
+            if self
+                .model
+                .items
+                .get(idx)
+                .is_some_and(|b| b.kind == crate::model::BlockKind::ToolGroup)
+            {
+                let gid = self.model.items[idx].group_id;
+                let mut end_ix = idx + 1;
+                while self.model.items.get(end_ix).is_some_and(|b| {
+                    b.kind == crate::model::BlockKind::ToolCall && b.group_id == gid
+                }) {
+                    end_ix += 1;
+                }
+                ((idx + 1)..end_ix)
+                    .map(|i| {
+                        self.list_state
+                            .bounds_for_item(i)
+                            .map(|b| b.size.height)
+                            .unwrap_or(px(28.))
+                    })
+                    .fold(px(0.), |a, b| a + b)
+            } else {
+                self.list_state
+                    .bounds_for_item(idx)
+                    .map(|b| (b.size.height - px(28.)).max(px(0.)))
+                    .unwrap_or(px(0.))
+            }
+        } else {
+            px(0.)
+        };
+
         let ops = self.model.toggle_expanded(idx);
         self.apply_ops(ops);
         let new_list_count = self.model.items.len() + 1;
+
+        if !self.is_top_aligned && was_expanded && prev_max_y <= estimated_removed_h {
+            self.list_state =
+                ListState::new(new_list_count, ListAlignment::Top, CHAT_LIST_OVERDRAW)
+                    .measure_all();
+            self.is_top_aligned = true;
+            self.follow_tail_on_overflow = false;
+            self.scroll_handler_attached = false;
+            cx.notify();
+            return;
+        }
+
         if let Some(mut offset) = anchor {
+            if !idx_in_view && idx < offset.item_ix {
+                self.scroll_to_end();
+                cx.notify();
+                return;
+            }
             if new_list_count < old_list_count {
                 let removed = old_list_count - new_list_count;
                 if offset.item_ix > idx + removed {
@@ -1075,9 +1190,9 @@ impl ChatView {
         } else {
             let text_summary: String = parts
                 .into_iter()
-                .filter_map(|p| match p {
-                    PromptPart::Text(t) => Some(t),
-                    PromptPart::Image(_) => Some("[image]".to_string()),
+                .map(|p| match p {
+                    PromptPart::Text(t) => t,
+                    PromptPart::Image(_) => "[image]".to_string(),
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -1160,11 +1275,11 @@ impl ChatView {
             // hands off cleanly to the next turn at `y == sticky_top` with zero jump.
             let mut ix = top.item_ix;
             while ix + 1 < list_count {
-                if let Some(next_b) = self.row_bounds(ix + 1) {
-                    if next_b.origin.y - vp.origin.y <= sticky_top {
-                        ix += 1;
-                        continue;
-                    }
+                if let Some(next_b) = self.row_bounds(ix + 1)
+                    && next_b.origin.y - vp.origin.y <= sticky_top
+                {
+                    ix += 1;
+                    continue;
                 }
                 break;
             }
@@ -1740,12 +1855,7 @@ impl ChatView {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .w(px(190.))
-                    .min_w_0()
-                    .child(self.search.input.clone()),
-            )
+            .child(div().w(px(190.)).min_w_0().child(self.search.input.clone()))
             .child(
                 div()
                     .w(px(52.))
@@ -1833,8 +1943,8 @@ impl Render for ChatView {
             entity.update(cx, |this, cx| {
                 if idx == this.model.items.len() {
                     this.render_composer_row(cx)
-                } else if let Some(item) = this.model.items.get(idx).cloned() {
-                    this.render_row(idx, &item, &sticky_for_list, resolved_sel, cx)
+                } else if let Some(item) = this.model.items.get(idx) {
+                    this.render_row(idx, item, &sticky_for_list, resolved_sel, cx)
                 } else {
                     div().into_any_element()
                 }
@@ -1861,18 +1971,14 @@ impl Render for ChatView {
             AuraState::Hidden
         };
         let sticky_avatar_el = if sticky.is_sticking {
-            Some(
-                div()
-                    .absolute()
-                    .left(px(18.))
-                    .top(sticky.sticky_y)
-                    .child(self.render_avatar_with_aura(
-                        &sticky.active_role,
-                        sticky_aura_state,
-                        "chat-sticky-aura",
-                        cx,
-                    )),
-            )
+            Some(div().absolute().left(px(18.)).top(sticky.sticky_y).child(
+                self.render_avatar_with_aura(
+                    &sticky.active_role,
+                    sticky_aura_state,
+                    "chat-sticky-aura",
+                    cx,
+                ),
+            ))
         } else {
             None
         };
@@ -1882,11 +1988,13 @@ impl Render for ChatView {
             .on_action(|_: &CloseWindow, window, _| {
                 window.remove_window();
             })
-            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
-                this.input_state.update(cx, |input, cx| {
-                    input.insert_image_paths(paths, window, cx);
-                });
-            }))
+            .on_drop(
+                cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.input_state.update(cx, |input, cx| {
+                        input.insert_image_paths(paths, window, cx);
+                    });
+                }),
+            )
             .size_full()
             .min_w_0()
             .min_h_0()

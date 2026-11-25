@@ -1,8 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Window};
+use gpui::{
+    App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Window,
+};
 
 use crate::acp_client::AcpLaunchConfig;
 use crate::acp_profiles::base_profiles_dir;
@@ -29,9 +31,18 @@ pub struct SavedAgentSession {
     pub updated_at: i64,
 }
 
+pub type LoadSavedSessionsFn = Arc<dyn Fn(&[String]) -> Vec<SavedAgentSession> + Send + Sync>;
+pub type LoadSavedSessionItemsFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub type SearchSavedSessionSnippetsFn =
+    Arc<dyn Fn(&[String], &str) -> Vec<(String, String)> + Send + Sync>;
+pub type SaveSettingFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
+pub type CreateWorktreeFn = Arc<dyn Fn(&Path) -> Result<WorktreeOption, String> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SessionPersistenceCallbacks {
-    pub load: Arc<dyn Fn(&[String]) -> Vec<SavedAgentSession> + Send + Sync>,
+    pub load: LoadSavedSessionsFn,
+    pub load_items: LoadSavedSessionItemsFn,
+    pub search_snippets: SearchSavedSessionSnippetsFn,
     pub save: Arc<dyn Fn(&SavedAgentSession) + Send + Sync>,
     pub delete: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -65,6 +76,9 @@ pub struct AgentSession {
     pub agent: Option<InstalledAgent>,
     pub cwd: PathBuf,
     pub created_at: i64,
+    pub updated_at: i64,
+    pub(super) activity_seq: u64,
+    pub(super) last_seen_msg_count: usize,
     pub last_persisted_count: usize,
     pub chat: Entity<ChatView>,
 }
@@ -148,15 +162,16 @@ pub struct AgentSessionStore {
     show_all_projects_sessions: bool,
     session_persistence: Option<SessionPersistenceCallbacks>,
     next_id: usize,
+    next_activity_seq: u64,
     installed_agents: Vec<InstalledAgent>,
     selected_profiles: BTreeMap<String, String>,
     settings: BTreeMap<String, String>,
-    on_save_setting: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+    on_save_setting: Option<SaveSettingFn>,
     repo_name: String,
     pub(super) default_cwd: Option<PathBuf>,
     worktrees: Vec<WorktreeOption>,
     pub(super) work_in: Option<WorkInTarget>,
-    on_create_worktree: Option<Arc<dyn Fn(&Path) -> Result<WorktreeOption, String> + Send + Sync>>,
+    on_create_worktree: Option<CreateWorktreeFn>,
     registry_agents: Vec<ACPRegistryAgentEntry>,
     registry_icon_paths: BTreeMap<String, SharedString>,
     registry_fetched_at: u64,
@@ -188,7 +203,7 @@ impl AgentSessionStore {
 
     fn build(
         settings: BTreeMap<String, String>,
-        on_save_setting: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+        on_save_setting: Option<SaveSettingFn>,
         cx: &mut Context<Self>,
     ) -> Self {
         let installed_agents = settings
@@ -221,6 +236,7 @@ impl AgentSessionStore {
             show_all_projects_sessions: false,
             session_persistence: None,
             next_id: 1,
+            next_activity_seq: 0,
             installed_agents,
             selected_profiles,
             settings,
@@ -290,6 +306,22 @@ impl AgentSessionStore {
         &self.sessions
     }
 
+    pub fn sessions_by_recent(&self) -> Vec<&AgentSession> {
+        let mut list: Vec<&AgentSession> = self.sessions.iter().collect();
+        list.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.activity_seq.cmp(&a.activity_seq))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        list
+    }
+
+    fn bump_activity_seq(&mut self) -> u64 {
+        self.next_activity_seq = self.next_activity_seq.wrapping_add(1);
+        self.next_activity_seq
+    }
+
     pub fn saved_sessions(&self) -> &[SavedAgentSession] {
         &self.saved_sessions
     }
@@ -338,7 +370,43 @@ impl AgentSessionStore {
         }
     }
 
+    pub fn search_saved_session_snippets(&self, query_lower: &str) -> HashMap<String, String> {
+        if query_lower.is_empty() {
+            return HashMap::new();
+        }
+        let Some(cb) = &self.session_persistence else {
+            return HashMap::new();
+        };
+        let cwds = if self.show_all_projects_sessions {
+            Vec::new()
+        } else {
+            self.project_cwds()
+        };
+        (cb.search_snippets)(&cwds, query_lower)
+            .into_iter()
+            .collect()
+    }
+
     pub fn delete_saved_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        let matching_running_ids: Vec<usize> = self
+            .sessions
+            .iter()
+            .filter(|s| s.persistent_id.as_deref() == Some(id))
+            .map(|s| s.id)
+            .collect();
+        for sid in &matching_running_ids {
+            if let Some(session) = self.sessions.iter().find(|s| s.id == *sid) {
+                let chat = session.chat.clone();
+                chat.update(cx, |view, _| view.shutdown());
+            }
+        }
+        if !matching_running_ids.is_empty() {
+            self.sessions
+                .retain(|s| !matching_running_ids.contains(&s.id));
+            self._chat_subscriptions
+                .retain(|(sid, _)| !matching_running_ids.contains(sid));
+        }
+
         self.saved_sessions.retain(|s| s.id != id);
         if let Some(cb) = &self.session_persistence {
             (cb.delete)(id);
@@ -376,17 +444,29 @@ impl AgentSessionStore {
             return;
         };
 
+        let mut activity_bumped = false;
         let needs_persist = {
+            let next_seq = self.next_activity_seq.wrapping_add(1);
             let sess = &mut self.sessions[ix];
             if sess.agent.is_some() && !is_connecting && !acp_sid.is_empty() {
                 sess.persistent_id = Some(acp_sid);
             } else if sess.agent.is_none() && sess.persistent_id.is_none() {
                 sess.persistent_id = Some(format!("mock-{}", sess.short_id));
             }
+            if msg_count != sess.last_seen_msg_count {
+                sess.last_seen_msg_count = msg_count;
+                sess.updated_at = unix_now_secs();
+                sess.activity_seq = next_seq;
+                activity_bumped = true;
+            }
             let first_save = sess.last_persisted_count == 0;
             let finished_update = !is_streaming && msg_count != sess.last_persisted_count;
             sess.persistent_id.is_some() && (first_save || finished_update)
         };
+        if activity_bumped {
+            self.next_activity_seq = self.next_activity_seq.wrapping_add(1);
+            cx.notify();
+        }
 
         if needs_persist {
             self.persist_session_by_id(session_id, cx);
@@ -428,7 +508,7 @@ impl AgentSessionStore {
             )
         };
 
-        let record = SavedAgentSession {
+        let mut record = SavedAgentSession {
             id: persistent_id.clone(),
             agent_id,
             agent_name: sess.agent_name.to_string(),
@@ -446,6 +526,8 @@ impl AgentSessionStore {
         if let Some(cb) = &self.session_persistence {
             (cb.save)(&record);
         }
+        // Keep only metadata in `saved_sessions`; `items_json` is loaded lazily on open.
+        record.items_json = String::new();
 
         let project_cwds = self.project_cwds();
         if self.show_all_projects_sessions
@@ -636,12 +718,7 @@ impl AgentSessionStore {
         cx.notify();
     }
 
-    pub fn rename_profile(
-        &mut self,
-        agent_id: &str,
-        new_name: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn rename_profile(&mut self, agent_id: &str, new_name: &str, cx: &mut Context<Self>) {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
             return;
@@ -668,10 +745,9 @@ impl AgentSessionStore {
         let agents = self.registry_agents.clone();
         let icons_dir = default_registry_icons_dir();
         cx.spawn(async move |this, cx| {
-            let paths = run_on_tokio(async move {
-                download_registry_icons(&agents, &icons_dir).await
-            })
-            .await;
+            let paths =
+                run_on_tokio(async move { download_registry_icons(&agents, &icons_dir).await })
+                    .await;
             let _ = this.update(cx, |store, cx| {
                 for (id, path) in paths {
                     store
@@ -753,7 +829,8 @@ impl AgentSessionStore {
             let bytes = if ev.value.is_empty() {
                 ChatView::default_user_avatar_bytes().to_vec()
             } else {
-                std::fs::read(&ev.value).unwrap_or_else(|_| ChatView::default_user_avatar_bytes().to_vec())
+                std::fs::read(&ev.value)
+                    .unwrap_or_else(|_| ChatView::default_user_avatar_bytes().to_vec())
             };
             for sess in &self.sessions {
                 let b = bytes.clone();
@@ -767,7 +844,8 @@ impl AgentSessionStore {
             let bytes = if ev.value.is_empty() {
                 ChatView::default_agent_avatar_bytes().to_vec()
             } else {
-                std::fs::read(&ev.value).unwrap_or_else(|_| ChatView::default_agent_avatar_bytes().to_vec())
+                std::fs::read(&ev.value)
+                    .unwrap_or_else(|_| ChatView::default_agent_avatar_bytes().to_vec())
             };
             let new_paths = self.saved_agent_avatar_paths();
             for sess in &self.sessions {
@@ -828,6 +906,8 @@ impl AgentSessionStore {
         });
 
         let cwd = self.default_cwd.clone().unwrap_or_default();
+        let now = unix_now_secs();
+        let activity_seq = self.bump_activity_seq();
         self.sessions.push(AgentSession {
             id,
             short_id: short_id.clone(),
@@ -836,7 +916,10 @@ impl AgentSessionStore {
             profile: SharedString::from("Default"),
             agent: None,
             cwd,
-            created_at: unix_now_secs(),
+            created_at: now,
+            updated_at: now,
+            activity_seq,
+            last_seen_msg_count: 0,
             last_persisted_count: 0,
             chat,
         });
@@ -897,6 +980,8 @@ impl AgentSessionStore {
             cx.emit(ev.clone());
         });
 
+        let now = unix_now_secs();
+        let activity_seq = self.bump_activity_seq();
         self.sessions.push(AgentSession {
             id,
             short_id,
@@ -905,7 +990,10 @@ impl AgentSessionStore {
             profile: SharedString::from(agent.profile_display_name()),
             agent: Some(agent.clone()),
             cwd,
-            created_at: unix_now_secs(),
+            created_at: now,
+            updated_at: now,
+            activity_seq,
+            last_seen_msg_count: 0,
             last_persisted_count: 0,
             chat,
         });
@@ -964,13 +1052,21 @@ impl AgentSessionStore {
         let saved_config = self.config_options_for(&saved.agent_id);
         let agent_id_for_sub = saved.agent_id.clone();
 
+        let restored_json = if !saved.items_json.is_empty() {
+            saved.items_json.clone()
+        } else if let Some(cb) = &self.session_persistence {
+            (cb.load_items)(&saved.id).unwrap_or_default()
+        } else {
+            String::new()
+        };
+
         let chat = if let Some(ref agent) = matched_agent {
             let mut launch_cfg = AcpLaunchConfig::from_installed(agent, cwd.clone());
             launch_cfg.resume_session_id = Some(saved.id.clone());
             let agent_id_str = agent.id.clone();
             let agent_label_str = agent.name.clone();
             let sid = saved.id.clone();
-            let json = saved.items_json.clone();
+            let json = restored_json;
             cx.new(|cx| {
                 ChatView::new_acp(launch_cfg, window, cx)
                     .with_titlebar(false)
@@ -987,7 +1083,7 @@ impl AgentSessionStore {
             })
         } else {
             let sid = saved.id.clone();
-            let json = saved.items_json.clone();
+            let json = restored_json;
             let agent_id_str = saved.agent_id.clone();
             let agent_label_str = saved.agent_name.clone();
             cx.new(|cx| {
@@ -1020,6 +1116,7 @@ impl AgentSessionStore {
             cx.emit(ev.clone());
         });
 
+        let activity_seq = self.bump_activity_seq();
         self.sessions.push(AgentSession {
             id,
             short_id,
@@ -1029,6 +1126,9 @@ impl AgentSessionStore {
             agent: matched_agent,
             cwd,
             created_at: saved.created_at,
+            updated_at: saved.updated_at,
+            activity_seq,
+            last_seen_msg_count: saved.message_count,
             last_persisted_count: saved.message_count,
             chat,
         });
@@ -1068,8 +1168,7 @@ impl AgentSessionStore {
         let cache_fresh = self.registry_fetched_at > 0 && is_cache_fresh(self.registry_fetched_at);
         cx.spawn(async move |this, cx| {
             let result = run_on_tokio(async move {
-                fetch_registry(DEFAULT_REGISTRY_URL, cached, cache_fresh, force_refresh)
-                    .await
+                fetch_registry(DEFAULT_REGISTRY_URL, cached, cache_fresh, force_refresh).await
             })
             .await;
 
@@ -1094,11 +1193,7 @@ impl AgentSessionStore {
     }
 
     /// Installs an agent from the ACP Registry (npx or native binary download).
-    pub fn install_from_registry(
-        &mut self,
-        entry: ACPRegistryAgentEntry,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn install_from_registry(&mut self, entry: ACPRegistryAgentEntry, cx: &mut Context<Self>) {
         if self.installing_agent_id.is_some() {
             return;
         }
@@ -1123,10 +1218,9 @@ impl AgentSessionStore {
 
         let bin_dir = default_bin_dir();
         let main_task = cx.spawn(async move |this, cx| {
-            let result = run_on_tokio(async move {
-                install_agent(&entry, &bin_dir, Some(prog_tx)).await
-            })
-            .await;
+            let result =
+                run_on_tokio(async move { install_agent(&entry, &bin_dir, Some(prog_tx)).await })
+                    .await;
 
             let _ = this.update(cx, |store, cx| {
                 store.installing_agent_id = None;
@@ -1162,7 +1256,8 @@ impl AgentSessionStore {
         profile_name: &str,
         cx: &mut Context<Self>,
     ) -> Result<InstalledAgent, String> {
-        let existing_ids: Vec<String> = self.installed_agents.iter().map(|a| a.id.clone()).collect();
+        let existing_ids: Vec<String> =
+            self.installed_agents.iter().map(|a| a.id.clone()).collect();
         let new_agent = base_agent.duplicating_with_profile(profile_name, &existing_ids);
         let root_id = new_agent.root_agent_id();
         if let Some(existing) = self
@@ -1220,9 +1315,11 @@ impl AgentSessionStore {
     }
 
     pub fn is_agent_in_active_use(&self, agent_id: &str) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| s.agent.as_ref().is_some_and(|a| a.root_agent_id() == agent_id))
+        self.sessions.iter().any(|s| {
+            s.agent
+                .as_ref()
+                .is_some_and(|a| a.root_agent_id() == agent_id)
+        })
     }
 
     fn apply_installed_agent_update(&mut self, updated: InstalledAgent) {
@@ -1265,10 +1362,7 @@ impl AgentSessionStore {
         self._auto_update_task = Some(task);
     }
 
-    async fn run_auto_update_pass(
-        this: &gpui::WeakEntity<Self>,
-        cx: &mut gpui::AsyncApp,
-    ) {
+    async fn run_auto_update_pass(this: &gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
         let Ok((cached, cache_fresh)) = this.read_with(cx, |store, _| {
             let cached = store.registry_agents.clone();
             let cache_fresh =
@@ -1347,4 +1441,3 @@ impl AgentSessionStore {
         }
     }
 }
-

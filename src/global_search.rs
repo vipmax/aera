@@ -8,8 +8,8 @@ use aera_multibuffer::{
     update_project_search_files,
 };
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Styled, Subscription, Task, Window, div,
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Styled, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px, rgba,
 };
 
@@ -45,7 +45,7 @@ impl std::fmt::Debug for GlobalSearchState {
             .field("query", &self.query)
             .field("is_searching", &self.is_searching)
             .field("total_files_matched", &self.total_files_matched)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -174,12 +174,15 @@ impl AeraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.workspace.panel(panel_id).content != Some(PanelContent::Editor) {
-            self.ensure_editor_panel_visible(cx);
-        } else if !self.workspace.panel(panel_id).visible {
-            self.workspace.toggle(panel_id);
-            self.workspace.save();
-        }
+        let panel_id = if self.workspace.panel(panel_id).content == Some(PanelContent::Editor) {
+            if !self.workspace.panel(panel_id).visible {
+                self.workspace.toggle(panel_id);
+                self.workspace.save();
+            }
+            panel_id
+        } else {
+            self.ensure_editor_panel_visible(cx)
+        };
 
         let selected = self.editor_panels[panel_id.index()]
             .as_ref()
@@ -205,7 +208,7 @@ impl AeraApp {
         gs.active = true;
         let query_input = gs.query_input.clone();
         if let Some(sel) = selected {
-            gs.query.query = sel.clone();
+            gs.query.query.clone_from(&sel);
             query_input.update(cx, |input, cx| {
                 input.set_value(sel, cx);
                 input.select_all_text(cx);
@@ -246,11 +249,7 @@ impl AeraApp {
         self.trigger_global_search_with_jump(panel_id, delay_ms, true, cx);
     }
 
-    pub(crate) fn refresh_global_search_full(
-        &mut self,
-        panel_id: PanelId,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn refresh_global_search_full(&mut self, panel_id: PanelId, cx: &mut Context<Self>) {
         self.trigger_global_search_with_jump(panel_id, 150, false, cx);
     }
 
@@ -407,8 +406,7 @@ impl AeraApp {
         }
         let (total, _) = gs.view.read(cx).search_match_status();
         if gs.last_submitted_query.as_ref() == Some(&gs.query) && total > 0 {
-            gs.view
-                .update(cx, |v, cx| v.step_search_match(forward, cx));
+            gs.view.update(cx, |v, cx| v.step_search_match(forward, cx));
         } else {
             self.trigger_global_search(panel_id, 0, cx);
         }
@@ -507,15 +505,13 @@ impl AeraApp {
             .gap(px(6.0))
             .capture_action(cx.listener(move |this, _: &Up, _, cx| {
                 if let Some(gs) = &this.global_searches[idx] {
-                    gs.view
-                        .update(cx, |v, cx| v.step_search_match(false, cx));
+                    gs.view.update(cx, |v, cx| v.step_search_match(false, cx));
                 }
                 cx.stop_propagation();
             }))
             .capture_action(cx.listener(move |this, _: &Down, _, cx| {
                 if let Some(gs) = &this.global_searches[idx] {
-                    gs.view
-                        .update(cx, |v, cx| v.step_search_match(true, cx));
+                    gs.view.update(cx, |v, cx| v.step_search_match(true, cx));
                 }
                 cx.stop_propagation();
             }))

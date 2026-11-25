@@ -41,17 +41,24 @@ pub struct RenderedTextBlock {
     pub links: Vec<MarkdownLink>,
 }
 
+type RowBoundsRegistry = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
+type TextBlocksRegistry = Rc<RefCell<Vec<RenderedTextBlock>>>;
+type MouseMoveCallback = Box<dyn FnMut(&MouseMoveEvent, &mut Window, &mut App) + 'static>;
+type MouseUpCallback = Box<dyn FnMut(&MouseUpEvent, &mut Window, &mut App) + 'static>;
+type PrepaintCallback = Box<dyn FnMut(&mut Window, &mut App) + 'static>;
+pub type HighlightRuns = Vec<(Range<usize>, HighlightStyle)>;
+
 pub struct PrepaintReset {
-    registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
-    row_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
-    on_move: Option<Box<dyn FnMut(&MouseMoveEvent, &mut Window, &mut App) + 'static>>,
-    on_up: Option<Box<dyn FnMut(&MouseUpEvent, &mut Window, &mut App) + 'static>>,
+    registry: TextBlocksRegistry,
+    row_bounds: RowBoundsRegistry,
+    on_move: Option<MouseMoveCallback>,
+    on_up: Option<MouseUpCallback>,
 }
 
 impl PrepaintReset {
     pub fn new(
-        registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
-        row_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
+        registry: TextBlocksRegistry,
+        row_bounds: RowBoundsRegistry,
         on_move: impl FnMut(&MouseMoveEvent, &mut Window, &mut App) + 'static,
         on_up: impl FnMut(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
@@ -129,7 +136,7 @@ impl Element for PrepaintReset {
 pub struct PostListSync {
     list_state: ListState,
     show_scrollbar: bool,
-    on_prepaint: Option<Box<dyn FnMut(&mut Window, &mut App) + 'static>>,
+    on_prepaint: Option<PrepaintCallback>,
 }
 
 impl PostListSync {
@@ -234,15 +241,11 @@ impl Element for PostListSync {
 pub struct TrackRowBounds<E> {
     inner: E,
     row_idx: usize,
-    row_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
+    row_bounds: RowBoundsRegistry,
 }
 
 impl<E> TrackRowBounds<E> {
-    pub fn new(
-        row_idx: usize,
-        row_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
-        inner: E,
-    ) -> Self {
+    pub fn new(row_idx: usize, row_bounds: RowBoundsRegistry, inner: E) -> Self {
         Self {
             inner,
             row_idx,
@@ -531,11 +534,7 @@ pub fn parse_markdown_inline_with_links(
     src: &str,
     base_color: Hsla,
     bold_color: Hsla,
-) -> (
-    String,
-    Vec<(Range<usize>, HighlightStyle)>,
-    Vec<MarkdownLink>,
-) {
+) -> (String, HighlightRuns, Vec<MarkdownLink>) {
     let mut trimmed = src.trim_end();
     for prefix in ["### ", "## ", "# "] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
@@ -787,7 +786,11 @@ fn parse_markdown_link(input: &str) -> Option<(&str, &str, usize)> {
     let label = raw_label
         .strip_prefix('`')
         .and_then(|s| s.strip_suffix('`'))
-        .or_else(|| raw_label.strip_prefix("**").and_then(|s| s.strip_suffix("**")))
+        .or_else(|| {
+            raw_label
+                .strip_prefix("**")
+                .and_then(|s| s.strip_suffix("**"))
+        })
         .unwrap_or(raw_label);
     Some((label, url, consumed))
 }
@@ -840,7 +843,7 @@ pub fn merge_selection_highlights(
         let base_style = base
             .iter()
             .find(|(r, _)| a >= r.start && b <= r.end)
-            .map(|(_, s)| s.clone());
+            .map(|(_, s)| *s);
 
         match (base_style, in_sel) {
             (Some(mut style), true) => {
@@ -943,8 +946,8 @@ impl ChatSelection {
             return String::new();
         };
         let mut parts = Vec::new();
-        for ix in start_ix..=end_ix {
-            let Some(plain) = plain_text_for_item(&items[ix]) else {
+        for (ix, item) in items.iter().enumerate().take(end_ix + 1).skip(start_ix) {
+            let Some(plain) = plain_text_for_item(item) else {
                 continue;
             };
             let s = if ix == start_ix {

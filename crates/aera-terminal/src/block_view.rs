@@ -126,11 +126,7 @@ impl BlockViewState {
         self.folder_menu_open = !self.folder_menu_open;
         self.folder_submenu = None;
         if self.folder_menu_open {
-            self.cached_enclosing = cwd
-                .ancestors()
-                .skip(1)
-                .map(Path::to_path_buf)
-                .collect();
+            self.cached_enclosing = cwd.ancestors().skip(1).map(Path::to_path_buf).collect();
             let mut subs = Vec::new();
             if let Ok(entries) = std::fs::read_dir(cwd) {
                 for entry in entries.filter_map(Result::ok) {
@@ -1167,18 +1163,15 @@ pub fn render_block_terminal<V: 'static>(
     };
 
     let is_multiline = state.input_text.contains('\n');
-    let input_content = div()
-        .flex_1()
-        .min_w_0()
-        .child(TerminalInputElement {
-            view: cx.entity().clone(),
-            theme,
-            input_focus: input_focus.clone(),
-            is_focused: is_input_focused,
-            placeholder: placeholder.to_owned(),
-            get_view_state,
-            get_view_state_mut,
-        });
+    let input_content = div().flex_1().min_w_0().child(TerminalInputElement {
+        view: cx.entity().clone(),
+        theme,
+        input_focus: input_focus.clone(),
+        is_focused: is_input_focused,
+        placeholder: placeholder.to_owned(),
+        get_view_state,
+        get_view_state_mut,
+    });
 
     let action_button = if session.is_process_running {
         div()
@@ -1205,7 +1198,9 @@ pub fn render_block_terminal<V: 'static>(
             .py(px(3.0))
             .rounded(px(5.0))
             .hover(|s| s.bg(theme.foreground.alpha(0.08)))
-            .when(state.folder_menu_open, |el| el.bg(theme.foreground.alpha(0.10)))
+            .when(state.folder_menu_open, |el| {
+                el.bg(theme.foreground.alpha(0.10))
+            })
             .cursor(CursorStyle::PointingHand)
             .flex()
             .items_center()
@@ -1308,7 +1303,10 @@ pub fn render_block_terminal<V: 'static>(
         .when_some(folder_popover, gpui::ParentElement::child)
 }
 
-fn render_folder_menu<V: 'static, T: Fn(&mut V, FolderMenuAction, &mut Window, &mut Context<V>) + Copy + 'static>(
+fn render_folder_menu<
+    V: 'static,
+    T: Fn(&mut V, FolderMenuAction, &mut Window, &mut Context<V>) + Copy + 'static,
+>(
     tab_id: u64,
     cwd: &Path,
     state: &BlockViewState,
@@ -1405,7 +1403,13 @@ fn render_folder_menu<V: 'static, T: Fn(&mut V, FolderMenuAction, &mut Window, &
             false,
             true,
         ))
-        .child(div().w_full().h(px(1.0)).my(px(3.0)).bg(theme.header_border))
+        .child(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .my(px(3.0))
+                .bg(theme.header_border),
+        )
         .child(menu_item(
             ("fm-parent", tab_id),
             "Go to Parent (..)".to_owned(),
@@ -1420,7 +1424,13 @@ fn render_folder_menu<V: 'static, T: Fn(&mut V, FolderMenuAction, &mut Window, &
             false,
             true,
         ))
-        .child(div().w_full().h(px(1.0)).my(px(3.0)).bg(theme.header_border))
+        .child(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .my(px(3.0))
+                .bg(theme.header_border),
+        )
         .child(menu_item(
             ("fm-enclosing", tab_id),
             "Enclosing Folders".to_owned(),
@@ -1576,8 +1586,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let line_count = {
             let v = self.view.read(cx);
-            (self.get_view_state)(v)
-                .map_or(1, |s| s.input_text.split('\n').count().max(1))
+            (self.get_view_state)(v).map_or(1, |s| s.input_text.split('\n').count().max(1))
         };
         let height = (line_count as f32 * INPUT_LINE_H).min(INPUT_MAX_H);
         let style = gpui::Style {
@@ -1692,7 +1701,10 @@ impl<V: 'static> Element for TerminalInputElement<V> {
             }
         }
 
-        if ensure_cursor || (scroll_y - raw_scroll_y).abs() > 0.01 || (scroll_x - raw_scroll_x).abs() > 0.01 {
+        if ensure_cursor
+            || (scroll_y - raw_scroll_y).abs() > 0.01
+            || (scroll_x - raw_scroll_x).abs() > 0.01
+        {
             self.view.update(cx, |this, _| {
                 if let Some(state) = get_view_state_mut(this) {
                     state.input_scroll_y = scroll_y;
@@ -1763,14 +1775,17 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 let Some(state) = get_view_state_mut(this) else {
                     return;
                 };
+                let idx = clamp_char_boundary(&state.input_text, idx);
                 let line_start = state.input_text[..idx].rfind('\n').map_or(0, |i| i + 1);
                 let line_end = state.input_text[idx..]
                     .find('\n')
                     .map_or(state.input_text.len(), |i| idx + i);
                 match event.click_count {
                     2 => {
-                        let rel_range =
-                            word_range_at(&state.input_text[line_start..line_end], idx - line_start);
+                        let rel_range = word_range_at(
+                            &state.input_text[line_start..line_end],
+                            idx - line_start,
+                        );
                         let base_start = line_start + rel_range.start;
                         let base_end = line_start + rel_range.end;
                         state.selection_anchor = Some(base_start);
@@ -1843,10 +1858,12 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 let Some(state) = get_view_state_mut(this) else {
                     return;
                 };
+                let idx = clamp_char_boundary(&state.input_text, idx);
                 match state.input_selection_mode {
                     InputSelectionMode::Char => {
                         if state.selection_anchor.is_none() {
-                            state.selection_anchor = Some(state.cursor_pos);
+                            let cur = clamp_char_boundary(&state.input_text, state.cursor_pos);
+                            state.selection_anchor = Some(cur);
                         }
                         state.cursor_pos = idx;
                     }
@@ -1854,11 +1871,16 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                         base_start,
                         base_end,
                     } => {
+                        let base_start = clamp_char_boundary(&state.input_text, base_start);
+                        let base_end = clamp_char_boundary(&state.input_text, base_end);
                         let line_start = state.input_text[..idx].rfind('\n').map_or(0, |i| i + 1);
                         let line_end = state.input_text[idx..]
                             .find('\n')
                             .map_or(state.input_text.len(), |i| idx + i);
-                        let rel = word_range_at(&state.input_text[line_start..line_end], idx - line_start);
+                        let rel = word_range_at(
+                            &state.input_text[line_start..line_end],
+                            idx - line_start,
+                        );
                         let w_start = line_start + rel.start;
                         let w_end = line_start + rel.end;
                         if idx < base_start {
@@ -1873,6 +1895,8 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                         base_start,
                         base_end,
                     } => {
+                        let base_start = clamp_char_boundary(&state.input_text, base_start);
+                        let base_end = clamp_char_boundary(&state.input_text, base_end);
                         let line_start = state.input_text[..idx].rfind('\n').map_or(0, |i| i + 1);
                         let line_end = state.input_text[idx..]
                             .find('\n')
@@ -1951,7 +1975,8 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 offsets.iter().zip(shaped_lines.iter()).enumerate()
             {
                 let y = bounds.origin.y + px(line_idx as f32 * INPUT_LINE_H - scroll_y);
-                if y + px(INPUT_LINE_H) < bounds.origin.y || y > bounds.origin.y + bounds.size.height
+                if y + px(INPUT_LINE_H) < bounds.origin.y
+                    || y > bounds.origin.y + bounds.size.height
                 {
                     continue;
                 }
@@ -1988,10 +2013,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 if self.is_focused && cursor_pos >= line_start && cursor_pos <= line_end {
                     let cx_px = shaped.x_for_index(cursor_pos - line_start);
                     window.paint_quad(fill(
-                        Bounds::new(
-                            point(text_x + cx_px, y + px(2.0)),
-                            size(px(1.5), px(14.0)),
-                        ),
+                        Bounds::new(point(text_x + cx_px, y + px(2.0)), size(px(1.5), px(14.0))),
                         theme.accent,
                     ));
                 }

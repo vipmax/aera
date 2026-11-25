@@ -215,8 +215,7 @@ impl TerminalTab {
                                     }
                                 }
                             }
-                            if exited
-                                || (had_output && !tab.interactive_screen.synchronized_output)
+                            if exited || (had_output && !tab.interactive_screen.synchronized_output)
                             {
                                 tab.sync_flush_generation =
                                     tab.sync_flush_generation.wrapping_add(1);
@@ -457,8 +456,7 @@ impl TerminalPanel {
             tab.interactive_state.scrollbar_seq
         } else {
             tab.block_view_state.scrollbar_visible = true;
-            tab.block_view_state.scrollbar_seq =
-                tab.block_view_state.scrollbar_seq.wrapping_add(1);
+            tab.block_view_state.scrollbar_seq = tab.block_view_state.scrollbar_seq.wrapping_add(1);
             tab.block_view_state.scrollbar_seq
         };
         cx.notify();
@@ -573,9 +571,7 @@ impl TerminalPanel {
                 .max_w(px(150.0))
                 .px(px(6.0))
                 .rounded(px(5.0))
-                .when(is_renaming, |el| {
-                    el.bg(theme.gutter_foreground.alpha(0.18))
-                })
+                .when(is_renaming, |el| el.bg(theme.gutter_foreground.alpha(0.18)))
                 .hover(|s| {
                     if !is_active {
                         s.bg(theme.gutter_foreground.alpha(0.10))
@@ -825,13 +821,19 @@ impl Render for TerminalPanel {
                 &search_focus,
                 |this: &Self| this.active_tab().map(|t| &t.block_session),
                 |this: &Self| this.active_tab().map(|t| &t.block_view_state.scroll_state),
-                |this: &mut Self| this.active_tab_mut().map(|t| &mut t.block_view_state.scroll_state),
+                |this: &mut Self| {
+                    this.active_tab_mut()
+                        .map(|t| &mut t.block_view_state.scroll_state)
+                },
                 |this: &Self| this.active_tab().map(|t| &t.block_view_state),
                 |this: &mut Self| this.active_tab_mut().map(|t| &mut t.block_view_state),
                 |this, block_id, _, cx| {
                     if let Some(tab) = this.active_tab_mut()
-                        && let Some(b) =
-                            tab.block_session.blocks.iter_mut().find(|b| b.id == block_id)
+                        && let Some(b) = tab
+                            .block_session
+                            .blocks
+                            .iter_mut()
+                            .find(|b| b.id == block_id)
                     {
                         b.is_collapsed = !b.is_collapsed;
                         cx.notify();
@@ -845,7 +847,11 @@ impl Render for TerminalPanel {
                             .find(|b| b.id == block_id)
                             .map(|b| {
                                 let out = b.plain_output();
-                                if out.is_empty() { b.command.clone() } else { out }
+                                if out.is_empty() {
+                                    b.command.clone()
+                                } else {
+                                    out
+                                }
                             })
                     });
                     if let Some(text) = text {
@@ -880,7 +886,9 @@ impl Render for TerminalPanel {
                 },
                 |this, ev, window, cx| {
                     if let Some(tab) = this.active_tab_mut()
-                        && tab.block_view_state.handle_key_down(ev, &mut tab.block_session, cx)
+                        && tab
+                            .block_view_state
+                            .handle_key_down(ev, &mut tab.block_session, cx)
                     {
                         if ev.keystroke.modifiers.platform && ev.keystroke.key == "f" {
                             let sf = tab.search_focus.clone();
@@ -988,8 +996,11 @@ impl Render for TerminalPanel {
                             cx.notify();
                         }
                         FolderMenuAction::GoToParent => {
-                            if let Some(parent) =
-                                tab.block_session.current_directory.parent().map(PathBuf::from)
+                            if let Some(parent) = tab
+                                .block_session
+                                .current_directory
+                                .parent()
+                                .map(PathBuf::from)
                             {
                                 tab.block_session.change_directory(&parent);
                             }
@@ -999,7 +1010,8 @@ impl Render for TerminalPanel {
                         }
                         FolderMenuAction::GoToHome => {
                             if let Some(home) = std::env::var_os("HOME") {
-                                tab.block_session.change_directory(std::path::Path::new(&home));
+                                tab.block_session
+                                    .change_directory(std::path::Path::new(&home));
                             }
                             tab.block_view_state.folder_menu_open = false;
                             tab.block_view_state.folder_submenu = None;

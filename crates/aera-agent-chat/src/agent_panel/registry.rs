@@ -1,7 +1,7 @@
 use gpui::{
     Context, CursorStyle, Focusable as _, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Window, div, img, prelude::*, px,
-    svg,
+    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Window, div, img,
+    prelude::*, px, svg,
 };
 
 use crate::theme_vesper as v;
@@ -39,6 +39,15 @@ impl AgentPanel {
         cx.notify();
     }
 
+    pub fn close_registry_search(&mut self, cx: &mut Context<Self>) {
+        if !self.registry_search_open {
+            return;
+        }
+        self.registry_search_open = false;
+        self.registry_search
+            .update(cx, |input, cx| input.set_value("", cx));
+        cx.notify();
+    }
 
     pub(super) fn render_registry(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
@@ -249,6 +258,12 @@ impl AgentPanel {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
+                                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                    if ev.keystroke.key == "escape" {
+                                        this.close_registry_search(cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
                                 .child(img(self.search_icon.clone()).w(px(13.)).h(px(13.)))
                                 .child(div().flex_1().min_w_0().child(self.registry_search.clone())),
                         ),
@@ -671,6 +686,4 @@ impl AgentPanel {
                     }),
             )
     }
-
-
 }

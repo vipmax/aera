@@ -8,9 +8,9 @@ use crate::theme::MultiBufferTheme;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, TextAlign, TextRun, Window, actions, canvas, div, fill,
-    font, point, prelude::*, px, size,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, TextAlign, TextRun, Window, actions, canvas, div, fill, font, point, prelude::*, px,
+    size,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -186,7 +186,10 @@ impl std::fmt::Debug for MultiBufferView {
         f.debug_struct("MultiBufferView")
             .field("current_scroll_y", &self.current_scroll_y)
             .field("target_scroll_y", &self.target_scroll_y)
-            .field("total_display_lines", &self.display_map.total_display_lines())
+            .field(
+                "total_display_lines",
+                &self.display_map.total_display_lines(),
+            )
             .field("selection", &self.selection)
             .finish_non_exhaustive()
     }
@@ -342,7 +345,9 @@ impl MultiBufferView {
 
     pub fn last_code_line(&self) -> Option<usize> {
         let total = self.display_map.total_display_lines();
-        (0..total).rev().find(|&row| self.code_line_text(row).is_some())
+        (0..total)
+            .rev()
+            .find(|&row| self.code_line_text(row).is_some())
     }
 
     pub fn next_code_line(&self, from: usize) -> Option<usize> {
@@ -351,7 +356,9 @@ impl MultiBufferView {
     }
 
     pub fn prev_code_line(&self, from: usize) -> Option<usize> {
-        (0..from).rev().find(|&row| self.code_line_text(row).is_some())
+        (0..from)
+            .rev()
+            .find(|&row| self.code_line_text(row).is_some())
     }
 
     pub fn nearest_code_line(&self, display_line: usize, prefer_down: bool) -> Option<usize> {
@@ -382,26 +389,27 @@ impl MultiBufferView {
         let (start, end) = sel.range();
         let mut out = String::new();
         let mut first = true;
-        self.display_map.for_each_code_line(start.row, end.row, |row, text| {
-            if !first {
-                out.push('\n');
-            }
-            first = false;
+        self.display_map
+            .for_each_code_line(start.row, end.row, |row, text| {
+                if !first {
+                    out.push('\n');
+                }
+                first = false;
 
-            let s_col = if row == start.row {
-                clamp_char_boundary(text, start.col)
-            } else {
-                0
-            };
-            let e_col = if row == end.row {
-                clamp_char_boundary(text, end.col)
-            } else {
-                text.len()
-            };
-            if s_col <= e_col {
-                out.push_str(&text[s_col..e_col]);
-            }
-        });
+                let s_col = if row == start.row {
+                    clamp_char_boundary(text, start.col)
+                } else {
+                    0
+                };
+                let e_col = if row == end.row {
+                    clamp_char_boundary(text, end.col)
+                } else {
+                    text.len()
+                };
+                if s_col <= e_col {
+                    out.push_str(&text[s_col..e_col]);
+                }
+            });
         out
     }
 
@@ -419,11 +427,9 @@ impl MultiBufferView {
             .max(1.0);
         let max_scroll = (total_h - self.last_viewport_height).max(0.0);
 
-        let cursor_top = self.display_map.y_for_line(
-            sel.head.row,
-            self.theme.line_height,
-            HEADER_HEIGHT,
-        );
+        let cursor_top =
+            self.display_map
+                .y_for_line(sel.head.row, self.theme.line_height, HEADER_HEIGHT);
         let cursor_bottom = cursor_top + line_h;
 
         // Leave clearance for the sticky header when scrolling up
@@ -662,10 +668,20 @@ impl MultiBufferView {
     fn move_to_next_word(&mut self, _: &MoveToNextWord, _: &mut Window, cx: &mut Context<Self>) {
         self.move_word_impl(true, false, cx);
     }
-    fn select_to_prev_word(&mut self, _: &SelectToPrevWord, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_to_prev_word(
+        &mut self,
+        _: &SelectToPrevWord,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.move_word_impl(false, true, cx);
     }
-    fn select_to_next_word(&mut self, _: &SelectToNextWord, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_to_next_word(
+        &mut self,
+        _: &SelectToNextWord,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.move_word_impl(true, true, cx);
     }
     fn move_to_line_start(&mut self, _: &MoveToLineStart, _: &mut Window, cx: &mut Context<Self>) {
@@ -682,12 +698,7 @@ impl MultiBufferView {
     ) {
         self.move_line_edge_impl(false, true, cx);
     }
-    fn select_to_line_end(
-        &mut self,
-        _: &SelectToLineEnd,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn select_to_line_end(&mut self, _: &SelectToLineEnd, _: &mut Window, cx: &mut Context<Self>) {
         self.move_line_edge_impl(true, true, cx);
     }
 
@@ -1402,7 +1413,7 @@ mod tests {
         assert_eq!(&s[word_range_at(s, 5)], "foo_bar");
         assert_eq!(&s[word_range_at(s, 0)], "let");
 
-        let cyr_start = s.find("привет").unwrap();
+        let cyr_start = s.find("привет").expect("cyrillic word present");
         assert_eq!(&s[word_range_at(s, cyr_start + 2)], "привет");
         assert_eq!(clamp_char_boundary(s, cyr_start + 1), cyr_start);
         assert_eq!(prev_word_boundary(s, 11), 4);
@@ -1426,7 +1437,14 @@ mod tests {
             0,
         );
         let id = mb.add_buffer(buf);
-        mb.add_excerpt(Excerpt::new(id, "test.rs", FileDiffStatus::Modified, 0..3, None, true));
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "test.rs",
+            FileDiffStatus::Modified,
+            0..3,
+            None,
+            true,
+        ));
         let dm = Arc::new(DisplayMap::new(mb));
         let theme = Arc::new(MultiBufferTheme::default());
         let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx));

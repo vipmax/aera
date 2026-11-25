@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, Image, ImageFormat, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Point, Pixels,
+    AnyElement, Bounds, Context, CursorStyle, Image, ImageFormat, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
     StatefulInteractiveElement, Styled, anchored, canvas, deferred, div, img, prelude::*, px,
 };
 use image::imageops::FilterType;
@@ -294,7 +294,10 @@ impl ChatView {
         };
 
         // 1. Save avatar size
-        let size_rounded = pop.avatar_size.round().clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        let size_rounded = pop
+            .avatar_size
+            .round()
+            .clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
         self.avatar_size = size_rounded;
         cx.emit(ConfigOptionSelected {
             option_id: "__avatar_size__".to_string(),
@@ -347,8 +350,7 @@ impl ChatView {
             let path = dir.join(avatar_file_name(&format!("agent_{target_agent_id}")));
             if fs::write(&path, &png).is_ok() {
                 if target_agent_id == self.agent_id {
-                    self.agent_avatar =
-                        Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
+                    self.agent_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
                     self.agent_avatar_bytes = Arc::new(png);
                 }
                 cx.emit(ConfigOptionSelected {
@@ -475,7 +477,8 @@ impl ChatView {
                     } else if pop.dragging_zoom {
                         let b = pop.zoom_track_bounds.get();
                         if b.size.width > px(1.) {
-                            let frac = ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
+                            let frac =
+                                ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
                             let zoom = MIN_ZOOM + frac * (MAX_ZOOM - MIN_ZOOM);
                             let draft = match pop.active_tab {
                                 AvatarPopoverTab::UserAvatar => &mut pop.user_draft,
@@ -491,10 +494,11 @@ impl ChatView {
                     } else if pop.dragging_size {
                         let b = pop.size_track_bounds.get();
                         if b.size.width > px(1.) {
-                            let frac = ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
-                            pop.avatar_size =
-                                (MIN_AVATAR_SIZE + frac * (MAX_AVATAR_SIZE - MIN_AVATAR_SIZE))
-                                    .round();
+                            let frac =
+                                ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
+                            pop.avatar_size = (MIN_AVATAR_SIZE
+                                + frac * (MAX_AVATAR_SIZE - MIN_AVATAR_SIZE))
+                                .round();
                             cx.notify();
                         }
                     }
@@ -832,9 +836,9 @@ impl ChatView {
                                     if let Some(p) = &mut this.avatar_popover {
                                         p.dragging_zoom = true;
                                         if b.size.width > px(1.) {
-                                            let frac =
-                                                ((ev.position.x - b.origin.x) / b.size.width)
-                                                    .clamp(0.0, 1.0);
+                                            let frac = ((ev.position.x - b.origin.x)
+                                                / b.size.width)
+                                                .clamp(0.0, 1.0);
                                             let d = if p.active_tab == AvatarPopoverTab::UserAvatar
                                             {
                                                 &mut p.user_draft
@@ -1002,8 +1006,12 @@ impl ChatView {
         pop: &AvatarPopoverState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let size = pop.avatar_size.round().clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
-        let size_frac = ((size - MIN_AVATAR_SIZE) / (MAX_AVATAR_SIZE - MIN_AVATAR_SIZE)).clamp(0.0, 1.0);
+        let size = pop
+            .avatar_size
+            .round()
+            .clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        let size_frac =
+            ((size - MIN_AVATAR_SIZE) / (MAX_AVATAR_SIZE - MIN_AVATAR_SIZE)).clamp(0.0, 1.0);
         let size_bounds_canvas = pop.size_track_bounds.clone();
         let size_bounds_click = pop.size_track_bounds.clone();
 
@@ -1120,9 +1128,9 @@ impl ChatView {
                                     if let Some(p) = &mut this.avatar_popover {
                                         p.dragging_size = true;
                                         if b.size.width > px(1.) {
-                                            let frac =
-                                                ((ev.position.x - b.origin.x) / b.size.width)
-                                                    .clamp(0.0, 1.0);
+                                            let frac = ((ev.position.x - b.origin.x)
+                                                / b.size.width)
+                                                .clamp(0.0, 1.0);
                                             p.avatar_size = (MIN_AVATAR_SIZE
                                                 + frac * (MAX_AVATAR_SIZE - MIN_AVATAR_SIZE))
                                                 .round();
@@ -1169,31 +1177,27 @@ impl ChatView {
                     ),
             )
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        div()
-                            .id("reset-size-btn")
-                            .px(px(6.))
-                            .py(px(3.))
-                            .rounded(px(5.))
-                            .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
-                            .cursor(CursorStyle::PointingHand)
-                            .text_size(px(11.))
-                            .text_color(v::c(v::MUTED))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = &mut this.avatar_popover {
-                                    p.avatar_size = DEFAULT_AVATAR_SIZE;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(format!(
-                                "Reset size to default ({} px)",
-                                DEFAULT_AVATAR_SIZE as u32
-                            )),
-                    ),
+                div().w_full().flex().justify_end().child(
+                    div()
+                        .id("reset-size-btn")
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                        .cursor(CursorStyle::PointingHand)
+                        .text_size(px(11.))
+                        .text_color(v::c(v::MUTED))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(p) = &mut this.avatar_popover {
+                                p.avatar_size = DEFAULT_AVATAR_SIZE;
+                                cx.notify();
+                            }
+                        }))
+                        .child(format!(
+                            "Reset size to default ({} px)",
+                            DEFAULT_AVATAR_SIZE as u32
+                        )),
+                ),
             )
             .into_any_element()
     }

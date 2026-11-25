@@ -235,7 +235,9 @@ impl ParserState {
         match mode {
             5 => {
                 let idx = iter.next()?[0];
-                Some(TerminalColor::Indexed(u8::try_from(idx.min(255)).unwrap_or(0)))
+                Some(TerminalColor::Indexed(
+                    u8::try_from(idx.min(255)).unwrap_or(0),
+                ))
             }
             2 => {
                 let r = iter.next()?[0];
@@ -296,7 +298,11 @@ impl Perform for ParserState {
         match action {
             'm' => self.apply_sgr(params),
             'K' => {
-                let code = params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0);
+                let code = params
+                    .iter()
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .unwrap_or(0);
                 match code {
                     0 => self.current_row.truncate(self.cursor_x),
                     2 => {
