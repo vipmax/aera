@@ -816,8 +816,41 @@ impl ChatView {
                         .pl(px(text_pl))
                         .pr(px(12.))
                         .pt(px(4.))
-                        .pb(px(14.))
+                        .pb(
+                            if self.queued_prompts.is_empty() && self.stashed_input_draft.is_none()
+                            {
+                                px(14.)
+                            } else {
+                                px(8.)
+                            },
+                        )
                         .child(self.render_permission_card(perm, cx)),
+                )
+            })
+            .when(!self.queued_prompts.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .pl(px(text_pl))
+                        .pr(px(12.))
+                        .pt(px(4.))
+                        .pb(if self.stashed_input_draft.is_none() {
+                            px(14.)
+                        } else {
+                            px(8.)
+                        })
+                        .child(self.render_queued_prompts_card(cx)),
+                )
+            })
+            .when_some(self.stashed_input_draft.as_ref(), |d, draft| {
+                d.child(
+                    div()
+                        .w_full()
+                        .pl(px(text_pl))
+                        .pr(px(12.))
+                        .pt(px(2.))
+                        .pb(px(10.))
+                        .child(self.render_stashed_draft_bar(draft, cx)),
                 )
             })
             .child(

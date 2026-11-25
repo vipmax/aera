@@ -34,7 +34,9 @@ use crate::model::{AuthorRole, ChatSessionModel, ListOp};
 use crate::selection::{
     ChatSelection, MarkdownLink, PostListSync, PrepaintReset, RenderedTextBlock,
 };
-use crate::text_input::{Down, Newline, PromptInput, PromptPart, Submit, SubmitPrompt, Up};
+use crate::text_input::{
+    Down, InlineImage, Newline, PromptInput, PromptPart, Submit, SubmitPrompt, Up,
+};
 use crate::theme_vesper as v;
 
 actions!(
@@ -91,6 +93,12 @@ pub struct PendingPermission {
     pub detail: Option<String>,
     pub options: Vec<PermissionOptionChoice>,
     pub reply: async_channel::Sender<Option<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueuedPrompt {
+    pub id: u64,
+    pub parts: Vec<PromptPart>,
 }
 
 #[derive(Clone, Debug)]
@@ -185,8 +193,12 @@ pub struct ChatView {
     pub connecting_tick: u8,
     pending_replay_clear: bool,
     replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
-    acp_cmd_tx: Option<async_channel::Sender<AcpCommand>>,
+    pub(crate) acp_cmd_tx: Option<async_channel::Sender<AcpCommand>>,
+    pub(crate) is_acp_session: bool,
     pub(crate) pending_permission: Option<PendingPermission>,
+    pub queued_prompts: Vec<QueuedPrompt>,
+    pub(crate) stashed_input_draft: Option<Vec<PromptPart>>,
+    next_queued_id: u64,
     mock_stream_task: Option<gpui::Task<()>>,
     _acp_tasks: Vec<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -199,6 +211,7 @@ impl std::fmt::Debug for ChatView {
             .field("agent_label", &self.agent_label)
             .field("items", &self.model.items.len())
             .field("is_streaming", &self.model.is_streaming)
+            .field("queued_prompts", &self.queued_prompts.len())
             .finish_non_exhaustive()
     }
 }
@@ -217,9 +230,21 @@ fn tool_multibuffer_theme() -> aera_multibuffer::MultiBufferTheme {
 
 impl ChatView {
     pub fn can_send(&self, cx: &App) -> bool {
-        !self.is_connecting
-            && !self.model.is_streaming
+        !self.model.is_streaming
+            && (!self.is_acp_session || self.acp_cmd_tx.is_some())
             && !self.input_state.read(cx).parts().is_empty()
+    }
+
+    fn sync_input_placeholder(&self, cx: &mut Context<Self>) {
+        let placeholder =
+            if self.model.is_streaming || self.is_connecting || self.pending_permission.is_some() {
+                "Queue a follow-up… (Enter)"
+            } else {
+                "Ask anything…"
+            };
+        self.input_state.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, cx);
+        });
     }
     pub fn input_focus_handle(&self, cx: &App) -> gpui::FocusHandle {
         self.input_state.focus_handle(cx)
@@ -370,7 +395,11 @@ impl ChatView {
             pending_replay_clear: false,
             replay_buffer: Vec::new(),
             acp_cmd_tx: None,
+            is_acp_session: false,
             pending_permission: None,
+            queued_prompts: Vec::new(),
+            stashed_input_draft: None,
+            next_queued_id: 1,
             mock_stream_task: None,
             _acp_tasks: Vec::new(),
             _subscriptions: vec![sub_submit, sub_input, sub_search],
@@ -385,7 +414,7 @@ impl ChatView {
 
         let list_state = ListState::new(1, ListAlignment::Top, CHAT_LIST_OVERDRAW).measure_all();
 
-        let input_state = cx.new(|cx| PromptInput::new("Ask anything…", cx));
+        let input_state = cx.new(|cx| PromptInput::new("Queue a follow-up… (Enter)", cx));
         let sub_submit = cx.subscribe(&input_state, |this, _, _: &SubmitPrompt, cx| {
             this.submit_input(cx);
         });
@@ -490,14 +519,18 @@ impl ChatView {
             pending_replay_clear: is_resuming,
             replay_buffer: Vec::new(),
             acp_cmd_tx: Some(cmd_tx),
+            is_acp_session: true,
             pending_permission: None,
+            queued_prompts: Vec::new(),
+            stashed_input_draft: None,
+            next_queued_id: 1,
             mock_stream_task: None,
             _acp_tasks: vec![bg_task, ui_task, tick_task],
             _subscriptions: vec![sub_submit, sub_input, sub_search],
         }
     }
 
-    fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
+    pub(crate) fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
         match event {
             AcpEvent::Connected {
                 session_id,
@@ -576,6 +609,8 @@ impl ChatView {
                         }
                     }
                 }
+                self.sync_input_placeholder(cx);
+                let _ = self.dispatch_next_queued_if_ready(cx);
             }
             AcpEvent::Notification(notif) => {
                 self.is_connecting = false;
@@ -612,6 +647,7 @@ impl ChatView {
                 if at_bottom {
                     self.follow_tail_on_overflow = true;
                 }
+                self.sync_input_placeholder(cx);
                 self.remeasure_composer_row();
             }
             AcpEvent::ConfigOptionsUpdated(opts) => {
@@ -622,6 +658,10 @@ impl ChatView {
                 let ops = self.model.finish_acp_turn(format!("Ready · {stop_reason}"));
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
+                self.sync_input_placeholder(cx);
+                if !self.dispatch_next_queued_if_ready(cx) && !self.queued_prompts.is_empty() {
+                    self.remeasure_composer_row();
+                }
             }
             AcpEvent::Error(err) => {
                 let prev_turn = self.model.active_streaming_turn_id();
@@ -629,6 +669,10 @@ impl ChatView {
                 let ops = self.model.push_system_error(&err);
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
+                self.sync_input_placeholder(cx);
+                if !self.queued_prompts.is_empty() {
+                    self.remeasure_composer_row();
+                }
             }
             AcpEvent::Disconnected => {
                 let prev_turn = self.model.active_streaming_turn_id();
@@ -637,7 +681,8 @@ impl ChatView {
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
                 self.acp_cmd_tx = None;
-                if self.pending_permission.take().is_some() {
+                self.sync_input_placeholder(cx);
+                if self.pending_permission.take().is_some() || !self.queued_prompts.is_empty() {
                     self.remeasure_composer_row();
                 }
             }
@@ -655,26 +700,37 @@ impl ChatView {
     pub fn respond_permission(&mut self, option_id: Option<String>, cx: &mut Context<Self>) {
         if let Some(perm) = self.pending_permission.take() {
             let _ = perm.reply.try_send(option_id);
+            self.sync_input_placeholder(cx);
             self.remeasure_composer_row();
+            let _ = self.dispatch_next_queued_if_ready(cx);
             cx.notify();
         }
     }
 
     pub fn cancel_turn(&mut self, cx: &mut Context<Self>) {
         self.last_escape_at = None;
-        if let Some(perm) = self.pending_permission.take() {
+        let had_perm = if let Some(perm) = self.pending_permission.take() {
             let _ = perm.reply.try_send(None);
-            self.remeasure_composer_row();
-        }
+            true
+        } else {
+            false
+        };
         if let Some(tx) = &self.acp_cmd_tx {
             let _ = tx.try_send(AcpCommand::Cancel);
         }
         self.mock_stream_task.take();
-        if self.model.is_streaming {
+        let was_streaming = self.model.is_streaming;
+        if was_streaming {
             let prev_turn = self.model.active_streaming_turn_id();
             let ops = self.model.finish_acp_turn("Cancelled");
             self.apply_ops(ops);
             self.start_aura_fade_if_needed(prev_turn, cx);
+        }
+        self.sync_input_placeholder(cx);
+        if had_perm || (was_streaming && !self.queued_prompts.is_empty()) {
+            self.remeasure_composer_row();
+        }
+        if had_perm || was_streaming {
             cx.notify();
         }
     }
@@ -685,6 +741,8 @@ impl ChatView {
         }
         self.mock_stream_task = None;
         self.pending_permission = None;
+        self.queued_prompts.clear();
+        self.stashed_input_draft = None;
         self._acp_tasks.clear();
     }
 
@@ -1211,28 +1269,82 @@ impl ChatView {
         if self.model.is_streaming {
             return;
         }
+        self.queued_prompts.clear();
+        self.stashed_input_draft = None;
         let op = self.model.reset_demo();
         self.apply_ops(vec![op]);
+        self.remeasure_composer_row();
+        self.sync_input_placeholder(cx);
         self.scroll_to_end();
         cx.notify();
     }
 
     pub fn submit_input(&mut self, cx: &mut Context<Self>) {
-        if self.is_connecting || self.model.is_streaming {
-            return;
-        }
         let parts = self.input_state.read(cx).parts();
         if parts.is_empty() {
             return;
         }
+        if self.is_acp_session && self.acp_cmd_tx.is_none() {
+            self.show_toast("Agent disconnected", cx);
+            return;
+        }
 
-        self.input_state.update(cx, |state, cx| {
-            state.set_value("", cx);
-        });
+        if let Some(draft) = self.stashed_input_draft.take() {
+            self.input_state.update(cx, |state, cx| {
+                state.set_parts(draft, cx);
+            });
+            self.remeasure_composer_row();
+        } else {
+            self.input_state.update(cx, |state, cx| {
+                state.set_value("", cx);
+            });
+        }
+
+        if self.is_connecting
+            || self.model.is_streaming
+            || self.pending_replay_clear
+            || self.pending_permission.is_some()
+        {
+            self.enqueue_parts(parts, cx);
+            return;
+        }
+
+        let _ = self.dispatch_prompt_parts(parts, cx);
+    }
+
+    fn enqueue_parts(&mut self, parts: Vec<PromptPart>, cx: &mut Context<Self>) {
+        if parts.is_empty() {
+            return;
+        }
+        let id = self.next_queued_id;
+        self.next_queued_id += 1;
+        let at_bottom = self.is_at_bottom();
+        self.queued_prompts.push(QueuedPrompt { id, parts });
+        if at_bottom {
+            self.follow_tail_on_overflow = true;
+        }
+        self.remeasure_composer_row();
+        if at_bottom {
+            self.scroll_to_end();
+        }
+        self.sync_input_placeholder(cx);
+        cx.notify();
+    }
+
+    fn dispatch_prompt_parts(&mut self, parts: Vec<PromptPart>, cx: &mut Context<Self>) -> bool {
+        if parts.is_empty() {
+            return false;
+        }
+        if self.is_acp_session && self.acp_cmd_tx.is_none() {
+            self.show_toast("Agent disconnected", cx);
+            return false;
+        }
 
         let (seq, ops) = self.model.begin_user_parts_and_agent_turn(&parts);
         self.apply_ops(ops);
+        self.remeasure_composer_row();
         self.scroll_to_end();
+        self.sync_input_placeholder(cx);
         cx.notify();
 
         let sid = self.model.session_id.clone();
@@ -1247,7 +1359,9 @@ impl ChatView {
                     )),
                 })
                 .collect();
-            let _ = tx.try_send(AcpCommand::SendPrompt(blocks));
+            if tx.try_send(AcpCommand::SendPrompt(blocks)).is_err() {
+                self.show_toast("Failed to send message", cx);
+            }
         } else {
             let text_summary: String = parts
                 .into_iter()
@@ -1260,6 +1374,106 @@ impl ChatView {
             self.model.bump_mock_context_usage();
             self.spawn_stream_task(sid, text_summary, seq, cx);
         }
+        true
+    }
+
+    pub fn dispatch_next_queued_if_ready(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_connecting
+            || self.model.is_streaming
+            || self.pending_replay_clear
+            || self.pending_permission.is_some()
+            || (self.is_acp_session && self.acp_cmd_tx.is_none())
+            || self.queued_prompts.is_empty()
+        {
+            return false;
+        }
+        let next = self.queued_prompts.remove(0);
+        if !self.dispatch_prompt_parts(next.parts.clone(), cx) {
+            self.queued_prompts.insert(0, next);
+            self.remeasure_composer_row();
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    pub fn send_queued_prompt_now(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.is_connecting
+            || self.model.is_streaming
+            || self.pending_replay_clear
+            || self.pending_permission.is_some()
+            || (self.is_acp_session && self.acp_cmd_tx.is_none())
+        {
+            return;
+        }
+        let Some(ix) = self.queued_prompts.iter().position(|item| item.id == id) else {
+            return;
+        };
+        let item = self.queued_prompts.remove(ix);
+        if !self.dispatch_prompt_parts(item.parts.clone(), cx) {
+            self.queued_prompts.insert(ix, item);
+            self.remeasure_composer_row();
+            cx.notify();
+        }
+    }
+
+    pub fn move_queued_prompt_up(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(ix) = self.queued_prompts.iter().position(|item| item.id == id)
+            && ix > 0
+        {
+            self.queued_prompts.swap(ix, ix - 1);
+            self.remeasure_composer_row();
+            cx.notify();
+        }
+    }
+
+    pub fn remove_queued_prompt(&mut self, id: u64, cx: &mut Context<Self>) {
+        let before = self.queued_prompts.len();
+        self.queued_prompts.retain(|item| item.id != id);
+        if self.queued_prompts.len() != before {
+            self.remeasure_composer_row();
+            cx.notify();
+        }
+    }
+
+    pub fn clear_queued_prompts(&mut self, cx: &mut Context<Self>) {
+        if self.queued_prompts.is_empty() {
+            return;
+        }
+        self.queued_prompts.clear();
+        self.remeasure_composer_row();
+        cx.notify();
+    }
+
+    pub fn edit_queued_prompt(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.queued_prompts.iter().position(|item| item.id == id) else {
+            return;
+        };
+        let existing = self.input_state.read(cx).parts();
+        if !existing.is_empty() && self.stashed_input_draft.is_none() {
+            self.stashed_input_draft = Some(existing);
+        }
+        let item = self.queued_prompts.remove(ix);
+        self.input_state.update(cx, |input, cx| {
+            input.set_parts(item.parts, cx);
+        });
+        let focus = self.input_state.focus_handle(cx);
+        window.focus(&focus, cx);
+        self.remeasure_composer_row();
+        cx.notify();
+    }
+
+    pub fn restore_stashed_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.stashed_input_draft.take() else {
+            return;
+        };
+        self.input_state.update(cx, |input, cx| {
+            input.set_parts(draft, cx);
+        });
+        let focus = self.input_state.focus_handle(cx);
+        window.focus(&focus, cx);
+        self.remeasure_composer_row();
+        cx.notify();
     }
 
     fn spawn_stream_task(
@@ -1275,12 +1489,27 @@ impl ChatView {
                 cx.background_executor().timer(delay).await;
                 let _ = this.update(cx, |view, cx| {
                     let prev_turn = view.model.active_streaming_turn_id();
+                    let was_streaming = view.model.is_streaming;
                     let ops = view.model.apply_acp_notification(notif);
                     view.apply_ops(ops);
                     view.start_aura_fade_if_needed(prev_turn, cx);
+                    if was_streaming && !view.model.is_streaming {
+                        view.sync_input_placeholder(cx);
+                        if !view.dispatch_next_queued_if_ready(cx)
+                            && !view.queued_prompts.is_empty()
+                        {
+                            view.remeasure_composer_row();
+                        }
+                    }
                     cx.notify();
                 });
             }
+            let _ = this.update(cx, |view, cx| {
+                if !view.model.is_streaming {
+                    view.sync_input_placeholder(cx);
+                    let _ = view.dispatch_next_queued_if_ready(cx);
+                }
+            });
         }));
     }
 
@@ -1636,6 +1865,27 @@ pub(crate) fn should_stack_permission_options(options: &[PermissionOptionChoice]
     total_chars > 64 || options.iter().any(|opt| opt.name.chars().count() > 26)
 }
 
+pub(crate) fn summarize_queued_parts(parts: &[PromptPart]) -> (SharedString, Vec<InlineImage>) {
+    let mut text = String::new();
+    let mut images = Vec::new();
+    for part in parts {
+        match part {
+            PromptPart::Text(chunk) => {
+                for word in chunk.split_whitespace() {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(word);
+                }
+            }
+            PromptPart::Image(img) => {
+                images.push(img.clone());
+            }
+        }
+    }
+    (SharedString::from(text), images)
+}
+
 pub(crate) fn primary_allow_option_index(options: &[PermissionOptionChoice]) -> Option<usize> {
     options
         .iter()
@@ -1926,6 +2176,371 @@ impl ChatView {
             })
             .child(options_el)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    }
+
+    pub(crate) fn render_queued_prompts_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_paused =
+            !self.model.is_streaming && !self.is_connecting && self.pending_permission.is_none();
+        let can_dispatch_now = is_paused && (!self.is_acp_session || self.acp_cmd_tx.is_some());
+        let count = self.queued_prompts.len();
+
+        div()
+            .w_full()
+            .rounded(px(10.))
+            .bg(v::c(v::SURFACE))
+            .border_1()
+            .border_color(v::c(v::BORDER))
+            .px(px(12.))
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(if is_paused {
+                                v::c(v::DIM)
+                            } else {
+                                v::c(v::PEACH)
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(v::c(v::MUTED))
+                                    .child(format!("Queued · {count}")),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(v::c(v::CONTROL))
+                                    .border_1()
+                                    .border_color(v::c(v::BORDER))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_paused {
+                                        v::c(v::DIM)
+                                    } else {
+                                        v::c(v::PEACH)
+                                    })
+                                    .child(if is_paused { "Paused" } else { "Sends next" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(can_dispatch_now, |d| {
+                                d.child(
+                                    div()
+                                        .id("queue-send-next")
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .rounded(px(5.))
+                                        .bg(v::c(v::PEACH))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(v::c(v::BG))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(gpui::rgb(0xFFD7B5)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let _ = this.dispatch_next_queued_if_ready(cx);
+                                            }),
+                                        )
+                                        .child("Send next"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("queue-clear")
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .text_size(px(11.5))
+                                    .text_color(v::c(v::DIM))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(v::c(0x281A1A)).text_color(v::c(v::RED)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.clear_queued_prompts(cx);
+                                        }),
+                                    )
+                                    .child("Clear"),
+                            ),
+                    ),
+            )
+            .child(div().w_full().flex().flex_col().gap(px(5.)).children(
+                self.queued_prompts.iter().enumerate().map(|(ix, item)| {
+                    let item_id = item.id;
+                    let is_next = ix == 0 && !is_paused;
+                    let (summary, images) = summarize_queued_parts(&item.parts);
+                    let (badge_bg, badge_border, badge_fg) = if is_next {
+                        (v::c(v::EDIT_PILL_BG), v::c(0x4A3423), v::c(v::PEACH))
+                    } else {
+                        (v::c(v::SURFACE), v::c(v::BORDER), v::c(v::MUTED))
+                    };
+                    let image_count = images.len();
+                    let first_image = images.into_iter().next();
+                    let display_text = if !summary.is_empty() {
+                        summary
+                    } else if image_count == 1 {
+                        SharedString::from("Image attachment")
+                    } else {
+                        SharedString::from(format!("{image_count} images"))
+                    };
+
+                    div()
+                        .id(("queued-item", item_id))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(7.))
+                        .bg(v::c(v::CONTROL))
+                        .border_1()
+                        .border_color(if is_next {
+                            v::c(0x3D2E22)
+                        } else {
+                            v::c(v::BORDER)
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(18.))
+                                .h(px(18.))
+                                .flex_shrink_0()
+                                .rounded(px(5.))
+                                .bg(badge_bg)
+                                .border_1()
+                                .border_color(badge_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge_fg)
+                                .child(format!("{}", ix + 1)),
+                        )
+                        .when_some(first_image, |d, img_data| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .w(px(20.))
+                                            .h(px(20.))
+                                            .rounded(px(4.))
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(v::c(v::BORDER))
+                                            .bg(v::c(v::SURFACE))
+                                            .child(
+                                                gpui::img(img_data.gpui_image)
+                                                    .w(px(20.))
+                                                    .h(px(20.)),
+                                            ),
+                                    )
+                                    .when(image_count > 1, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(v::c(v::SURFACE))
+                                                .border_1()
+                                                .border_color(v::c(v::BORDER))
+                                                .text_size(px(10.))
+                                                .text_color(v::c(v::MUTED))
+                                                .child(format!("+{image_count}")),
+                                        )
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .line_height(px(17.))
+                                .text_color(v::c(v::TEXT))
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(display_text),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .when(ix > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .id(("queued-up", item_id))
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .text_size(px(11.5))
+                                            .text_color(v::c(v::MUTED))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.move_queued_prompt_up(item_id, cx);
+                                                }),
+                                            )
+                                            .child("↑"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(("queued-edit", item_id))
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(v::c(v::SURFACE))
+                                        .border_1()
+                                        .border_color(v::c(v::BORDER))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(v::c(v::MUTED))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.edit_queued_prompt(item_id, window, cx);
+                                            }),
+                                        )
+                                        .child("Edit"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("queued-remove", item_id))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .text_size(px(12.))
+                                        .text_color(v::c(v::DIM))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(v::c(0x281A1A)).text_color(v::c(v::RED)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.remove_queued_prompt(item_id, cx);
+                                            }),
+                                        )
+                                        .child("×"),
+                                ),
+                        )
+                }),
+            ))
+    }
+
+    pub(crate) fn render_stashed_draft_bar(
+        &self,
+        draft: &[PromptPart],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (summary, images) = summarize_queued_parts(draft);
+        let preview = if !summary.is_empty() {
+            summary
+        } else if images.len() == 1 {
+            SharedString::from("Image attachment")
+        } else {
+            SharedString::from(format!("{} images", images.len()))
+        };
+
+        div()
+            .w_full()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .bg(v::c(v::SURFACE))
+            .border_1()
+            .border_color(v::c(v::BORDER))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(v::c(v::MUTED))
+                            .child("Draft saved:"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(v::c(v::DIM))
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(preview),
+                    ),
+            )
+            .child(
+                div()
+                    .id("draft-restore")
+                    .flex_shrink_0()
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(v::c(v::CONTROL))
+                    .border_1()
+                    .border_color(v::c(v::BORDER))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(v::c(v::MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.restore_stashed_draft(window, cx);
+                        }),
+                    )
+                    .child("Restore"),
+            )
     }
 
     fn init_search(cx: &mut Context<Self>) -> (ChatSearchState, Subscription) {

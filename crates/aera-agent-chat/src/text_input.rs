@@ -278,6 +278,18 @@ impl PromptInput {
         &self.content
     }
 
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let next: SharedString = placeholder.into();
+        if self.placeholder != next {
+            self.placeholder = next;
+            cx.notify();
+        }
+    }
+
     pub fn set_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
         let next: SharedString = value.into();
         let len = next.len();
@@ -288,6 +300,40 @@ impl PromptInput {
         self.marked_range = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.last_edit_was_typing_burst = false;
+        self.reset_cursor_blink();
+        cx.notify();
+    }
+
+    pub fn set_parts(&mut self, parts: Vec<PromptPart>, cx: &mut Context<Self>) {
+        let mut content = String::new();
+        let mut images = Vec::new();
+        for part in parts {
+            match part {
+                PromptPart::Text(text) => {
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    content.push_str(&text);
+                }
+                PromptPart::Image(img) => {
+                    content.push(INLINE_IMAGE_MARKER);
+                    images.push(img);
+                }
+            }
+        }
+        if !self.content.is_empty() || !self.images.is_empty() {
+            self.push_undo(false);
+        } else {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+        }
+        let len = content.len();
+        self.content = content.into();
+        self.images = images;
+        self.selected_range = len..len;
+        self.selection_reversed = false;
+        self.marked_range = None;
         self.last_edit_was_typing_burst = false;
         self.reset_cursor_blink();
         cx.notify();
