@@ -3,11 +3,12 @@ use crate::multibuffer::{DiffLineKind, FileDiffStatus};
 use crate::syntax::{SyntaxHighlighter, TokenType};
 use crate::theme::MultiBufferTheme;
 use crate::view::{
-    DisplayPoint, MultiBufferView, ScrollAxis, Selection, SelectionMode, clamp_char_boundary,
-    prev_char_boundary, word_range_at,
+    DisplayPoint, MultiBufferView, QuoteHighlightRange, ScrollAxis, Selection, SelectionMode,
+    clamp_char_boundary, prev_char_boundary, word_range_at,
 };
 use gpui::{
-    App, Bounds, DispatchPhase, Element, Entity, GlobalElementId, Hitbox, HitboxBehavior,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Element, Entity,
+    GlobalElementId, Hitbox, HitboxBehavior,
     InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine, SharedString, TextAlign,
     TextRun, TouchPhase, Window, fill, font, point, px, size,
@@ -87,6 +88,9 @@ pub enum CachedLine {
     FoldGap {
         border: gpui::Hsla,
     },
+    InlineQuote {
+        gutter_icon: Option<(ShapedLine, Pixels)>,
+    },
     Code {
         bg: Option<gpui::Hsla>,
         word_diff_bg: Option<gpui::Hsla>,
@@ -102,6 +106,7 @@ impl std::fmt::Debug for CachedLine {
         match self {
             Self::Header { .. } => f.debug_struct("Header").finish_non_exhaustive(),
             Self::FoldGap { .. } => f.debug_struct("FoldGap").finish_non_exhaustive(),
+            Self::InlineQuote { .. } => f.debug_struct("InlineQuote").finish_non_exhaustive(),
             Self::Code { .. } => f.debug_struct("Code").finish_non_exhaustive(),
         }
     }
@@ -200,9 +205,35 @@ impl std::fmt::Debug for MultiBufferElement {
     }
 }
 
+pub struct PreparedInlineSlot {
+    pub bounds: Bounds<Pixels>,
+    pub element: AnyElement,
+}
+
+impl std::fmt::Debug for PreparedInlineSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedInlineSlot")
+            .field("bounds", &self.bounds)
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct MultiBufferPrepaintState {
+    pub hitbox: Hitbox,
+    pub slots: Vec<PreparedInlineSlot>,
+}
+
+impl std::fmt::Debug for MultiBufferPrepaintState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultiBufferPrepaintState")
+            .field("slots", &self.slots.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Element for MultiBufferElement {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type PrepaintState = MultiBufferPrepaintState;
 
     fn id(&self) -> Option<gpui::ElementId> {
         None
@@ -236,9 +267,98 @@ impl Element for MultiBufferElement {
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+
+        let (current_scroll_y, slot_specs) = {
+            let v = self.view.read(cx);
+            let specs: Vec<_> = v
+                .inline_quote_slots
+                .iter()
+                .map(|s| (s.block.id, s.block.height_in_lines, s.render.clone()))
+                .collect();
+            (v.current_scroll_y, specs)
+        };
+
+        let mut slots = Vec::new();
+        if !slot_specs.is_empty() {
+            let line_height = self.theme.line_height;
+            let viewport_h = f64::from(f32::from(bounds.size.height));
+            let slot_clip_bounds = if let Some((_, sticky_offset_y)) =
+                sticky_header_state(&self.display_map, current_scroll_y, line_height)
+            {
+                let clip_top = (sticky_offset_y + HEADER_HEIGHT).max(0.0);
+                let next_h = (f32::from(bounds.size.height) - clip_top).max(0.0);
+                Bounds::new(
+                    point(bounds.origin.x, bounds.origin.y + px(clip_top)),
+                    size(bounds.size.width, px(next_h)),
+                )
+            } else {
+                bounds
+            };
+            // 3px accent bar + 4px PromptInput left padding = 7px, so text aligns 1:1 with code at CODE_LEFT_PADDING.
+            let slot_left = (GUTTER_WIDTH + CODE_LEFT_PADDING - 7.0).max(GUTTER_WIDTH + 2.0);
+            let slot_x = bounds.origin.x + px(slot_left);
+            let slot_width = (bounds.size.width - px(slot_left) - px(12.0)).max(px(40.0));
+            let mut resized: Vec<(u64, usize)> = Vec::new();
+
+            for (block_id, height_in_lines, render_fn) in slot_specs {
+                let Some(range) = self.display_map.inline_block_display_range(block_id) else {
+                    continue;
+                };
+                let slot_y = self
+                    .display_map
+                    .y_for_line(range.start, line_height, HEADER_HEIGHT)
+                    - current_scroll_y;
+                let slot_h_f = height_in_lines.max(1) as f32 * line_height;
+                if slot_y + f64::from(slot_h_f) < 0.0 || slot_y >= viewport_h {
+                    continue;
+                }
+
+                let mut el = render_fn(window, cx);
+                let measured = el.layout_as_root(
+                    size(AvailableSpace::Definite(slot_width), AvailableSpace::MinContent),
+                    window,
+                    cx,
+                );
+                let needed_lines = ((f32::from(measured.height) / line_height).ceil() as usize).max(1);
+                if needed_lines != height_in_lines {
+                    resized.push((block_id, needed_lines));
+                }
+
+                let alloc_h = px(height_in_lines.max(1) as f32 * line_height);
+                let origin = point(slot_x, bounds.origin.y + px(slot_y as f32));
+                window.with_content_mask(Some(ContentMask { bounds: slot_clip_bounds }), |window| {
+                    el.prepaint_as_root(
+                        origin,
+                        size(
+                            AvailableSpace::Definite(slot_width),
+                            AvailableSpace::Definite(alloc_h),
+                        ),
+                        window,
+                        cx,
+                    );
+                });
+                slots.push(PreparedInlineSlot {
+                    bounds: Bounds::new(origin, size(slot_width, alloc_h)).intersect(&slot_clip_bounds),
+                    element: el,
+                });
+            }
+
+            if !resized.is_empty() {
+                let view = self.view.clone();
+                cx.defer(move |cx| {
+                    view.update(cx, |v, cx| {
+                        for (id, h) in resized {
+                            v.set_inline_quote_height(id, h, cx);
+                        }
+                    });
+                });
+            }
+        }
+
+        MultiBufferPrepaintState { hitbox, slots }
     }
 
     fn paint(
@@ -247,10 +367,11 @@ impl Element for MultiBufferElement {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        hitbox: &mut Self::PrepaintState,
+        prepaint_state: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let hitbox = &prepaint_state.hitbox;
         let line_height = self.theme.line_height;
         let total_lines = self.display_map.total_display_lines();
         let total_content_h = self
@@ -290,10 +411,18 @@ impl Element for MultiBufferElement {
         let click_theme = self.theme.clone();
         let click_cache = self.cache.clone();
         let click_hitbox = hitbox.clone();
+        let slot_bounds_for_click: Vec<Bounds<Pixels>> =
+            prepaint_state.slots.iter().map(|s| s.bounds).collect();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble
                 || event.button != MouseButton::Left
                 || !click_hitbox.is_hovered(window)
+            {
+                return;
+            }
+            if slot_bounds_for_click
+                .iter()
+                .any(|b| b.contains(&event.position))
             {
                 return;
             }
@@ -876,6 +1005,7 @@ impl Element for MultiBufferElement {
             hovered_close_file,
             search_matches,
             current_match,
+            quote_highlights,
         ) = {
             let v = self.view.read(cx);
             let (matches, current) = if v.search.open
@@ -885,6 +1015,11 @@ impl Element for MultiBufferElement {
             } else {
                 (None, None)
             };
+            let qh: Vec<QuoteHighlightRange> = v
+                .inline_quote_slots
+                .iter()
+                .map(|s| s.highlight.clone())
+                .collect();
             (
                 v.selection,
                 v.focus_handle.is_focused(window),
@@ -892,6 +1027,7 @@ impl Element for MultiBufferElement {
                 v.hovered_close_file.clone(),
                 matches,
                 current,
+                qh,
             )
         };
         let mut cache_ref = self.cache.borrow_mut();
@@ -953,6 +1089,48 @@ impl Element for MultiBufferElement {
                     ResolvedDisplayLine::FoldGap { .. } => CachedLine::FoldGap {
                         border: theme.border.into(),
                     },
+
+                    ResolvedDisplayLine::InlineQuote { line_in_block, .. } => {
+                        let gutter_icon = if line_in_block == 0 {
+                            let digits_run = TextRun {
+                                len: 4,
+                                font: code_font.clone(),
+                                color: gpui::Hsla::from(theme.fg_muted),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let digits_ref = window.text_system().shape_line(
+                                SharedString::from("0000"),
+                                px(theme.gutter_font_size),
+                                &[digits_run],
+                                None,
+                            );
+                            let glyph = "❝";
+                            let mut icon_font = window.text_style().font();
+                            icon_font.weight = gpui::FontWeight::SEMIBOLD;
+                            let icon_run = TextRun {
+                                len: glyph.len(),
+                                font: icon_font,
+                                color: gpui::rgba(0xffc799ff).into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let icon_shaped = window.text_system().shape_line(
+                                SharedString::from(glyph),
+                                px(theme.gutter_font_size),
+                                &[icon_run],
+                                None,
+                            );
+                            let offset_x =
+                                (px(18.0) + digits_ref.width - icon_shaped.width).max(px(4.0));
+                            Some((icon_shaped, offset_x))
+                        } else {
+                            None
+                        };
+                        CachedLine::InlineQuote { gutter_icon }
+                    }
 
                     ResolvedDisplayLine::Code {
                         diff_kind,
@@ -1087,6 +1265,24 @@ impl Element for MultiBufferElement {
                         window.paint_quad(fill(sep_bounds, *border));
                     }
 
+                    CachedLine::InlineQuote { gutter_icon } => {
+                        let gutter_bounds = Bounds::new(
+                            point(row_bounds.origin.x, exact_top),
+                            size(px(GUTTER_WIDTH + 2.0), line_h),
+                        );
+                        window.paint_quad(fill(gutter_bounds, theme.bg_editor));
+                        if let Some((icon_shaped, offset_x)) = gutter_icon {
+                            let _ = icon_shaped.paint(
+                                point(row_bounds.origin.x + *offset_x, exact_top),
+                                line_h,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+
                     CachedLine::Code {
                         bg,
                         word_diff_bg,
@@ -1168,6 +1364,51 @@ impl Element for MultiBufferElement {
                                         size(clamped_end - clamped_start, line_h),
                                     );
                                     window.paint_quad(fill(sel_bounds, theme.selection_bg));
+                                }
+                            }
+                        }
+                        if !quote_highlights.is_empty()
+                            && let Some((ex_idx, code_off)) =
+                                self.display_map.code_anchor_for_display_line(line_idx)
+                        {
+                            let max_x = row_bounds.origin.x + row_bounds.size.width;
+                            for qh in &quote_highlights {
+                                let after_start = ex_idx > qh.start_excerpt_index
+                                    || (ex_idx == qh.start_excerpt_index
+                                        && code_off >= qh.start_code_offset);
+                                let before_end = ex_idx < qh.end_excerpt_index
+                                    || (ex_idx == qh.end_excerpt_index
+                                        && code_off <= qh.end_code_offset);
+                                if !after_start || !before_end {
+                                    continue;
+                                }
+                                let sx = if ex_idx == qh.start_excerpt_index
+                                    && code_off == qh.start_code_offset
+                                {
+                                    text_origin_x + text.x_for_index(qh.start_col)
+                                } else {
+                                    text_origin_x
+                                };
+                                let ex = if ex_idx == qh.end_excerpt_index
+                                    && code_off == qh.end_code_offset
+                                {
+                                    text_origin_x + text.x_for_index(qh.end_col)
+                                } else {
+                                    text_origin_x + text.width + px(6.0)
+                                };
+                                let cs = sx.max(gutter_edge_x).min(max_x);
+                                let ce = ex.max(gutter_edge_x).min(max_x);
+                                if ce > cs {
+                                    let q_bounds = Bounds::new(
+                                        point(cs, exact_top),
+                                        size(ce - cs, line_h),
+                                    );
+                                    window.paint_quad(fill(q_bounds, gpui::rgba(0xffc79936)));
+                                    let ul_bounds = Bounds::new(
+                                        point(cs, exact_top + line_h - px(1.5)),
+                                        size(ce - cs, px(1.5)),
+                                    );
+                                    window.paint_quad(fill(ul_bounds, gpui::rgba(0xffc799b8)));
                                 }
                             }
                         }
@@ -1262,6 +1503,26 @@ impl Element for MultiBufferElement {
                     }
                 }
             }
+        }
+
+        if !prepaint_state.slots.is_empty() {
+            let slot_clip_bounds = if let Some((_, sticky_offset_y)) =
+                sticky_header_state(&self.display_map, current_scroll, line_height)
+            {
+                let clip_top = (sticky_offset_y + HEADER_HEIGHT).max(0.0);
+                let next_h = (f32::from(bounds.size.height) - clip_top).max(0.0);
+                Bounds::new(
+                    point(bounds.origin.x, bounds.origin.y + px(clip_top)),
+                    size(bounds.size.width, px(next_h)),
+                )
+            } else {
+                bounds
+            };
+            window.with_content_mask(Some(ContentMask { bounds: slot_clip_bounds }), |window| {
+                for slot in &mut prepaint_state.slots {
+                    slot.element.paint(window, cx);
+                }
+            });
         }
 
         // 6. Sticky File Header

@@ -3,6 +3,24 @@ use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineQuoteBlock {
+    pub id: u64,
+    pub excerpt_index: usize,
+    /// 0-based code line index within `excerpt_index` after which the quote row(s) are inserted.
+    pub after_code_offset: usize,
+    /// Visual height of this inline quote block in `line_height` rows (at least 1).
+    pub height_in_lines: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineQuoteInfo {
+    pub block_id: u64,
+    pub excerpt_index: usize,
+    pub line_in_block: usize,
+    pub total_lines: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcerptHeaderInfo {
     pub excerpt_index: usize,
     pub file_path: String,
@@ -41,6 +59,7 @@ pub enum DisplayLine {
     ExcerptHeader(ExcerptHeaderInfo),
     FoldGap(FoldGapInfo),
     Code(CodeLineInfo),
+    InlineQuote(InlineQuoteInfo),
 }
 
 impl DisplayLine {
@@ -50,6 +69,10 @@ impl DisplayLine {
 
     pub fn is_header(&self) -> bool {
         matches!(self, DisplayLine::ExcerptHeader(_))
+    }
+
+    pub fn is_inline_quote(&self) -> bool {
+        matches!(self, DisplayLine::InlineQuote(_))
     }
 
     pub fn multi_buffer_row(&self) -> Option<MultiBufferRow> {

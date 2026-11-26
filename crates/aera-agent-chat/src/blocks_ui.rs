@@ -408,7 +408,7 @@ impl ChatView {
     fn inline_drafts_for_item(&self, item_id: u64) -> Vec<&InlineQuoteDraft> {
         self.inline_quote_drafts
             .iter()
-            .filter(|d| d.item_id == item_id)
+            .filter(|d| d.multibuffer.is_none() && d.item_id == item_id)
             .collect()
     }
 
@@ -1638,7 +1638,7 @@ impl ChatView {
         let file_label = extract_file_label(&item.tool_title, &item.code_lang);
 
         let mut cache = self.tool_multibuffers.borrow_mut();
-        let (view, total_display_lines) =
+        let (view, total_display_lines, inline_quote_lines) =
             if let Some((cached_len, entity)) = cache.get_mut(&item.id) {
                 if *cached_len != cache_key_len {
                     let dm = if has_diffs {
@@ -1646,29 +1646,140 @@ impl ChatView {
                     } else {
                         build_tool_display_map(&file_label, &detail)
                     };
-                    let lines = dm.total_display_lines();
                     entity.update(cx, |v, cx| v.set_display_map(dm, cx));
                     *cached_len = cache_key_len;
-                    (entity.clone(), lines)
-                } else {
-                    let lines = entity.read(cx).display_map.total_display_lines();
-                    (entity.clone(), lines)
                 }
+                let r = entity.read(cx);
+                let lines = r.display_map.total_display_lines();
+                let iq_lines = r.inline_quote_total_lines();
+                (entity.clone(), lines, iq_lines)
             } else {
                 let dm = if has_diffs {
                     build_tool_diff_display_map(&item.tool_diffs)
                 } else {
                     build_tool_display_map(&file_label, &detail)
                 };
-                let lines = dm.total_display_lines();
                 let theme = self.tool_mb_theme.clone();
-                let entity = cx.new(|cx| aera_multibuffer::MultiBufferView::new(dm, theme, cx));
+                let line_h = theme.line_height;
+                let weak_chat = cx.weak_entity();
+                let matching_drafts: Vec<_> = self
+                    .inline_quote_drafts
+                    .iter()
+                    .filter_map(|d| {
+                        let mb = d.multibuffer.as_ref()?;
+                        (!mb.detached && mb.item_id == Some(item.id)).then(|| {
+                            let explicit_lines = d.input.read(cx).value().matches('\n').count() + 1;
+                            (
+                                d.id,
+                                d.input.clone(),
+                                explicit_lines,
+                                mb.start_excerpt_index,
+                                mb.start_code_offset,
+                                mb.start_col,
+                                mb.end_excerpt_index,
+                                mb.end_code_offset,
+                                mb.end_col,
+                            )
+                        })
+                    })
+                    .collect();
+                let entity = cx.new(|cx| {
+                    let mut view = aera_multibuffer::MultiBufferView::new(dm, theme, cx)
+                        .with_inline_quote_enabled(true);
+                    for (
+                        draft_id,
+                        slot_input,
+                        height_in_lines,
+                        start_excerpt_index,
+                        start_code_offset,
+                        start_col,
+                        end_excerpt_index,
+                        end_code_offset,
+                        end_col,
+                    ) in &matching_drafts
+                    {
+                        let render_fn = Self::make_multibuffer_inline_quote_render(
+                            weak_chat.clone(),
+                            *draft_id,
+                            slot_input.clone(),
+                            line_h,
+                        );
+                        let slot = aera_multibuffer::InlineQuoteSlot {
+                            block: aera_multibuffer::InlineQuoteBlock {
+                                id: *draft_id,
+                                excerpt_index: *end_excerpt_index,
+                                after_code_offset: *end_code_offset,
+                                height_in_lines: *height_in_lines,
+                            },
+                            highlight: aera_multibuffer::QuoteHighlightRange {
+                                block_id: *draft_id,
+                                start_excerpt_index: *start_excerpt_index,
+                                start_code_offset: *start_code_offset,
+                                start_col: *start_col,
+                                end_excerpt_index: *end_excerpt_index,
+                                end_code_offset: *end_code_offset,
+                                end_col: *end_col,
+                            },
+                            render: render_fn,
+                        };
+                        view.insert_inline_quote_slot(slot, cx);
+                    }
+                    view
+                });
+                if !matching_drafts.is_empty() {
+                    let weak_mb = entity.downgrade();
+                    let draft_ids: Vec<u64> = matching_drafts.iter().map(|t| t.0).collect();
+                    cx.defer(move |cx| {
+                        let _ = weak_chat.update(cx, |this, _| {
+                            for id in draft_ids {
+                                this.update_inline_quote_mb_view(id, weak_mb.clone());
+                            }
+                        });
+                    });
+                }
+                let (lines, iq_lines) = {
+                    let r = entity.read(cx);
+                    (r.display_map.total_display_lines(), r.inline_quote_total_lines())
+                };
+                let item_id = item.id;
+                let sub_ev = cx.subscribe(&entity, move |this, mb_ent, ev, cx| match ev {
+                    aera_multibuffer::MultiBufferEvent::InlineQuoteRequested { .. } => {
+                        let _ = this.open_inline_quote_from_multibuffer_event(
+                            &mb_ent,
+                            Some(item_id),
+                            ev,
+                            cx,
+                        );
+                    }
+                    aera_multibuffer::MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                        for &id in ids {
+                            this.detach_or_dismiss_inline_quote(id, cx);
+                        }
+                    }
+                    aera_multibuffer::MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
+                        this.remap_inline_quotes(remapped, cx);
+                    }
+                    aera_multibuffer::MultiBufferEvent::CloseFileRequested(_) => {}
+                });
+                let prev_lines = std::cell::Cell::new(lines);
+                let sub_obs = cx.observe(&entity, move |this, mb_ent, cx| {
+                    let cur_lines = mb_ent.read(cx).display_map.total_display_lines();
+                    if cur_lines != prev_lines.get() {
+                        prev_lines.set(cur_lines);
+                        this.remeasure_item_by_id(item_id);
+                        cx.notify();
+                    }
+                });
+                self.tool_multibuffer_subs
+                    .borrow_mut()
+                    .insert(item.id, vec![sub_ev, sub_obs]);
                 cache.insert(item.id, (cache_key_len, entity.clone()));
-                (entity, lines)
+                (entity, lines, iq_lines)
             };
 
         let line_h = self.tool_mb_theme.line_height;
-        let height = (total_display_lines as f32 * line_h).clamp(line_h, 320.0);
+        let max_height = 320.0 + inline_quote_lines as f32 * line_h;
+        let height = (total_display_lines as f32 * line_h).clamp(line_h, max_height);
 
         div()
             .id(("tc-mb", item.id))

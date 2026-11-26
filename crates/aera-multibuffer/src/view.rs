@@ -1,4 +1,4 @@
-use crate::display::{DisplayMap, ResolvedDisplayLine};
+use crate::display::{DisplayMap, InlineQuoteBlock, ResolvedDisplayLine};
 use crate::element::{HEADER_HEIGHT, MultiBufferElement, ShapeCache};
 use crate::search::{
     SearchCommand, SearchMatch, SearchMoveUnit, SearchResults, SearchState,
@@ -6,7 +6,7 @@ use crate::search::{
 };
 use crate::theme::MultiBufferTheme;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
+    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
     Styled, TextAlign, TextRun, Window, actions, canvas, div, fill, font, point, prelude::*, px,
@@ -142,8 +142,68 @@ pub enum SelectionMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteHighlightRange {
+    pub block_id: u64,
+    pub start_excerpt_index: usize,
+    pub start_code_offset: usize,
+    pub start_col: usize,
+    pub end_excerpt_index: usize,
+    pub end_code_offset: usize,
+    pub end_col: usize,
+}
+
+pub type RenderInlineQuoteFn = Arc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
+#[derive(Clone)]
+pub struct InlineQuoteSlot {
+    pub block: InlineQuoteBlock,
+    pub highlight: QuoteHighlightRange,
+    pub render: RenderInlineQuoteFn,
+}
+
+impl std::fmt::Debug for InlineQuoteSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineQuoteSlot")
+            .field("block", &self.block)
+            .field("highlight", &self.highlight)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemappedInlineQuoteSlot {
+    pub block_id: u64,
+    pub start_excerpt_index: usize,
+    pub start_code_offset: usize,
+    pub start_col: usize,
+    pub end_excerpt_index: usize,
+    pub end_code_offset: usize,
+    pub end_col: usize,
+    pub start_lineno: Option<usize>,
+    pub end_lineno: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MultiBufferEvent {
     CloseFileRequested(String),
+    InlineQuoteRequested {
+        start_excerpt_index: usize,
+        start_code_offset: usize,
+        start_col: usize,
+        end_excerpt_index: usize,
+        end_code_offset: usize,
+        end_col: usize,
+        file_path: String,
+        end_file_path: Option<String>,
+        language: &'static str,
+        start_lineno: Option<usize>,
+        end_lineno: Option<usize>,
+        selected_text: String,
+        context_text: String,
+        initial_char: String,
+    },
+    InlineQuoteSlotsRemoved(Vec<u64>),
+    InlineQuoteSlotsRemapped(Vec<RemappedInlineQuoteSlot>),
 }
 
 impl EventEmitter<MultiBufferEvent> for MultiBufferView {}
@@ -179,6 +239,10 @@ pub struct MultiBufferView {
     _blink_task: gpui::Task<()>,
 
     pub search: SearchState,
+
+    pub inline_quote_enabled: bool,
+    pub inline_quote_slots: Vec<InlineQuoteSlot>,
+    pub pending_inline_focus: Option<FocusHandle>,
 }
 
 impl std::fmt::Debug for MultiBufferView {
@@ -261,6 +325,9 @@ impl MultiBufferView {
             last_cursor_activity: Instant::now(),
             _blink_task,
             search: SearchState::default(),
+            inline_quote_enabled: false,
+            inline_quote_slots: Vec::new(),
+            pending_inline_focus: None,
         }
     }
 
@@ -269,8 +336,339 @@ impl MultiBufferView {
         self.last_cursor_activity = Instant::now();
     }
 
+    pub fn with_inline_quote_enabled(mut self, enabled: bool) -> Self {
+        self.inline_quote_enabled = enabled;
+        self
+    }
+
+    pub fn set_pending_inline_focus(&mut self, focus: FocusHandle, cx: &mut Context<Self>) {
+        self.pending_inline_focus = Some(focus);
+        cx.notify();
+    }
+
+    pub fn set_inline_quote_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.inline_quote_enabled != enabled {
+            self.inline_quote_enabled = enabled;
+            cx.notify();
+        }
+    }
+
+    pub fn inline_quote_total_lines(&self) -> usize {
+        self.inline_quote_slots
+            .iter()
+            .map(|s| s.block.height_in_lines.max(1))
+            .sum()
+    }
+
+    pub fn inline_quote_slot_height(&self, block_id: u64) -> Option<usize> {
+        self.inline_quote_slots
+            .iter()
+            .find(|s| s.block.id == block_id)
+            .map(|s| s.block.height_in_lines.max(1))
+    }
+
+    pub fn find_inline_quote_slot(
+        &self,
+        start_excerpt_index: usize,
+        start_code_offset: usize,
+        start_col: usize,
+        end_excerpt_index: usize,
+        end_code_offset: usize,
+        end_col: usize,
+    ) -> Option<u64> {
+        self.inline_quote_slots
+            .iter()
+            .find(|s| {
+                s.highlight.start_excerpt_index == start_excerpt_index
+                    && s.highlight.start_code_offset == start_code_offset
+                    && s.highlight.start_col == start_col
+                    && s.highlight.end_excerpt_index == end_excerpt_index
+                    && s.highlight.end_code_offset == end_code_offset
+                    && s.highlight.end_col == end_col
+            })
+            .map(|s| s.block.id)
+    }
+
+    pub fn insert_inline_quote_slot(&mut self, slot: InlineQuoteSlot, cx: &mut Context<Self>) {
+        let block_id = slot.block.id;
+        self.selection = None;
+        self.is_selecting = false;
+        self.goal_char_col = None;
+        if let Some(existing) = self
+            .inline_quote_slots
+            .iter_mut()
+            .find(|s| s.block.id == block_id)
+        {
+            *existing = slot;
+        } else {
+            self.inline_quote_slots.push(slot);
+        }
+        self.rebuild_display_map_for_inline_blocks();
+        if let Some(range) = self.display_map.inline_block_display_range(block_id) {
+            self.ensure_display_line_visible(range.end.saturating_sub(1));
+        }
+        cx.notify();
+    }
+
+    pub fn set_inline_quote_height(
+        &mut self,
+        block_id: u64,
+        height_in_lines: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = height_in_lines.max(1);
+        let Some(slot) = self
+            .inline_quote_slots
+            .iter_mut()
+            .find(|s| s.block.id == block_id)
+        else {
+            return;
+        };
+        if slot.block.height_in_lines == clamped {
+            return;
+        }
+        let grew = clamped > slot.block.height_in_lines;
+        slot.block.height_in_lines = clamped;
+        self.rebuild_display_map_for_inline_blocks();
+        if grew && let Some(range) = self.display_map.inline_block_display_range(block_id) {
+            self.ensure_display_line_visible(range.end.saturating_sub(1));
+        }
+        cx.notify();
+    }
+
+    pub fn remove_inline_quote_slot(&mut self, block_id: u64, cx: &mut Context<Self>) {
+        let before = self.inline_quote_slots.len();
+        self.inline_quote_slots.retain(|s| s.block.id != block_id);
+        if self.inline_quote_slots.len() != before {
+            self.rebuild_display_map_for_inline_blocks();
+            cx.notify();
+        }
+    }
+
+    pub fn clear_inline_quote_slots(&mut self, cx: &mut Context<Self>) {
+        if self.inline_quote_slots.is_empty() {
+            return;
+        }
+        self.inline_quote_slots.clear();
+        self.rebuild_display_map_for_inline_blocks();
+        cx.notify();
+    }
+
+    fn rebuild_display_map_for_inline_blocks(&mut self) {
+        let blocks: Vec<InlineQuoteBlock> = self
+            .inline_quote_slots
+            .iter()
+            .map(|s| s.block.clone())
+            .collect();
+        self.display_map = Arc::new(self.display_map.with_inline_blocks(blocks));
+        self.cache.borrow_mut().clear();
+        if self.search.open && self.search.show_bar {
+            self.recompute_search_matches(false);
+        }
+    }
+
+    pub fn ensure_display_line_visible(&mut self, row: usize) {
+        if self.last_viewport_height <= 0.0 {
+            return;
+        }
+        let line_h = f64::from(self.theme.line_height);
+        let total_h = self
+            .display_map
+            .total_height(self.theme.line_height, HEADER_HEIGHT)
+            .max(1.0);
+        let max_scroll = (total_h - self.last_viewport_height).max(0.0);
+        let row_top = self
+            .display_map
+            .y_for_line(row, self.theme.line_height, HEADER_HEIGHT);
+        let row_bottom = row_top + line_h;
+        let top_clearance = if row > 0 && self.display_map.show_headers {
+            f64::from(HEADER_HEIGHT)
+        } else {
+            0.0
+        };
+        let mut next_scroll = self.current_scroll_y;
+        if row_top < next_scroll + top_clearance {
+            next_scroll = (row_top - top_clearance).max(0.0);
+        } else if row_bottom > next_scroll + self.last_viewport_height {
+            next_scroll = (row_bottom - self.last_viewport_height).min(max_scroll);
+        }
+        if (next_scroll - self.current_scroll_y).abs() > 0.5 {
+            self.current_scroll_y = next_scroll;
+            self.target_scroll_y = next_scroll;
+            self.last_frame_time = None;
+            self.last_scroll_activity = Some(Instant::now());
+        }
+    }
+
     pub fn set_display_map(&mut self, display_map: Arc<DisplayMap>, cx: &mut Context<Self>) {
-        self.display_map = display_map;
+        let mut pruned_ids = Vec::new();
+        let mut remapped = Vec::new();
+        if !self.inline_quote_slots.is_empty() {
+            let old_slots = std::mem::take(&mut self.inline_quote_slots);
+            let mut preserved = Vec::with_capacity(old_slots.len());
+            for mut slot in old_slots {
+                let start = Self::remap_code_anchor(
+                    &self.display_map,
+                    &display_map,
+                    slot.highlight.start_excerpt_index,
+                    slot.highlight.start_code_offset,
+                );
+                let end = Self::remap_code_anchor(
+                    &self.display_map,
+                    &display_map,
+                    slot.highlight.end_excerpt_index,
+                    slot.highlight.end_code_offset,
+                );
+                let anchor = Self::remap_code_anchor(
+                    &self.display_map,
+                    &display_map,
+                    slot.block.excerpt_index,
+                    slot.block.after_code_offset,
+                );
+                if let (
+                    Some((s_ex, s_off, s_len)),
+                    Some((e_ex, e_off, e_len)),
+                    Some((b_ex, b_off, _)),
+                ) = (start, end, anchor)
+                {
+                    slot.highlight.start_excerpt_index = s_ex;
+                    slot.highlight.start_code_offset = s_off;
+                    slot.highlight.start_col = slot.highlight.start_col.min(s_len);
+                    slot.highlight.end_excerpt_index = e_ex;
+                    slot.highlight.end_code_offset = e_off;
+                    slot.highlight.end_col = slot.highlight.end_col.min(e_len);
+                    slot.block.excerpt_index = b_ex;
+                    slot.block.after_code_offset = b_off;
+                    remapped.push(RemappedInlineQuoteSlot {
+                        block_id: slot.block.id,
+                        start_excerpt_index: s_ex,
+                        start_code_offset: s_off,
+                        start_col: slot.highlight.start_col,
+                        end_excerpt_index: e_ex,
+                        end_code_offset: e_off,
+                        end_col: slot.highlight.end_col,
+                        start_lineno: display_map.line_number_for_code_anchor(s_ex, s_off),
+                        end_lineno: display_map.line_number_for_code_anchor(e_ex, e_off),
+                    });
+                    preserved.push(slot);
+                } else {
+                    pruned_ids.push(slot.block.id);
+                }
+            }
+            self.inline_quote_slots = preserved;
+        }
+        let blocks: Vec<InlineQuoteBlock> = self
+            .inline_quote_slots
+            .iter()
+            .map(|s| s.block.clone())
+            .collect();
+        self.display_map = if blocks.is_empty() {
+            display_map
+        } else {
+            Arc::new(display_map.with_inline_blocks(blocks))
+        };
+        self.cache.borrow_mut().clear();
+        self.current_scroll_x = 0.0;
+        self.target_scroll_x = 0.0;
+        self.max_code_width = 0.0;
+        self.hovered_close_file = None;
+        self.selection = None;
+        self.is_selecting = false;
+        self.goal_char_col = None;
+        if self.search.open && self.search.show_bar {
+            self.recompute_search_matches(false);
+        }
+        if !pruned_ids.is_empty() {
+            cx.emit(MultiBufferEvent::InlineQuoteSlotsRemoved(pruned_ids));
+        }
+        if !remapped.is_empty() {
+            cx.emit(MultiBufferEvent::InlineQuoteSlotsRemapped(remapped));
+        }
+        cx.notify();
+    }
+
+    fn remap_code_anchor(
+        old_dm: &DisplayMap,
+        new_dm: &DisplayMap,
+        old_ex_idx: usize,
+        old_off: usize,
+    ) -> Option<(usize, usize, usize)> {
+        let old_excerpt = old_dm.multi_buffer.excerpts.get(old_ex_idx)?;
+        let old_file = old_excerpt.file_path.as_str();
+        let old_text = old_dm.code_text_for_anchor(old_ex_idx, old_off);
+
+        let candidates: Vec<usize> = new_dm
+            .multi_buffer
+            .excerpts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ex)| {
+                (ex.file_path == old_file && new_dm.excerpt_code_line_count(idx) > 0)
+                    .then_some(idx)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+
+        if let Some(target_text) = old_text {
+            if candidates.contains(&old_ex_idx)
+                && new_dm.code_text_for_anchor(old_ex_idx, old_off) == Some(target_text)
+            {
+                return Some((old_ex_idx, old_off, target_text.len()));
+            }
+            for &ex_idx in &candidates {
+                if new_dm.code_text_for_anchor(ex_idx, old_off) == Some(target_text) {
+                    return Some((ex_idx, old_off, target_text.len()));
+                }
+            }
+            if !target_text.trim().is_empty() {
+                let mut best: Option<(usize, usize, usize)> = None;
+                for &ex_idx in &candidates {
+                    let count = new_dm.excerpt_code_line_count(ex_idx);
+                    for off in 0..count {
+                        if new_dm.code_text_for_anchor(ex_idx, off) == Some(target_text) {
+                            let dist = off.abs_diff(old_off);
+                            if best.is_none_or(|(_, _, best_dist)| dist < best_dist) {
+                                best = Some((ex_idx, off, dist));
+                            }
+                        }
+                    }
+                }
+                if let Some((ex_idx, off, _)) = best {
+                    return Some((ex_idx, off, target_text.len()));
+                }
+            }
+        }
+
+        let fallback_ex = if candidates.contains(&old_ex_idx) {
+            old_ex_idx
+        } else {
+            candidates[0]
+        };
+        let count = new_dm.excerpt_code_line_count(fallback_ex);
+        let clamped_off = old_off.min(count.saturating_sub(1));
+        let line_len = new_dm
+            .code_text_for_anchor(fallback_ex, clamped_off)
+            .map_or(0, str::len);
+        Some((fallback_ex, clamped_off, line_len))
+    }
+
+    fn set_display_map_preserving_quotes(
+        &mut self,
+        display_map: Arc<DisplayMap>,
+        cx: &mut Context<Self>,
+    ) {
+        let blocks: Vec<InlineQuoteBlock> = self
+            .inline_quote_slots
+            .iter()
+            .map(|s| s.block.clone())
+            .collect();
+        self.display_map = if blocks.is_empty() {
+            display_map
+        } else {
+            Arc::new(display_map.with_inline_blocks(blocks))
+        };
         self.cache.borrow_mut().clear();
         self.current_scroll_x = 0.0;
         self.target_scroll_x = 0.0;
@@ -298,7 +696,12 @@ impl MultiBufferView {
     pub fn toggle_collapse(&mut self, excerpt_idx: usize, cx: &mut Context<Self>) {
         let mut mb = (*self.display_map.multi_buffer).clone();
         mb.toggle_collapse(excerpt_idx);
-        self.set_display_map(Arc::new(DisplayMap::new(mb)), cx);
+        let dm = Arc::new(DisplayMap::from_shared_with_options(
+            Arc::new(mb),
+            Vec::new(),
+            self.display_map.show_headers,
+        ));
+        self.set_display_map_preserving_quotes(dm, cx);
     }
 
     pub fn are_all_collapsed(&self) -> bool {
@@ -313,7 +716,12 @@ impl MultiBufferView {
         } else {
             mb.collapse_all();
         }
-        self.set_display_map(Arc::new(DisplayMap::new(mb)), cx);
+        let dm = Arc::new(DisplayMap::from_shared_with_options(
+            Arc::new(mb),
+            Vec::new(),
+            self.display_map.show_headers,
+        ));
+        self.set_display_map_preserving_quotes(dm, cx);
     }
 
     pub fn scroll_to_excerpt(&mut self, excerpt_idx: usize, cx: &mut Context<Self>) {
@@ -1209,10 +1617,129 @@ impl MultiBufferView {
                     .child("×"),
             )
     }
+    fn on_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.inline_quote_enabled
+            || !self.focus_handle.is_focused(window)
+            || self.is_selecting
+            || self.search.open
+        {
+            return;
+        }
+        let mods = &ev.keystroke.modifiers;
+        if mods.platform || mods.control || mods.function {
+            return;
+        }
+        let Some(ch) = ev.keystroke.key_char.as_deref() else {
+            return;
+        };
+        if ch.is_empty() || ch.chars().any(char::is_control) || ch.trim().is_empty() {
+            return;
+        }
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let whole_line = sel.is_empty();
+        let (start, end) = if whole_line {
+            let row = sel.head.row;
+            (DisplayPoint::new(row, 0), DisplayPoint::new(row, 0))
+        } else {
+            sel.range()
+        };
+        let mut code_rows: Vec<(usize, String)> = Vec::new();
+        self.display_map
+            .for_each_code_line(start.row, end.row, |row, text| {
+                code_rows.push((row, text.to_string()));
+            });
+        let (Some((first_code_row, first_line_text)), Some((last_code_row, last_line_text))) =
+            (code_rows.first(), code_rows.last())
+        else {
+            return;
+        };
+        let selected_text = if whole_line {
+            first_line_text.clone()
+        } else {
+            self.selected_text()
+        };
+        if selected_text.trim().is_empty() {
+            return;
+        }
+        let Some((start_excerpt_index, start_code_offset)) =
+            self.display_map.code_anchor_for_display_line(*first_code_row)
+        else {
+            return;
+        };
+        let Some((end_excerpt_index, end_code_offset)) =
+            self.display_map.code_anchor_for_display_line(*last_code_row)
+        else {
+            return;
+        };
+        let start_col = if whole_line {
+            0
+        } else if *first_code_row == start.row {
+            clamp_char_boundary(first_line_text, start.col)
+        } else {
+            0
+        };
+        let end_col = if whole_line {
+            last_line_text.len()
+        } else if *last_code_row == end.row {
+            clamp_char_boundary(last_line_text, end.col)
+        } else {
+            last_line_text.len()
+        };
+
+        let context_text = code_rows
+            .iter()
+            .map(|(_, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start_excerpt = &self.display_map.multi_buffer.excerpts[start_excerpt_index];
+        let end_excerpt = &self.display_map.multi_buffer.excerpts[end_excerpt_index];
+        let file_path = start_excerpt.file_path.clone();
+        let end_file_path =
+            (end_excerpt.file_path != file_path).then(|| end_excerpt.file_path.clone());
+        let language = self
+            .display_map
+            .multi_buffer
+            .buffer(end_excerpt.buffer_id)
+            .map_or("txt", |b| b.language);
+        let start_lineno = self
+            .display_map
+            .line_number_for_code_anchor(start_excerpt_index, start_code_offset);
+        let end_lineno = self
+            .display_map
+            .line_number_for_code_anchor(end_excerpt_index, end_code_offset);
+
+        cx.emit(MultiBufferEvent::InlineQuoteRequested {
+            start_excerpt_index,
+            start_code_offset,
+            start_col,
+            end_excerpt_index,
+            end_code_offset,
+            end_col,
+            file_path,
+            end_file_path,
+            language,
+            start_lineno,
+            end_lineno,
+            selected_text,
+            context_text,
+            initial_char: ch.to_string(),
+        });
+        cx.stop_propagation();
+    }
 }
 
 impl Render for MultiBufferView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(focus) = self.pending_inline_focus.take() {
+            window.focus(&focus, cx);
+        }
         div()
             .relative()
             .size_full()
@@ -1249,6 +1776,7 @@ impl Render for MultiBufferView {
                     .on_action(cx.listener(Self::move_to_line_end))
                     .on_action(cx.listener(Self::select_to_line_start))
                     .on_action(cx.listener(Self::select_to_line_end))
+                    .on_key_down(cx.listener(Self::on_key_down))
                     .child(MultiBufferElement {
                         view: cx.entity().clone(),
                         display_map: self.display_map.clone(),
@@ -1476,5 +2004,364 @@ mod tests {
             assert_eq!(v.search.query, "alpha");
             assert_eq!(v.search.results.as_ref().map_or(0, |r| r.matches.len()), 2);
         });
+    }
+
+    #[gpui::test]
+    fn test_inline_quote_mode_flag_and_slot_insertion(cx: &mut gpui::TestAppContext) {
+        use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+        use std::cell::RefCell;
+
+        cx.update(crate::init);
+
+        let mut mb = MultiBuffer::new();
+        let buf = Buffer::new(
+            "src/demo.rs",
+            vec![
+                "fn first() {".into(),
+                "    let alpha = 1;".into(),
+                "    let beta = 2;".into(),
+                "}".into(),
+            ],
+            1,
+            0,
+            0,
+        );
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "src/demo.rs",
+            FileDiffStatus::Modified,
+            0..4,
+            None,
+            true,
+        ));
+        let dm = Arc::new(DisplayMap::new_headless(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+
+        let events: Rc<RefCell<Vec<MultiBufferEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_sub = events.clone();
+        cx.update(|window, cx| {
+            cx.subscribe(&view, move |_, ev: &MultiBufferEvent, _| {
+                events_sub.borrow_mut().push(ev.clone());
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                assert!(!v.inline_quote_enabled, "inline quote mode must be opt-in");
+                v.selection = Some(Selection {
+                    anchor: DisplayPoint::new(1, 4),
+                    head: DisplayPoint::new(2, 12),
+                });
+                window.focus(&v.focus_handle, cx);
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        // With flag disabled, typing over selection must NOT trigger InlineQuoteRequested.
+        cx.simulate_keystrokes("x");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(events.borrow().is_empty());
+            view.update(cx, |v, cx| {
+                v.set_inline_quote_enabled(true, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        // With flag enabled, typing starts inline quote anchored after last selected line (row 2).
+        cx.simulate_keystrokes("q");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let evs = events.borrow();
+            assert_eq!(evs.len(), 1);
+            match &evs[0] {
+                MultiBufferEvent::InlineQuoteRequested {
+                    start_code_offset,
+                    start_col,
+                    end_code_offset,
+                    end_col,
+                    file_path,
+                    start_lineno,
+                    end_lineno,
+                    initial_char,
+                    ..
+                } => {
+                    assert_eq!(*start_code_offset, 1);
+                    assert_eq!(*start_col, 4);
+                    assert_eq!(*end_code_offset, 2);
+                    assert_eq!(*end_col, 12);
+                    assert_eq!(file_path, "src/demo.rs");
+                    assert_eq!(*start_lineno, Some(2));
+                    assert_eq!(*end_lineno, Some(3));
+                    assert_eq!(initial_char, "q");
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        });
+
+        view.update(cx, |v, cx| {
+            assert_eq!(v.display_map.total_display_lines(), 4);
+            v.insert_inline_quote_slot(
+                InlineQuoteSlot {
+                    block: InlineQuoteBlock {
+                        id: 42,
+                        excerpt_index: 0,
+                        after_code_offset: 2,
+                        height_in_lines: 1,
+                    },
+                    highlight: QuoteHighlightRange {
+                        block_id: 42,
+                        start_excerpt_index: 0,
+                        start_code_offset: 1,
+                        start_col: 4,
+                        end_excerpt_index: 0,
+                        end_code_offset: 2,
+                        end_col: 12,
+                    },
+                    render: Arc::new(|_, _| div().into_any_element()),
+                },
+                cx,
+            );
+            assert!(v.selection.is_none());
+            assert_eq!(v.display_map.total_display_lines(), 5);
+            assert!(matches!(
+                v.display_map.resolve_display_line(3),
+                Some(ResolvedDisplayLine::InlineQuote { block_id: 42, .. })
+            ));
+            v.set_inline_quote_height(42, 2, cx);
+            assert_eq!(v.display_map.total_display_lines(), 6);
+            v.remove_inline_quote_slot(42, cx);
+            assert_eq!(v.display_map.total_display_lines(), 4);
+        });
+    }
+
+    #[gpui::test]
+    fn test_inline_quote_from_collapsed_cursor_quotes_whole_line(cx: &mut gpui::TestAppContext) {
+        use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+        use std::cell::RefCell;
+
+        cx.update(crate::init);
+
+        let mut mb = MultiBuffer::new();
+        let line1 = "    let alpha = 1;";
+        let buf = Buffer::new(
+            "src/demo.rs",
+            vec!["fn first() {".into(), line1.into(), "}".into()],
+            1,
+            0,
+            0,
+        );
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "src/demo.rs",
+            FileDiffStatus::Modified,
+            0..3,
+            None,
+            true,
+        ));
+        let dm = Arc::new(DisplayMap::new_headless(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true)
+        });
+
+        let events: Rc<RefCell<Vec<MultiBufferEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_sub = events.clone();
+        cx.update(|window, cx| {
+            cx.subscribe(&view, move |_, ev: &MultiBufferEvent, _| {
+                events_sub.borrow_mut().push(ev.clone());
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                // Collapsed cursor (empty selection) in the middle of row 1.
+                v.selection = Some(Selection::caret(DisplayPoint::new(1, 8)));
+                window.focus(&v.focus_handle, cx);
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        cx.simulate_keystrokes("c");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let evs = events.borrow();
+            assert_eq!(evs.len(), 1);
+            match &evs[0] {
+                MultiBufferEvent::InlineQuoteRequested {
+                    start_code_offset,
+                    start_col,
+                    end_code_offset,
+                    end_col,
+                    selected_text,
+                    context_text,
+                    start_lineno,
+                    end_lineno,
+                    initial_char,
+                    ..
+                } => {
+                    assert_eq!(*start_code_offset, 1);
+                    assert_eq!(*end_code_offset, 1);
+                    assert_eq!(*start_col, 0);
+                    assert_eq!(*end_col, line1.len());
+                    assert_eq!(selected_text, line1);
+                    assert_eq!(context_text, line1);
+                    assert_eq!(*start_lineno, Some(2));
+                    assert_eq!(*end_lineno, Some(2));
+                    assert_eq!(initial_char, "c");
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_set_display_map_preserves_and_remaps_inline_quote_slots(cx: &mut gpui::TestAppContext) {
+        use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+        use std::cell::RefCell;
+
+        cx.update(crate::init);
+
+        let mut mb1 = MultiBuffer::new();
+        let buf_b1 = Buffer::new(
+            "src/b.rs",
+            vec!["let b1 = 1;".into(), "let b2 = 2;".into()],
+            1,
+            0,
+            0,
+        );
+        let id_b1 = mb1.add_buffer(buf_b1);
+        mb1.add_excerpt(Excerpt::new(
+            id_b1,
+            "src/b.rs",
+            FileDiffStatus::Modified,
+            0..2,
+            None,
+            true,
+        ));
+        let dm1 = Arc::new(DisplayMap::new(mb1));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let slot_h = theme.line_height * 2.0;
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            MultiBufferView::new(dm1, theme, cx).with_inline_quote_enabled(true)
+        });
+
+        let removed_events: Rc<RefCell<Vec<Vec<u64>>>> = Rc::new(RefCell::new(Vec::new()));
+        let removed_sub = removed_events.clone();
+        let remapped_events: Rc<RefCell<Vec<Vec<RemappedInlineQuoteSlot>>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let remapped_sub = remapped_events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &MultiBufferEvent, _| match ev {
+                MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                    removed_sub.borrow_mut().push(ids.clone());
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
+                    remapped_sub.borrow_mut().push(remapped.clone());
+                }
+                _ => {}
+            })
+            .detach();
+
+            view.update(cx, |v, cx| {
+                v.insert_inline_quote_slot(
+                    InlineQuoteSlot {
+                        block: InlineQuoteBlock {
+                            id: 77,
+                            excerpt_index: 0,
+                            after_code_offset: 1,
+                            height_in_lines: 2,
+                        },
+                        highlight: QuoteHighlightRange {
+                            block_id: 77,
+                            start_excerpt_index: 0,
+                            start_code_offset: 0,
+                            start_col: 0,
+                            end_excerpt_index: 0,
+                            end_code_offset: 1,
+                            end_col: 11,
+                        },
+                        render: Arc::new(move |_, _| div().h(px(slot_h)).into_any_element()),
+                    },
+                    cx,
+                );
+            });
+        });
+
+        // Refresh DisplayMap with a new file prepended AND a line inserted at top of src/b.rs.
+        let mut mb2 = MultiBuffer::new();
+        let buf_a2 = Buffer::new("src/a.rs", vec!["// new file".into()], 1, 0, 0);
+        let id_a2 = mb2.add_buffer(buf_a2);
+        mb2.add_excerpt(Excerpt::new(
+            id_a2,
+            "src/a.rs",
+            FileDiffStatus::Added,
+            0..1,
+            None,
+            true,
+        ));
+        let buf_b2 = Buffer::new(
+            "src/b.rs",
+            vec![
+                "// inserted".into(),
+                "let b1 = 1;".into(),
+                "let b2 = 2;".into(),
+            ],
+            1,
+            0,
+            0,
+        );
+        let id_b2 = mb2.add_buffer(buf_b2);
+        mb2.add_excerpt(Excerpt::new(
+            id_b2,
+            "src/b.rs",
+            FileDiffStatus::Modified,
+            0..3,
+            None,
+            true,
+        ));
+        let dm2 = Arc::new(DisplayMap::new(mb2));
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| v.set_display_map(dm2, cx));
+            let v = view.read(cx);
+            assert_eq!(v.inline_quote_slots.len(), 1);
+            assert_eq!(v.inline_quote_slots[0].block.excerpt_index, 1);
+            assert_eq!(v.inline_quote_slots[0].block.after_code_offset, 2);
+            assert_eq!(v.inline_quote_slots[0].block.height_in_lines, 2);
+            assert_eq!(v.inline_quote_slots[0].highlight.start_excerpt_index, 1);
+            assert_eq!(v.inline_quote_slots[0].highlight.start_code_offset, 1);
+            assert_eq!(v.inline_quote_slots[0].highlight.end_code_offset, 2);
+            assert!(removed_events.borrow().is_empty());
+        });
+        cx.run_until_parked();
+        assert_eq!(remapped_events.borrow().len(), 1);
+        assert_eq!(remapped_events.borrow()[0][0].start_excerpt_index, 1);
+        assert_eq!(remapped_events.borrow()[0][0].start_code_offset, 1);
+        assert_eq!(remapped_events.borrow()[0][0].start_lineno, Some(2));
+        assert_eq!(remapped_events.borrow()[0][0].end_lineno, Some(3));
+
+        // Refresh DisplayMap where src/b.rs is completely gone -> slot removed & event emitted.
+        let mut mb3 = MultiBuffer::new();
+        let buf_a3 = Buffer::new("src/a.rs", vec!["// only a".into()], 1, 0, 0);
+        let id_a3 = mb3.add_buffer(buf_a3);
+        mb3.add_excerpt(Excerpt::new(
+            id_a3,
+            "src/a.rs",
+            FileDiffStatus::Added,
+            0..1,
+            None,
+            true,
+        ));
+        let dm3 = Arc::new(DisplayMap::new(mb3));
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| v.set_display_map(dm3, cx));
+            let v = view.read(cx);
+            assert!(v.inline_quote_slots.is_empty());
+        });
+        cx.run_until_parked();
+        assert_eq!(*removed_events.borrow(), vec![vec![77]]);
     }
 }

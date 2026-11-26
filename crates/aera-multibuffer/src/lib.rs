@@ -20,7 +20,7 @@ use gpui::App;
 
 pub use display::{
     CodeLineInfo, DisplayLine, DisplayLineItem, DisplayMap, ExcerptHeaderInfo, ExcerptSliceRange,
-    FoldGapInfo, ResolvedDisplayLine,
+    FoldGapInfo, InlineQuoteBlock, InlineQuoteInfo, ResolvedDisplayLine,
 };
 pub use multibuffer::{
     Buffer, BufferId, BufferPoint, BufferStorage, DiffHunk, DiffLine, DiffLineKind, Excerpt,
@@ -32,7 +32,10 @@ pub use project_search::{
 pub use syntax::{HighlightSpan, SyntaxHighlighter, TokenType};
 pub use text_diff::{compute_diff_hunk, diff_line_counts};
 pub use theme::MultiBufferTheme;
-pub use view::{DisplayPoint, MultiBufferEvent, MultiBufferView, Selection};
+pub use view::{
+    DisplayPoint, InlineQuoteSlot, MultiBufferEvent, MultiBufferView, QuoteHighlightRange,
+    RemappedInlineQuoteSlot, RenderInlineQuoteFn, Selection,
+};
 pub use word_diff::{diff_words, process_word_diffs};
 
 /// Registers key bindings and global resources required by [`MultiBufferView`].

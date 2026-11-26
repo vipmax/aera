@@ -1,4 +1,6 @@
-use super::display_line::{CodeLineInfo, DisplayLine, ExcerptHeaderInfo, FoldGapInfo};
+use super::display_line::{
+    CodeLineInfo, DisplayLine, ExcerptHeaderInfo, FoldGapInfo, InlineQuoteBlock, InlineQuoteInfo,
+};
 use crate::multibuffer::{DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer, MultiBufferRow};
 use std::ops::Range;
 use std::sync::Arc;
@@ -17,6 +19,7 @@ pub struct ExcerptSliceRange {
     pub has_top_gap: bool,
     pub has_bottom_gap: bool,
     pub code_line_count: usize,
+    pub inline_line_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +49,21 @@ pub enum ResolvedDisplayLine<'a> {
         word_diff_ranges: &'a [Range<usize>],
         language: &'static str,
     },
+    InlineQuote {
+        block_id: u64,
+        excerpt_index: usize,
+        line_in_block: usize,
+        total_lines: usize,
+    },
+}
+
+enum BodySlot {
+    Code(usize),
+    InlineQuote {
+        block_id: u64,
+        line_in_block: usize,
+        total_lines: usize,
+    },
 }
 
 /// Transforms logical [`MultiBuffer`] rows into visual [`DisplayLine`]s using a virtual range index.
@@ -54,37 +72,86 @@ pub struct DisplayMap {
     pub multi_buffer: Arc<MultiBuffer>,
     pub excerpt_locations: Arc<Vec<ExcerptSliceRange>>,
     pub header_display_lines: Arc<Vec<usize>>,
+    pub inline_blocks: Arc<Vec<InlineQuoteBlock>>,
+    pub show_headers: bool,
 }
 
 impl DisplayMap {
     pub fn new(multi_buffer: MultiBuffer) -> Self {
-        let locations = Self::build_locations(&multi_buffer);
-        let header_display_lines = Self::collect_header_lines(&locations);
-        Self {
-            multi_buffer: Arc::new(multi_buffer),
-            excerpt_locations: Arc::new(locations),
-            header_display_lines: Arc::new(header_display_lines),
-        }
+        Self::from_shared_with_options(Arc::new(multi_buffer), Vec::new(), true)
     }
 
     pub fn from_shared(multi_buffer: Arc<MultiBuffer>) -> Self {
-        let locations = Self::build_locations(&multi_buffer);
+        Self::from_shared_with_options(multi_buffer, Vec::new(), true)
+    }
+
+    pub fn new_headless(multi_buffer: MultiBuffer) -> Self {
+        Self::from_shared_with_options(Arc::new(multi_buffer), Vec::new(), false)
+    }
+
+    pub fn from_shared_with_options(
+        multi_buffer: Arc<MultiBuffer>,
+        mut inline_blocks: Vec<InlineQuoteBlock>,
+        show_headers: bool,
+    ) -> Self {
+        for b in &mut inline_blocks {
+            b.height_in_lines = b.height_in_lines.max(1);
+        }
+        inline_blocks.sort_by_key(|b| (b.excerpt_index, b.after_code_offset, b.id));
+        let locations = Self::build_locations_inner(&multi_buffer, &inline_blocks, show_headers);
         let header_display_lines = Self::collect_header_lines(&locations);
         Self {
             multi_buffer,
             excerpt_locations: Arc::new(locations),
             header_display_lines: Arc::new(header_display_lines),
+            inline_blocks: Arc::new(inline_blocks),
+            show_headers,
         }
     }
 
-    pub fn new_headless(multi_buffer: MultiBuffer) -> Self {
-        let multi_buffer = Arc::new(multi_buffer);
-        let locations = Self::build_locations_inner(&multi_buffer, false);
-        Self {
-            multi_buffer,
-            excerpt_locations: Arc::new(locations),
-            header_display_lines: Arc::new(Vec::new()),
+    pub fn with_inline_blocks(&self, inline_blocks: Vec<InlineQuoteBlock>) -> Self {
+        Self::from_shared_with_options(self.multi_buffer.clone(), inline_blocks, self.show_headers)
+    }
+
+    fn blocks_for_excerpt_slice(
+        inline_blocks: &[InlineQuoteBlock],
+        excerpt_index: usize,
+    ) -> &[InlineQuoteBlock] {
+        if inline_blocks.is_empty() {
+            return &[];
         }
+        let start = inline_blocks.partition_point(|b| b.excerpt_index < excerpt_index);
+        let end = inline_blocks.partition_point(|b| b.excerpt_index <= excerpt_index);
+        &inline_blocks[start..end]
+    }
+
+    fn resolve_body_rel(
+        blocks: &[InlineQuoteBlock],
+        code_count: usize,
+        rel_idx: usize,
+    ) -> Option<BodySlot> {
+        let mut prev_inline = 0usize;
+        for b in blocks {
+            if b.after_code_offset >= code_count {
+                break;
+            }
+            let h = b.height_in_lines.max(1);
+            let block_start = b.after_code_offset + 1 + prev_inline;
+            if rel_idx < block_start {
+                return Some(BodySlot::Code(rel_idx - prev_inline));
+            }
+            let block_end = block_start + h;
+            if rel_idx < block_end {
+                return Some(BodySlot::InlineQuote {
+                    block_id: b.id,
+                    line_in_block: rel_idx - block_start,
+                    total_lines: h,
+                });
+            }
+            prev_inline += h;
+        }
+        let code_offset = rel_idx.checked_sub(prev_inline)?;
+        (code_offset < code_count).then_some(BodySlot::Code(code_offset))
     }
 
     fn collect_header_lines(locations: &[ExcerptSliceRange]) -> Vec<usize> {
@@ -141,6 +208,30 @@ impl DisplayMap {
             .map_or(0, |loc| loc.display_range.end)
     }
 
+    pub fn excerpt_code_line_count(&self, excerpt_index: usize) -> usize {
+        let Some(excerpt) = self.multi_buffer.excerpts.get(excerpt_index) else {
+            return 0;
+        };
+        if let Some(ref hunk) = excerpt.hunk {
+            hunk.lines.len()
+        } else {
+            excerpt.buffer_range.len()
+        }
+    }
+
+    pub fn code_text_for_anchor(&self, excerpt_index: usize, code_offset: usize) -> Option<&str> {
+        let excerpt = self.multi_buffer.excerpts.get(excerpt_index)?;
+        if let Some(ref hunk) = excerpt.hunk {
+            hunk.lines.get(code_offset).map(|hl| hl.text.as_str())
+        } else {
+            let buffer = self.multi_buffer.buffer(excerpt.buffer_id)?;
+            let buf_row = excerpt.buffer_range.start + code_offset;
+            (buf_row < excerpt.buffer_range.end)
+                .then(|| buffer.line(buf_row))
+                .flatten()
+        }
+    }
+
     pub fn total_code_lines(&self) -> usize {
         self.excerpt_locations
             .last()
@@ -149,11 +240,12 @@ impl DisplayMap {
 
     /// Rebuilds the prefix-sum virtual range index across excerpts in `O(Excerpts)`.
     pub fn build_locations(multi_buffer: &MultiBuffer) -> Vec<ExcerptSliceRange> {
-        Self::build_locations_inner(multi_buffer, true)
+        Self::build_locations_inner(multi_buffer, &[], true)
     }
 
     fn build_locations_inner(
         multi_buffer: &MultiBuffer,
+        inline_blocks: &[InlineQuoteBlock],
         show_headers: bool,
     ) -> Vec<ExcerptSliceRange> {
         let mut locations = Vec::with_capacity(multi_buffer.excerpts.len());
@@ -201,9 +293,20 @@ impl DisplayMap {
                 excerpt.buffer_range.len()
             };
 
+            let inline_line_count: usize = if excerpt.is_collapsed || code_count == 0 {
+                0
+            } else {
+                Self::blocks_for_excerpt_slice(inline_blocks, excerpt_idx)
+                    .iter()
+                    .filter(|b| b.after_code_offset < code_count)
+                    .map(|b| b.height_in_lines.max(1))
+                    .sum()
+            };
+
             let total_display_count = usize::from(has_header)
                 + usize::from(has_top_gap)
                 + code_count
+                + inline_line_count
                 + usize::from(has_bottom_gap);
 
             let display_range = running_display_idx..(running_display_idx + total_display_count);
@@ -221,6 +324,7 @@ impl DisplayMap {
                 has_top_gap,
                 has_bottom_gap,
                 code_line_count: code_count,
+                inline_line_count,
             });
 
             running_display_idx += total_display_count;
@@ -254,6 +358,90 @@ impl DisplayMap {
         None
     }
 
+    pub fn code_anchor_for_display_line(&self, line_idx: usize) -> Option<(usize, usize)> {
+        let loc_idx = self.excerpt_index_for_display_line(line_idx)?;
+        let loc = &self.excerpt_locations[loc_idx];
+        if loc.is_collapsed || loc.code_line_count == 0 {
+            return None;
+        }
+        let body_start =
+            loc.display_range.start + usize::from(loc.has_header) + usize::from(loc.has_top_gap);
+        let body_len = loc.code_line_count + loc.inline_line_count;
+        if line_idx < body_start || line_idx >= body_start + body_len {
+            return None;
+        }
+        let blocks = Self::blocks_for_excerpt_slice(&self.inline_blocks, loc.excerpt_index);
+        match Self::resolve_body_rel(blocks, loc.code_line_count, line_idx - body_start)? {
+            BodySlot::Code(offset) => Some((loc.excerpt_index, offset)),
+            BodySlot::InlineQuote { .. } => None,
+        }
+    }
+
+    pub fn display_line_for_code_anchor(
+        &self,
+        excerpt_index: usize,
+        code_offset: usize,
+    ) -> Option<usize> {
+        let loc = self
+            .excerpt_locations
+            .iter()
+            .find(|l| l.excerpt_index == excerpt_index)?;
+        if loc.is_collapsed || code_offset >= loc.code_line_count {
+            return None;
+        }
+        let body_start =
+            loc.display_range.start + usize::from(loc.has_header) + usize::from(loc.has_top_gap);
+        let extra: usize = Self::blocks_for_excerpt_slice(&self.inline_blocks, excerpt_index)
+            .iter()
+            .filter(|b| b.after_code_offset < code_offset)
+            .map(|b| b.height_in_lines.max(1))
+            .sum();
+        Some(body_start + code_offset + extra)
+    }
+
+    pub fn inline_block_display_range(&self, block_id: u64) -> Option<Range<usize>> {
+        let target = self.inline_blocks.iter().find(|b| b.id == block_id)?;
+        let loc = self
+            .excerpt_locations
+            .iter()
+            .find(|l| l.excerpt_index == target.excerpt_index)?;
+        if loc.is_collapsed || target.after_code_offset >= loc.code_line_count {
+            return None;
+        }
+        let body_start =
+            loc.display_range.start + usize::from(loc.has_header) + usize::from(loc.has_top_gap);
+        let blocks = Self::blocks_for_excerpt_slice(&self.inline_blocks, target.excerpt_index);
+        let mut prev_inline = 0usize;
+        for b in blocks {
+            if b.after_code_offset >= loc.code_line_count {
+                break;
+            }
+            let h = b.height_in_lines.max(1);
+            let block_start = body_start + b.after_code_offset + 1 + prev_inline;
+            if b.id == block_id {
+                return Some(block_start..(block_start + h));
+            }
+            prev_inline += h;
+        }
+        None
+    }
+
+    pub fn line_number_for_code_anchor(
+        &self,
+        excerpt_index: usize,
+        code_offset: usize,
+    ) -> Option<usize> {
+        let excerpt = self.multi_buffer.excerpts.get(excerpt_index)?;
+        if let Some(ref hunk) = excerpt.hunk {
+            let hl = hunk.lines.get(code_offset)?;
+            hl.new_lineno.or(hl.old_lineno)
+        } else if code_offset < excerpt.buffer_range.len() {
+            Some(excerpt.buffer_range.start + code_offset + 1)
+        } else {
+            None
+        }
+    }
+
     /// Zero-copy `O(1)` resolution of a single visual display line.
     pub fn resolve_display_line(&self, line_idx: usize) -> Option<ResolvedDisplayLine<'_>> {
         let loc_idx = self.excerpt_index_for_display_line(line_idx)?;
@@ -285,44 +473,62 @@ impl DisplayMap {
                 cur += 1;
             }
 
-            if loc.code_line_count > 0 && line_idx >= cur && line_idx < (cur + loc.code_line_count)
-            {
-                let offset = line_idx - cur;
-                let (diff_kind, text, old_lineno, new_lineno, word_diff_ranges) =
-                    if let Some(ref hunk) = excerpt.hunk {
-                        if offset < hunk.lines.len() {
-                            let hl = &hunk.lines[offset];
-                            (
-                                hl.kind,
-                                hl.text.as_str(),
-                                hl.old_lineno,
-                                hl.new_lineno,
-                                hl.word_diff_ranges.as_deref().unwrap_or(&[]),
-                            )
-                        } else {
-                            (DiffLineKind::Unchanged, "", None, None, &[][..])
-                        }
-                    } else {
-                        let buf_row = excerpt.buffer_range.start + offset;
-                        let line_text = buffer.line(buf_row).unwrap_or("");
-                        (
-                            DiffLineKind::Unchanged,
-                            line_text,
-                            Some(buf_row + 1),
-                            Some(buf_row + 1),
-                            &[][..],
-                        )
-                    };
-                return Some(ResolvedDisplayLine::Code {
-                    diff_kind,
-                    text,
-                    old_lineno,
-                    new_lineno,
-                    word_diff_ranges,
-                    language: buffer.language,
-                });
+            let body_len = loc.code_line_count + loc.inline_line_count;
+            if body_len > 0 && line_idx >= cur && line_idx < (cur + body_len) {
+                let rel_idx = line_idx - cur;
+                let blocks =
+                    Self::blocks_for_excerpt_slice(&self.inline_blocks, loc.excerpt_index);
+                match Self::resolve_body_rel(blocks, loc.code_line_count, rel_idx)? {
+                    BodySlot::InlineQuote {
+                        block_id,
+                        line_in_block,
+                        total_lines,
+                    } => {
+                        return Some(ResolvedDisplayLine::InlineQuote {
+                            block_id,
+                            excerpt_index: loc.excerpt_index,
+                            line_in_block,
+                            total_lines,
+                        });
+                    }
+                    BodySlot::Code(offset) => {
+                        let (diff_kind, text, old_lineno, new_lineno, word_diff_ranges) =
+                            if let Some(ref hunk) = excerpt.hunk {
+                                if offset < hunk.lines.len() {
+                                    let hl = &hunk.lines[offset];
+                                    (
+                                        hl.kind,
+                                        hl.text.as_str(),
+                                        hl.old_lineno,
+                                        hl.new_lineno,
+                                        hl.word_diff_ranges.as_deref().unwrap_or(&[]),
+                                    )
+                                } else {
+                                    (DiffLineKind::Unchanged, "", None, None, &[][..])
+                                }
+                            } else {
+                                let buf_row = excerpt.buffer_range.start + offset;
+                                let line_text = buffer.line(buf_row).unwrap_or("");
+                                (
+                                    DiffLineKind::Unchanged,
+                                    line_text,
+                                    Some(buf_row + 1),
+                                    Some(buf_row + 1),
+                                    &[][..],
+                                )
+                            };
+                        return Some(ResolvedDisplayLine::Code {
+                            diff_kind,
+                            text,
+                            old_lineno,
+                            new_lineno,
+                            word_diff_ranges,
+                            language: buffer.language,
+                        });
+                    }
+                }
             }
-            cur += loc.code_line_count;
+            cur += body_len;
 
             if loc.has_bottom_gap && line_idx == cur {
                 return Some(ResolvedDisplayLine::FoldGap {
@@ -335,7 +541,7 @@ impl DisplayMap {
     }
 
     /// Visits every `Code` display line in `start_row..=end_row` in `O(log E + K)` without
-    /// per-line binary searches, skipping headers, fold gaps, and collapsed excerpts.
+    /// per-line binary searches, skipping headers, fold gaps, inline quote rows, and collapsed excerpts.
     pub fn for_each_code_line(
         &self,
         start_row: usize,
@@ -359,14 +565,20 @@ impl DisplayMap {
             let Some(buffer) = self.multi_buffer.buffer(excerpt.buffer_id) else {
                 continue;
             };
-            let code_start = loc.display_range.start
+            let body_start = loc.display_range.start
                 + usize::from(loc.has_header)
                 + usize::from(loc.has_top_gap);
-            let code_end = code_start + loc.code_line_count;
-            let from = start_row.max(code_start);
-            let to = (end_row + 1).min(code_end);
+            let body_end = body_start + loc.code_line_count + loc.inline_line_count;
+            let from = start_row.max(body_start);
+            let to = (end_row + 1).min(body_end);
+            let blocks = Self::blocks_for_excerpt_slice(&self.inline_blocks, loc.excerpt_index);
+
             for row in from..to {
-                let offset = row - code_start;
+                let Some(BodySlot::Code(offset)) =
+                    Self::resolve_body_rel(blocks, loc.code_line_count, row - body_start)
+                else {
+                    continue;
+                };
                 let text = if let Some(ref hunk) = excerpt.hunk {
                     hunk.lines.get(offset).map_or("", |hl| hl.text.as_str())
                 } else {
@@ -456,62 +668,88 @@ impl DisplayMap {
                 cur_display_idx += 1;
             }
 
-            if loc.code_line_count > 0 {
-                let code_start_idx = cur_display_idx;
-                let start_code_offset = requested_range.start.saturating_sub(code_start_idx);
-                let end_code_offset =
-                    (requested_range.end.saturating_sub(code_start_idx)).min(loc.code_line_count);
+            let body_len = loc.code_line_count + loc.inline_line_count;
+            if body_len > 0 {
+                let body_start_idx = cur_display_idx;
+                let start_rel = requested_range.start.saturating_sub(body_start_idx);
+                let end_rel = (requested_range.end.saturating_sub(body_start_idx)).min(body_len);
+                let blocks =
+                    Self::blocks_for_excerpt_slice(&self.inline_blocks, loc.excerpt_index);
 
-                for offset in start_code_offset..end_code_offset {
-                    let line_display_idx = code_start_idx + offset;
-                    let line_mb_row = loc.code_range.start + offset;
+                for rel in start_rel..end_rel {
+                    let line_display_idx = body_start_idx + rel;
+                    let Some(slot) =
+                        Self::resolve_body_rel(blocks, loc.code_line_count, rel)
+                    else {
+                        continue;
+                    };
+                    match slot {
+                        BodySlot::InlineQuote {
+                            block_id,
+                            line_in_block,
+                            total_lines,
+                        } => {
+                            items.push(DisplayLineItem {
+                                display_line_index: line_display_idx,
+                                multi_buffer_row: None,
+                                line: DisplayLine::InlineQuote(InlineQuoteInfo {
+                                    block_id,
+                                    excerpt_index: loc.excerpt_index,
+                                    line_in_block,
+                                    total_lines,
+                                }),
+                            });
+                        }
+                        BodySlot::Code(offset) => {
+                            let line_mb_row = loc.code_range.start + offset;
+                            let (diff_kind, text, old_lineno, new_lineno, word_diff_ranges) =
+                                if let Some(ref hunk) = excerpt.hunk {
+                                    if offset < hunk.lines.len() {
+                                        let hl = &hunk.lines[offset];
+                                        (
+                                            hl.kind,
+                                            hl.text.clone(),
+                                            hl.old_lineno,
+                                            hl.new_lineno,
+                                            hl.word_diff_ranges.clone(),
+                                        )
+                                    } else {
+                                        (DiffLineKind::Unchanged, String::new(), None, None, None)
+                                    }
+                                } else {
+                                    let buf_row = excerpt.buffer_range.start + offset;
+                                    let line_text = buffer.line(buf_row).unwrap_or("").to_string();
+                                    (
+                                        DiffLineKind::Unchanged,
+                                        line_text,
+                                        Some(buf_row + 1),
+                                        Some(buf_row + 1),
+                                        None,
+                                    )
+                                };
 
-                    let (diff_kind, text, old_lineno, new_lineno, word_diff_ranges) =
-                        if let Some(ref hunk) = excerpt.hunk {
-                            if offset < hunk.lines.len() {
-                                let hl = &hunk.lines[offset];
-                                (
-                                    hl.kind,
-                                    hl.text.clone(),
-                                    hl.old_lineno,
-                                    hl.new_lineno,
-                                    hl.word_diff_ranges.clone(),
-                                )
-                            } else {
-                                (DiffLineKind::Unchanged, String::new(), None, None, None)
-                            }
-                        } else {
-                            let buf_row = excerpt.buffer_range.start + offset;
-                            let line_text = buffer.line(buf_row).unwrap_or("").to_string();
-                            (
-                                DiffLineKind::Unchanged,
-                                line_text,
-                                Some(buf_row + 1),
-                                Some(buf_row + 1),
-                                None,
-                            )
-                        };
-
-                    items.push(DisplayLineItem {
-                        display_line_index: line_display_idx,
-                        multi_buffer_row: Some(line_mb_row),
-                        line: DisplayLine::Code(CodeLineInfo {
-                            excerpt_index: loc.excerpt_index,
-                            multi_buffer_row: line_mb_row,
-                            buffer_row: excerpt.buffer_range.start + offset,
-                            display_line_index: line_display_idx,
-                            old_lineno,
-                            new_lineno,
-                            diff_kind,
-                            text,
-                            word_diff_ranges,
-                            language: buffer.language,
-                            can_expand_up: loc.top_hidden > 0,
-                            can_expand_down: loc.has_bottom_gap,
-                        }),
-                    });
+                            items.push(DisplayLineItem {
+                                display_line_index: line_display_idx,
+                                multi_buffer_row: Some(line_mb_row),
+                                line: DisplayLine::Code(CodeLineInfo {
+                                    excerpt_index: loc.excerpt_index,
+                                    multi_buffer_row: line_mb_row,
+                                    buffer_row: excerpt.buffer_range.start + offset,
+                                    display_line_index: line_display_idx,
+                                    old_lineno,
+                                    new_lineno,
+                                    diff_kind,
+                                    text,
+                                    word_diff_ranges,
+                                    language: buffer.language,
+                                    can_expand_up: loc.top_hidden > 0,
+                                    can_expand_down: loc.has_bottom_gap,
+                                }),
+                            });
+                        }
+                    }
                 }
-                cur_display_idx += loc.code_line_count;
+                cur_display_idx += body_len;
             }
 
             if loc.has_bottom_gap && requested_range.contains(&cur_display_idx) {
@@ -633,5 +871,93 @@ mod tests {
         let dm_adj = DisplayMap::new(mb_adj);
         assert!(!dm_adj.excerpt_locations[0].has_bottom_gap);
         assert_eq!(dm_adj.total_display_lines(), 7);
+    }
+
+    #[test]
+    fn test_display_map_inline_quote_blocks_and_multiline_growth() {
+        let mut mb = MultiBuffer::new();
+        let b = Buffer::new(
+            "main.rs",
+            vec![
+                "fn main() {".into(),
+                "    let x = 1;".into(),
+                "    let y = 2;".into(),
+                "}".into(),
+            ],
+            1,
+            0,
+            0,
+        );
+        let b_id = mb.add_buffer(b);
+        mb.add_excerpt(Excerpt::new(
+            b_id,
+            "main.rs",
+            FileDiffStatus::Modified,
+            0..4,
+            None,
+            true,
+        ));
+
+        let base = DisplayMap::new(mb);
+        assert_eq!(base.total_display_lines(), 5);
+
+        // Insert 1-line inline quote after code offset 1 ("    let x = 1;").
+        let dm1 = base.with_inline_blocks(vec![InlineQuoteBlock {
+            id: 42,
+            excerpt_index: 0,
+            after_code_offset: 1,
+            height_in_lines: 1,
+        }]);
+        assert_eq!(dm1.total_display_lines(), 6);
+        assert_eq!(dm1.inline_block_display_range(42), Some(3..4));
+        assert!(matches!(
+            dm1.resolve_display_line(2),
+            Some(ResolvedDisplayLine::Code {
+                text: "    let x = 1;",
+                ..
+            })
+        ));
+        assert!(matches!(
+            dm1.resolve_display_line(3),
+            Some(ResolvedDisplayLine::InlineQuote {
+                block_id: 42,
+                line_in_block: 0,
+                total_lines: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            dm1.resolve_display_line(4),
+            Some(ResolvedDisplayLine::Code {
+                text: "    let y = 2;",
+                ..
+            })
+        ));
+        assert_eq!(dm1.display_line_for_code_anchor(0, 2), Some(4));
+        assert_eq!(dm1.code_anchor_for_display_line(4), Some((0, 2)));
+        assert_eq!(dm1.code_anchor_for_display_line(3), None);
+
+        // Grow to 3 lines (e.g. Shift+Enter twice).
+        let dm3 = dm1.with_inline_blocks(vec![InlineQuoteBlock {
+            id: 42,
+            excerpt_index: 0,
+            after_code_offset: 1,
+            height_in_lines: 3,
+        }]);
+        assert_eq!(dm3.total_display_lines(), 8);
+        assert_eq!(dm3.inline_block_display_range(42), Some(3..6));
+        assert_eq!(dm3.display_line_for_code_anchor(0, 2), Some(6));
+
+        let mut collected = Vec::new();
+        dm3.for_each_code_line(0, 7, |row, text| collected.push((row, text.to_string())));
+        assert_eq!(
+            collected,
+            vec![
+                (1, "fn main() {".to_string()),
+                (2, "    let x = 1;".to_string()),
+                (6, "    let y = 2;".to_string()),
+                (7, "}".to_string()),
+            ]
+        );
     }
 }

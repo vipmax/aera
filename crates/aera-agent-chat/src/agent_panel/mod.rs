@@ -354,6 +354,15 @@ impl AgentPanel {
         self.active_session
     }
 
+    /// Active [`ChatView`] open in this panel, if any.
+    pub fn active_chat_view(&self, cx: &App) -> Option<Entity<crate::ChatView>> {
+        let id = self.active_session?;
+        self.store
+            .read(cx)
+            .get(id)
+            .map(|session| session.chat.clone())
+    }
+
     /// Name of the active session's agent, if a session is currently open.
     pub fn active_agent_title(&self, cx: &App) -> Option<SharedString> {
         let id = self.active_session?;

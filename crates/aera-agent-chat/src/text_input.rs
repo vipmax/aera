@@ -162,6 +162,7 @@ pub struct PromptInput {
     last_undo_at: Instant,
     last_edit_was_typing_burst: bool,
     compact: bool,
+    inline_line_height: Option<f32>,
     _blink_task: gpui::Task<()>,
 }
 
@@ -224,12 +225,19 @@ impl PromptInput {
             last_undo_at: Instant::now(),
             last_edit_was_typing_burst: false,
             compact: false,
+            inline_line_height: None,
             _blink_task,
         }
     }
 
     pub fn with_compact(mut self, compact: bool) -> Self {
         self.compact = compact;
+        self
+    }
+
+    pub fn with_inline_line_height(mut self, line_height: f32) -> Self {
+        self.compact = true;
+        self.inline_line_height = Some(line_height);
         self
     }
 
@@ -320,6 +328,32 @@ impl PromptInput {
             self.placeholder = next;
             cx.notify();
         }
+    }
+
+    pub fn insert_text_at_cursor(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        let range = self.selected_range.clone();
+        self.push_undo(text.chars().count() == 1 && !text.chars().all(char::is_whitespace));
+        let img_start = self.content[..range.start]
+            .matches(INLINE_IMAGE_MARKER)
+            .count();
+        let removed_imgs = self.content[range.start..range.end]
+            .matches(INLINE_IMAGE_MARKER)
+            .count();
+        if removed_imgs > 0 {
+            let end = (img_start + removed_imgs).min(self.images.len());
+            self.images.drain(img_start..end);
+        }
+        self.content =
+            (self.content[..range.start].to_owned() + text + &self.content[range.end..]).into();
+        let next_pos = range.start + text.len();
+        self.selected_range = next_pos..next_pos;
+        self.selection_reversed = false;
+        self.marked_range.take();
+        self.reset_cursor_blink();
+        cx.notify();
     }
 
     pub fn set_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -1805,13 +1839,39 @@ impl Render for PromptInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .py(px(if self.compact { 1. } else { 6. }))
-            .px(px(if self.compact { 2. } else { 6. }))
-            .text_size(px(if self.compact { 12. } else { 13.5 }))
-            .line_height(px(if self.compact { 18. } else { 20.5 }))
+            .py(px(if self.inline_line_height.is_some() {
+                0.
+            } else if self.compact {
+                1.
+            } else {
+                6.
+            }))
+            .px(px(if self.inline_line_height.is_some() {
+                4.
+            } else if self.compact {
+                2.
+            } else {
+                6.
+            }))
+            .text_size(px(if self.inline_line_height.is_some() {
+                12.5
+            } else if self.compact {
+                12.
+            } else {
+                13.5
+            }))
+            .line_height(px(self.inline_line_height.unwrap_or(if self.compact {
+                18.
+            } else {
+                20.5
+            })))
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(if self.inline_line_height.is_some() {
+                0.
+            } else {
+                6.
+            }))
             .children(children)
     }
 }

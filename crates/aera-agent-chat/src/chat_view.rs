@@ -18,8 +18,8 @@ use gpui::{
     Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, EntityInputHandler as _,
     EventEmitter, FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, Image,
     ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    MouseButton, Pixels, Point, SharedString, Subscription, Window, WindowControlArea, actions,
-    anchored, deferred, div, list, prelude::*, px,
+    MouseButton, Pixels, Point, SharedString, Subscription, WeakEntity, Window, WindowControlArea,
+    actions, anchored, deferred, div, list, prelude::*, px,
 };
 
 use crate::acp_client::{
@@ -30,8 +30,11 @@ use crate::acp_mock;
 use crate::blocks_ui::AuraState;
 use crate::chat_search::{ChatSearchResults, ChatSearchState, recompute_matches};
 use crate::chat_selection::SelectionMode;
-use crate::model::{AuthorRole, ChatSessionModel, ListOp};
-use crate::quote::{InlineQuoteDraft, extract_context_for_selection, format_inline_quote_prompt};
+use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp};
+use crate::quote::{
+    InlineQuoteDraft, MultibufferQuoteTarget, extract_context_for_selection,
+    format_code_location_range, format_code_quote_prompt, format_inline_quote_prompt,
+};
 use crate::selection::{
     ChatSelection, MarkdownLink, PostListSync, PrepaintReset, QuoteBoundsRegistry,
     RenderedTextBlock, clamp_char_boundary, plain_text_for_item,
@@ -186,6 +189,7 @@ pub struct ChatView {
     saved_config_options: BTreeMap<String, String>,
     pub(crate) tool_multibuffers:
         RefCell<BTreeMap<u64, (usize, Entity<aera_multibuffer::MultiBufferView>)>>,
+    pub(crate) tool_multibuffer_subs: RefCell<BTreeMap<u64, Vec<Subscription>>>,
     pub(crate) tool_mb_theme: Arc<aera_multibuffer::MultiBufferTheme>,
     pub(crate) text_render_cache: RefCell<HashMap<u64, CachedTextBlock>>,
     pub(crate) code_render_cache: RefCell<HashMap<u64, CachedCodeBlock>>,
@@ -206,6 +210,7 @@ pub struct ChatView {
     pub inline_quote_drafts: Vec<InlineQuoteDraft>,
     next_inline_quote_id: u64,
     pending_restore_focus: bool,
+    pending_focus_handle: Option<FocusHandle>,
     pending_reveal_inline_quote: Option<(u64, u64)>,
     pending_reveal_composer: bool,
     restore_tail_on_inline_quote_dismiss: bool,
@@ -245,17 +250,32 @@ impl ChatView {
         })
     }
 
-    pub(crate) fn ordered_inline_quote_drafts(&self) -> Vec<&InlineQuoteDraft> {
-        let mut drafts: Vec<&InlineQuoteDraft> = self.inline_quote_drafts.iter().collect();
-        drafts.sort_by_key(|d| {
-            let item_ix = self
-                .model
+    fn inline_quote_sort_key(&self, d: &InlineQuoteDraft) -> (usize, usize, usize, usize, u64) {
+        let item_ix = if d.item_id == u64::MAX {
+            usize::MAX
+        } else {
+            self.model
                 .items
                 .iter()
                 .position(|b| b.id == d.item_id)
-                .unwrap_or(usize::MAX);
-            (item_ix, d.selected_range.start, d.id)
-        });
+                .unwrap_or(usize::MAX)
+        };
+        if let Some(ref mb) = d.multibuffer {
+            (
+                item_ix,
+                mb.start_excerpt_index,
+                mb.start_code_offset,
+                mb.start_col,
+                d.id,
+            )
+        } else {
+            (item_ix, 0, d.selected_range.start, 0, d.id)
+        }
+    }
+
+    pub(crate) fn ordered_inline_quote_drafts(&self) -> Vec<&InlineQuoteDraft> {
+        let mut drafts: Vec<&InlineQuoteDraft> = self.inline_quote_drafts.iter().collect();
+        drafts.sort_by_key(|d| self.inline_quote_sort_key(d));
         drafts
     }
 
@@ -415,6 +435,7 @@ impl ChatView {
             config_menu: None,
             saved_config_options: BTreeMap::new(),
             tool_multibuffers: RefCell::new(BTreeMap::new()),
+            tool_multibuffer_subs: RefCell::new(BTreeMap::new()),
             tool_mb_theme: Arc::new(tool_multibuffer_theme()),
             text_render_cache: RefCell::new(HashMap::new()),
             code_render_cache: RefCell::new(HashMap::new()),
@@ -435,6 +456,7 @@ impl ChatView {
             inline_quote_drafts: Vec::new(),
             next_inline_quote_id: 1,
             pending_restore_focus: false,
+            pending_focus_handle: None,
             pending_reveal_inline_quote: None,
             pending_reveal_composer: false,
             restore_tail_on_inline_quote_dismiss: false,
@@ -546,6 +568,7 @@ impl ChatView {
             config_menu: None,
             saved_config_options: BTreeMap::new(),
             tool_multibuffers: RefCell::new(BTreeMap::new()),
+            tool_multibuffer_subs: RefCell::new(BTreeMap::new()),
             tool_mb_theme: Arc::new(tool_multibuffer_theme()),
             text_render_cache: RefCell::new(HashMap::new()),
             code_render_cache: RefCell::new(HashMap::new()),
@@ -566,6 +589,7 @@ impl ChatView {
             inline_quote_drafts: Vec::new(),
             next_inline_quote_id: 1,
             pending_restore_focus: false,
+            pending_focus_handle: None,
             pending_reveal_inline_quote: None,
             pending_reveal_composer: false,
             restore_tail_on_inline_quote_dismiss: false,
@@ -631,8 +655,44 @@ impl ChatView {
                         let (exp_groups, exp_tools) = self.model.expanded_state_snapshot();
                         let saved_diffs = self.model.tool_diffs_snapshot();
                         let saved_user_images = self.model.user_images_snapshot();
-                        self.inline_quote_drafts.clear();
-                        self.restore_tail_on_inline_quote_dismiss = false;
+                        let saved_draft_keys: Vec<(
+                            u64,
+                            BlockKind,
+                            AuthorRole,
+                            String,
+                            String,
+                            String,
+                            usize,
+                        )> = self
+                            .inline_quote_drafts
+                            .iter()
+                            .filter(|d| d.item_id != u64::MAX)
+                            .filter_map(|d| {
+                                let idx = self.model.items.iter().position(|b| b.id == d.item_id)?;
+                                let item = &self.model.items[idx];
+                                let occ = self.model.items[..idx]
+                                    .iter()
+                                    .filter(|b| {
+                                        b.kind == item.kind
+                                            && b.author == item.author
+                                            && b.raw_text == item.raw_text
+                                            && b.tool_id == item.tool_id
+                                            && b.tool_title == item.tool_title
+                                    })
+                                    .count();
+                                Some((
+                                    d.id,
+                                    item.kind.clone(),
+                                    item.author.clone(),
+                                    item.raw_text.clone(),
+                                    item.tool_id.clone(),
+                                    item.tool_title.clone(),
+                                    occ,
+                                ))
+                            })
+                            .collect();
+                        self.tool_multibuffers.borrow_mut().clear();
+                        self.tool_multibuffer_subs.borrow_mut().clear();
                         let _ = self.model.clear_for_replay();
                         for notif in std::mem::take(&mut self.replay_buffer) {
                             let _ = self.model.apply_acp_notification(notif);
@@ -640,6 +700,74 @@ impl ChatView {
                         self.model.restore_tool_diffs(&saved_diffs);
                         self.model.restore_user_images(&saved_user_images);
                         let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
+                        if !saved_draft_keys.is_empty()
+                            || self.inline_quote_drafts.iter().any(|d| d.item_id != u64::MAX)
+                        {
+                            let mut remapped_ids: HashMap<u64, u64> = HashMap::new();
+                            for (draft_id, kind, author, raw_text, tool_id, tool_title, occ) in
+                                saved_draft_keys
+                            {
+                                let matched = if !tool_id.is_empty() {
+                                    self.model
+                                        .items
+                                        .iter()
+                                        .find(|b| b.kind == kind && b.tool_id == tool_id)
+                                } else {
+                                    None
+                                }
+                                .or_else(|| {
+                                    let mut matches = self.model.items.iter().filter(|b| {
+                                        b.kind == kind
+                                            && b.author == author
+                                            && b.raw_text == raw_text
+                                            && b.tool_title == tool_title
+                                    });
+                                    matches.clone().nth(occ).or_else(|| matches.next())
+                                });
+                                if let Some(item) = matched {
+                                    remapped_ids.insert(draft_id, item.id);
+                                }
+                            }
+                            let mut keep_flags = Vec::with_capacity(self.inline_quote_drafts.len());
+                            for d in &self.inline_quote_drafts {
+                                let keep = d.item_id == u64::MAX
+                                    || remapped_ids.contains_key(&d.id)
+                                    || !d.input.read(cx).parts().is_empty()
+                                    || !d.composer_input.read(cx).parts().is_empty();
+                                keep_flags.push(keep);
+                            }
+                            let mut idx = 0usize;
+                            self.inline_quote_drafts.retain_mut(|d| {
+                                let keep = keep_flags[idx];
+                                idx += 1;
+                                if !keep {
+                                    return false;
+                                }
+                                if d.item_id == u64::MAX {
+                                    return true;
+                                }
+                                if let Some(&new_id) = remapped_ids.get(&d.id) {
+                                    d.item_id = new_id;
+                                    if let Some(ref mut mb) = d.multibuffer {
+                                        mb.item_id = Some(new_id);
+                                    }
+                                } else {
+                                    d.item_id = u64::MAX;
+                                    if let Some(ref mut mb) = d.multibuffer {
+                                        mb.detached = true;
+                                        mb.item_id = None;
+                                    }
+                                }
+                                true
+                            });
+                            if let Some((old_item_id, draft_id)) = self.pending_reveal_inline_quote {
+                                if let Some(&new_id) = remapped_ids.get(&draft_id) {
+                                    self.pending_reveal_inline_quote = Some((new_id, draft_id));
+                                } else if old_item_id != u64::MAX {
+                                    self.pending_reveal_inline_quote = None;
+                                }
+                            }
+                        }
                         let count = self.model.items.len();
                         self.apply_ops(vec![ListOp::Reset(count)]);
                         if let Some(mut top) = saved_top {
@@ -648,6 +776,11 @@ impl ChatView {
                                 top.offset_in_item = px(0.);
                             }
                             self.list_state.scroll_to(top);
+                        } else {
+                            self.scroll_to_end();
+                            if self.is_top_aligned {
+                                self.pending_reveal_composer = true;
+                            }
                         }
                     } else {
                         for notif in std::mem::take(&mut self.replay_buffer) {
@@ -792,6 +925,8 @@ impl ChatView {
         self.stashed_input_draft = None;
         self.inline_quote_drafts.clear();
         self.restore_tail_on_inline_quote_dismiss = false;
+        self.tool_multibuffers.borrow_mut().clear();
+        self.tool_multibuffer_subs.borrow_mut().clear();
         self._acp_tasks.clear();
     }
 
@@ -1397,8 +1532,9 @@ impl ChatView {
         }
         self.queued_prompts.clear();
         self.stashed_input_draft = None;
-        self.inline_quote_drafts.clear();
-        self.restore_tail_on_inline_quote_dismiss = false;
+        self.clear_all_inline_quote_drafts(cx);
+        self.tool_multibuffers.borrow_mut().clear();
+        self.tool_multibuffer_subs.borrow_mut().clear();
         let op = self.model.reset_demo();
         self.apply_ops(vec![op]);
         self.remeasure_composer_row();
@@ -1651,6 +1787,8 @@ impl ChatView {
             composer_input,
             last_content_len: 0,
             last_image_count: 0,
+            last_explicit_lines: 0,
+            multibuffer: None,
             _subscriptions: vec![
                 sub_submit,
                 sub_composer_submit,
@@ -1671,6 +1809,489 @@ impl ChatView {
         Some(return_input)
     }
 
+    pub(crate) fn update_inline_quote_mb_view(
+        &mut self,
+        draft_id: u64,
+        mb_view: WeakEntity<aera_multibuffer::MultiBufferView>,
+    ) {
+        if let Some(d) = self.inline_quote_drafts.iter_mut().find(|d| d.id == draft_id)
+            && let Some(ref mut mb) = d.multibuffer
+        {
+            mb.mb_view = mb_view;
+        }
+    }
+
+    pub(crate) fn make_multibuffer_inline_quote_render(
+        weak_chat: WeakEntity<Self>,
+        draft_id: u64,
+        slot_input: Entity<PromptInput>,
+        line_h: f32,
+    ) -> aera_multibuffer::RenderInlineQuoteFn {
+        Arc::new(move |_window, _app| {
+            let input_for_drop = slot_input.clone();
+            let weak_esc = weak_chat.clone();
+            let weak_action = weak_chat.clone();
+            let weak_close = weak_chat.clone();
+            div()
+                .id(("mb-inline-quote", draft_id))
+                .w_full()
+                .rounded(px(4.))
+                .bg(v::c(v::SURFACE))
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    input_for_drop.update(cx, |inp, cx| {
+                        inp.insert_image_paths(paths, window, cx);
+                    });
+                })
+                .capture_action({
+                    let weak_action_mb = weak_action.clone();
+                    move |_: &aera_multibuffer::view::ClearSelection, window, cx| {
+                        cx.stop_propagation();
+                        let _ = weak_action_mb.update(cx, |this, cx| {
+                            this.dismiss_inline_quote(draft_id, Some(window), cx);
+                        });
+                    }
+                })
+                .capture_action(move |_: &ClearSelection, window, cx| {
+                    cx.stop_propagation();
+                    let _ = weak_action.update(cx, |this, cx| {
+                        this.dismiss_inline_quote(draft_id, Some(window), cx);
+                    });
+                })
+                .capture_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    let mods = &ev.keystroke.modifiers;
+                    if ev.keystroke.key == "escape"
+                        && !mods.platform
+                        && !mods.control
+                        && !mods.alt
+                        && !mods.shift
+                    {
+                        cx.stop_propagation();
+                        let _ = weak_esc.update(cx, |this, cx| {
+                            this.dismiss_inline_quote(draft_id, Some(window), cx);
+                        });
+                    }
+                })
+                .child(
+                    div()
+                        .w(px(3.))
+                        .self_stretch()
+                        .my(px(2.))
+                        .flex_shrink_0()
+                        .rounded(px(1.5))
+                        .bg(v::c(v::PEACH)),
+                )
+                .child(div().flex_1().min_w_0().child(slot_input.clone()))
+                .child(
+                    div()
+                        .id(("mb-iq-cancel", draft_id))
+                        .w(px(line_h))
+                        .h(px(line_h))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(v::c(v::DIM))
+                        .hover(|s| s.text_color(v::c(v::RED)))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = weak_close.update(cx, |this, cx| {
+                                this.dismiss_inline_quote(draft_id, Some(window), cx);
+                            });
+                        })
+                        .child("×"),
+                )
+                .into_any_element()
+        })
+    }
+
+    fn clear_all_inline_quote_drafts(&mut self, cx: &mut Context<Self>) {
+        let drained = std::mem::take(&mut self.inline_quote_drafts);
+        for draft in drained {
+            if let Some(mb) = draft.multibuffer
+                && !mb.detached
+                && let Some(mb_ent) = mb.mb_view.upgrade()
+            {
+                mb_ent.update(cx, |v, cx| v.remove_inline_quote_slot(mb.block_id, cx));
+            }
+        }
+        self.restore_tail_on_inline_quote_dismiss = false;
+    }
+
+    pub fn open_inline_quote_from_multibuffer_event(
+        &mut self,
+        mb_view: &Entity<aera_multibuffer::MultiBufferView>,
+        item_id: Option<u64>,
+        ev: &aera_multibuffer::MultiBufferEvent,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<PromptInput>> {
+        let aera_multibuffer::MultiBufferEvent::InlineQuoteRequested {
+            start_excerpt_index,
+            start_code_offset,
+            start_col,
+            end_excerpt_index,
+            end_code_offset,
+            end_col,
+            file_path,
+            end_file_path,
+            language,
+            start_lineno,
+            end_lineno,
+            selected_text,
+            context_text,
+            initial_char,
+        } = ev
+        else {
+            return None;
+        };
+
+        if let Some(existing_block_id) = mb_view.read(cx).find_inline_quote_slot(
+            *start_excerpt_index,
+            *start_code_offset,
+            *start_col,
+            *end_excerpt_index,
+            *end_code_offset,
+            *end_col,
+        ) && let Some(existing) = self
+            .inline_quote_drafts
+            .iter()
+            .find(|d| d.id == existing_block_id)
+        {
+            let input = existing.input.clone();
+            if !initial_char.is_empty() {
+                input.update(cx, |inp, cx| inp.insert_text_at_cursor(initial_char, cx));
+            }
+            let focus = input.focus_handle(cx);
+            mb_view.update(cx, |v, cx| v.set_pending_inline_focus(focus.clone(), cx));
+            self.pending_focus_handle = Some(focus);
+            cx.notify();
+            return Some(input);
+        }
+
+        let draft_id = self.next_inline_quote_id;
+        self.next_inline_quote_id += 1;
+
+        let line_h = mb_view.read(cx).theme.line_height;
+        let input = cx.new(|cx| PromptInput::new("Write a comment…", cx).with_inline_line_height(line_h));
+        let composer_input = cx.new(|cx| PromptInput::new("Write a comment…", cx));
+
+        if !initial_char.is_empty() {
+            input.update(cx, |inp, cx| inp.insert_text_at_cursor(initial_char, cx));
+            composer_input.update(cx, |peer, cx| {
+                peer.sync_from_peer(initial_char, &[], cx);
+            });
+        }
+        let initial_len = initial_char.len();
+        let initial_lines = initial_char.matches('\n').count() + 1;
+
+        let sub_submit = cx.subscribe(&input, move |this, _, _: &SubmitPrompt, cx| {
+            this.submit_inline_quotes(cx);
+        });
+        let sub_composer_submit =
+            cx.subscribe(&composer_input, move |this, _, _: &SubmitPrompt, cx| {
+                this.submit_inline_quotes(cx);
+            });
+
+        let composer_peer = composer_input.clone();
+        let sub_obs = cx.observe(&input, move |this, ent, cx| {
+            let (val, imgs, len, img_count, explicit_lines) = {
+                let inp = ent.read(cx);
+                let val = inp.value().to_string();
+                let imgs = inp.images().to_vec();
+                let len = val.len();
+                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
+                let explicit_lines = val.matches('\n').count() + 1;
+                (val, imgs, len, img_count, explicit_lines)
+            };
+            let synced =
+                composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
+            let mut size_changed = false;
+            let mut explicit_lines_changed = false;
+            let mut mb_ent = None;
+            let mut cur_item_id = None;
+            if let Some(d) = this
+                .inline_quote_drafts
+                .iter_mut()
+                .find(|d| d.id == draft_id)
+            {
+                mb_ent = d.multibuffer.as_ref().filter(|mb| !mb.detached).and_then(|mb| mb.mb_view.upgrade());
+                cur_item_id = (d.item_id != u64::MAX).then_some(d.item_id);
+                if d.last_explicit_lines != explicit_lines {
+                    d.last_explicit_lines = explicit_lines;
+                    explicit_lines_changed = true;
+                }
+                if d.last_content_len != len || d.last_image_count != img_count {
+                    d.last_content_len = len;
+                    d.last_image_count = img_count;
+                    size_changed = true;
+                }
+            }
+            if size_changed {
+                if explicit_lines_changed
+                    && let Some(mb_ent) = mb_ent
+                {
+                    mb_ent.update(cx, |v, cx| {
+                        let cur_h = v.inline_quote_slot_height(draft_id).unwrap_or(1);
+                        if explicit_lines > cur_h || img_count == 0 {
+                            v.set_inline_quote_height(draft_id, explicit_lines, cx);
+                        }
+                    });
+                }
+                if let Some(chat_item_id) = cur_item_id {
+                    this.pin_scroll_to_visual_top();
+                    this.pending_reveal_inline_quote = Some((chat_item_id, draft_id));
+                    this.remeasure_item_by_id(chat_item_id);
+                }
+                this.remeasure_composer_row();
+            }
+            if synced || size_changed {
+                cx.notify();
+            }
+        });
+
+        let inline_peer = input.clone();
+        let sub_composer_obs = cx.observe(&composer_input, move |this, ent, cx| {
+            let (val, imgs, len, img_count, explicit_lines) = {
+                let inp = ent.read(cx);
+                let val = inp.value().to_string();
+                let imgs = inp.images().to_vec();
+                let len = val.len();
+                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
+                let explicit_lines = val.matches('\n').count() + 1;
+                (val, imgs, len, img_count, explicit_lines)
+            };
+            let synced = inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
+            let mut size_changed = false;
+            let mut explicit_lines_changed = false;
+            let mut mb_ent = None;
+            let mut cur_item_id = None;
+            if let Some(d) = this
+                .inline_quote_drafts
+                .iter_mut()
+                .find(|d| d.id == draft_id)
+            {
+                mb_ent = d.multibuffer.as_ref().filter(|mb| !mb.detached).and_then(|mb| mb.mb_view.upgrade());
+                cur_item_id = (d.item_id != u64::MAX).then_some(d.item_id);
+                if d.last_explicit_lines != explicit_lines {
+                    d.last_explicit_lines = explicit_lines;
+                    explicit_lines_changed = true;
+                }
+                if d.last_content_len != len || d.last_image_count != img_count {
+                    d.last_content_len = len;
+                    d.last_image_count = img_count;
+                    size_changed = true;
+                }
+            }
+            if size_changed {
+                if explicit_lines_changed
+                    && let Some(mb_ent) = mb_ent
+                {
+                    mb_ent.update(cx, |v, cx| {
+                        let cur_h = v.inline_quote_slot_height(draft_id).unwrap_or(1);
+                        if explicit_lines > cur_h || img_count == 0 {
+                            v.set_inline_quote_height(draft_id, explicit_lines, cx);
+                        }
+                    });
+                }
+                this.pending_reveal_composer = true;
+                if let Some(chat_item_id) = cur_item_id {
+                    this.remeasure_item_by_id(chat_item_id);
+                }
+                this.remeasure_composer_row();
+            }
+            if synced || size_changed {
+                cx.notify();
+            }
+        });
+
+        let render_fn = Self::make_multibuffer_inline_quote_render(
+            cx.weak_entity(),
+            draft_id,
+            input.clone(),
+            line_h,
+        );
+
+        let slot = aera_multibuffer::InlineQuoteSlot {
+            block: aera_multibuffer::InlineQuoteBlock {
+                id: draft_id,
+                excerpt_index: *end_excerpt_index,
+                after_code_offset: *end_code_offset,
+                height_in_lines: initial_lines,
+            },
+            highlight: aera_multibuffer::QuoteHighlightRange {
+                block_id: draft_id,
+                start_excerpt_index: *start_excerpt_index,
+                start_code_offset: *start_code_offset,
+                start_col: *start_col,
+                end_excerpt_index: *end_excerpt_index,
+                end_code_offset: *end_code_offset,
+                end_col: *end_col,
+            },
+            render: render_fn,
+        };
+
+        let focus = input.focus_handle(cx);
+        mb_view.update(cx, |v, cx| {
+            v.insert_inline_quote_slot(slot, cx);
+            v.set_pending_inline_focus(focus.clone(), cx);
+        });
+
+        let location = format_code_location_range(
+            file_path,
+            end_file_path.as_deref(),
+            *start_lineno,
+            *end_lineno,
+        );
+        let source_label: SharedString = if location.is_empty() {
+            "Code selection".into()
+        } else {
+            location.into()
+        };
+
+        let return_input = input.clone();
+        self.inline_quote_drafts.push(InlineQuoteDraft {
+            id: draft_id,
+            item_id: item_id.unwrap_or(u64::MAX),
+            source_label,
+            selected_range: *start_col..*end_col,
+            selected_text: selected_text.clone(),
+            context_text: context_text.clone(),
+            input,
+            composer_input,
+            last_content_len: initial_len,
+            last_image_count: 0,
+            last_explicit_lines: initial_lines,
+            multibuffer: Some(MultibufferQuoteTarget {
+                item_id,
+                mb_view: mb_view.downgrade(),
+                block_id: draft_id,
+                start_excerpt_index: *start_excerpt_index,
+                start_code_offset: *start_code_offset,
+                start_col: *start_col,
+                end_excerpt_index: *end_excerpt_index,
+                end_code_offset: *end_code_offset,
+                end_col: *end_col,
+                file_path: file_path.clone(),
+                end_file_path: end_file_path.clone(),
+                language,
+                start_lineno: *start_lineno,
+                end_lineno: *end_lineno,
+                detached: false,
+            }),
+            _subscriptions: vec![
+                sub_submit,
+                sub_composer_submit,
+                sub_obs,
+                sub_composer_obs,
+            ],
+        });
+
+        self.pending_focus_handle = Some(focus);
+        if let Some(chat_item_id) = item_id {
+            self.pin_scroll_to_visual_top();
+            self.pending_reveal_inline_quote = Some((chat_item_id, draft_id));
+            self.remeasure_item_by_id(chat_item_id);
+            if let Some(target_ix) = self.model.items.iter().position(|b| b.id == chat_item_id)
+                && self.row_bounds(target_ix).is_none()
+            {
+                self.list_state.scroll_to_reveal_item(target_ix);
+            }
+        }
+        self.remeasure_composer_row();
+        cx.notify();
+        Some(return_input)
+    }
+
+    pub fn remap_inline_quotes(
+        &mut self,
+        remapped: &[aera_multibuffer::RemappedInlineQuoteSlot],
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for r in remapped {
+            let Some(d) = self
+                .inline_quote_drafts
+                .iter_mut()
+                .find(|d| d.id == r.block_id)
+            else {
+                continue;
+            };
+            let Some(ref mut mb) = d.multibuffer else {
+                continue;
+            };
+            if mb.start_excerpt_index != r.start_excerpt_index
+                || mb.start_code_offset != r.start_code_offset
+                || mb.start_col != r.start_col
+                || mb.end_excerpt_index != r.end_excerpt_index
+                || mb.end_code_offset != r.end_code_offset
+                || mb.end_col != r.end_col
+                || mb.start_lineno != r.start_lineno
+                || mb.end_lineno != r.end_lineno
+            {
+                mb.start_excerpt_index = r.start_excerpt_index;
+                mb.start_code_offset = r.start_code_offset;
+                mb.start_col = r.start_col;
+                mb.end_excerpt_index = r.end_excerpt_index;
+                mb.end_code_offset = r.end_code_offset;
+                mb.end_col = r.end_col;
+                mb.start_lineno = r.start_lineno;
+                mb.end_lineno = r.end_lineno;
+                let loc = format_code_location_range(
+                    &mb.file_path,
+                    mb.end_file_path.as_deref(),
+                    mb.start_lineno,
+                    mb.end_lineno,
+                );
+                if !loc.is_empty() {
+                    d.source_label = loc.into();
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.remeasure_composer_row();
+            cx.notify();
+        }
+    }
+
+    pub fn detach_or_dismiss_inline_quote(&mut self, draft_id: u64, cx: &mut Context<Self>) {
+        let Some(pos) = self
+            .inline_quote_drafts
+            .iter()
+            .position(|d| d.id == draft_id)
+        else {
+            return;
+        };
+        let has_content = {
+            let d = &self.inline_quote_drafts[pos];
+            !d.input.read(cx).parts().is_empty()
+                || !d.composer_input.read(cx).parts().is_empty()
+        };
+        if !has_content {
+            self.dismiss_inline_quote(draft_id, None, cx);
+            return;
+        }
+        let d = &mut self.inline_quote_drafts[pos];
+        let old_item_id = d.item_id;
+        d.item_id = u64::MAX;
+        if let Some(ref mut mb) = d.multibuffer {
+            mb.detached = true;
+            mb.item_id = None;
+        }
+        if old_item_id != u64::MAX {
+            self.remeasure_item_by_id(old_item_id);
+        }
+        self.pending_reveal_composer = true;
+        self.remeasure_composer_row();
+        cx.notify();
+    }
+
     pub fn dismiss_inline_quote(
         &mut self,
         draft_id: u64,
@@ -1685,7 +2306,19 @@ impl ChatView {
             return;
         };
         let removed = self.inline_quote_drafts.remove(pos);
-        self.remeasure_item_by_id(removed.item_id);
+        let removed_mb_view = removed
+            .multibuffer
+            .as_ref()
+            .filter(|mb| !mb.detached)
+            .and_then(|mb| mb.mb_view.upgrade());
+        if let Some(ref mb) = removed.multibuffer
+            && let Some(ref mb_ent) = removed_mb_view
+        {
+            mb_ent.update(cx, |v, cx| v.remove_inline_quote_slot(mb.block_id, cx));
+        }
+        if removed.item_id != u64::MAX {
+            self.remeasure_item_by_id(removed.item_id);
+        }
         self.remeasure_composer_row();
         if self.inline_quote_drafts.is_empty()
             && std::mem::take(&mut self.restore_tail_on_inline_quote_dismiss)
@@ -1704,6 +2337,9 @@ impl ChatView {
             } else if from_composer {
                 let focus = self.input_state.focus_handle(cx);
                 window.focus(&focus, cx);
+            } else if let Some(mb_ent) = removed_mb_view {
+                let focus = mb_ent.focus_handle(cx);
+                window.focus(&focus, cx);
             } else {
                 window.focus(&self.focus_handle, cx);
             }
@@ -1719,22 +2355,16 @@ impl ChatView {
         self.submit_all_pending_inputs(cx);
     }
 
-    fn collect_sendable_inline_quote_parts(&mut self, cx: &App) -> (Vec<PromptPart>, Vec<u64>) {
+    fn collect_sendable_inline_quote_parts(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> (Vec<PromptPart>, Vec<u64>) {
         if self.inline_quote_drafts.is_empty() {
             return (Vec::new(), Vec::new());
         }
 
         let mut ordered_indices: Vec<usize> = (0..self.inline_quote_drafts.len()).collect();
-        ordered_indices.sort_by_key(|&i| {
-            let d = &self.inline_quote_drafts[i];
-            let item_ix = self
-                .model
-                .items
-                .iter()
-                .position(|b| b.id == d.item_id)
-                .unwrap_or(usize::MAX);
-            (item_ix, d.selected_range.start, d.id)
-        });
+        ordered_indices.sort_by_key(|&i| self.inline_quote_sort_key(&self.inline_quote_drafts[i]));
 
         let mut text_blocks: Vec<String> = Vec::new();
         let mut images: Vec<InlineImage> = Vec::new();
@@ -1759,11 +2389,23 @@ impl ChatView {
                 "
 ",
             );
-            let formatted = format_inline_quote_prompt(
-                &draft.context_text,
-                &draft.selected_text,
-                &joined_user_text,
-            );
+            let formatted = if let Some(ref mb) = draft.multibuffer {
+                format_code_quote_prompt(
+                    &mb.file_path,
+                    mb.end_file_path.as_deref(),
+                    mb.start_lineno,
+                    mb.end_lineno,
+                    &draft.context_text,
+                    &draft.selected_text,
+                    &joined_user_text,
+                )
+            } else {
+                format_inline_quote_prompt(
+                    &draft.context_text,
+                    &draft.selected_text,
+                    &joined_user_text,
+                )
+            };
             if !formatted.is_empty() {
                 text_blocks.push(formatted);
             }
@@ -1773,10 +2415,12 @@ impl ChatView {
             return (Vec::new(), Vec::new());
         }
 
-        let affected_item_ids: Vec<u64> =
-            self.inline_quote_drafts.iter().map(|d| d.item_id).collect();
-        self.inline_quote_drafts.clear();
-        self.restore_tail_on_inline_quote_dismiss = false;
+        let affected_item_ids: Vec<u64> = self
+            .inline_quote_drafts
+            .iter()
+            .filter_map(|d| (d.item_id != u64::MAX).then_some(d.item_id))
+            .collect();
+        self.clear_all_inline_quote_drafts(cx);
         self.pending_restore_focus = true;
 
         let mut parts = Vec::new();
@@ -3362,6 +4006,8 @@ impl Render for ChatView {
         if self.pending_restore_focus {
             self.pending_restore_focus = false;
             let focus = self.input_state.focus_handle(cx);
+            window.focus(&focus, cx);
+        } else if let Some(focus) = self.pending_focus_handle.take() {
             window.focus(&focus, cx);
         }
         let block_count = self.model.items.len();

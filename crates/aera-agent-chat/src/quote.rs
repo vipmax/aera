@@ -1,13 +1,32 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use gpui::{Entity, HighlightStyle, SharedString, Subscription};
+use gpui::{Entity, HighlightStyle, SharedString, Subscription, WeakEntity};
 
 use crate::selection::{MarkdownLink, clamp_char_boundary};
 use crate::text_input::{INLINE_IMAGE_MARKER, PromptInput};
 
 const FOCUSED_MARKER_PREFIX: &str = "\n(Focused on: \"";
 const FOCUSED_MARKER_SUFFIX: &str = "\")";
+
+#[derive(Clone, Debug)]
+pub struct MultibufferQuoteTarget {
+    pub item_id: Option<u64>,
+    pub mb_view: WeakEntity<aera_multibuffer::MultiBufferView>,
+    pub block_id: u64,
+    pub start_excerpt_index: usize,
+    pub start_code_offset: usize,
+    pub start_col: usize,
+    pub end_excerpt_index: usize,
+    pub end_code_offset: usize,
+    pub end_col: usize,
+    pub file_path: String,
+    pub end_file_path: Option<String>,
+    pub language: &'static str,
+    pub start_lineno: Option<usize>,
+    pub end_lineno: Option<usize>,
+    pub detached: bool,
+}
 
 pub struct InlineQuoteDraft {
     pub id: u64,
@@ -20,6 +39,8 @@ pub struct InlineQuoteDraft {
     pub composer_input: Entity<PromptInput>,
     pub last_content_len: usize,
     pub last_image_count: usize,
+    pub last_explicit_lines: usize,
+    pub multibuffer: Option<MultibufferQuoteTarget>,
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -206,6 +227,91 @@ pub fn format_inline_quote_prompt(
             quote_lines.push(format!("> {line}"));
         }
         if !selected.is_empty() && selected != quoted_context {
+            let single_line_selected = selected.split_whitespace().collect::<Vec<_>>().join(" ");
+            quote_lines.push(format!("> (Focused on: \"{single_line_selected}\")"));
+        }
+    } else if !selected.is_empty() {
+        for line in selected.lines() {
+            quote_lines.push(format!("> {line}"));
+        }
+    }
+
+    let quote_block = quote_lines.join("\n");
+    match (quote_block.is_empty(), clean_user.is_empty()) {
+        (true, _) => clean_user,
+        (false, true) => quote_block,
+        (false, false) => format!("{quote_block}\n\n{clean_user}"),
+    }
+}
+
+pub fn format_code_location(
+    file_path: &str,
+    start_lineno: Option<usize>,
+    end_lineno: Option<usize>,
+) -> String {
+    let trimmed = file_path.trim();
+    match (trimmed.is_empty(), start_lineno, end_lineno) {
+        (true, Some(s), Some(e)) if s == e => format!("line {s}"),
+        (true, Some(s), Some(e)) => format!("lines {s}-{e}"),
+        (true, Some(s), None) | (true, None, Some(s)) => format!("line {s}"),
+        (true, None, None) => String::new(),
+        (false, Some(s), Some(e)) if s == e => format!("{trimmed}:{s}"),
+        (false, Some(s), Some(e)) => format!("{trimmed}:{s}-{e}"),
+        (false, Some(s), None) | (false, None, Some(s)) => format!("{trimmed}:{s}"),
+        (false, None, None) => trimmed.to_string(),
+    }
+}
+
+pub fn format_code_location_range(
+    file_path: &str,
+    end_file_path: Option<&str>,
+    start_lineno: Option<usize>,
+    end_lineno: Option<usize>,
+) -> String {
+    if let Some(end_fp) = end_file_path {
+        let start_trimmed = file_path.trim();
+        let end_trimmed = end_fp.trim();
+        if !end_trimmed.is_empty() && end_trimmed != start_trimmed {
+            let start_loc = format_code_location(start_trimmed, start_lineno, start_lineno);
+            let end_loc = format_code_location(end_trimmed, end_lineno, end_lineno);
+            return match (start_loc.is_empty(), end_loc.is_empty()) {
+                (false, false) => format!("{start_loc} – {end_loc}"),
+                (false, true) => start_loc,
+                (true, false) => end_loc,
+                (true, true) => String::new(),
+            };
+        }
+    }
+    format_code_location(file_path, start_lineno, end_lineno)
+}
+
+pub fn format_code_quote_prompt(
+    file_path: &str,
+    end_file_path: Option<&str>,
+    start_lineno: Option<usize>,
+    end_lineno: Option<usize>,
+    context_text: &str,
+    selected_text: &str,
+    user_text: &str,
+) -> String {
+    let clean_user = user_text
+        .replace(INLINE_IMAGE_MARKER, "")
+        .trim()
+        .to_string();
+    let quoted_context = context_text.trim_matches('\n');
+    let selected = selected_text.trim();
+    let location = format_code_location_range(file_path, end_file_path, start_lineno, end_lineno);
+
+    let mut quote_lines: Vec<String> = Vec::new();
+    if !location.is_empty() {
+        quote_lines.push(format!("> `{location}`"));
+    }
+    if !quoted_context.is_empty() {
+        for line in quoted_context.lines() {
+            quote_lines.push(format!("> {line}"));
+        }
+        let single_line_ctx = !quoted_context.contains('\n');
+        if single_line_ctx && !selected.is_empty() && selected != quoted_context.trim() {
             let single_line_selected = selected.split_whitespace().collect::<Vec<_>>().join(" ");
             quote_lines.push(format!("> (Focused on: \"{single_line_selected}\")"));
         }

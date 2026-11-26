@@ -828,20 +828,12 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         self.git_files = snapshot.files;
-        self.multi_buffer = snapshot.multi_buffer;
-
-        let missing_manual: Vec<String> = self
-            .manually_opened_files
-            .iter()
-            .filter(|rel_path| {
-                !self
-                    .multi_buffer
-                    .excerpts
-                    .iter()
-                    .any(|ex| ex.file_path == **rel_path)
-            })
-            .cloned()
-            .collect();
+        let old_multi_buffer = std::mem::replace(&mut self.multi_buffer, snapshot.multi_buffer);
+        let missing_manual = preserve_manual_files_on_snapshot(
+            &old_multi_buffer,
+            &mut self.multi_buffer,
+            &self.manually_opened_files,
+        );
 
         self.refresh_display_map(cx);
         if !missing_manual.is_empty() {
@@ -997,14 +989,73 @@ impl AeraApp {
         }
     }
 
+    fn active_chat_view(&self, cx: &App) -> Option<Entity<aera_agent_chat::ChatView>> {
+        PanelId::ALL
+            .into_iter()
+            .filter(|&id| {
+                self.workspace.panel(id).visible
+                    && self.workspace.panel(id).content == Some(PanelContent::Agent)
+            })
+            .chain(PanelId::ALL)
+            .find_map(|id| {
+                self.agent_panels[id.index()]
+                    .as_ref()
+                    .and_then(|panel| panel.read(cx).active_chat_view(cx))
+            })
+    }
+
+    fn handle_multibuffer_inline_quote(
+        &mut self,
+        mb_view: &Entity<MultiBufferView>,
+        ev: &MultiBufferEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.active_chat_view(cx) {
+            chat.update(cx, |chat, cx| {
+                let _ = chat.open_inline_quote_from_multibuffer_event(mb_view, None, ev, cx);
+            });
+        }
+    }
+
+    fn handle_multibuffer_slots_removed(&mut self, ids: &[u64], cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_view(cx) {
+            chat.update(cx, |chat, cx| {
+                for &id in ids {
+                    chat.detach_or_dismiss_inline_quote(id, cx);
+                }
+            });
+        }
+    }
+
+    fn handle_multibuffer_slots_remapped(
+        &mut self,
+        remapped: &[aera_multibuffer::RemappedInlineQuoteSlot],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.active_chat_view(cx) {
+            chat.update(cx, |chat, cx| {
+                chat.remap_inline_quotes(remapped, cx);
+            });
+        }
+    }
+
     fn create_editor_entity(&self, cx: &mut Context<Self>) -> Entity<MultiBufferView> {
         let dm = self.display_map.clone();
         let theme = self.multibuffer_theme.clone();
-        let entity = cx.new(|cx| MultiBufferView::new(dm, theme, cx));
+        let entity = cx.new(|cx| MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true));
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&entity, |this, _, ev: &MultiBufferEvent, cx| match ev {
+        cx.subscribe(&entity, |this, mb_ent, ev: &MultiBufferEvent, cx| match ev {
             MultiBufferEvent::CloseFileRequested(path) => {
                 this.close_file_in_multibuffer(path, cx);
+            }
+            MultiBufferEvent::InlineQuoteRequested { .. } => {
+                this.handle_multibuffer_inline_quote(&mb_ent, ev, cx);
+            }
+            MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                this.handle_multibuffer_slots_removed(ids, cx);
+            }
+            MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
+                this.handle_multibuffer_slots_remapped(remapped, cx);
             }
         })
         .detach();
@@ -1984,7 +2035,21 @@ impl AeraApp {
         }
         let (dm, additions, deletions) = aera_agent_chat::build_review_display_map(diffs);
         let theme = self.multibuffer_theme.clone();
-        let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx));
+        let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true));
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&view, |this, mb_ent, ev: &MultiBufferEvent, cx| match ev {
+            MultiBufferEvent::InlineQuoteRequested { .. } => {
+                this.handle_multibuffer_inline_quote(&mb_ent, ev, cx);
+            }
+            MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                this.handle_multibuffer_slots_removed(ids, cx);
+            }
+            MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
+                this.handle_multibuffer_slots_remapped(remapped, cx);
+            }
+            MultiBufferEvent::CloseFileRequested(_) => {}
+        })
+        .detach();
         self.review_state = Some(ReviewState {
             view,
             file_count: diffs.len(),
@@ -3209,8 +3274,21 @@ impl AeraApp {
                     });
                 let dm = Arc::new(DisplayMap::new(snapshot.multi_buffer.clone()));
                 let theme = app.multibuffer_theme.clone();
-                let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx));
+                let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true));
                 cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                cx.subscribe(&view, |this, mb_ent, ev: &MultiBufferEvent, cx| match ev {
+                    MultiBufferEvent::InlineQuoteRequested { .. } => {
+                        this.handle_multibuffer_inline_quote(&mb_ent, ev, cx);
+                    }
+                    MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                        this.handle_multibuffer_slots_removed(ids, cx);
+                    }
+                    MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
+                        this.handle_multibuffer_slots_remapped(remapped, cx);
+                    }
+                    MultiBufferEvent::CloseFileRequested(_) => {}
+                })
+                .detach();
 
                 if let Some(ref file_path) = target_file_owned
                     && let Some(excerpt_idx) = snapshot
@@ -4977,4 +5055,104 @@ fn render_uniform_scrollbar_overlay(
     .absolute()
     .inset_0()
     .into_any_element()
+}
+
+
+fn preserve_manual_files_on_snapshot(
+    old_multi_buffer: &MultiBuffer,
+    next_multi_buffer: &mut MultiBuffer,
+    manually_opened_files: &HashSet<String>,
+) -> Vec<String> {
+    let missing_manual: Vec<String> = manually_opened_files
+        .iter()
+        .filter(|rel_path| {
+            !next_multi_buffer
+                .excerpts
+                .iter()
+                .any(|ex| ex.file_path == **rel_path)
+        })
+        .cloned()
+        .collect();
+
+    for rel_path in &missing_manual {
+        let carried_excerpts: Vec<aera_multibuffer::Excerpt> = old_multi_buffer
+            .excerpts
+            .iter()
+            .filter(|ex| ex.file_path == *rel_path)
+            .cloned()
+            .collect();
+        if !carried_excerpts.is_empty() {
+            let mut seen_bufs = HashSet::new();
+            let carried_buffers: Vec<aera_multibuffer::Buffer> = carried_excerpts
+                .iter()
+                .filter(|ex| seen_bufs.insert(ex.buffer_id))
+                .filter_map(|ex| old_multi_buffer.buffer(ex.buffer_id).cloned())
+                .collect();
+            next_multi_buffer.replace_file(rel_path, carried_buffers, carried_excerpts);
+        }
+    }
+
+    missing_manual
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preserve_manual_files_on_snapshot;
+    use aera_multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+    use std::collections::HashSet;
+
+    #[test]
+    fn preserve_manual_files_on_snapshot_keeps_clean_committed_file_excerpts() {
+        let mut old_mb = MultiBuffer::new();
+        let buf_manual = Buffer::new("src/manual.rs", vec!["fn kept() {}".into()], 1, 0, 0);
+        let id_manual = old_mb.add_buffer(buf_manual);
+        old_mb.add_excerpt(Excerpt::new(
+            id_manual,
+            "src/manual.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            None,
+            true,
+        ));
+        let buf_diff = Buffer::new("src/diff.rs", vec!["fn d() {}".into()], 1, 0, 0);
+        let id_diff = old_mb.add_buffer(buf_diff);
+        old_mb.add_excerpt(Excerpt::new(
+            id_diff,
+            "src/diff.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            None,
+            true,
+        ));
+
+        let mut next_mb = MultiBuffer::new();
+        let buf_diff2 = Buffer::new("src/diff.rs", vec!["fn d2() {}".into()], 1, 0, 0);
+        let id_diff2 = next_mb.add_buffer(buf_diff2);
+        next_mb.add_excerpt(Excerpt::new(
+            id_diff2,
+            "src/diff.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            None,
+            true,
+        ));
+
+        let mut manual = HashSet::new();
+        manual.insert("src/manual.rs".to_string());
+
+        let missing = preserve_manual_files_on_snapshot(&old_mb, &mut next_mb, &manual);
+        assert_eq!(missing, vec!["src/manual.rs".to_string()]);
+        assert!(
+            next_mb
+                .excerpts
+                .iter()
+                .any(|ex| ex.file_path == "src/manual.rs")
+        );
+        assert!(
+            next_mb
+                .excerpts
+                .iter()
+                .any(|ex| ex.file_path == "src/diff.rs")
+        );
+    }
 }
