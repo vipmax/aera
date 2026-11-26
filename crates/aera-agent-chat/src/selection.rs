@@ -35,6 +35,7 @@ pub struct MarkdownLink {
 pub struct RenderedTextBlock {
     pub item_id: u64,
     pub idx: usize,
+    pub base_offset: usize,
     pub plain: SharedString,
     pub bounds: Bounds<Pixels>,
     pub layout: TextLayout,
@@ -53,6 +54,7 @@ impl std::fmt::Debug for RenderedTextBlock {
 }
 
 type RowBoundsRegistry = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
+pub type QuoteBoundsRegistry = Rc<RefCell<Vec<(u64, Bounds<Pixels>)>>>;
 type TextBlocksRegistry = Rc<RefCell<Vec<RenderedTextBlock>>>;
 type MouseMoveCallback = Box<dyn FnMut(&MouseMoveEvent, &mut Window, &mut App) + 'static>;
 type MouseUpCallback = Box<dyn FnMut(&MouseUpEvent, &mut Window, &mut App) + 'static>;
@@ -62,6 +64,7 @@ pub type HighlightRuns = Vec<(Range<usize>, HighlightStyle)>;
 pub struct PrepaintReset {
     registry: TextBlocksRegistry,
     row_bounds: RowBoundsRegistry,
+    quote_bounds: QuoteBoundsRegistry,
     on_move: Option<MouseMoveCallback>,
     on_up: Option<MouseUpCallback>,
 }
@@ -76,12 +79,14 @@ impl PrepaintReset {
     pub fn new(
         registry: TextBlocksRegistry,
         row_bounds: RowBoundsRegistry,
+        quote_bounds: QuoteBoundsRegistry,
         on_move: impl FnMut(&MouseMoveEvent, &mut Window, &mut App) + 'static,
         on_up: impl FnMut(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
             registry,
             row_bounds,
+            quote_bounds,
             on_move: Some(Box::new(on_move)),
             on_up: Some(Box::new(on_up)),
         }
@@ -121,6 +126,7 @@ impl Element for PrepaintReset {
     ) {
         self.registry.borrow_mut().clear();
         self.row_bounds.borrow_mut().clear();
+        self.quote_bounds.borrow_mut().clear();
     }
 
     fn paint(
@@ -347,13 +353,99 @@ impl<E: Element> Element for TrackRowBounds<E> {
     }
 }
 
+pub struct TrackQuoteBounds<E> {
+    inner: E,
+    draft_id: u64,
+    quote_bounds: QuoteBoundsRegistry,
+}
+
+impl<E> std::fmt::Debug for TrackQuoteBounds<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackQuoteBounds")
+            .field("draft_id", &self.draft_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E> TrackQuoteBounds<E> {
+    pub fn new(draft_id: u64, quote_bounds: QuoteBoundsRegistry, inner: E) -> Self {
+        Self {
+            inner,
+            draft_id,
+            quote_bounds,
+        }
+    }
+}
+
+impl<E: Element> Element for TrackQuoteBounds<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = E::PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        self.inner.id()
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        self.inner.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.inner.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let state = self
+            .inner
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx);
+        self.quote_bounds.borrow_mut().push((self.draft_id, bounds));
+        state
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.paint(
+            id,
+            inspector_id,
+            bounds,
+            request_layout,
+            prepaint,
+            window,
+            cx,
+        );
+    }
+}
+
 pub struct SelectableText {
     inner: StyledText,
     item_id: u64,
     item_idx: usize,
+    base_offset: usize,
     plain: SharedString,
     links: Vec<MarkdownLink>,
     sel_range: Option<Range<usize>>,
+    quote_ranges: Vec<Range<usize>>,
     search_results: Option<ChatSearchResults>,
     registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
 }
@@ -363,8 +455,10 @@ impl std::fmt::Debug for SelectableText {
         f.debug_struct("SelectableText")
             .field("item_id", &self.item_id)
             .field("item_idx", &self.item_idx)
+            .field("base_offset", &self.base_offset)
             .field("links", &self.links)
             .field("sel_range", &self.sel_range)
+            .field("quote_ranges", &self.quote_ranges)
             .finish_non_exhaustive()
     }
 }
@@ -383,12 +477,24 @@ impl SelectableText {
             inner,
             item_id,
             item_idx,
+            base_offset: 0,
             plain,
             links,
             sel_range,
+            quote_ranges: Vec::new(),
             search_results: None,
             registry,
         }
+    }
+
+    pub fn with_base_offset(mut self, base_offset: usize) -> Self {
+        self.base_offset = base_offset;
+        self
+    }
+
+    pub fn with_quote_ranges(mut self, quote_ranges: Vec<Range<usize>>) -> Self {
+        self.quote_ranges = quote_ranges;
+        self
     }
 
     pub fn with_search_results(mut self, search_results: Option<ChatSearchResults>) -> Self {
@@ -501,6 +607,7 @@ impl Element for SelectableText {
         self.registry.borrow_mut().push(RenderedTextBlock {
             item_id: self.item_id,
             idx: self.item_idx,
+            base_offset: self.base_offset,
             plain: self.plain.clone(),
             bounds,
             layout: self.inner.layout().clone(),
@@ -529,12 +636,15 @@ impl Element for SelectableText {
         );
         if let Some(ref res) = self.search_results {
             let start = res.matches.partition_point(|m| m.item_idx < self.item_idx);
-            let text_len = self.plain.len();
+            let seg_start = self.base_offset;
+            let seg_end = seg_start + self.plain.len();
             for (offset, m) in res.matches[start..].iter().enumerate() {
                 if m.item_idx != self.item_idx {
                     break;
                 }
-                if m.start_col < m.end_col && m.end_col <= text_len {
+                let local_s = m.start_col.max(seg_start);
+                let local_e = m.end_col.min(seg_end);
+                if local_s < local_e {
                     let is_current = res.current == Some(start + offset);
                     let bg = if is_current {
                         rgba(0xf59e0b73)
@@ -544,11 +654,24 @@ impl Element for SelectableText {
                     paint_text_range(
                         self.inner.layout(),
                         bounds,
-                        &(m.start_col..m.end_col),
+                        &((local_s - seg_start)..(local_e - seg_start)),
                         bg.into(),
                         window,
                     );
                 }
+            }
+        }
+        for qr in &self.quote_ranges {
+            let s = qr.start.min(self.plain.len());
+            let e = qr.end.min(self.plain.len());
+            if s < e {
+                paint_text_range(
+                    self.inner.layout(),
+                    bounds,
+                    &(s..e),
+                    rgba(0xffc79936).into(),
+                    window,
+                );
             }
         }
         if let Some(sel) = self.sel_range.as_ref().filter(|r| !r.is_empty()) {
@@ -896,6 +1019,14 @@ pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
             let (plain, _) = parse_markdown_inline(&item.markdown, v::c(v::TEXT), v::c(v::FG));
             Some(plain)
         }
+        BlockKind::Quote => {
+            if let Some(focused) = crate::quote::extract_focused_quote(&item.raw_text) {
+                Some(focused.context_text)
+            } else {
+                let (plain, _) = parse_markdown_inline(&item.markdown, v::c(v::TEXT), v::c(v::FG));
+                Some(plain)
+            }
+        }
         BlockKind::Code => Some(item.raw_text.clone()),
         _ => None,
     }
@@ -1061,6 +1192,85 @@ impl ChatSelection {
         }
         parts.join("\n")
     }
+
+    pub fn pill_anchor_bounds(
+        &self,
+        blocks: &[RenderedTextBlock],
+        items: &[ChatBlockItem],
+    ) -> Option<Bounds<Pixels>> {
+        let resolved = self.resolve(items)?;
+        let mut sorted: Vec<&RenderedTextBlock> = blocks.iter().collect();
+        sorted.sort_by_key(|b| (b.idx, b.base_offset));
+
+        for blk in sorted {
+            let Some(item_range) =
+                resolved.range_for_index(blk.idx, blk.base_offset + blk.plain.len())
+            else {
+                continue;
+            };
+            let s = item_range.start.max(blk.base_offset);
+            let e = item_range.end.min(blk.base_offset + blk.plain.len());
+            if s >= e {
+                continue;
+            }
+            let local_sel = (s - blk.base_offset)..(e - blk.base_offset);
+            if let Some(rect) = selection_range_bounds(&blk.layout, blk.bounds, &local_sel) {
+                return Some(rect);
+            }
+        }
+        None
+    }
+}
+
+fn selection_range_bounds(
+    layout: &TextLayout,
+    bounds: Bounds<Pixels>,
+    sel: &Range<usize>,
+) -> Option<Bounds<Pixels>> {
+    let line_height = layout.line_height();
+    let mut cur_y = bounds.top();
+    let mut line_start = 0usize;
+    let mut acc: Option<Bounds<Pixels>> = None;
+
+    for line in layout.line_layouts() {
+        let line_len = line.len();
+        let line_end = line_start + line_len;
+        let line_sz = line.size(line_height);
+
+        if sel.start < line_end && sel.end > line_start {
+            let s0 = sel.start.max(line_start) - line_start;
+            let s1 = sel.end.min(line_end) - line_start;
+            if let (Some(p0), Some(p1)) = (
+                line.position_for_index(s0, line_height),
+                line.position_for_index(s1, line_height),
+            ) {
+                let line_rect = if (p1.y - p0.y).abs() < px(1.) {
+                    Bounds::from_corners(
+                        point(bounds.left() + p0.x, cur_y + p0.y),
+                        point(bounds.left() + p1.x, cur_y + p0.y + line_height),
+                    )
+                } else {
+                    Bounds::from_corners(
+                        point(bounds.left() + p0.x, cur_y + p0.y),
+                        point(bounds.right(), cur_y + p0.y + line_height),
+                    )
+                };
+                acc = Some(match acc {
+                    Some(prev) => prev.union(&line_rect),
+                    None => line_rect,
+                });
+                // Anchor near the top/first selected line so the floating pill stays close to the start.
+                if acc.is_some() {
+                    return acc;
+                }
+            }
+        }
+
+        cur_y += line_sz.height;
+        line_start = line_end + 1;
+    }
+
+    acc
 }
 
 pub fn clamp_char_boundary(s: &str, idx: usize) -> usize {
@@ -1109,14 +1319,14 @@ pub fn word_range_at(s: &str, raw_offset: usize) -> Range<usize> {
 /// directly on a text block's rendered text, never falling back to a neighboring block.
 pub fn hit_test_direct(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Option<TextAnchor> {
     let mut sorted: Vec<&RenderedTextBlock> = blocks.iter().collect();
-    sorted.sort_by_key(|b| b.idx);
+    sorted.sort_by_key(|b| (b.idx, b.base_offset));
     for blk in &sorted {
         if blk.bounds.contains(&pos)
             && let Ok(idx) = blk.layout.index_for_position(pos)
         {
             return Some(TextAnchor {
                 item_id: blk.item_id,
-                offset: clamp_char_boundary(&blk.plain, idx),
+                offset: blk.base_offset + clamp_char_boundary(&blk.plain, idx),
             });
         }
     }
@@ -1128,7 +1338,7 @@ pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
         return None;
     }
     let mut sorted: Vec<&RenderedTextBlock> = blocks.iter().collect();
-    sorted.sort_by_key(|b| b.idx);
+    sorted.sort_by_key(|b| (b.idx, b.base_offset));
 
     // Direct vertical hit inside or overlapping a block's band
     for blk in &sorted {
@@ -1138,7 +1348,7 @@ pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
             };
             return Some(TextAnchor {
                 item_id: blk.item_id,
-                offset: clamp_char_boundary(&blk.plain, idx),
+                offset: blk.base_offset + clamp_char_boundary(&blk.plain, idx),
             });
         }
     }
@@ -1148,7 +1358,7 @@ pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
         if pos.y < blk.bounds.top() {
             return Some(TextAnchor {
                 item_id: blk.item_id,
-                offset: 0,
+                offset: blk.base_offset,
             });
         }
     }
@@ -1157,7 +1367,7 @@ pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
     let last = sorted.last()?;
     Some(TextAnchor {
         item_id: last.item_id,
-        offset: last.plain.len(),
+        offset: last.base_offset + last.plain.len(),
     })
 }
 

@@ -1,5 +1,5 @@
 use crate::model::{BlockKind, ChatBlockItem};
-use crate::selection::parse_markdown_inline_with_links;
+use crate::selection::{parse_markdown_inline_with_links, plain_text_for_item};
 use crate::text_input::PromptInput;
 use crate::theme_vesper as v;
 use gpui::Entity;
@@ -131,6 +131,17 @@ pub(crate) fn recompute_matches(
                 let (plain, _, _) =
                     parse_markdown_inline_with_links(&item.markdown, v::c(v::TEXT), v::c(v::FG));
                 find_case_insensitive_in_text(&plain, &query_lower, &query_chars, idx, &mut found);
+            }
+            BlockKind::Quote => {
+                if let Some(plain) = plain_text_for_item(item) {
+                    find_case_insensitive_in_text(
+                        &plain,
+                        &query_lower,
+                        &query_chars,
+                        idx,
+                        &mut found,
+                    );
+                }
             }
             BlockKind::Code => {
                 find_case_insensitive_in_text(

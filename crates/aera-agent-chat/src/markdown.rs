@@ -3,6 +3,7 @@ pub enum ParsedBlockKind {
     Heading,
     Paragraph,
     ListItem,
+    Quote,
     Code,
 }
 
@@ -65,6 +66,28 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
             continue;
         }
 
+        if let Some(first_quote) = strip_quote_prefix(trimmed) {
+            let mut quote_lines = vec![first_quote];
+            i += 1;
+            while i < lines.len() {
+                let next_trim = lines[i].trim();
+                if let Some(q) = strip_quote_prefix(next_trim) {
+                    quote_lines.push(q);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let raw_joined = quote_lines.join("\n");
+            blocks.push(ParsedBlock {
+                kind: ParsedBlockKind::Quote,
+                markdown: raw_joined.clone(),
+                raw_text: raw_joined,
+                code_lang: String::new(),
+            });
+            continue;
+        }
+
         if let Some((bullet, item_first)) = strip_list_prefix(trimmed) {
             let mut raw_parts = vec![item_first.to_string()];
             i += 1;
@@ -74,6 +97,7 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
                 if next_trim.is_empty()
                     || next_trim.starts_with("```")
                     || strip_heading(next_trim).is_some()
+                    || strip_quote_prefix(next_trim).is_some()
                     || strip_list_prefix(next_trim).is_some()
                 {
                     break;
@@ -102,6 +126,7 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
             if next_trim.is_empty()
                 || next_trim.starts_with("```")
                 || strip_heading(next_trim).is_some()
+                || strip_quote_prefix(next_trim).is_some()
                 || strip_list_prefix(next_trim).is_some()
             {
                 break;
@@ -129,6 +154,19 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
     }
 
     blocks
+}
+
+fn strip_quote_prefix(line: &str) -> Option<&str> {
+    if let Some(rest) = line.strip_prefix("> ") {
+        return Some(rest);
+    }
+    if line == ">" {
+        return Some("");
+    }
+    if let Some(rest) = line.strip_prefix('>') {
+        return Some(rest.trim_start());
+    }
+    None
 }
 
 fn strip_heading(line: &str) -> Option<&str> {
@@ -174,5 +212,20 @@ mod tests {
         assert_eq!(blocks[3].kind, ParsedBlockKind::ListItem);
         assert_eq!(blocks[4].kind, ParsedBlockKind::Code);
         assert_eq!(blocks[4].code_lang, "rust");
+    }
+
+    #[test]
+    fn splits_blockquote_with_focused_marker_preserving_newlines() {
+        let md =
+            "> The quick brown fox\n> (Focused on: \"brown fox\")\n\nPlease explain this part.";
+        let blocks = split_markdown_blocks(md);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].kind, ParsedBlockKind::Quote);
+        assert_eq!(
+            blocks[0].raw_text,
+            "The quick brown fox\n(Focused on: \"brown fox\")"
+        );
+        assert_eq!(blocks[1].kind, ParsedBlockKind::Paragraph);
+        assert_eq!(blocks[1].raw_text, "Please explain this part.");
     }
 }

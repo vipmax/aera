@@ -2,9 +2,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, FontWeight, HighlightStyle,
+    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, Focusable, FontWeight, HighlightStyle,
     Hsla, Image, ImageFormat, MouseButton, SharedString, StyledText, div, font, img, prelude::*,
-    pulsating_between, px,
+    pulsating_between, px, rgba,
 };
 
 use crate::aura::{AURA_BREATHE_DURATION_MS, render_agent_aura_with_fade};
@@ -17,11 +17,17 @@ pub enum AuraState {
 }
 use crate::avatar_settings::AvatarPopoverTab;
 use crate::chat_view::{
-    CachedCodeBlock, CachedTextBlock, ChatView, ReviewDiffsRequested, StickyAvatarState,
+    CachedCodeBlock, CachedTextBlock, ChatView, ClearSelection, ReviewDiffsRequested,
+    StickyAvatarState,
 };
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
+use crate::quote::{
+    InlineQuoteDraft, compute_text_split_plan, extract_focused_quote, slice_highlights_for_segment,
+    slice_links_for_segment, slice_range_for_segment,
+};
 use crate::selection::{
-    ResolvedSelection, SelectableText, TrackRowBounds, parse_markdown_inline_with_links_streaming,
+    ResolvedSelection, SelectableText, TrackQuoteBounds, TrackRowBounds,
+    parse_markdown_inline_with_links_streaming,
 };
 use crate::text_input::{INLINE_IMAGE_FALLBACK_SIZE, fit_inline_image_size};
 use crate::theme_vesper as v;
@@ -248,8 +254,9 @@ impl ChatView {
 
         let body: AnyElement = match item.kind {
             BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
-                self.render_text_block(idx, item, resolved_sel)
+                self.render_text_block(idx, item, resolved_sel, cx)
             }
+            BlockKind::Quote => self.render_quote_block(idx, item, resolved_sel, cx),
             BlockKind::Code => self.render_code_block(idx, item, resolved_sel, cx),
             BlockKind::ToolGroup => self.render_tool_group(idx, item, cx),
             BlockKind::ToolCall => self.render_tool_call(idx, item, cx),
@@ -398,11 +405,289 @@ impl ChatView {
         (raw_text, lang_upper, highlights)
     }
 
+    fn inline_drafts_for_item(&self, item_id: u64) -> Vec<&InlineQuoteDraft> {
+        self.inline_quote_drafts
+            .iter()
+            .filter(|d| d.item_id == item_id)
+            .collect()
+    }
+
+    fn render_inline_quote_composer(
+        &self,
+        draft: &InlineQuoteDraft,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let draft_id = draft.id;
+        let disconnected = self.is_acp_session && self.acp_cmd_tx.is_none();
+        let will_queue = self.is_connecting
+            || self.model.is_streaming
+            || self.pending_replay_clear
+            || self.pending_permission.is_some();
+        let can_submit = !disconnected
+            && (!draft.input.read(cx).parts().is_empty()
+                || !self.input_state.read(cx).parts().is_empty()
+                || self.has_sendable_inline_quotes(cx));
+        let send_label = if will_queue { "Queue" } else { "Send" };
+
+        let preview_raw = draft
+            .selected_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let hint_text: SharedString = if preview_raw.is_empty() {
+            "Reply to selection".into()
+        } else {
+            format!("Reply to \"{preview_raw}\"").into()
+        };
+
+        let card = div()
+            .id(("inline-quote-card", draft_id))
+            .w_full()
+            .my(px(8.))
+            .pl(px(6.))
+            .pr(px(10.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .bg(v::c(v::SURFACE))
+            .flex()
+            .flex_row()
+            .gap(px(8.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_drop({
+                let input = draft.input.clone();
+                cx.listener(move |_, paths: &gpui::ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    input.update(cx, |inp, cx| {
+                        inp.insert_image_paths(paths, window, cx);
+                    });
+                })
+            })
+            .capture_action(cx.listener(move |this, _: &ClearSelection, window, cx| {
+                this.dismiss_inline_quote(draft_id, Some(window), cx);
+                cx.stop_propagation();
+            }))
+            .capture_key_down(
+                cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.dismiss_inline_quote(draft_id, Some(window), cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .w(px(3.))
+                    .self_stretch()
+                    .my(px(2.))
+                    .flex_shrink_0()
+                    .rounded(px(1.5))
+                    .bg(v::c(v::PEACH)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        img(self.user_avatar.clone())
+                                            .w(px(16.))
+                                            .h(px(16.))
+                                            .rounded_full()
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(v::c(v::MUTED))
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(hint_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .id(("iq-send", draft_id))
+                                            .px(px(8.))
+                                            .py(px(2.))
+                                            .rounded(px(5.))
+                                            .bg(if can_submit {
+                                                v::c(v::EDIT_PILL_BG)
+                                            } else {
+                                                v::c(v::CONTROL)
+                                            })
+                                            .border_1()
+                                            .border_color(if can_submit {
+                                                v::c(0x4A3625)
+                                            } else {
+                                                v::c(v::BORDER)
+                                            })
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if can_submit {
+                                                v::c(v::PEACH)
+                                            } else {
+                                                v::c(v::DIM)
+                                            })
+                                            .when(can_submit, |d| {
+                                                d.cursor_pointer()
+                                                    .hover(|s| s.bg(v::c(0x3A2A1C)))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.submit_inline_quotes(cx);
+                                                        }),
+                                                    )
+                                            })
+                                            .child(send_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("iq-cancel", draft_id))
+                                            .px(px(5.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .text_size(px(12.))
+                                            .text_color(v::c(v::DIM))
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(v::c(0x281A1A)).text_color(v::c(v::RED))
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.dismiss_inline_quote(
+                                                        draft_id,
+                                                        Some(window),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child("×"),
+                                    ),
+                            ),
+                    )
+                    .child(div().w_full().min_w_0().child(draft.input.clone())),
+            );
+        TrackQuoteBounds::new(draft_id, self.rendered_inline_quote_bounds.clone(), card)
+            .into_any_element()
+    }
+
+    fn render_split_text_body(
+        &self,
+        idx: usize,
+        item_id: u64,
+        content: CachedTextRender,
+        extra_quote_ranges: Vec<std::ops::Range<usize>>,
+        resolved_sel: Option<ResolvedSelection>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (plain, base_hl, links) = content;
+        let drafts = self.inline_drafts_for_item(item_id);
+        let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, plain.len()));
+
+        if drafts.is_empty() {
+            let styled = StyledText::new(plain.clone()).with_highlights(base_hl);
+            return SelectableText::new(
+                styled,
+                item_id,
+                idx,
+                plain,
+                links,
+                sel_range,
+                self.rendered_texts.clone(),
+            )
+            .with_quote_ranges(extra_quote_ranges)
+            .with_search_results(self.active_search_results())
+            .into_any_element();
+        }
+
+        let draft_ranges: Vec<(u64, std::ops::Range<usize>)> = drafts
+            .iter()
+            .map(|d| (d.id, d.selected_range.clone()))
+            .collect();
+        let plan = compute_text_split_plan(plain.as_ref(), &draft_ranges);
+        let search_results = self.active_search_results();
+
+        let mut children: Vec<AnyElement> = Vec::with_capacity(plan.len() * 2);
+        for seg in plan {
+            if let Some(seg_range) = seg.text_range {
+                let seg_plain: SharedString = plain[seg_range.clone()].to_string().into();
+                let seg_hl = slice_highlights_for_segment(&base_hl, &seg_range);
+                let seg_links = slice_links_for_segment(&links, &seg_range);
+                let seg_sel = slice_range_for_segment(sel_range.clone(), &seg_range);
+                let mut seg_quotes: Vec<std::ops::Range<usize>> = extra_quote_ranges
+                    .iter()
+                    .filter_map(|r| slice_range_for_segment(Some(r.clone()), &seg_range))
+                    .collect();
+                seg_quotes.extend(drafts.iter().filter_map(|d| {
+                    slice_range_for_segment(Some(d.selected_range.clone()), &seg_range)
+                }));
+
+                let styled = StyledText::new(seg_plain.clone()).with_highlights(seg_hl);
+                let selectable = SelectableText::new(
+                    styled,
+                    item_id,
+                    idx,
+                    seg_plain,
+                    seg_links,
+                    seg_sel,
+                    self.rendered_texts.clone(),
+                )
+                .with_base_offset(seg_range.start)
+                .with_quote_ranges(seg_quotes)
+                .with_search_results(search_results.clone());
+
+                children.push(div().w_full().child(selectable).into_any_element());
+            }
+
+            for draft_id in seg.draft_ids_after {
+                if let Some(draft) = drafts.iter().copied().find(|d| d.id == draft_id) {
+                    children.push(self.render_inline_quote_composer(draft, cx));
+                }
+            }
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .children(children)
+            .into_any_element()
+    }
+
     fn render_text_block(
         &self,
         idx: usize,
         item: &ChatBlockItem,
         resolved_sel: Option<ResolvedSelection>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_heading = item.kind == BlockKind::Heading;
         let (text_size, line_h, weight, base_color) = if is_heading {
@@ -411,25 +696,15 @@ impl ChatView {
             (px(13.5), px(20.5), FontWeight::NORMAL, v::c(v::TEXT))
         };
         let allow_incomplete_links = self.model.is_streaming && idx + 1 == self.model.items.len();
-        let (plain, base_hl, links) = self.cached_text_render(
+        let rendered = self.cached_text_render(
             item,
             is_heading,
             allow_incomplete_links,
             base_color,
             v::c(v::FG),
         );
-        let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, plain.len()));
-        let styled = StyledText::new(plain.clone()).with_highlights(base_hl);
-        let selectable = SelectableText::new(
-            styled,
-            item.id,
-            idx,
-            plain,
-            links,
-            sel_range,
-            self.rendered_texts.clone(),
-        )
-        .with_search_results(self.active_search_results());
+        let body =
+            self.render_split_text_body(idx, item.id, rendered, Vec::new(), resolved_sel, cx);
         div()
             .id(("txt-row", item.id))
             .w_full()
@@ -438,7 +713,105 @@ impl ChatView {
             .line_height(line_h)
             .font_weight(weight)
             .text_color(base_color)
-            .child(selectable)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_quote_block(
+        &self,
+        idx: usize,
+        item: &ChatBlockItem,
+        resolved_sel: Option<ResolvedSelection>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (content, extra_quote_ranges) =
+            if let Some(focused) = extract_focused_quote(&item.raw_text) {
+                let text: SharedString = focused.context_text.into();
+                let mut hl = Vec::new();
+                let mut quotes = Vec::new();
+                if let Some(r) = focused.highlight_range {
+                    if r.start > 0 {
+                        hl.push((
+                            0..r.start,
+                            HighlightStyle {
+                                color: Some(v::c(v::MUTED)),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    hl.push((
+                        r.clone(),
+                        HighlightStyle {
+                            color: Some(v::c(v::FG)),
+                            font_weight: Some(FontWeight::MEDIUM),
+                            ..Default::default()
+                        },
+                    ));
+                    if r.end < text.len() {
+                        hl.push((
+                            r.end..text.len(),
+                            HighlightStyle {
+                                color: Some(v::c(v::MUTED)),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    quotes.push(r);
+                } else if !text.is_empty() {
+                    hl.push((
+                        0..text.len(),
+                        HighlightStyle {
+                            color: Some(v::c(v::TEXT)),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                ((text, hl, Vec::new()), quotes)
+            } else {
+                (
+                    self.cached_text_render(item, false, false, v::c(v::MUTED), v::c(v::TEXT)),
+                    Vec::new(),
+                )
+            };
+
+        let quote_content = self.render_split_text_body(
+            idx,
+            item.id,
+            content,
+            extra_quote_ranges,
+            resolved_sel,
+            cx,
+        );
+
+        div()
+            .id(("quote-row", item.id))
+            .w_full()
+            .pl(px(6.))
+            .pr(px(10.))
+            .py(px(6.))
+            .rounded(px(7.))
+            .bg(v::c(v::SURFACE))
+            .flex()
+            .flex_row()
+            .gap(px(8.))
+            .child(
+                div()
+                    .w(px(3.))
+                    .self_stretch()
+                    .my(px(2.))
+                    .flex_shrink_0()
+                    .rounded(px(1.5))
+                    .bg(v::c(v::PEACH)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .line_height(px(19.5))
+                    .text_color(v::c(v::MUTED))
+                    .child(quote_content),
+            )
             .into_any_element()
     }
 
@@ -451,6 +824,9 @@ impl ChatView {
     ) -> AnyElement {
         let (raw, lang, base_hl) = self.cached_code_render(item);
         let raw_for_copy = raw.clone();
+        let drafts = self.inline_drafts_for_item(item.id);
+        let quote_ranges: Vec<std::ops::Range<usize>> =
+            drafts.iter().map(|d| d.selected_range.clone()).collect();
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));
         let styled = StyledText::new(raw.clone()).with_highlights(base_hl);
         let selectable = SelectableText::new(
@@ -462,8 +838,10 @@ impl ChatView {
             sel_range,
             self.rendered_texts.clone(),
         )
+        .with_quote_ranges(quote_ranges)
         .with_search_results(self.active_search_results());
-        div()
+
+        let code_card = div()
             .w_full()
             .rounded(px(10.))
             .bg(v::c(v::SURFACE))
@@ -507,6 +885,21 @@ impl ChatView {
                     .line_height(px(18.))
                     .text_color(v::c(v::TEXT))
                     .child(selectable),
+            );
+
+        if drafts.is_empty() {
+            return code_card.into_any_element();
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(code_card)
+            .children(
+                drafts
+                    .into_iter()
+                    .map(|draft| self.render_inline_quote_composer(draft, cx)),
             )
             .into_any_element()
     }
@@ -801,6 +1194,56 @@ impl ChatView {
         let composer_pl = text_pl - 6.0;
         let composer_pt = (text_top - 6.0).max(0.0);
 
+        let ordered_drafts = self.ordered_inline_quote_drafts();
+        let has_inline_drafts = !ordered_drafts.is_empty();
+        let has_main_input_content = !self.input_state.read(cx).value().trim().is_empty()
+            || !self.input_state.read(cx).images().is_empty();
+
+        let mut composer_blocks: Vec<AnyElement> = Vec::new();
+        for draft in ordered_drafts {
+            let draft_id = draft.id;
+            let composer_input = draft.composer_input.clone();
+            composer_blocks.push(self.render_composer_quote_badge(draft, cx));
+            composer_blocks.push(
+                div()
+                    .id(("composer-iq-input", draft_id))
+                    .w_full()
+                    .min_w_0()
+                    .on_drop({
+                        let input = composer_input.clone();
+                        cx.listener(move |_, paths: &gpui::ExternalPaths, window, cx| {
+                            cx.stop_propagation();
+                            input.update(cx, |inp, cx| {
+                                inp.insert_image_paths(paths, window, cx);
+                            });
+                        })
+                    })
+                    .capture_action(cx.listener(move |this, _: &ClearSelection, window, cx| {
+                        this.dismiss_inline_quote(draft_id, Some(window), cx);
+                        cx.stop_propagation();
+                    }))
+                    .capture_key_down(
+                        cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                            if ev.keystroke.key == "escape" {
+                                this.dismiss_inline_quote(draft_id, Some(window), cx);
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
+                    .child(composer_input)
+                    .into_any_element(),
+            );
+        }
+        if !has_inline_drafts || has_main_input_content {
+            composer_blocks.push(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(self.input_state.clone())
+                    .into_any_element(),
+            );
+        }
+
         let composer_div = div()
             .id("composer-row")
             .w_full()
@@ -869,13 +1312,136 @@ impl ChatView {
                         div()
                             .pl(px(composer_pl))
                             .pr(px(12.))
-                            .pt(px(composer_pt))
+                            .pt(px(if has_inline_drafts {
+                                (text_top - 4.0).max(0.0)
+                            } else {
+                                composer_pt
+                            }))
                             .flex()
-                            .items_center()
-                            .child(div().flex_1().min_w_0().child(self.input_state.clone())),
+                            .flex_col()
+                            .gap(px(4.))
+                            .children(composer_blocks),
                     ),
             );
         TrackRowBounds::new(row_idx, self.rendered_row_bounds.clone(), composer_div)
+            .into_any_element()
+    }
+
+    fn render_composer_quote_badge(
+        &self,
+        draft: &InlineQuoteDraft,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let draft_id = draft.id;
+        let snippet_raw = if draft.selected_text.trim().is_empty() {
+            draft.context_text.as_str()
+        } else {
+            draft.selected_text.as_str()
+        };
+        let snippet: SharedString = snippet_raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .into();
+        let composer_input = draft.composer_input.clone();
+        let group_name: SharedString = format!("composer-iq-badge-grp-{draft_id}").into();
+
+        div()
+            .id(("composer-iq-badge", draft_id))
+            .group(group_name.clone())
+            .mx(px(6.))
+            .pl(px(6.))
+            .pr(px(8.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(rgba(0xffffff08))
+            .hover(|s| s.bg(rgba(0xffffff0d)))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _, window, cx| {
+                    cx.stop_propagation();
+                    let focus = composer_input.focus_handle(cx);
+                    window.focus(&focus, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(3.))
+                    .self_stretch()
+                    .my(px(2.))
+                    .flex_shrink_0()
+                    .rounded(px(1.5))
+                    .bg(v::c(v::PEACH)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(v::c(v::PEACH))
+                    .child("❝"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(v::c(v::FG))
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(draft.source_label.clone()),
+                    )
+                    .child(
+                        div()
+                            .font(font("Menlo"))
+                            .text_size(px(11.))
+                            .text_color(v::c(v::MUTED))
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(snippet),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("composer-iq-remove", draft_id))
+                    .flex_shrink_0()
+                    .w(px(18.))
+                    .h(px(18.))
+                    .rounded_full()
+                    .bg(rgba(0xffffff0f))
+                    .hover(|s| s.bg(rgba(0xffffff20)).text_color(v::c(v::RED)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(v::c(v::MUTED))
+                    .cursor_pointer()
+                    .opacity(0.65)
+                    .group_hover(group_name, |s| s.opacity(1.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.dismiss_inline_quote(draft_id, Some(window), cx);
+                            if this.inline_quote_drafts.is_empty() {
+                                let focus = this.input_state.focus_handle(cx);
+                                window.focus(&focus, cx);
+                            }
+                        }),
+                    )
+                    .child("×"),
+            )
             .into_any_element()
     }
 }

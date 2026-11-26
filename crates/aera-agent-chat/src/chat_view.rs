@@ -15,11 +15,11 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, ImageContent, SessionId, SessionUpdate, TextContent,
 };
 use gpui::{
-    Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
-    Focusable as _, FontWeight, HighlightStyle, Hsla, Image, ImageFormat, IntoElement, KeyBinding,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, Pixels, Point, SharedString,
-    Subscription, Window, WindowControlArea, actions, anchored, deferred, div, list, prelude::*,
-    px,
+    Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, EntityInputHandler as _,
+    EventEmitter, FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, Image,
+    ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset, ListState,
+    MouseButton, Pixels, Point, SharedString, Subscription, Window, WindowControlArea, actions,
+    anchored, deferred, div, list, prelude::*, px,
 };
 
 use crate::acp_client::{
@@ -31,11 +31,14 @@ use crate::blocks_ui::AuraState;
 use crate::chat_search::{ChatSearchResults, ChatSearchState, recompute_matches};
 use crate::chat_selection::SelectionMode;
 use crate::model::{AuthorRole, ChatSessionModel, ListOp};
+use crate::quote::{InlineQuoteDraft, extract_context_for_selection, format_inline_quote_prompt};
 use crate::selection::{
-    ChatSelection, MarkdownLink, PostListSync, PrepaintReset, RenderedTextBlock,
+    ChatSelection, MarkdownLink, PostListSync, PrepaintReset, QuoteBoundsRegistry,
+    RenderedTextBlock, clamp_char_boundary, plain_text_for_item,
 };
 use crate::text_input::{
-    Down, InlineImage, Newline, PromptInput, PromptPart, Submit, SubmitPrompt, Up,
+    Down, INLINE_IMAGE_MARKER, InlineImage, Newline, PromptInput, PromptPart, Submit, SubmitPrompt,
+    Up,
 };
 use crate::theme_vesper as v;
 
@@ -156,6 +159,7 @@ pub struct ChatView {
     pub autoscroll_active: bool,
     pub rendered_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
     pub rendered_row_bounds: RenderedRowBounds,
+    pub rendered_inline_quote_bounds: QuoteBoundsRegistry,
     pub(crate) last_render_sticky: StickyAvatarState,
     pub last_render_scrolled_up: bool,
     pub agent_avatar: Arc<Image>,
@@ -191,7 +195,7 @@ pub struct ChatView {
     scroll_handler_attached: bool,
     pub is_connecting: bool,
     pub connecting_tick: u8,
-    pending_replay_clear: bool,
+    pub(crate) pending_replay_clear: bool,
     replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
     pub(crate) acp_cmd_tx: Option<async_channel::Sender<AcpCommand>>,
     pub(crate) is_acp_session: bool,
@@ -199,6 +203,12 @@ pub struct ChatView {
     pub queued_prompts: Vec<QueuedPrompt>,
     pub(crate) stashed_input_draft: Option<Vec<PromptPart>>,
     next_queued_id: u64,
+    pub inline_quote_drafts: Vec<InlineQuoteDraft>,
+    next_inline_quote_id: u64,
+    pending_restore_focus: bool,
+    pending_reveal_inline_quote: Option<(u64, u64)>,
+    pending_reveal_composer: bool,
+    restore_tail_on_inline_quote_dismiss: bool,
     mock_stream_task: Option<gpui::Task<()>>,
     _acp_tasks: Vec<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -229,10 +239,31 @@ fn tool_multibuffer_theme() -> aera_multibuffer::MultiBufferTheme {
 }
 
 impl ChatView {
+    pub fn has_sendable_inline_quotes(&self, cx: &App) -> bool {
+        self.inline_quote_drafts.iter().any(|d| {
+            !d.input.read(cx).parts().is_empty() || !d.composer_input.read(cx).parts().is_empty()
+        })
+    }
+
+    pub(crate) fn ordered_inline_quote_drafts(&self) -> Vec<&InlineQuoteDraft> {
+        let mut drafts: Vec<&InlineQuoteDraft> = self.inline_quote_drafts.iter().collect();
+        drafts.sort_by_key(|d| {
+            let item_ix = self
+                .model
+                .items
+                .iter()
+                .position(|b| b.id == d.item_id)
+                .unwrap_or(usize::MAX);
+            (item_ix, d.selected_range.start, d.id)
+        });
+        drafts
+    }
+
     pub fn can_send(&self, cx: &App) -> bool {
         !self.model.is_streaming
             && (!self.is_acp_session || self.acp_cmd_tx.is_some())
-            && !self.input_state.read(cx).parts().is_empty()
+            && (!self.input_state.read(cx).parts().is_empty()
+                || self.has_sendable_inline_quotes(cx))
     }
 
     fn sync_input_placeholder(&self, cx: &mut Context<Self>) {
@@ -353,6 +384,7 @@ impl ChatView {
             autoscroll_active: false,
             rendered_texts: Rc::new(RefCell::new(Vec::new())),
             rendered_row_bounds: Rc::new(RefCell::new(Vec::new())),
+            rendered_inline_quote_bounds: Rc::new(RefCell::new(Vec::new())),
             last_render_sticky: StickyAvatarState {
                 active_turn_id: None,
                 active_role: AuthorRole::Agent,
@@ -400,6 +432,12 @@ impl ChatView {
             queued_prompts: Vec::new(),
             stashed_input_draft: None,
             next_queued_id: 1,
+            inline_quote_drafts: Vec::new(),
+            next_inline_quote_id: 1,
+            pending_restore_focus: false,
+            pending_reveal_inline_quote: None,
+            pending_reveal_composer: false,
+            restore_tail_on_inline_quote_dismiss: false,
             mock_stream_task: None,
             _acp_tasks: Vec::new(),
             _subscriptions: vec![sub_submit, sub_input, sub_search],
@@ -477,6 +515,7 @@ impl ChatView {
             autoscroll_active: false,
             rendered_texts: Rc::new(RefCell::new(Vec::new())),
             rendered_row_bounds: Rc::new(RefCell::new(Vec::new())),
+            rendered_inline_quote_bounds: Rc::new(RefCell::new(Vec::new())),
             last_render_sticky: StickyAvatarState {
                 active_turn_id: None,
                 active_role: AuthorRole::Agent,
@@ -524,6 +563,12 @@ impl ChatView {
             queued_prompts: Vec::new(),
             stashed_input_draft: None,
             next_queued_id: 1,
+            inline_quote_drafts: Vec::new(),
+            next_inline_quote_id: 1,
+            pending_restore_focus: false,
+            pending_reveal_inline_quote: None,
+            pending_reveal_composer: false,
+            restore_tail_on_inline_quote_dismiss: false,
             mock_stream_task: None,
             _acp_tasks: vec![bg_task, ui_task, tick_task],
             _subscriptions: vec![sub_submit, sub_input, sub_search],
@@ -586,6 +631,8 @@ impl ChatView {
                         let (exp_groups, exp_tools) = self.model.expanded_state_snapshot();
                         let saved_diffs = self.model.tool_diffs_snapshot();
                         let saved_user_images = self.model.user_images_snapshot();
+                        self.inline_quote_drafts.clear();
+                        self.restore_tail_on_inline_quote_dismiss = false;
                         let _ = self.model.clear_for_replay();
                         for notif in std::mem::take(&mut self.replay_buffer) {
                             let _ = self.model.apply_acp_notification(notif);
@@ -743,6 +790,8 @@ impl ChatView {
         self.pending_permission = None;
         self.queued_prompts.clear();
         self.stashed_input_draft = None;
+        self.inline_quote_drafts.clear();
+        self.restore_tail_on_inline_quote_dismiss = false;
         self._acp_tasks.clear();
     }
 
@@ -1017,7 +1066,10 @@ impl ChatView {
         if self.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
             let total = self.model.items.len() + 1;
             let prev_top = self.list_state.logical_scroll_top();
-            let follow_tail = self.model.is_streaming || self.follow_tail_on_overflow;
+            let inline_quote_active = self.pending_reveal_inline_quote.is_some()
+                || (!self.inline_quote_drafts.is_empty() && !self.pending_reveal_composer);
+            let follow_tail = !inline_quote_active
+                && (self.model.is_streaming || self.follow_tail_on_overflow);
             self.follow_tail_on_overflow = false;
             let bottom_state =
                 ListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW).measure_all();
@@ -1026,6 +1078,8 @@ impl ChatView {
             self.attach_scroll_handler(cx);
             if follow_tail {
                 self.scroll_to_end();
+                self.pending_reveal_inline_quote = None;
+                self.pending_reveal_composer = false;
             } else {
                 self.list_state.scroll_to(prev_top);
             }
@@ -1052,6 +1106,84 @@ impl ChatView {
             return;
         }
         self.follow_tail_on_overflow = false;
+        let had_reveal_inline = self.pending_reveal_inline_quote.is_some();
+        let mut adjusted_reveal = false;
+        if let Some((reveal_item_id, draft_id)) = self.pending_reveal_inline_quote.take()
+            && let Some(ix) = self.model.items.iter().position(|b| b.id == reveal_item_id)
+        {
+            let vp = self.list_state.viewport_bounds();
+            if vp.size.height > px(1.) {
+                if let Some(card) = self.inline_quote_bounds(draft_id) {
+                    if card.top() < vp.top() {
+                        self.list_state.scroll_by(card.top() - vp.top() - px(8.));
+                        adjusted_reveal = true;
+                    } else if card.bottom() > vp.bottom() {
+                        let max_delta = (card.top() - vp.top()).max(px(0.));
+                        let needed = (card.bottom() - vp.bottom() + px(8.)).min(max_delta);
+                        if needed > px(0.5) {
+                            self.list_state.scroll_by(needed);
+                            adjusted_reveal = true;
+                        }
+                    }
+                } else if let Some(row) = self.row_bounds(ix) {
+                    if row.top() < vp.top() {
+                        self.list_state.scroll_to(ListOffset {
+                            item_ix: ix,
+                            offset_in_item: px(0.),
+                        });
+                        adjusted_reveal = true;
+                    } else if row.bottom() > vp.bottom() {
+                        let max_delta = (row.top() - vp.top()).max(px(0.));
+                        let needed = (row.bottom() - vp.bottom() + px(8.)).min(max_delta);
+                        if needed > px(0.5) {
+                            self.list_state.scroll_by(needed);
+                            adjusted_reveal = true;
+                        }
+                    }
+                } else {
+                    self.list_state.scroll_to_reveal_item(ix);
+                    adjusted_reveal = true;
+                }
+            }
+        }
+        if self.pending_reveal_composer {
+            self.pending_reveal_composer = false;
+            let vp = self.list_state.viewport_bounds();
+            if vp.size.height > px(1.) {
+                let composer_ix = self.model.items.len();
+                if let Some(row) = self.row_bounds(composer_ix) {
+                    if row.bottom() > vp.bottom() {
+                        let max_delta = (row.top() - vp.top()).max(px(0.));
+                        let needed = (row.bottom() - vp.bottom()).min(max_delta);
+                        if needed > px(0.5) {
+                            self.list_state.scroll_by(needed);
+                            adjusted_reveal = true;
+                        }
+                    } else if row.top() < vp.top() {
+                        self.scroll_to_end();
+                        adjusted_reveal = true;
+                    }
+                } else {
+                    self.scroll_to_end();
+                    adjusted_reveal = true;
+                }
+            }
+        }
+        if adjusted_reveal {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+        }
+        if self.restore_tail_on_inline_quote_dismiss
+            && !self.inline_quote_drafts.is_empty()
+            && !self.is_top_aligned
+            && !had_reveal_inline
+            && self.row_bounds(self.model.items.len()).is_none()
+            && !self.is_at_bottom()
+        {
+            self.restore_tail_on_inline_quote_dismiss = false;
+        }
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
 
@@ -1068,14 +1200,7 @@ impl ChatView {
             match op {
                 ListOp::Splice { range, count } => self.list_state.splice(range, count),
                 ListOp::Remeasure(range) => {
-                    let prev_top = self.list_state.logical_scroll_top();
-                    let was_scrolled_up = prev_top.item_ix < self.list_state.item_count();
-                    let touches_top = was_scrolled_up && range.contains(&prev_top.item_ix);
-                    let count = range.len();
-                    self.list_state.splice(range, count);
-                    if touches_top {
-                        self.list_state.scroll_to(prev_top);
-                    }
+                    self.list_state.remeasure_items(range);
                 }
                 ListOp::Reset(count) => {
                     self.text_render_cache.borrow_mut().clear();
@@ -1112,6 +1237,7 @@ impl ChatView {
 
     pub fn scroll_to_end(&mut self) {
         self.follow_tail_on_overflow = true;
+        self.restore_tail_on_inline_quote_dismiss = false;
         let total = self.model.items.len() + 1;
         if self.list_state.viewport_bounds().size.height > px(1.) {
             // For `ListAlignment::Bottom`, setting scrollbar offset to bottom clears
@@ -1271,6 +1397,8 @@ impl ChatView {
         }
         self.queued_prompts.clear();
         self.stashed_input_draft = None;
+        self.inline_quote_drafts.clear();
+        self.restore_tail_on_inline_quote_dismiss = false;
         let op = self.model.reset_demo();
         self.apply_ops(vec![op]);
         self.remeasure_composer_row();
@@ -1279,9 +1407,396 @@ impl ChatView {
         cx.notify();
     }
 
+    pub(crate) fn pin_scroll_to_visual_top(&mut self) {
+        if self.is_top_aligned {
+            return;
+        }
+        let list_count = self.model.items.len() + 1;
+        if self.list_state.logical_scroll_top().item_ix < list_count {
+            return;
+        }
+        let vp = self.list_state.viewport_bounds();
+        if vp.size.height <= px(1.) {
+            return;
+        }
+        let anchor = self
+            .rendered_row_bounds
+            .borrow()
+            .iter()
+            .filter(|(_, b)| b.bottom() > vp.top() + px(0.5))
+            .min_by_key(|(ix, _)| *ix)
+            .map(|&(first_ix, b)| ListOffset {
+                item_ix: first_ix,
+                offset_in_item: (vp.top() - b.top()).max(px(0.)),
+            });
+        if let Some(offset) = anchor {
+            if !self.inline_quote_drafts.is_empty() {
+                self.restore_tail_on_inline_quote_dismiss = true;
+            }
+            self.list_state.scroll_to(offset);
+        }
+    }
+
+    pub(crate) fn remeasure_item_by_id(&self, item_id: u64) {
+        if let Some(idx) = self.model.items.iter().position(|b| b.id == item_id) {
+            self.apply_ops(vec![ListOp::Remeasure(idx..idx + 1)]);
+        }
+    }
+
+    pub fn open_inline_quote_from_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.open_inline_quote_from_selection_inner(window, cx);
+    }
+
+    pub(crate) fn on_chat_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window)
+            || self.is_selecting
+            || self.config_menu.is_some()
+            || self.avatar_popover.is_some()
+        {
+            return;
+        }
+        let mods = &ev.keystroke.modifiers;
+        if mods.platform || mods.control || mods.function {
+            return;
+        }
+        let Some(ch) = ev.keystroke.key_char.as_deref() else {
+            return;
+        };
+        if ch.is_empty() || ch.chars().any(char::is_control) || ch.trim().is_empty() {
+            return;
+        }
+        let Some(sel) = self.selection.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if sel.extract_text(&self.model.items).trim().is_empty() {
+            return;
+        }
+        let Some(input) = self.open_inline_quote_from_selection_inner(window, cx) else {
+            return;
+        };
+        input.update(cx, |inp, cx| {
+            inp.replace_text_in_range(None, ch, window, cx);
+        });
+        cx.stop_propagation();
+    }
+
+    fn open_inline_quote_from_selection_inner(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<PromptInput>> {
+        let sel = self.selection?;
+        let (start_ix, end_ix, start, end) = sel.ordered(&self.model.items)?;
+
+        let (target_ix, selected_range, selected_text, context_text) = if start_ix == end_ix {
+            let item = &self.model.items[start_ix];
+            let plain = plain_text_for_item(item)?;
+            let s = clamp_char_boundary(&plain, start.offset);
+            let e = clamp_char_boundary(&plain, end.offset);
+            if s >= e {
+                return None;
+            }
+            let selected = plain[s..e].trim().to_string();
+            if selected.is_empty() {
+                return None;
+            }
+            let context = extract_context_for_selection(&plain, s..e);
+            (start_ix, s..e, selected, context)
+        } else {
+            let full_selected = sel.extract_text(&self.model.items);
+            let selected = full_selected.trim().to_string();
+            if selected.is_empty() {
+                return None;
+            }
+            let target_ix = (start_ix..=end_ix)
+                .rev()
+                .find(|&ix| plain_text_for_item(&self.model.items[ix]).is_some())?;
+            let plain = plain_text_for_item(&self.model.items[target_ix]).unwrap_or_default();
+            let s = if target_ix == start_ix {
+                clamp_char_boundary(&plain, start.offset)
+            } else {
+                0
+            };
+            let e = if target_ix == end_ix {
+                clamp_char_boundary(&plain, end.offset)
+            } else {
+                plain.len()
+            };
+            let range = if s < e { s..e } else { 0..plain.len() };
+            (target_ix, range, selected.clone(), selected)
+        };
+
+        let item_id = self.model.items[target_ix].id;
+        self.selection = None;
+        self.is_selecting = false;
+        self.drag_pos = None;
+
+        if let Some(existing) = self
+            .inline_quote_drafts
+            .iter()
+            .find(|d| d.item_id == item_id && d.selected_range == selected_range)
+        {
+            let focus = existing.input.focus_handle(cx);
+            let input = existing.input.clone();
+            window.focus(&focus, cx);
+            cx.notify();
+            return Some(input);
+        }
+
+        let draft_id = self.next_inline_quote_id;
+        self.next_inline_quote_id += 1;
+
+        let source_label: SharedString = match self.model.items[target_ix].author {
+            AuthorRole::Agent => "Agent response".into(),
+            AuthorRole::User => "User message".into(),
+        };
+
+        let input = cx.new(|cx| PromptInput::new("Write a comment…", cx).with_compact(true));
+        let composer_input = cx.new(|cx| PromptInput::new("Write a comment…", cx));
+
+        let sub_submit = cx.subscribe(&input, move |this, _, _: &SubmitPrompt, cx| {
+            this.submit_inline_quotes(cx);
+        });
+        let sub_composer_submit =
+            cx.subscribe(&composer_input, move |this, _, _: &SubmitPrompt, cx| {
+                this.submit_inline_quotes(cx);
+            });
+
+        let composer_peer = composer_input.clone();
+        let sub_obs = cx.observe(&input, move |this, ent, cx| {
+            let (val, imgs, len, img_count) = {
+                let inp = ent.read(cx);
+                let val = inp.value().to_string();
+                let imgs = inp.images().to_vec();
+                let len = val.len();
+                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
+                (val, imgs, len, img_count)
+            };
+            let synced =
+                composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
+            let mut size_changed = false;
+            if let Some(d) = this
+                .inline_quote_drafts
+                .iter_mut()
+                .find(|d| d.id == draft_id)
+                && (d.last_content_len != len || d.last_image_count != img_count)
+            {
+                d.last_content_len = len;
+                d.last_image_count = img_count;
+                size_changed = true;
+            }
+            if size_changed {
+                this.pin_scroll_to_visual_top();
+                this.pending_reveal_inline_quote = Some((item_id, draft_id));
+                this.remeasure_item_by_id(item_id);
+                this.remeasure_composer_row();
+            }
+            if synced || size_changed {
+                cx.notify();
+            }
+        });
+
+        let inline_peer = input.clone();
+        let sub_composer_obs = cx.observe(&composer_input, move |this, ent, cx| {
+            let (val, imgs, len, img_count) = {
+                let inp = ent.read(cx);
+                let val = inp.value().to_string();
+                let imgs = inp.images().to_vec();
+                let len = val.len();
+                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
+                (val, imgs, len, img_count)
+            };
+            let synced =
+                inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
+            let mut size_changed = false;
+            if let Some(d) = this
+                .inline_quote_drafts
+                .iter_mut()
+                .find(|d| d.id == draft_id)
+                && (d.last_content_len != len || d.last_image_count != img_count)
+            {
+                d.last_content_len = len;
+                d.last_image_count = img_count;
+                size_changed = true;
+            }
+            if size_changed {
+                this.pending_reveal_composer = true;
+                this.remeasure_item_by_id(item_id);
+                this.remeasure_composer_row();
+            }
+            if synced || size_changed {
+                cx.notify();
+            }
+        });
+
+        let focus = input.focus_handle(cx);
+        let return_input = input.clone();
+        self.inline_quote_drafts.push(InlineQuoteDraft {
+            id: draft_id,
+            item_id,
+            source_label,
+            selected_range,
+            selected_text,
+            context_text,
+            input,
+            composer_input,
+            last_content_len: 0,
+            last_image_count: 0,
+            _subscriptions: vec![
+                sub_submit,
+                sub_composer_submit,
+                sub_obs,
+                sub_composer_obs,
+            ],
+        });
+
+        window.focus(&focus, cx);
+        self.pin_scroll_to_visual_top();
+        self.pending_reveal_inline_quote = Some((item_id, draft_id));
+        self.remeasure_item_by_id(item_id);
+        self.remeasure_composer_row();
+        if self.row_bounds(target_ix).is_none() {
+            self.list_state.scroll_to_reveal_item(target_ix);
+        }
+        cx.notify();
+        Some(return_input)
+    }
+
+    pub fn dismiss_inline_quote(
+        &mut self,
+        draft_id: u64,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self
+            .inline_quote_drafts
+            .iter()
+            .position(|d| d.id == draft_id)
+        else {
+            return;
+        };
+        let removed = self.inline_quote_drafts.remove(pos);
+        self.remeasure_item_by_id(removed.item_id);
+        self.remeasure_composer_row();
+        if self.inline_quote_drafts.is_empty()
+            && std::mem::take(&mut self.restore_tail_on_inline_quote_dismiss)
+        {
+            self.scroll_to_end();
+        }
+        if let Some(window) = window {
+            let from_composer = removed.composer_input.focus_handle(cx).is_focused(window);
+            if let Some(last) = self.inline_quote_drafts.last() {
+                let focus = if from_composer {
+                    last.composer_input.focus_handle(cx)
+                } else {
+                    last.input.focus_handle(cx)
+                };
+                window.focus(&focus, cx);
+            } else if from_composer {
+                let focus = self.input_state.focus_handle(cx);
+                window.focus(&focus, cx);
+            } else {
+                window.focus(&self.focus_handle, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn submit_inline_quotes(&mut self, cx: &mut Context<Self>) {
+        self.submit_all_pending_inputs(cx);
+    }
+
     pub fn submit_input(&mut self, cx: &mut Context<Self>) {
-        let parts = self.input_state.read(cx).parts();
-        if parts.is_empty() {
+        self.submit_all_pending_inputs(cx);
+    }
+
+    fn collect_sendable_inline_quote_parts(&mut self, cx: &App) -> (Vec<PromptPart>, Vec<u64>) {
+        if self.inline_quote_drafts.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let mut ordered_indices: Vec<usize> = (0..self.inline_quote_drafts.len()).collect();
+        ordered_indices.sort_by_key(|&i| {
+            let d = &self.inline_quote_drafts[i];
+            let item_ix = self
+                .model
+                .items
+                .iter()
+                .position(|b| b.id == d.item_id)
+                .unwrap_or(usize::MAX);
+            (item_ix, d.selected_range.start, d.id)
+        });
+
+        let mut text_blocks: Vec<String> = Vec::new();
+        let mut images: Vec<InlineImage> = Vec::new();
+
+        for i in ordered_indices {
+            let draft = &self.inline_quote_drafts[i];
+            let mut draft_parts = draft.input.read(cx).parts();
+            if draft_parts.is_empty() {
+                draft_parts = draft.composer_input.read(cx).parts();
+            }
+            if draft_parts.is_empty() {
+                continue;
+            }
+            let mut draft_text_parts = Vec::new();
+            for part in draft_parts {
+                match part {
+                    PromptPart::Text(t) => draft_text_parts.push(t),
+                    PromptPart::Image(img) => images.push(img),
+                }
+            }
+            let joined_user_text = draft_text_parts.join(
+                "
+",
+            );
+            let formatted = format_inline_quote_prompt(
+                &draft.context_text,
+                &draft.selected_text,
+                &joined_user_text,
+            );
+            if !formatted.is_empty() {
+                text_blocks.push(formatted);
+            }
+        }
+
+        if text_blocks.is_empty() && images.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let affected_item_ids: Vec<u64> =
+            self.inline_quote_drafts.iter().map(|d| d.item_id).collect();
+        self.inline_quote_drafts.clear();
+        self.restore_tail_on_inline_quote_dismiss = false;
+        self.pending_restore_focus = true;
+
+        let mut parts = Vec::new();
+        if !text_blocks.is_empty() {
+            parts.push(PromptPart::Text(text_blocks.join(
+                "
+
+",
+            )));
+        }
+        for img in images {
+            parts.push(PromptPart::Image(img));
+        }
+        (parts, affected_item_ids)
+    }
+
+    fn submit_all_pending_inputs(&mut self, cx: &mut Context<Self>) {
+        let main_parts = self.input_state.read(cx).parts();
+        let has_inline_sendable = self.has_sendable_inline_quotes(cx);
+        if main_parts.is_empty() && !has_inline_sendable {
             return;
         }
         if self.is_acp_session && self.acp_cmd_tx.is_none() {
@@ -1289,15 +1804,46 @@ impl ChatView {
             return;
         }
 
-        if let Some(draft) = self.stashed_input_draft.take() {
-            self.input_state.update(cx, |state, cx| {
-                state.set_parts(draft, cx);
-            });
+        let (inline_parts, affected_item_ids) = self.collect_sendable_inline_quote_parts(cx);
+        let mut combined_parts = Vec::new();
+        for part in inline_parts.into_iter().chain(main_parts.iter().cloned()) {
+            match (combined_parts.last_mut(), part) {
+                (Some(PromptPart::Text(prev)), PromptPart::Text(next)) => {
+                    if !prev.is_empty() && !next.is_empty() {
+                        prev.push_str(
+                            "
+
+",
+                        );
+                    }
+                    prev.push_str(&next);
+                }
+                (_, other) => combined_parts.push(other),
+            }
+        }
+
+        if combined_parts.is_empty() {
+            return;
+        }
+
+        if !affected_item_ids.is_empty() {
+            for item_id in affected_item_ids {
+                self.remeasure_item_by_id(item_id);
+            }
             self.remeasure_composer_row();
-        } else {
-            self.input_state.update(cx, |state, cx| {
-                state.set_value("", cx);
-            });
+        }
+
+        if !main_parts.is_empty() {
+            if let Some(draft) = self.stashed_input_draft.take() {
+                self.input_state.update(cx, |state, cx| {
+                    state.set_parts(draft, cx);
+                });
+                self.remeasure_composer_row();
+            } else {
+                self.input_state.update(cx, |state, cx| {
+                    state.set_value("", cx);
+                });
+            }
         }
 
         if self.is_connecting
@@ -1305,11 +1851,11 @@ impl ChatView {
             || self.pending_replay_clear
             || self.pending_permission.is_some()
         {
-            self.enqueue_parts(parts, cx);
+            self.enqueue_parts(combined_parts, cx);
             return;
         }
 
-        let _ = self.dispatch_prompt_parts(parts, cx);
+        let _ = self.dispatch_prompt_parts(combined_parts, cx);
     }
 
     fn enqueue_parts(&mut self, parts: Vec<PromptPart>, cx: &mut Context<Self>) {
@@ -1521,6 +2067,14 @@ impl ChatView {
                 .find(|(row_ix, _)| *row_ix == ix)
                 .map(|(_, bounds)| *bounds)
         })
+    }
+
+    pub fn inline_quote_bounds(&self, draft_id: u64) -> Option<Bounds<Pixels>> {
+        self.rendered_inline_quote_bounds
+            .borrow()
+            .iter()
+            .find(|(id, _)| *id == draft_id)
+            .map(|(_, bounds)| *bounds)
     }
 
     pub(crate) fn compute_sticky_avatar(&self) -> StickyAvatarState {
@@ -2804,7 +3358,12 @@ impl ChatView {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_restore_focus {
+            self.pending_restore_focus = false;
+            let focus = self.input_state.focus_handle(cx);
+            window.focus(&focus, cx);
+        }
         let block_count = self.model.items.len();
         let is_streaming = self.model.is_streaming;
         let status_text = SharedString::from(self.model.status_text.clone());
@@ -2896,6 +3455,7 @@ impl Render for ChatView {
                     .on_action(cx.listener(Self::find))
                     .on_action(cx.listener(Self::find_next))
                     .on_action(cx.listener(Self::find_prev))
+                    .on_key_down(cx.listener(Self::on_chat_key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
                     .relative()
                     .flex_1()
@@ -2908,6 +3468,7 @@ impl Render for ChatView {
                         PrepaintReset::new(
                             self.rendered_texts.clone(),
                             self.rendered_row_bounds.clone(),
+                            self.rendered_inline_quote_bounds.clone(),
                             move |ev, _, cx| {
                                 let _ = weak_move
                                     .update(cx, |this, cx| this.handle_global_mouse_move(ev, cx));

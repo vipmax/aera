@@ -19,6 +19,7 @@ pub enum BlockKind {
     Text,
     Heading,
     ListItem,
+    Quote,
     Code,
     ToolGroup,
     ToolCall,
@@ -889,30 +890,37 @@ impl ChatSessionModel {
         for part in parts {
             match part {
                 PromptPart::Text(text) => {
-                    let id = self.alloc_id();
-                    let item = ChatBlockItem {
-                        id,
-                        kind: BlockKind::Text,
-                        turn_id: self.current_turn_id,
-                        group_id: 0,
-                        author: AuthorRole::User,
-                        is_first_in_turn: false,
-                        is_last_in_turn: true,
-                        markdown: text.clone(),
-                        raw_text: text.clone(),
-                        code_lang: String::new(),
-                        tool_id: String::new(),
-                        tool_title: String::new(),
-                        tool_status: String::new(),
-                        tool_detail: String::new(),
-                        tool_diffs: Vec::new(),
-                        plan_lines: Vec::new(),
-                        image: None,
-                        image_size: None,
-                        image_data: None,
-                        expanded: false,
-                    };
-                    self.push_block(item, &mut ops);
+                    if text.lines().any(|l| l.trim_start().starts_with('>')) {
+                        for block in split_markdown_blocks(text) {
+                            let item = self.make_text_block(AuthorRole::User, block);
+                            self.push_block(item, &mut ops);
+                        }
+                    } else {
+                        let id = self.alloc_id();
+                        let item = ChatBlockItem {
+                            id,
+                            kind: BlockKind::Text,
+                            turn_id: self.current_turn_id,
+                            group_id: 0,
+                            author: AuthorRole::User,
+                            is_first_in_turn: false,
+                            is_last_in_turn: true,
+                            markdown: text.clone(),
+                            raw_text: text.clone(),
+                            code_lang: String::new(),
+                            tool_id: String::new(),
+                            tool_title: String::new(),
+                            tool_status: String::new(),
+                            tool_detail: String::new(),
+                            tool_diffs: Vec::new(),
+                            plan_lines: Vec::new(),
+                            image: None,
+                            image_size: None,
+                            image_data: None,
+                            expanded: false,
+                        };
+                        self.push_block(item, &mut ops);
+                    }
                 }
                 PromptPart::Image(img) => {
                     let id = self.alloc_id();
@@ -1681,6 +1689,7 @@ impl ChatSessionModel {
             ParsedBlockKind::Heading => BlockKind::Heading,
             ParsedBlockKind::Paragraph => BlockKind::Text,
             ParsedBlockKind::ListItem => BlockKind::ListItem,
+            ParsedBlockKind::Quote => BlockKind::Quote,
             ParsedBlockKind::Code => BlockKind::Code,
         };
         let id = self.alloc_id();

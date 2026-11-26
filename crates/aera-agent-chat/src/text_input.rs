@@ -278,6 +278,38 @@ impl PromptInput {
         &self.content
     }
 
+    pub fn images(&self) -> &[InlineImage] {
+        &self.images
+    }
+
+    pub fn sync_from_peer(
+        &mut self,
+        value: &str,
+        images: &[InlineImage],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let same_text = self.content.as_ref() == value;
+        let same_images = self.images.len() == images.len()
+            && self
+                .images
+                .iter()
+                .zip(images.iter())
+                .all(|(a, b)| a.id == b.id && a.bytes == b.bytes);
+        if same_text && same_images {
+            return false;
+        }
+        let next: SharedString = value.to_string().into();
+        let len = next.len();
+        self.content = next;
+        self.images = images.to_vec();
+        self.selected_range = len..len;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.reset_cursor_blink();
+        cx.notify();
+        true
+    }
+
     pub fn set_placeholder(
         &mut self,
         placeholder: impl Into<SharedString>,

@@ -388,10 +388,15 @@ impl ChatView {
                 if block.item_id != sel.anchor.item_id {
                     return None;
                 }
+                let seg_end = block.base_offset + block.plain.len();
+                if sel.anchor.offset < block.base_offset || sel.anchor.offset > seg_end {
+                    return None;
+                }
+                let local_offset = sel.anchor.offset - block.base_offset;
                 block
                     .links
                     .iter()
-                    .find(|link| link.range.contains(&sel.anchor.offset))
+                    .find(|link| link.range.contains(&local_offset))
                     .map(|link| link.url.clone())
             })
         });

@@ -17,6 +17,7 @@ pub mod chat_selection;
 pub mod chat_view;
 pub mod markdown;
 pub mod model;
+pub mod quote;
 pub mod selection;
 pub mod text_input;
 pub mod theme_vesper;
