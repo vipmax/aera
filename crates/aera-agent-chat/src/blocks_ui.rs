@@ -408,7 +408,7 @@ impl ChatView {
     fn inline_drafts_for_item(&self, item_id: u64) -> Vec<&InlineQuoteDraft> {
         self.inline_quote_drafts
             .iter()
-            .filter(|d| d.multibuffer.is_none() && d.item_id == item_id)
+            .filter(|d| d.multibuffer.is_none() && d.terminal.is_none() && d.item_id == item_id)
             .collect()
     }
 

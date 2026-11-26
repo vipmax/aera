@@ -31,6 +31,9 @@ pub use agent_panel::{
 };
 pub use blocks_ui::build_review_display_map;
 pub use chat_view::{ChatView, ReviewDiffsRequested};
+pub use quote::{
+    OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
+};
 pub use model::{
     BlockKind, ChatBlockItem, PersistedImage, ToolDiff, decode_base64, encode_base64,
     extract_search_snippet,

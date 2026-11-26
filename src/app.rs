@@ -6,14 +6,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use aera_agent_chat::{
-    AgentPanel, AgentSessionStore, SavedAgentSession, SessionPersistenceCallbacks,
+    AgentPanel, AgentSessionStore, OpenedTerminalInlineQuote, SavedAgentSession,
+    SessionPersistenceCallbacks, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
     agent_panel::WorktreeOption,
     text_input::{PromptInput, SubmitPrompt},
 };
 use aera_multibuffer::{
     DisplayMap, MultiBuffer, MultiBufferEvent, MultiBufferTheme, MultiBufferView,
 };
-use aera_terminal::{TerminalPanel, TerminalTheme};
+use aera_terminal::{
+    LINE_HEIGHT as TERMINAL_LINE_HEIGHT, TerminalInlineQuoteBlock, TerminalInlineQuoteSlot,
+    TerminalPanel, TerminalPanelEvent, TerminalQuoteHighlightRange, TerminalTheme,
+};
 use gpui::{
     App, AppContext as _, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges,
     Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
@@ -1056,6 +1060,153 @@ impl AeraApp {
             }
             MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
                 this.handle_multibuffer_slots_remapped(remapped, cx);
+            }
+        })
+        .detach();
+        entity
+    }
+
+    fn handle_terminal_inline_quote(
+        &mut self,
+        term_ent: &Entity<TerminalPanel>,
+        ev: &TerminalPanelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let TerminalPanelEvent::InlineQuoteRequested {
+            tab_id,
+            start_block_id,
+            start_line_idx,
+            start_col,
+            end_block_id,
+            end_line_idx,
+            end_col,
+            command,
+            working_directory,
+            selected_text,
+            context_text,
+            initial_char,
+        } = ev
+        else {
+            return;
+        };
+        let Some(chat) = self.active_chat_view(cx) else {
+            return;
+        };
+
+        if let Some(existing_slot_id) = term_ent.read(cx).find_inline_quote_slot(
+            *tab_id,
+            *start_block_id,
+            *start_line_idx,
+            *start_col,
+            *end_block_id,
+            *end_line_idx,
+            *end_col,
+        ) && let Some(focus) =
+            chat.update(cx, |c, cx| c.focus_inline_quote_slot(existing_slot_id, initial_char, cx))
+        {
+            term_ent.update(cx, |p, cx| p.set_pending_inline_focus(focus, cx));
+            return;
+        }
+
+        let weak_for_height = term_ent.downgrade();
+        let weak_for_remove = term_ent.downgrade();
+        let weak_for_focus = term_ent.downgrade();
+        let target_tab_id = *tab_id;
+        let callbacks = TerminalQuoteCallbacks {
+            set_height: Arc::new(move |slot_id, lines, cx| {
+                let _ = weak_for_height.update(cx, |p, cx| {
+                    p.set_inline_quote_height(slot_id, lines, cx);
+                });
+            }),
+            remove_slot: Arc::new(move |slot_id, cx| {
+                let _ = weak_for_remove.update(cx, |p, cx| {
+                    p.remove_inline_quote_slot(slot_id, cx);
+                });
+            }),
+            focus_source: Arc::new(move |window, cx| {
+                if let Ok(focus) =
+                    weak_for_focus.update(cx, |p, _cx| p.focus_handle_for_tab(target_tab_id))
+                {
+                    window.focus(&focus, cx);
+                }
+            }),
+        };
+
+        let req = TerminalInlineQuoteRequest {
+            tab_id: *tab_id,
+            start_block_id: *start_block_id,
+            start_line_idx: *start_line_idx,
+            start_col: *start_col,
+            end_block_id: *end_block_id,
+            end_line_idx: *end_line_idx,
+            end_col: *end_col,
+            command: command.clone(),
+            working_directory: working_directory.clone(),
+            selected_text: selected_text.clone(),
+            context_text: context_text.clone(),
+            initial_char: initial_char.clone(),
+            line_height: TERMINAL_LINE_HEIGHT,
+        };
+
+        let opened: OpenedTerminalInlineQuote =
+            chat.update(cx, |c, cx| c.open_inline_quote_from_terminal(req, callbacks, cx));
+
+        let slot = TerminalInlineQuoteSlot {
+            block: TerminalInlineQuoteBlock {
+                id: opened.slot_id,
+                tab_id: *tab_id,
+                block_id: *end_block_id,
+                after_line_idx: *end_line_idx,
+                height_in_lines: initial_char.matches('\n').count() + 1,
+            },
+            highlight: TerminalQuoteHighlightRange {
+                block_id: opened.slot_id,
+                start_block_id: *start_block_id,
+                start_line_idx: *start_line_idx,
+                start_col: *start_col,
+                end_block_id: *end_block_id,
+                end_line_idx: *end_line_idx,
+                end_col: *end_col,
+            },
+            render: opened.render,
+        };
+
+        term_ent.update(cx, |p, cx| {
+            p.insert_inline_quote_slot(slot, cx);
+            p.set_pending_inline_focus(opened.focus_handle, cx);
+        });
+    }
+
+    fn handle_terminal_slots_removed(&mut self, ids: &[u64], cx: &mut Context<Self>) {
+        let mut seen = Vec::new();
+        for panel in self.agent_panels.iter().flatten() {
+            if let Some(chat) = panel.read(cx).active_chat_view(cx)
+                && !seen.iter().any(|c: &Entity<aera_agent_chat::ChatView>| c == &chat)
+            {
+                seen.push(chat);
+            }
+        }
+        for chat in seen {
+            chat.update(cx, |chat, cx| {
+                for &id in ids {
+                    chat.detach_or_dismiss_inline_quote(id, cx);
+                }
+            });
+        }
+    }
+
+    fn create_terminal_entity(&self, cx: &mut Context<Self>) -> Entity<TerminalPanel> {
+        let cwd = self.terminal_cwd();
+        let term_theme = terminal_theme_from(self.theme);
+        let entity =
+            cx.new(|cx| TerminalPanel::new(cwd, term_theme, cx).with_inline_quote_enabled(true));
+        cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&entity, |this, term_ent, ev: &TerminalPanelEvent, cx| match ev {
+            TerminalPanelEvent::InlineQuoteRequested { .. } => {
+                this.handle_terminal_inline_quote(&term_ent, ev, cx);
+            }
+            TerminalPanelEvent::InlineQuoteSlotsRemoved(ids) => {
+                this.handle_terminal_slots_removed(ids, cx);
             }
         })
         .detach();
@@ -4678,10 +4829,7 @@ impl Render for AeraApp {
             } else if content == Some(PanelContent::Terminal)
                 && self.terminal_panels[id.index()].is_none()
             {
-                let cwd = self.terminal_cwd();
-                let term_theme = terminal_theme_from(self.theme);
-                let entity = cx.new(|cx| TerminalPanel::new(cwd, term_theme, cx));
-                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                let entity = self.create_terminal_entity(cx);
                 self.terminal_panels[id.index()] = Some(entity);
             }
         }

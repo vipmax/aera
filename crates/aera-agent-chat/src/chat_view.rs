@@ -32,8 +32,11 @@ use crate::chat_search::{ChatSearchResults, ChatSearchState, recompute_matches};
 use crate::chat_selection::SelectionMode;
 use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp};
 use crate::quote::{
-    InlineQuoteDraft, MultibufferQuoteTarget, extract_context_for_selection,
-    format_code_location_range, format_code_quote_prompt, format_inline_quote_prompt,
+    InlineQuoteDraft, MultibufferQuoteTarget, OpenedTerminalInlineQuote,
+    RenderTerminalInlineQuoteSlotFn, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
+    TerminalQuoteTarget, extract_context_for_selection, format_code_location_range,
+    format_code_quote_prompt, format_inline_quote_prompt, format_terminal_quote_prompt,
+    terminal_source_label,
 };
 use crate::selection::{
     ChatSelection, MarkdownLink, PostListSync, PrepaintReset, QuoteBoundsRegistry,
@@ -250,7 +253,10 @@ impl ChatView {
         })
     }
 
-    fn inline_quote_sort_key(&self, d: &InlineQuoteDraft) -> (usize, usize, usize, usize, u64) {
+    fn inline_quote_sort_key(
+        &self,
+        d: &InlineQuoteDraft,
+    ) -> (usize, usize, usize, usize, usize, u64) {
         let item_ix = if d.item_id == u64::MAX {
             usize::MAX
         } else {
@@ -263,13 +269,23 @@ impl ChatView {
         if let Some(ref mb) = d.multibuffer {
             (
                 item_ix,
+                1,
                 mb.start_excerpt_index,
                 mb.start_code_offset,
                 mb.start_col,
                 d.id,
             )
+        } else if let Some(ref term) = d.terminal {
+            (
+                usize::MAX,
+                2,
+                usize::try_from(term.tab_id).unwrap_or(usize::MAX),
+                term.start_line_idx,
+                term.start_col,
+                d.id,
+            )
         } else {
-            (item_ix, 0, d.selected_range.start, 0, d.id)
+            (item_ix, 0, d.selected_range.start, 0, 0, d.id)
         }
     }
 
@@ -1789,6 +1805,7 @@ impl ChatView {
             last_image_count: 0,
             last_explicit_lines: 0,
             multibuffer: None,
+            terminal: None,
             _subscriptions: vec![
                 sub_submit,
                 sub_composer_submit,
@@ -1911,6 +1928,296 @@ impl ChatView {
         })
     }
 
+    pub(crate) fn make_terminal_inline_quote_render(
+        weak_chat: WeakEntity<Self>,
+        draft_id: u64,
+        slot_input: Entity<PromptInput>,
+        line_h: f32,
+    ) -> RenderTerminalInlineQuoteSlotFn {
+        Arc::new(move |_window, _app| {
+            let input_for_drop = slot_input.clone();
+            let weak_esc = weak_chat.clone();
+            let weak_action = weak_chat.clone();
+            let weak_close = weak_chat.clone();
+            div()
+                .id(("term-inline-quote", draft_id))
+                .w_full()
+                .rounded(px(4.))
+                .bg(v::c(v::SURFACE))
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    input_for_drop.update(cx, |inp, cx| {
+                        inp.insert_image_paths(paths, window, cx);
+                    });
+                })
+                .capture_action(move |_: &ClearSelection, window, cx| {
+                    cx.stop_propagation();
+                    let _ = weak_action.update(cx, |this, cx| {
+                        this.dismiss_inline_quote(draft_id, Some(window), cx);
+                    });
+                })
+                .capture_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    let mods = &ev.keystroke.modifiers;
+                    if ev.keystroke.key == "escape"
+                        && !mods.platform
+                        && !mods.control
+                        && !mods.alt
+                        && !mods.shift
+                    {
+                        cx.stop_propagation();
+                        let _ = weak_esc.update(cx, |this, cx| {
+                            this.dismiss_inline_quote(draft_id, Some(window), cx);
+                        });
+                    }
+                })
+                .child(
+                    div()
+                        .w(px(3.))
+                        .self_stretch()
+                        .my(px(2.))
+                        .flex_shrink_0()
+                        .rounded(px(1.5))
+                        .bg(v::c(v::PEACH)),
+                )
+                .child(div().flex_1().min_w_0().child(slot_input.clone()))
+                .child(
+                    div()
+                        .id(("term-iq-cancel", draft_id))
+                        .w(px(line_h))
+                        .h(px(line_h))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(v::c(v::DIM))
+                        .hover(|s| s.text_color(v::c(v::RED)))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = weak_close.update(cx, |this, cx| {
+                                this.dismiss_inline_quote(draft_id, Some(window), cx);
+                            });
+                        })
+                        .child("×"),
+                )
+                .into_any_element()
+        })
+    }
+
+    pub fn focus_inline_quote_slot(
+        &mut self,
+        slot_id: u64,
+        initial_char: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
+        let input = self
+            .inline_quote_drafts
+            .iter()
+            .find(|d| d.id == slot_id && d.terminal.as_ref().is_some_and(|t| !t.detached))
+            .map(|d| d.input.clone())?;
+        if !initial_char.is_empty() {
+            input.update(cx, |inp, cx| inp.insert_text_at_cursor(initial_char, cx));
+        }
+        let focus = input.focus_handle(cx);
+        self.pending_focus_handle = Some(focus.clone());
+        cx.notify();
+        Some(focus)
+    }
+
+    pub fn open_inline_quote_from_terminal(
+        &mut self,
+        req: TerminalInlineQuoteRequest,
+        callbacks: TerminalQuoteCallbacks,
+        cx: &mut Context<Self>,
+    ) -> OpenedTerminalInlineQuote {
+        let draft_id = self.next_inline_quote_id;
+        self.next_inline_quote_id += 1;
+
+        let line_h = req.line_height.max(12.0);
+        let input =
+            cx.new(|cx| PromptInput::new("Write a comment…", cx).with_inline_line_height(line_h));
+        let composer_input = cx.new(|cx| PromptInput::new("Write a comment…", cx));
+
+        if !req.initial_char.is_empty() {
+            input.update(cx, |inp, cx| inp.insert_text_at_cursor(&req.initial_char, cx));
+            composer_input.update(cx, |peer, cx| {
+                peer.sync_from_peer(&req.initial_char, &[], cx);
+            });
+        }
+        let initial_len = req.initial_char.len();
+        let initial_lines = req.initial_char.matches('\n').count() + 1;
+
+        let sub_submit = cx.subscribe(&input, move |this, _, _: &SubmitPrompt, cx| {
+            this.submit_inline_quotes(cx);
+        });
+        let sub_composer_submit =
+            cx.subscribe(&composer_input, move |this, _, _: &SubmitPrompt, cx| {
+                this.submit_inline_quotes(cx);
+            });
+
+        let composer_peer = composer_input.clone();
+        let sub_obs = cx.observe(&input, move |this, ent, cx| {
+            let (val, imgs, len, img_count, explicit_lines) = {
+                let inp = ent.read(cx);
+                let val = inp.value().to_string();
+                let imgs = inp.images().to_vec();
+                let len = val.len();
+                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
+                let explicit_lines = val.matches('\n').count() + 1;
+                (val, imgs, len, img_count, explicit_lines)
+            };
+            let synced =
+                composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
+            let mut size_changed = false;
+            let mut explicit_lines_changed = false;
+            let mut grew = false;
+            let mut term_cb = None;
+            if let Some(d) = this
+                .inline_quote_drafts
+                .iter_mut()
+                .find(|d| d.id == draft_id)
+            {
+                if d.last_explicit_lines != explicit_lines {
+                    grew = explicit_lines > d.last_explicit_lines;
+                    d.last_explicit_lines = explicit_lines;
+                    explicit_lines_changed = true;
+                }
+                if d.last_content_len != len || d.last_image_count != img_count {
+                    d.last_content_len = len;
+                    d.last_image_count = img_count;
+                    size_changed = true;
+                }
+                if explicit_lines_changed
+                    && (grew || img_count == 0)
+                    && let Some(ref term) = d.terminal
+                    && !term.detached
+                {
+                    term_cb = Some((term.slot_id, term.callbacks.set_height.clone()));
+                }
+            }
+            if let Some((slot_id, set_height)) = term_cb {
+                set_height(slot_id, explicit_lines, cx);
+            }
+            if size_changed {
+                this.remeasure_composer_row();
+            }
+            if synced || size_changed {
+                cx.notify();
+            }
+        });
+
+        let inline_peer = input.clone();
+        let sub_composer_obs = cx.observe(&composer_input, move |this, ent, cx| {
+            let (val, imgs, len, img_count, explicit_lines) = {
+                let inp = ent.read(cx);
+                let val = inp.value().to_string();
+                let imgs = inp.images().to_vec();
+                let len = val.len();
+                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
+                let explicit_lines = val.matches('\n').count() + 1;
+                (val, imgs, len, img_count, explicit_lines)
+            };
+            let synced = inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
+            let mut size_changed = false;
+            let mut explicit_lines_changed = false;
+            let mut grew = false;
+            let mut term_cb = None;
+            if let Some(d) = this
+                .inline_quote_drafts
+                .iter_mut()
+                .find(|d| d.id == draft_id)
+            {
+                if d.last_explicit_lines != explicit_lines {
+                    grew = explicit_lines > d.last_explicit_lines;
+                    d.last_explicit_lines = explicit_lines;
+                    explicit_lines_changed = true;
+                }
+                if d.last_content_len != len || d.last_image_count != img_count {
+                    d.last_content_len = len;
+                    d.last_image_count = img_count;
+                    size_changed = true;
+                }
+                if explicit_lines_changed
+                    && (grew || img_count == 0)
+                    && let Some(ref term) = d.terminal
+                    && !term.detached
+                {
+                    term_cb = Some((term.slot_id, term.callbacks.set_height.clone()));
+                }
+            }
+            if let Some((slot_id, set_height)) = term_cb {
+                set_height(slot_id, explicit_lines, cx);
+            }
+            if size_changed {
+                this.pending_reveal_composer = true;
+                this.remeasure_composer_row();
+            }
+            if synced || size_changed {
+                cx.notify();
+            }
+        });
+
+        let render_fn = Self::make_terminal_inline_quote_render(
+            cx.weak_entity(),
+            draft_id,
+            input.clone(),
+            line_h,
+        );
+        let focus = input.focus_handle(cx);
+        let source_label: SharedString =
+            terminal_source_label(&req.command, &req.working_directory).into();
+
+        self.inline_quote_drafts.push(InlineQuoteDraft {
+            id: draft_id,
+            item_id: u64::MAX,
+            source_label,
+            selected_range: req.start_col..req.end_col,
+            selected_text: req.selected_text,
+            context_text: req.context_text,
+            input,
+            composer_input,
+            last_content_len: initial_len,
+            last_image_count: 0,
+            last_explicit_lines: initial_lines,
+            multibuffer: None,
+            terminal: Some(TerminalQuoteTarget {
+                slot_id: draft_id,
+                tab_id: req.tab_id,
+                start_block_id: req.start_block_id,
+                start_line_idx: req.start_line_idx,
+                start_col: req.start_col,
+                end_block_id: req.end_block_id,
+                end_line_idx: req.end_line_idx,
+                end_col: req.end_col,
+                command: req.command,
+                working_directory: req.working_directory,
+                detached: false,
+                callbacks,
+            }),
+            _subscriptions: vec![
+                sub_submit,
+                sub_composer_submit,
+                sub_obs,
+                sub_composer_obs,
+            ],
+        });
+
+        self.pending_focus_handle = Some(focus.clone());
+        self.remeasure_composer_row();
+        cx.notify();
+
+        OpenedTerminalInlineQuote {
+            slot_id: draft_id,
+            focus_handle: focus,
+            render: render_fn,
+        }
+    }
+
     fn clear_all_inline_quote_drafts(&mut self, cx: &mut Context<Self>) {
         let drained = std::mem::take(&mut self.inline_quote_drafts);
         for draft in drained {
@@ -1919,6 +2226,11 @@ impl ChatView {
                 && let Some(mb_ent) = mb.mb_view.upgrade()
             {
                 mb_ent.update(cx, |v, cx| v.remove_inline_quote_slot(mb.block_id, cx));
+            }
+            if let Some(term) = draft.terminal
+                && !term.detached
+            {
+                (term.callbacks.remove_slot)(term.slot_id, cx);
             }
         }
         self.restore_tail_on_inline_quote_dismiss = false;
@@ -2184,6 +2496,7 @@ impl ChatView {
                 end_lineno: *end_lineno,
                 detached: false,
             }),
+            terminal: None,
             _subscriptions: vec![
                 sub_submit,
                 sub_composer_submit,
@@ -2284,6 +2597,9 @@ impl ChatView {
             mb.detached = true;
             mb.item_id = None;
         }
+        if let Some(ref mut term) = d.terminal {
+            term.detached = true;
+        }
         if old_item_id != u64::MAX {
             self.remeasure_item_by_id(old_item_id);
         }
@@ -2316,6 +2632,14 @@ impl ChatView {
         {
             mb_ent.update(cx, |v, cx| v.remove_inline_quote_slot(mb.block_id, cx));
         }
+        let removed_term_focus = removed
+            .terminal
+            .as_ref()
+            .filter(|t| !t.detached)
+            .map(|t| {
+                (t.callbacks.remove_slot)(t.slot_id, cx);
+                t.callbacks.focus_source.clone()
+            });
         if removed.item_id != u64::MAX {
             self.remeasure_item_by_id(removed.item_id);
         }
@@ -2340,6 +2664,8 @@ impl ChatView {
             } else if let Some(mb_ent) = removed_mb_view {
                 let focus = mb_ent.focus_handle(cx);
                 window.focus(&focus, cx);
+            } else if let Some(focus_source) = removed_term_focus {
+                focus_source(window, cx);
             } else {
                 window.focus(&self.focus_handle, cx);
             }
@@ -2395,6 +2721,14 @@ impl ChatView {
                     mb.end_file_path.as_deref(),
                     mb.start_lineno,
                     mb.end_lineno,
+                    &draft.context_text,
+                    &draft.selected_text,
+                    &joined_user_text,
+                )
+            } else if let Some(ref term) = draft.terminal {
+                format_terminal_quote_prompt(
+                    &term.command,
+                    &term.working_directory,
                     &draft.context_text,
                     &draft.selected_text,
                     &joined_user_text,

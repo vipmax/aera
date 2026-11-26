@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 
-use gpui::{Entity, HighlightStyle, SharedString, Subscription, WeakEntity};
+use gpui::{
+    AnyElement, App, Entity, FocusHandle, HighlightStyle, SharedString, Subscription, WeakEntity,
+    Window,
+};
 
 use crate::selection::{MarkdownLink, clamp_char_boundary};
 use crate::text_input::{INLINE_IMAGE_MARKER, PromptInput};
@@ -28,6 +32,73 @@ pub struct MultibufferQuoteTarget {
     pub detached: bool,
 }
 
+pub type TerminalSlotHeightCallback = Arc<dyn Fn(u64, usize, &mut App)>;
+pub type TerminalSlotRemoveCallback = Arc<dyn Fn(u64, &mut App)>;
+pub type TerminalFocusSourceCallback = Arc<dyn Fn(&mut Window, &mut App)>;
+
+#[derive(Clone)]
+pub struct TerminalQuoteCallbacks {
+    pub set_height: TerminalSlotHeightCallback,
+    pub remove_slot: TerminalSlotRemoveCallback,
+    pub focus_source: TerminalFocusSourceCallback,
+}
+
+impl std::fmt::Debug for TerminalQuoteCallbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalQuoteCallbacks")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TerminalQuoteTarget {
+    pub slot_id: u64,
+    pub tab_id: u64,
+    pub start_block_id: u64,
+    pub start_line_idx: usize,
+    pub start_col: usize,
+    pub end_block_id: u64,
+    pub end_line_idx: usize,
+    pub end_col: usize,
+    pub command: String,
+    pub working_directory: String,
+    pub detached: bool,
+    pub callbacks: TerminalQuoteCallbacks,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalInlineQuoteRequest {
+    pub tab_id: u64,
+    pub start_block_id: u64,
+    pub start_line_idx: usize,
+    pub start_col: usize,
+    pub end_block_id: u64,
+    pub end_line_idx: usize,
+    pub end_col: usize,
+    pub command: String,
+    pub working_directory: String,
+    pub selected_text: String,
+    pub context_text: String,
+    pub initial_char: String,
+    pub line_height: f32,
+}
+
+pub type RenderTerminalInlineQuoteSlotFn = Arc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
+pub struct OpenedTerminalInlineQuote {
+    pub slot_id: u64,
+    pub focus_handle: FocusHandle,
+    pub render: RenderTerminalInlineQuoteSlotFn,
+}
+
+impl std::fmt::Debug for OpenedTerminalInlineQuote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedTerminalInlineQuote")
+            .field("slot_id", &self.slot_id)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct InlineQuoteDraft {
     pub id: u64,
     pub item_id: u64,
@@ -41,6 +112,7 @@ pub struct InlineQuoteDraft {
     pub last_image_count: usize,
     pub last_explicit_lines: usize,
     pub multibuffer: Option<MultibufferQuoteTarget>,
+    pub terminal: Option<TerminalQuoteTarget>,
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -329,6 +401,65 @@ pub fn format_code_quote_prompt(
     }
 }
 
+pub fn terminal_source_label(command: &str, working_directory: &str) -> String {
+    let cmd = command.trim();
+    if !cmd.is_empty() {
+        return format!("Terminal • $ {cmd}");
+    }
+    let cwd = working_directory.trim();
+    if !cwd.is_empty() {
+        return format!("Terminal • {cwd}");
+    }
+    "Terminal".to_string()
+}
+
+pub fn format_terminal_quote_prompt(
+    command: &str,
+    working_directory: &str,
+    context_text: &str,
+    selected_text: &str,
+    user_text: &str,
+) -> String {
+    let clean_user = user_text
+        .replace(INLINE_IMAGE_MARKER, "")
+        .trim()
+        .to_string();
+    let quoted_context = context_text.trim_matches('\n');
+    let selected = selected_text.trim();
+    let cmd = command.trim();
+    let cwd = working_directory.trim();
+
+    let mut quote_lines: Vec<String> = Vec::new();
+    match (cwd.is_empty(), cmd.is_empty()) {
+        (false, false) => quote_lines.push(format!("> Terminal (`{cwd}`): `$ {cmd}`")),
+        (true, false) => quote_lines.push(format!("> Terminal: `$ {cmd}`")),
+        (false, true) => quote_lines.push(format!("> Terminal (`{cwd}`)")),
+        (true, true) => quote_lines.push("> Terminal".to_string()),
+    }
+    if !quoted_context.is_empty() {
+        for line in quoted_context.lines() {
+            quote_lines.push(format!("> {line}"));
+        }
+        let single_line_ctx = !quoted_context.contains('\n');
+        if single_line_ctx && !selected.is_empty() && selected != quoted_context.trim() {
+            let single_line_selected =
+                selected.split_whitespace().collect::<Vec<_>>().join(" ");
+            quote_lines.push(format!("> (Focused on: \"{single_line_selected}\")"));
+        }
+    } else if !selected.is_empty() {
+        for line in selected.lines() {
+            quote_lines.push(format!("> {line}"));
+        }
+    }
+
+    let quote_block = quote_lines.join("\n");
+    match (quote_block.is_empty(), clean_user.is_empty()) {
+        (true, _) => clean_user,
+        (false, true) => quote_block,
+        (false, false) => format!("{quote_block}\n\n{clean_user}"),
+    }
+}
+
 /// Extracts `(Focused on: "...")` from a blockquote's raw text so user messages can
 /// highlight the focused phrase directly inside `context_text`.
 pub fn extract_focused_quote(raw_quote_text: &str) -> Option<FocusedQuote> {
@@ -524,5 +655,32 @@ mod tests {
         assert_eq!(extracted.context_text, context);
         let r = extracted.highlight_range.expect("highlight range");
         assert_eq!(&extracted.context_text[r], selected);
+    }
+
+    #[test]
+    fn format_terminal_quote_prompt_includes_header_output_and_focus() {
+        let formatted = format_terminal_quote_prompt(
+            "cargo test",
+            "/Users/dev/aera",
+            "error[E0308]: mismatched types",
+            "mismatched types",
+            "How do I fix this?",
+        );
+        assert_eq!(
+            formatted,
+            "> Terminal (`/Users/dev/aera`): `$ cargo test`\n> error[E0308]: mismatched types\n> (Focused on: \"mismatched types\")\n\nHow do I fix this?"
+        );
+
+        let multi = format_terminal_quote_prompt(
+            "ls -la",
+            "",
+            "src\nCargo.toml",
+            "src\nCargo.toml",
+            "Explain",
+        );
+        assert_eq!(
+            multi,
+            "> Terminal: `$ ls -la`\n> src\n> Cargo.toml\n\nExplain"
+        );
     }
 }

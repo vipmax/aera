@@ -4,9 +4,19 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aera_terminal::ansi::{AnsiOutputParser, BlockLine};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use aera_terminal::block_element::{
-    TerminalPoint, TerminalScrollState, TerminalSelection, word_range_at,
+    BODY_PAD_BOTTOM, BODY_PAD_TOP, BORDER_HEIGHT, HEADER_HEIGHT, LINE_HEIGHT,
+    TerminalInlineQuoteBlock, TerminalInlineQuoteSlot, TerminalPoint,
+    TerminalQuoteHighlightRange, TerminalScrollState, TerminalSelection,
+    compute_block_ranges_with_slots, line_idx_for_body_y, line_y_offset_in_block,
+    slot_y_offset_in_block, word_range_at,
 };
+use aera_terminal::color::TerminalTheme;
+use aera_terminal::panel::{TerminalPanel, TerminalPanelEvent};
 use aera_terminal::block_session::{
     BlockStatus, BlockTerminalSession, TerminalBlock, Utf8ChunkDecoder,
 };
@@ -18,7 +28,9 @@ use aera_terminal::interactive_view::{
 };
 use aera_terminal::pty::PtyEvent;
 use aera_terminal::screen::{MouseFormat, TerminalScreen};
-use gpui::{KeyDownEvent, Keystroke, Modifiers};
+use gpui::{
+    AppContext as _, IntoElement as _, KeyDownEvent, Keystroke, Modifiers, TestAppContext, div,
+};
 use vte::Parser;
 
 #[test]
@@ -776,4 +788,363 @@ fn block_session_flushes_trailing_output_without_marker_delay_and_handles_split_
     session.handle_pty_event(PtyEvent::Output(rest.into_bytes()));
     assert_eq!(session.blocks[0].status, BlockStatus::Success);
     assert_eq!(session.blocks[0].plain_output(), "Password: ok");
+}
+
+
+fn make_test_slot(
+    id: u64,
+    tab_id: u64,
+    block_id: u64,
+    after_line_idx: usize,
+    height_in_lines: usize,
+) -> TerminalInlineQuoteSlot {
+    TerminalInlineQuoteSlot {
+        block: TerminalInlineQuoteBlock {
+            id,
+            tab_id,
+            block_id,
+            after_line_idx,
+            height_in_lines,
+        },
+        highlight: TerminalQuoteHighlightRange {
+            block_id: id,
+            start_block_id: block_id,
+            start_line_idx: after_line_idx,
+            start_col: 0,
+            end_block_id: block_id,
+            end_line_idx: after_line_idx,
+            end_col: 4,
+        },
+        render: Arc::new(|_, _| div().into_any_element()),
+    }
+}
+
+#[test]
+fn inline_quote_geometry_with_multiple_slots_and_collapsed_blocks() {
+    let blocks = vec![
+        TerminalBlock {
+            id: 10,
+            command: "cargo test".into(),
+            working_directory: PathBuf::from("/repo"),
+            git_branch: None,
+            start_time: Instant::now(),
+            end_time: None,
+            exit_code: Some(0),
+            status: BlockStatus::Success,
+            lines: vec![
+                BlockLine::from_plain("line 0"),
+                BlockLine::from_plain("line 1"),
+                BlockLine::from_plain("line 2"),
+                BlockLine::from_plain("line 3"),
+            ],
+            version: 0,
+            is_collapsed: false,
+            is_alternate_buffer: false,
+        },
+        TerminalBlock {
+            id: 20,
+            command: "collapsed".into(),
+            working_directory: PathBuf::from("/repo"),
+            git_branch: None,
+            start_time: Instant::now(),
+            end_time: None,
+            exit_code: Some(0),
+            status: BlockStatus::Success,
+            lines: vec![BlockLine::from_plain("hidden line")],
+            version: 0,
+            is_collapsed: true,
+            is_alternate_buffer: false,
+        },
+    ];
+
+    let slots = vec![
+        make_test_slot(1, 1, 10, 0, 2),
+        make_test_slot(2, 1, 10, 2, 1),
+        // Slot inside collapsed block 20 must not expand collapsed height
+        make_test_slot(3, 1, 20, 0, 3),
+    ];
+
+    let lh = f64::from(LINE_HEIGHT);
+    let body_top = f64::from(HEADER_HEIGHT + BODY_PAD_TOP);
+
+    // Line offsets inside block 10
+    assert!((line_y_offset_in_block(&blocks[0], 0, &slots) - body_top).abs() < 1e-6);
+    assert!(
+        (slot_y_offset_in_block(&blocks[0], 0, &slots).expect("slot 0") - (body_top + lh)).abs()
+            < 1e-6
+    );
+    assert!(
+        (line_y_offset_in_block(&blocks[0], 1, &slots) - (body_top + 3.0 * lh)).abs() < 1e-6
+    );
+    assert!(
+        (line_y_offset_in_block(&blocks[0], 2, &slots) - (body_top + 4.0 * lh)).abs() < 1e-6
+    );
+    assert!(
+        (slot_y_offset_in_block(&blocks[0], 1, &slots).expect("slot 1") - (body_top + 5.0 * lh))
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (line_y_offset_in_block(&blocks[0], 3, &slots) - (body_top + 6.0 * lh)).abs() < 1e-6
+    );
+
+    // Reverse hit-test: rel_body_y in lines & inside slots
+    assert_eq!(line_idx_for_body_y(&blocks[0], 0.5 * lh, &slots), 0);
+    assert_eq!(line_idx_for_body_y(&blocks[0], 1.5 * lh, &slots), 0); // inside slot 0 after line 0
+    assert_eq!(line_idx_for_body_y(&blocks[0], 3.2 * lh, &slots), 1);
+    assert_eq!(line_idx_for_body_y(&blocks[0], 5.4 * lh, &slots), 2); // inside slot 1 after line 2
+    assert_eq!(line_idx_for_body_y(&blocks[0], 6.2 * lh, &slots), 3);
+
+    // Collapsed block has None slot offset and unexpanded range height
+    assert!(slot_y_offset_in_block(&blocks[1], 2, &slots).is_none());
+    let (ranges, total_h) = compute_block_ranges_with_slots(&blocks, &slots);
+    let expected_b0 =
+        f64::from(HEADER_HEIGHT + BODY_PAD_TOP + BODY_PAD_BOTTOM + BORDER_HEIGHT) + 7.0 * lh;
+    let expected_b1 = f64::from(HEADER_HEIGHT + BORDER_HEIGHT);
+    assert!((ranges[0].y_end - expected_b0).abs() < 1e-6);
+    assert!((ranges[1].y_start - expected_b0).abs() < 1e-6);
+    assert!((total_h - (expected_b0 + expected_b1)).abs() < 1e-6);
+}
+
+#[test]
+fn try_extract_quote_request_and_selection_arming() {
+    let mut session = BlockTerminalSession::new_headless(PathBuf::from("/workspace"));
+    session.blocks.push(TerminalBlock {
+        id: 101,
+        command: "git status".into(),
+        working_directory: PathBuf::from("/workspace"),
+        git_branch: None,
+        start_time: Instant::now(),
+        end_time: None,
+        exit_code: Some(0),
+        status: BlockStatus::Success,
+        lines: vec![
+            BlockLine::from_plain("On branch main"),
+            BlockLine::from_plain("modified: src/app.rs"),
+        ],
+        version: 0,
+        is_collapsed: false,
+        is_alternate_buffer: false,
+    });
+    session.blocks.push(TerminalBlock {
+        id: 102,
+        command: "cargo check".into(),
+        working_directory: PathBuf::from("/workspace/sub"),
+        git_branch: None,
+        start_time: Instant::now(),
+        end_time: None,
+        exit_code: Some(1),
+        status: BlockStatus::Failure,
+        lines: vec![BlockLine::from_plain("error: expected `;`")],
+        version: 0,
+        is_collapsed: false,
+        is_alternate_buffer: false,
+    });
+
+    let key_event = |key: &str, ch: Option<&str>, mods: Modifiers| KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: mods,
+            key: key.to_string(),
+            key_char: ch.map(str::to_string),
+        },
+        is_held: false,
+        prefer_character_input: false,
+    };
+
+    let mut view = BlockViewState::default();
+    view.scroll_state.selection = Some(TerminalSelection {
+        anchor: TerminalPoint::new(0, 1, "modified: ".len()),
+        head: TerminalPoint::new(0, 1, "modified: src/app.rs".len()),
+    });
+
+    // Not armed yet -> does NOT quote (allows shell command typing)
+    let typed_q = key_event("q", Some("q"), Modifiers::default());
+    assert!(view.try_extract_quote_request(&typed_q, &session).is_none());
+
+    // Armed -> printable key triggers single-line quote with surrounding line context
+    view.scroll_state.output_selection_armed = true;
+    let (q1, ch1) = view
+        .try_extract_quote_request(&typed_q, &session)
+        .expect("armed quote request");
+    assert_eq!(ch1, "q");
+    assert_eq!(q1.start_block_id, 101);
+    assert_eq!(q1.end_block_id, 101);
+    assert_eq!(q1.start_line_idx, 1);
+    assert_eq!(q1.end_line_idx, 1);
+    assert_eq!(q1.command, "git status");
+    assert_eq!(q1.working_directory, "/workspace");
+    assert_eq!(q1.selected_text, "src/app.rs");
+    assert_eq!(q1.context_text, "modified: src/app.rs");
+
+    // Non-ASCII printable key works too
+    let typed_cyr = key_event("п", Some("п"), Modifiers::default());
+    assert_eq!(
+        view.try_extract_quote_request(&typed_cyr, &session)
+            .expect("cyrillic")
+            .1,
+        "п"
+    );
+
+    // Space / Cmd+c / Ctrl+c / search_open / folder_menu_open / active input selection must be ignored
+    let space = key_event("space", Some(" "), Modifiers::default());
+    assert!(view.try_extract_quote_request(&space, &session).is_none());
+    let cmd_c = key_event(
+        "c",
+        Some("c"),
+        Modifiers {
+            platform: true,
+            ..Default::default()
+        },
+    );
+    assert!(view.try_extract_quote_request(&cmd_c, &session).is_none());
+
+    view.scroll_state.search_open = true;
+    assert!(view.try_extract_quote_request(&typed_q, &session).is_none());
+    view.scroll_state.search_open = false;
+
+    view.input_text = "ls".into();
+    view.selection_anchor = Some(0);
+    view.cursor_pos = 2;
+    assert!(view.try_extract_quote_request(&typed_q, &session).is_none());
+    view.selection_anchor = None;
+
+    // Cross-block selection uses end_block metadata
+    view.scroll_state.selection = Some(TerminalSelection {
+        anchor: TerminalPoint::new(0, 1, 10),
+        head: TerminalPoint::new(1, 0, 5),
+    });
+    let (cross, _) = view
+        .try_extract_quote_request(&typed_q, &session)
+        .expect("cross block");
+    assert_eq!(cross.start_block_id, 101);
+    assert_eq!(cross.end_block_id, 102);
+    assert_eq!(cross.command, "cargo check");
+    assert_eq!(cross.working_directory, "/workspace/sub");
+    assert_eq!(cross.selected_text, "src/app.rs\nerror");
+    assert_eq!(
+        cross.context_text,
+        "modified: src/app.rs\nerror: expected `;`"
+    );
+
+    // clear_selection disarms output_selection_armed
+    view.scroll_state.clear_selection();
+    assert!(!view.scroll_state.output_selection_armed);
+}
+
+#[gpui::test]
+fn terminal_panel_inline_quote_lifecycle_and_removal_events(cx: &mut TestAppContext) {
+    let emitted_quotes = Rc::new(RefCell::new(Vec::new()));
+    let removed_ids: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let panel = cx.new(|cx| {
+        let mut p =
+            TerminalPanel::new(PathBuf::from("/repo"), TerminalTheme::default(), cx)
+                .with_inline_quote_enabled(true);
+        let tab = p.active_tab_mut().expect("active tab");
+        tab.block_session.blocks.push(TerminalBlock {
+            id: 500,
+            command: "cargo test".into(),
+            working_directory: PathBuf::from("/repo"),
+            git_branch: None,
+            start_time: Instant::now(),
+            end_time: None,
+            exit_code: Some(0),
+            status: BlockStatus::Success,
+            lines: vec![
+                BlockLine::from_plain("running 2 tests"),
+                BlockLine::from_plain("test foo ... FAILED"),
+            ],
+            version: 0,
+            is_collapsed: false,
+            is_alternate_buffer: false,
+        });
+        tab.block_view_state.scroll_state.selection = Some(TerminalSelection {
+            anchor: TerminalPoint::new(0, 1, 13),
+            head: TerminalPoint::new(0, 1, 19),
+        });
+        tab.block_view_state.scroll_state.output_selection_armed = true;
+        p
+    });
+
+    let q_log = emitted_quotes.clone();
+    let r_log = removed_ids.clone();
+    cx.update(|cx| {
+        cx.subscribe(&panel, move |_, ev: &TerminalPanelEvent, _| match ev {
+            TerminalPanelEvent::InlineQuoteRequested {
+                tab_id,
+                end_block_id,
+                selected_text,
+                initial_char,
+                ..
+            } => {
+                q_log.borrow_mut().push((
+                    *tab_id,
+                    *end_block_id,
+                    selected_text.clone(),
+                    initial_char.clone(),
+                ));
+            }
+            TerminalPanelEvent::InlineQuoteSlotsRemoved(ids) => {
+                r_log.borrow_mut().extend(ids.iter().copied());
+            }
+        })
+        .detach();
+    });
+
+    // Trigger inline quote emission
+    let tab_id = cx.update(|cx| {
+        let ev = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: "w".into(),
+                key_char: Some("w".into()),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let emitted = panel.update(cx, |p, cx| p.try_emit_inline_quote(&ev, cx));
+        assert!(emitted);
+        panel.read(cx).active_tab().expect("tab").id
+    });
+    assert_eq!(
+        *emitted_quotes.borrow(),
+        vec![(tab_id, 500, "FAILED".to_string(), "w".to_string())]
+    );
+
+    // Insert slot -> clears selection & disarms arm flag, supports lookup & resize
+    cx.update(|cx| {
+        let mut slot = make_test_slot(77, tab_id, 500, 1, 1);
+        slot.highlight.start_col = 13;
+        slot.highlight.end_col = 19;
+        panel.update(cx, |p, cx| {
+            p.insert_inline_quote_slot(slot, cx);
+            assert_eq!(
+                p.find_inline_quote_slot(tab_id, 500, 1, 13, 500, 1, 19),
+                Some(77)
+            );
+            assert_eq!(p.inline_quote_slot_height(77), Some(1));
+            p.set_inline_quote_height(77, 3, cx);
+            assert_eq!(p.inline_quote_slot_height(77), Some(3));
+            let tab = p.active_tab().expect("tab");
+            assert!(tab.block_view_state.scroll_state.selection.is_none());
+            assert!(!tab.block_view_state.scroll_state.output_selection_armed);
+        });
+    });
+
+    // Restarting active tab removes slot & emits InlineQuoteSlotsRemoved
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| p.restart_active(cx));
+        assert_eq!(panel.read(cx).inline_quote_slot_height(77), None);
+    });
+    assert_eq!(*removed_ids.borrow(), vec![77]);
+
+    // Closing a tab with an active slot emits InlineQuoteSlotsRemoved too
+    cx.update(|cx| {
+        let slot = make_test_slot(88, tab_id, 500, 0, 1);
+        panel.update(cx, |p, cx| {
+            p.insert_inline_quote_slot(slot, cx);
+            p.close_tab(tab_id, cx);
+        });
+    });
+    assert_eq!(*removed_ids.borrow(), vec![77, 88]);
 }

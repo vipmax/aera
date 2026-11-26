@@ -24,6 +24,7 @@ fn icon_svg(bytes: &'static [u8], size: f32, color: gpui::Rgba) -> Svg {
         .text_color(color)
 }
 
+use crate::block_element::TerminalInlineQuoteSlot;
 use crate::block_session::{BlockTerminalSession, folder_display_name};
 use crate::block_view::{BlockViewState, FolderMenuAction, SearchAction, render_block_terminal};
 use crate::color::TerminalTheme;
@@ -39,6 +40,28 @@ static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 fn next_tab_id() -> u64 {
     NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
 }
+
+/// Events emitted by [`TerminalPanel`] for external integrations such as inline agent quoting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalPanelEvent {
+    InlineQuoteRequested {
+        tab_id: u64,
+        start_block_id: u64,
+        start_line_idx: usize,
+        start_col: usize,
+        end_block_id: u64,
+        end_line_idx: usize,
+        end_col: usize,
+        command: String,
+        working_directory: String,
+        selected_text: String,
+        context_text: String,
+        initial_char: String,
+    },
+    InlineQuoteSlotsRemoved(Vec<u64>),
+}
+
+impl gpui::EventEmitter<TerminalPanelEvent> for TerminalPanel {}
 
 /// Terminal display mode: collapsible command MultiBuffer or classic Interactive PTY.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +88,7 @@ pub struct TerminalTab {
     pub interactive_state: InteractiveState,
     pub interactive_running: bool,
     pub interactive_exit_code: Option<i32>,
+    pub inline_quote_slots: Vec<TerminalInlineQuoteSlot>,
     sync_flush_generation: u64,
 }
 
@@ -100,6 +124,7 @@ impl TerminalTab {
             interactive_state: InteractiveState::default(),
             interactive_running: false,
             interactive_exit_code: None,
+            inline_quote_slots: Vec::new(),
             sync_flush_generation: 0,
         }
     }
@@ -303,6 +328,8 @@ pub struct TerminalPanel {
     pub working_dir: PathBuf,
     pub theme: TerminalTheme,
     pub focus_handle: FocusHandle,
+    pub inline_quote_enabled: bool,
+    pub pending_inline_focus: Option<FocusHandle>,
     renaming_tab_id: Option<u64>,
     rename_text: String,
     rename_focus: FocusHandle,
@@ -327,10 +354,188 @@ impl TerminalPanel {
             working_dir,
             theme,
             focus_handle: cx.focus_handle(),
+            inline_quote_enabled: false,
+            pending_inline_focus: None,
             renaming_tab_id: None,
             rename_text: String::new(),
             rename_focus: cx.focus_handle(),
         }
+    }
+
+    pub fn with_inline_quote_enabled(mut self, enabled: bool) -> Self {
+        self.inline_quote_enabled = enabled;
+        self
+    }
+
+    pub fn set_inline_quote_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.inline_quote_enabled != enabled {
+            self.inline_quote_enabled = enabled;
+            cx.notify();
+        }
+    }
+
+    pub fn set_pending_inline_focus(&mut self, focus: FocusHandle, cx: &mut Context<Self>) {
+        self.pending_inline_focus = Some(focus);
+        cx.notify();
+    }
+
+    pub fn focus_handle_for_tab(&mut self, tab_id: u64) -> FocusHandle {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.block_view_state.scroll_state.output_selection_armed = false;
+            tab.input_focus.clone()
+        } else {
+            self.focus_handle.clone()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_inline_quote_slot(
+        &self,
+        tab_id: u64,
+        start_block_id: u64,
+        start_line_idx: usize,
+        start_col: usize,
+        end_block_id: u64,
+        end_line_idx: usize,
+        end_col: usize,
+    ) -> Option<u64> {
+        let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
+        tab.inline_quote_slots
+            .iter()
+            .find(|s| {
+                s.highlight.start_block_id == start_block_id
+                    && s.highlight.start_line_idx == start_line_idx
+                    && s.highlight.start_col == start_col
+                    && s.highlight.end_block_id == end_block_id
+                    && s.highlight.end_line_idx == end_line_idx
+                    && s.highlight.end_col == end_col
+            })
+            .map(|s| s.block.id)
+    }
+
+    pub fn inline_quote_slot_height(&self, slot_id: u64) -> Option<usize> {
+        self.tabs
+            .iter()
+            .flat_map(|t| t.inline_quote_slots.iter())
+            .find(|s| s.block.id == slot_id)
+            .map(|s| s.block.height_in_lines.max(1))
+    }
+
+    pub fn insert_inline_quote_slot(&mut self, slot: TerminalInlineQuoteSlot, cx: &mut Context<Self>) {
+        let slot_id = slot.block.id;
+        let tab_id = slot.block.tab_id;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        tab.block_view_state.scroll_state.clear_selection();
+        if let Some(existing) = tab
+            .inline_quote_slots
+            .iter_mut()
+            .find(|s| s.block.id == slot_id)
+        {
+            *existing = slot;
+        } else {
+            tab.inline_quote_slots.push(slot);
+        }
+        tab.block_view_state.scroll_state.ensure_slot_visible(
+            slot_id,
+            &tab.block_session.blocks,
+            &tab.inline_quote_slots,
+        );
+        cx.notify();
+    }
+
+    pub fn set_inline_quote_height(
+        &mut self,
+        slot_id: u64,
+        height_in_lines: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = height_in_lines.max(1);
+        for tab in &mut self.tabs {
+            let Some(slot) = tab
+                .inline_quote_slots
+                .iter_mut()
+                .find(|s| s.block.id == slot_id)
+            else {
+                continue;
+            };
+            if slot.block.height_in_lines == clamped {
+                return;
+            }
+            let grew = clamped > slot.block.height_in_lines;
+            slot.block.height_in_lines = clamped;
+            if grew {
+                tab.block_view_state.scroll_state.ensure_slot_visible(
+                    slot_id,
+                    &tab.block_session.blocks,
+                    &tab.inline_quote_slots,
+                );
+            }
+            cx.notify();
+            return;
+        }
+    }
+
+    pub fn remove_inline_quote_slot(&mut self, slot_id: u64, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            let before = tab.inline_quote_slots.len();
+            tab.inline_quote_slots.retain(|s| s.block.id != slot_id);
+            if tab.inline_quote_slots.len() != before {
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn prune_slots_if_empty(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.block_session.blocks.is_empty() && !tab.inline_quote_slots.is_empty() {
+            let removed_ids: Vec<u64> = tab
+                .inline_quote_slots
+                .drain(..)
+                .map(|s| s.block.id)
+                .collect();
+            cx.emit(TerminalPanelEvent::InlineQuoteSlotsRemoved(removed_ids));
+        }
+    }
+
+    pub fn try_emit_inline_quote(&self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if !self.inline_quote_enabled {
+            return false;
+        }
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        if tab.is_showing_interactive() {
+            return false;
+        }
+        let Some((quote, initial_char)) = tab
+            .block_view_state
+            .try_extract_quote_request(ev, &tab.block_session)
+        else {
+            return false;
+        };
+        cx.emit(TerminalPanelEvent::InlineQuoteRequested {
+            tab_id: tab.id,
+            start_block_id: quote.start_block_id,
+            start_line_idx: quote.start_line_idx,
+            start_col: quote.start_col,
+            end_block_id: quote.end_block_id,
+            end_line_idx: quote.end_line_idx,
+            end_col: quote.end_col,
+            command: quote.command,
+            working_directory: quote.working_directory,
+            selected_text: quote.selected_text,
+            context_text: quote.context_text,
+            initial_char,
+        });
+        true
     }
 
     pub fn set_theme(&mut self, theme: TerminalTheme, cx: &mut Context<Self>) {
@@ -361,12 +566,20 @@ impl TerminalPanel {
 
     pub fn close_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
-            self.tabs.remove(pos);
+            let removed = self.tabs.remove(pos);
+            let removed_ids: Vec<u64> = removed
+                .inline_quote_slots
+                .into_iter()
+                .map(|s| s.block.id)
+                .collect();
             if self.tabs.is_empty() {
                 self.active_tab_id = 0;
             } else if self.active_tab_id == tab_id {
                 let next_idx = pos.min(self.tabs.len() - 1);
                 self.active_tab_id = self.tabs[next_idx].id;
+            }
+            if !removed_ids.is_empty() {
+                cx.emit(TerminalPanelEvent::InlineQuoteSlotsRemoved(removed_ids));
             }
             cx.notify();
         }
@@ -374,7 +587,8 @@ impl TerminalPanel {
 
     pub fn select_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab_id = tab_id;
-        if let Some(tab) = self.active_tab() {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.block_view_state.scroll_state.output_selection_armed = false;
             let focus = if tab.is_showing_interactive() {
                 tab.interactive_focus.clone()
             } else {
@@ -389,6 +603,7 @@ impl TerminalPanel {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        tab.block_view_state.scroll_state.output_selection_armed = false;
         if tab.display_mode == TerminalDisplayMode::MultiBuffer {
             tab.display_mode = TerminalDisplayMode::Interactive;
             tab.ensure_interactive_started(cx);
@@ -403,13 +618,24 @@ impl TerminalPanel {
     }
 
     pub fn restart_active(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab_mut() else {
-            return;
+        let removed_ids = {
+            let Some(tab) = self.active_tab_mut() else {
+                return;
+            };
+            if tab.is_showing_interactive() && !tab.block_session.is_alternate_buffer_active {
+                tab.restart_interactive(cx);
+                Vec::new()
+            } else {
+                tab.block_session.restart();
+                tab.block_view_state.scroll_state.reset_scroll();
+                tab.inline_quote_slots
+                    .drain(..)
+                    .map(|s| s.block.id)
+                    .collect()
+            }
         };
-        if tab.is_showing_interactive() && !tab.block_session.is_alternate_buffer_active {
-            tab.restart_interactive(cx);
-        } else {
-            tab.block_session.restart();
+        if !removed_ids.is_empty() {
+            cx.emit(TerminalPanelEvent::InlineQuoteSlotsRemoved(removed_ids));
         }
         cx.notify();
     }
@@ -765,6 +991,9 @@ impl Focusable for TerminalPanel {
 
 impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(focus) = self.pending_inline_focus.take() {
+            window.focus(&focus, cx);
+        }
         let theme = self.theme;
         let Some(tab) = self.active_tab() else {
             return div()
@@ -827,6 +1056,13 @@ impl Render for TerminalPanel {
                 },
                 |this: &Self| this.active_tab().map(|t| &t.block_view_state),
                 |this: &mut Self| this.active_tab_mut().map(|t| &mut t.block_view_state),
+                |this: &Self| {
+                    this.active_tab()
+                        .map_or(&[][..], |t| t.inline_quote_slots.as_slice())
+                },
+                |this, slot_id, height, cx| {
+                    this.set_inline_quote_height(slot_id, height, cx);
+                },
                 |this, block_id, _, cx| {
                     if let Some(tab) = this.active_tab_mut()
                         && let Some(b) = tab
@@ -866,12 +1102,17 @@ impl Render for TerminalPanel {
                     }
                 },
                 |this, _, cx| {
+                    let mut submitted_tab = None;
                     if let Some(tab) = this.active_tab_mut() {
                         let cmd = std::mem::take(&mut tab.block_view_state.input_text);
                         tab.block_view_state.cursor_pos = 0;
                         tab.block_view_state.hide_completions();
                         tab.block_session.execute(&cmd);
                         tab.block_view_state.scroll_to_bottom();
+                        submitted_tab = Some(tab.id);
+                    }
+                    if let Some(id) = submitted_tab {
+                        this.prune_slots_if_empty(id, cx);
                         cx.notify();
                     }
                 },
@@ -885,6 +1126,11 @@ impl Render for TerminalPanel {
                     this.toggle_active_mode(window, cx);
                 },
                 |this, ev, window, cx| {
+                    if this.try_emit_inline_quote(ev, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let mut handled_tab = None;
                     if let Some(tab) = this.active_tab_mut()
                         && tab
                             .block_view_state
@@ -896,6 +1142,10 @@ impl Render for TerminalPanel {
                         } else if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.shift {
                             tab.block_view_state.scroll_to_bottom();
                         }
+                        handled_tab = Some(tab.id);
+                    }
+                    if let Some(id) = handled_tab {
+                        this.prune_slots_if_empty(id, cx);
                         cx.notify();
                     }
                 },

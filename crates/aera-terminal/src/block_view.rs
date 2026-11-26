@@ -24,7 +24,8 @@ fn icon_svg(bytes: &'static [u8], size: f32, color: gpui::Rgba) -> Svg {
 }
 
 use crate::block_element::{
-    TerminalBlocksElement, TerminalScrollState, clamp_char_boundary, word_range_at,
+    TerminalBlocksElement, TerminalInlineQuoteSlot, TerminalQuoteSelection, TerminalScrollState,
+    clamp_char_boundary, word_range_at,
 };
 use crate::block_session::{BlockTerminalSession, folder_display_name};
 use crate::color::TerminalTheme;
@@ -139,6 +140,33 @@ impl BlockViewState {
             self.cached_subfolders = subs;
         }
     }
+    /// Returns extracted quote metadata and typed character if output selection is armed
+    /// for type-to-quote and `event` is a printable non-whitespace key.
+    pub fn try_extract_quote_request(
+        &self,
+        event: &KeyDownEvent,
+        session: &BlockTerminalSession,
+    ) -> Option<(TerminalQuoteSelection, String)> {
+        if !self.scroll_state.output_selection_armed
+            || self.scroll_state.is_selecting
+            || self.scroll_state.search_open
+            || self.folder_menu_open
+            || self.selected_input_text().is_some()
+        {
+            return None;
+        }
+        let mods = &event.keystroke.modifiers;
+        if mods.platform || mods.control || mods.function {
+            return None;
+        }
+        let ch = event.keystroke.key_char.as_deref()?;
+        if ch.is_empty() || ch.chars().any(char::is_control) || ch.trim().is_empty() {
+            return None;
+        }
+        let quote = self.scroll_state.extract_quote_selection(&session.blocks)?;
+        Some((quote, ch.to_owned()))
+    }
+
     pub fn refresh_completions(&mut self, session: &BlockTerminalSession) {
         if session.is_process_running || self.input_text.trim().is_empty() {
             self.hide_completions();
@@ -883,6 +911,8 @@ pub fn render_block_terminal<V: 'static>(
     get_scroll_state_mut: fn(&mut V) -> Option<&mut TerminalScrollState>,
     get_view_state: fn(&V) -> Option<&BlockViewState>,
     get_view_state_mut: fn(&mut V) -> Option<&mut BlockViewState>,
+    get_inline_slots: fn(&V) -> &[TerminalInlineQuoteSlot],
+    on_resize_slot: impl Fn(&mut V, u64, usize, &mut Context<V>) + 'static,
     on_toggle_collapse: impl Fn(&mut V, u64, &mut Window, &mut Context<V>) + Copy + 'static,
     on_copy_block: impl Fn(&mut V, u64, &mut Window, &mut Context<V>) + Copy + 'static,
     on_apply_suggestion: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Copy + 'static,
@@ -1065,6 +1095,8 @@ pub fn render_block_terminal<V: 'static>(
                 get_session,
                 get_scroll_state,
                 get_scroll_state_mut,
+                get_inline_slots,
+                on_resize_slot: Rc::new(on_resize_slot),
                 on_toggle_collapse: Rc::new(on_toggle_collapse),
                 on_copy_block: Rc::new(on_copy_block),
             })
@@ -1248,9 +1280,16 @@ pub fn render_block_terminal<V: 'static>(
                 .gap(px(8.0))
                 .cursor(CursorStyle::IBeam)
                 .track_focus(input_focus)
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    window.focus(&focus_for_click, cx);
-                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(&focus_for_click, cx);
+                        if let Some(state) = get_view_state_mut(this) {
+                            state.scroll_state.output_selection_armed = false;
+                        }
+                        cx.notify();
+                    }),
+                )
                 .on_key_down(
                     cx.listener(move |this, ev, window, cx| on_input_key(this, ev, window, cx)),
                 )
@@ -1775,6 +1814,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 let Some(state) = get_view_state_mut(this) else {
                     return;
                 };
+                state.scroll_state.output_selection_armed = false;
                 let idx = clamp_char_boundary(&state.input_text, idx);
                 let line_start = state.input_text[..idx].rfind('\n').map_or(0, |i| i + 1);
                 let line_end = state.input_text[idx..]

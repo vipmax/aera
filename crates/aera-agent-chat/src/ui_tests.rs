@@ -3403,3 +3403,162 @@ fn test_multibuffer_cross_file_inline_quote_formats_both_files(cx: &mut TestAppC
         other => panic!("unexpected ACP command: {other:?}"),
     }
 }
+
+
+#[gpui::test]
+fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpCommand;
+    use crate::quote::{TerminalInlineQuoteRequest, TerminalQuoteCallbacks};
+    use agent_client_protocol::v1::schema::ContentBlock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let (chat_view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp_cmd_tx = Some(cmd_tx);
+        v.is_acp_session = true;
+        v
+    });
+
+    let height_updates = Arc::new(Mutex::new(Vec::<(u64, usize)>::new()));
+    let removed_slots = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let focus_calls = Arc::new(AtomicUsize::new(0));
+
+    let make_callbacks = || {
+        let h = height_updates.clone();
+        let r = removed_slots.clone();
+        let f = focus_calls.clone();
+        TerminalQuoteCallbacks {
+            set_height: Arc::new(move |id, lines, _| h.lock().expect("lock").push((id, lines))),
+            remove_slot: Arc::new(move |id, _| r.lock().expect("lock").push(id)),
+            focus_source: Arc::new(move |_, _| {
+                f.fetch_add(1, Ordering::Relaxed);
+            }),
+        }
+    };
+
+    let make_req = |cmd: &str, initial_char: &str| TerminalInlineQuoteRequest {
+        tab_id: 1,
+        start_block_id: 10,
+        start_line_idx: 2,
+        start_col: 14,
+        end_block_id: 10,
+        end_line_idx: 2,
+        end_col: 30,
+        command: cmd.to_string(),
+        working_directory: "/repo".to_string(),
+        selected_text: "mismatched types".to_string(),
+        context_text: "error[E0308]: mismatched types".to_string(),
+        initial_char: initial_char.to_string(),
+        line_height: 17.0,
+    };
+
+    // 1. Open terminal quote -> syncs composer, invokes set_height on newline, preserves on detach.
+    let opened1 = cx.update(|_, cx| {
+        let cb = make_callbacks();
+        chat_view.update(cx, |c, cx| {
+            c.open_inline_quote_from_terminal(make_req("cargo check", "w"), cb, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let chat = chat_view.read(cx);
+        assert_eq!(chat.inline_quote_drafts.len(), 1);
+        let d = &chat.inline_quote_drafts[0];
+        assert_eq!(d.source_label.as_ref(), "Terminal • $ cargo check");
+        assert_eq!(d.input.read(cx).value(), "w");
+        assert_eq!(d.composer_input.read(cx).value(), "w");
+
+        d.input
+            .clone()
+            .update(cx, |inp, cx| inp.insert_text_at_cursor("\nline2", cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = &chat_view.read(cx).inline_quote_drafts[0];
+        assert_eq!(d.composer_input.read(cx).value(), "w\nline2");
+        assert_eq!(*height_updates.lock().expect("lock"), vec![(opened1.slot_id, 2)]);
+
+        d.composer_input
+            .clone()
+            .update(cx, |inp, cx| inp.insert_text_at_cursor("!", cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let d = &chat_view.read(cx).inline_quote_drafts[0];
+        assert_eq!(d.input.read(cx).value(), "w\nline2!");
+
+        // Detach (simulating Cmd+K / closing terminal tab) keeps non-empty comment in composer.
+        chat_view.update(cx, |c, cx| c.detach_or_dismiss_inline_quote(opened1.slot_id, cx));
+        let chat = chat_view.read(cx);
+        assert_eq!(chat.inline_quote_drafts.len(), 1);
+        assert!(chat.inline_quote_drafts[0].terminal.as_ref().is_some_and(|t| t.detached));
+        assert_eq!(chat.inline_quote_drafts[0].composer_input.read(cx).value(), "w\nline2!");
+
+        // Detached slot is ignored by focus_inline_quote_slot and does not invoke callbacks on dismiss.
+        assert!(
+            chat_view
+                .update(cx, |c, cx| c.focus_inline_quote_slot(opened1.slot_id, "x", cx))
+                .is_none()
+        );
+        chat_view.update(cx, |c, cx| c.dismiss_inline_quote(opened1.slot_id, Some(window), cx));
+        assert!(chat_view.read(cx).inline_quote_drafts.is_empty());
+    });
+    assert!(removed_slots.lock().expect("lock").is_empty());
+    assert_eq!(focus_calls.load(Ordering::Relaxed), 0);
+
+    // 2. Dismissing active terminal slot invokes remove_slot + focus_source.
+    let opened2 = cx.update(|_, cx| {
+        let cb = make_callbacks();
+        chat_view.update(cx, |c, cx| {
+            c.open_inline_quote_from_terminal(make_req("cargo build", "a"), cb, cx)
+        })
+    });
+    cx.update(|window, cx| {
+        chat_view.update(cx, |c, cx| c.dismiss_inline_quote(opened2.slot_id, Some(window), cx));
+        assert!(chat_view.read(cx).inline_quote_drafts.is_empty());
+    });
+    assert_eq!(*removed_slots.lock().expect("lock"), vec![opened2.slot_id]);
+    assert_eq!(focus_calls.load(Ordering::Relaxed), 1);
+
+    // 3. Re-focusing active slot appends typed text and submitting formats terminal blockquote + clears slot.
+    let opened3 = cx.update(|_, cx| {
+        let cb = make_callbacks();
+        chat_view.update(cx, |c, cx| {
+            c.open_inline_quote_from_terminal(make_req("cargo test", "w"), cb, cx)
+        })
+    });
+    cx.update(|_, cx| {
+        let focus = chat_view.update(cx, |c, cx| {
+            c.focus_inline_quote_slot(opened3.slot_id, "hy?", cx)
+        });
+        assert!(focus.is_some());
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            chat_view.read(cx).inline_quote_drafts[0].composer_input.read(cx).value(),
+            "why?"
+        );
+        chat_view.update(cx, |c, cx| c.submit_inline_quotes(cx));
+    });
+    assert_eq!(*removed_slots.lock().expect("lock"), vec![opened2.slot_id, opened3.slot_id]);
+    match cmd_rx.try_recv().expect("ACP SendPrompt sent") {
+        AcpCommand::SendPrompt(blocks) => {
+            let Some(ContentBlock::Text(t)) = blocks.first() else {
+                panic!("expected text block");
+            };
+            assert!(
+                t.text.contains("> Terminal (`/repo`): `$ cargo test`\n> error[E0308]: mismatched types\n> (Focused on: \"mismatched types\")\n\nwhy?"),
+                "unexpected terminal prompt:\n{}",
+                t.text
+            );
+        }
+        other => panic!("unexpected ACP command: {other:?}"),
+    }
+}

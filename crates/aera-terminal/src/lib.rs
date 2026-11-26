@@ -11,5 +11,9 @@ pub mod panel;
 pub mod pty;
 pub mod screen;
 
+pub use block_element::{
+    LINE_HEIGHT, RenderTerminalInlineQuoteFn, TerminalInlineQuoteBlock, TerminalInlineQuoteSlot,
+    TerminalQuoteHighlightRange, TerminalQuoteSelection,
+};
 pub use color::TerminalTheme;
-pub use panel::{TerminalDisplayMode, TerminalPanel};
+pub use panel::{TerminalDisplayMode, TerminalPanel, TerminalPanelEvent};

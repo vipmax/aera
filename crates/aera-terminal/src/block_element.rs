@@ -4,16 +4,18 @@
 //! on each frame, keeping scrolling at 120 FPS even with tens of thousands of lines.
 
 use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, ContentMask, Context, DispatchPhase, Element, Entity, FocusHandle,
-    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, TextAlign, TextRun, TouchPhase, Window, fill, font,
-    point, px, size,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Context, DispatchPhase, Element, Entity,
+    FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, TextAlign, TextRun, TouchPhase, Window,
+    fill, font, point, px, size,
 };
 
 use crate::ansi::BlockLine;
@@ -117,6 +119,58 @@ pub enum TerminalSelectionMode {
         base_block: usize,
         base_line: usize,
     },
+}
+
+pub type RenderTerminalInlineQuoteFn = Arc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalQuoteHighlightRange {
+    pub block_id: u64,
+    pub start_block_id: u64,
+    pub start_line_idx: usize,
+    pub start_col: usize,
+    pub end_block_id: u64,
+    pub end_line_idx: usize,
+    pub end_col: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalInlineQuoteBlock {
+    pub id: u64,
+    pub tab_id: u64,
+    pub block_id: u64,
+    pub after_line_idx: usize,
+    pub height_in_lines: usize,
+}
+
+#[derive(Clone)]
+pub struct TerminalInlineQuoteSlot {
+    pub block: TerminalInlineQuoteBlock,
+    pub highlight: TerminalQuoteHighlightRange,
+    pub render: RenderTerminalInlineQuoteFn,
+}
+
+impl std::fmt::Debug for TerminalInlineQuoteSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalInlineQuoteSlot")
+            .field("block", &self.block)
+            .field("highlight", &self.highlight)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalQuoteSelection {
+    pub start_block_id: u64,
+    pub start_line_idx: usize,
+    pub start_col: usize,
+    pub end_block_id: u64,
+    pub end_line_idx: usize,
+    pub end_col: usize,
+    pub command: String,
+    pub working_directory: String,
+    pub selected_text: String,
+    pub context_text: String,
 }
 
 type CacheSlot = Option<(u64, usize, u64, bool, ShapedLine)>;
@@ -234,6 +288,7 @@ pub struct TerminalScrollState {
     pub selection: Option<TerminalSelection>,
     pub selection_mode: TerminalSelectionMode,
     pub is_selecting: bool,
+    pub output_selection_armed: bool,
     pub search_open: bool,
     pub search_query: String,
     pub search_matches: Vec<TerminalSearchMatch>,
@@ -264,6 +319,7 @@ impl Default for TerminalScrollState {
             selection: None,
             selection_mode: TerminalSelectionMode::Char,
             is_selecting: false,
+            output_selection_armed: false,
             search_open: false,
             search_query: String::new(),
             search_matches: Vec::new(),
@@ -405,18 +461,74 @@ impl TerminalScrollState {
     }
 
     pub fn scroll_to_line(&mut self, block_idx: usize, line_idx: usize, blocks: &[TerminalBlock]) {
-        let (ranges, total_h) = compute_block_ranges(blocks);
+        self.scroll_to_line_with_slots(block_idx, line_idx, blocks, &[]);
+    }
+
+    pub fn scroll_to_line_with_slots(
+        &mut self,
+        block_idx: usize,
+        line_idx: usize,
+        blocks: &[TerminalBlock],
+        slots: &[TerminalInlineQuoteSlot],
+    ) {
+        let (ranges, total_h) = compute_block_ranges_with_slots(blocks, slots);
         let Some(range) = ranges.get(block_idx) else {
             return;
         };
-        let line_y = range.y_start
-            + f64::from(HEADER_HEIGHT + BODY_PAD_TOP)
-            + line_idx as f64 * f64::from(LINE_HEIGHT);
+        let Some(block) = blocks.get(block_idx) else {
+            return;
+        };
+        let line_y = range.y_start + line_y_offset_in_block(block, line_idx, slots);
         let max_scroll = (total_h - self.last_viewport_height).max(0.0);
         let centered = (line_y - self.last_viewport_height * 0.4).clamp(0.0, max_scroll);
         self.target_scroll_y = centered;
         self.current_scroll_y = centered;
         self.stick_to_bottom = centered >= max_scroll - 2.0;
+    }
+
+    pub fn ensure_slot_visible(
+        &mut self,
+        slot_id: u64,
+        blocks: &[TerminalBlock],
+        slots: &[TerminalInlineQuoteSlot],
+    ) {
+        if self.last_viewport_height <= 0.0 {
+            return;
+        }
+        let Some(slot_index) = slots.iter().position(|s| s.block.id == slot_id) else {
+            return;
+        };
+        let slot = &slots[slot_index];
+        let Some(block_idx) = blocks.iter().position(|b| b.id == slot.block.block_id) else {
+            return;
+        };
+        let block = &blocks[block_idx];
+        let Some(y_rel) = slot_y_offset_in_block(block, slot_index, slots) else {
+            return;
+        };
+        let (ranges, total_h) = compute_block_ranges_with_slots(blocks, slots);
+        let Some(range) = ranges.get(block_idx) else {
+            return;
+        };
+        let slot_top = range.y_start + y_rel;
+        let slot_bottom =
+            slot_top + slot.block.height_in_lines.max(1) as f64 * f64::from(LINE_HEIGHT);
+        let vp_h = self.last_viewport_height;
+        let max_scroll = (total_h - vp_h).max(0.0);
+        let top_clearance = f64::from(HEADER_HEIGHT);
+        let mut next_scroll = self.current_scroll_y.clamp(0.0, max_scroll);
+        if slot_top < next_scroll + top_clearance {
+            next_scroll = (slot_top - top_clearance).max(0.0);
+        } else if slot_bottom > next_scroll + vp_h {
+            next_scroll = (slot_bottom - vp_h).min(max_scroll);
+        }
+        if (next_scroll - self.current_scroll_y).abs() > 0.5 || slot_bottom > self.current_scroll_y + vp_h {
+            self.current_scroll_y = next_scroll;
+            self.target_scroll_y = next_scroll;
+            self.last_frame_time = None;
+            self.scroll_to_bottom_pending = false;
+            self.stick_to_bottom = next_scroll >= max_scroll - 2.0;
+        }
     }
 
     pub fn next_search_match(&mut self, blocks: &[TerminalBlock]) {
@@ -455,6 +567,115 @@ impl TerminalScrollState {
     pub fn clear_selection(&mut self) {
         self.selection = None;
         self.is_selecting = false;
+        self.output_selection_armed = false;
+    }
+
+    pub fn extract_quote_selection(
+        &self,
+        blocks: &[TerminalBlock],
+    ) -> Option<TerminalQuoteSelection> {
+        let sel = self.selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let (start, end) = sel.range();
+        if start.block_idx >= blocks.len() {
+            return None;
+        }
+        let end_block = end.block_idx.min(blocks.len().saturating_sub(1));
+
+        let mut first_pos: Option<(usize, usize)> = None;
+        let mut last_pos: Option<(usize, usize)> = None;
+        let mut context_lines: Vec<&str> = Vec::new();
+        let mut selected_buf = String::new();
+        let mut first_line = true;
+
+        for (b_idx, block) in blocks
+            .iter()
+            .enumerate()
+            .take(end_block + 1)
+            .skip(start.block_idx)
+        {
+            if block.is_collapsed || block.lines.is_empty() {
+                continue;
+            }
+            let l_start = if b_idx == start.block_idx {
+                start.line_idx.min(block.lines.len() - 1)
+            } else {
+                0
+            };
+            let l_end = if b_idx == end.block_idx {
+                end.line_idx.min(block.lines.len() - 1)
+            } else {
+                block.lines.len() - 1
+            };
+            for (l_idx, line) in block.lines.iter().enumerate().take(l_end + 1).skip(l_start) {
+                if first_pos.is_none() {
+                    first_pos = Some((b_idx, l_idx));
+                }
+                last_pos = Some((b_idx, l_idx));
+                context_lines.push(line.raw_text.as_str());
+
+                if !first_line {
+                    selected_buf.push('\n');
+                }
+                first_line = false;
+                let text = &line.raw_text;
+                let from = if b_idx == start.block_idx && l_idx == start.line_idx {
+                    clamp_char_boundary(text, start.col)
+                } else {
+                    0
+                };
+                let to = if b_idx == end.block_idx && l_idx == end.line_idx {
+                    clamp_char_boundary(text, end.col)
+                } else {
+                    text.len()
+                };
+                if from <= to && to <= text.len() {
+                    selected_buf.push_str(&text[from..to]);
+                }
+            }
+        }
+
+        if selected_buf.trim().is_empty() {
+            return None;
+        }
+        let ((sb_idx, sl_idx), (eb_idx, el_idx)) = (first_pos?, last_pos?);
+        let s_block = blocks.get(sb_idx)?;
+        let e_block = blocks.get(eb_idx)?;
+        let s_line = s_block.lines.get(sl_idx)?;
+        let e_line = e_block.lines.get(el_idx)?;
+
+        let start_col = if sb_idx == start.block_idx && sl_idx == start.line_idx {
+            clamp_char_boundary(&s_line.raw_text, start.col)
+        } else {
+            0
+        };
+        let end_col = if eb_idx == end.block_idx && el_idx == end.line_idx {
+            clamp_char_boundary(&e_line.raw_text, end.col)
+        } else {
+            e_line.raw_text.len()
+        };
+
+        let command = if !e_block.command.trim().is_empty() {
+            e_block.command.clone()
+        } else {
+            e_block.header_display_command()
+        };
+        let working_directory = e_block.working_directory.to_string_lossy().into_owned();
+
+        Some(TerminalQuoteSelection {
+            start_block_id: s_block.id,
+            start_line_idx: sl_idx,
+            start_col,
+            end_block_id: e_block.id,
+            end_line_idx: el_idx,
+            end_col,
+            command,
+            working_directory,
+            selected_text: selected_buf,
+            context_text: context_lines.join("\n"),
+        })
     }
 
     pub fn selected_text(&self, blocks: &[TerminalBlock]) -> Option<String> {
@@ -518,32 +739,193 @@ impl TerminalScrollState {
 #[derive(Debug, Default)]
 pub struct BlockRangesCache {
     ranges: Rc<Vec<BlockRange>>,
-    key: (usize, u64),
+    key: (usize, u64, u64),
     total_h: f64,
 }
 
-#[derive(Debug)]
-struct BlockRange {
-    block_idx: usize,
-    block_id: u64,
-    y_start: f64,
-    y_end: f64,
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockRange {
+    pub block_idx: usize,
+    pub block_id: u64,
+    pub y_start: f64,
+    pub y_end: f64,
 }
 
-fn block_height(block: &TerminalBlock) -> f64 {
+fn slots_geometry_hash(slots: &[TerminalInlineQuoteSlot]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    slots.len().hash(&mut hasher);
+    for s in slots {
+        s.block.id.hash(&mut hasher);
+        s.block.block_id.hash(&mut hasher);
+        s.block.after_line_idx.hash(&mut hasher);
+        s.block.height_in_lines.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn block_slots_height(block: &TerminalBlock, slots: &[TerminalInlineQuoteSlot]) -> f64 {
+    if block.is_collapsed || block.lines.is_empty() || slots.is_empty() {
+        return 0.0;
+    }
+    slots
+        .iter()
+        .filter(|s| s.block.block_id == block.id)
+        .map(|s| s.block.height_in_lines.max(1) as f64 * f64::from(LINE_HEIGHT))
+        .sum()
+}
+
+fn slots_height_before_line(
+    block: &TerminalBlock,
+    line_idx: usize,
+    slots: &[TerminalInlineQuoteSlot],
+) -> f64 {
+    if block.is_collapsed || block.lines.is_empty() || slots.is_empty() {
+        return 0.0;
+    }
+    let max_line = block.lines.len().saturating_sub(1);
+    slots
+        .iter()
+        .filter(|s| {
+            s.block.block_id == block.id && s.block.after_line_idx.min(max_line) < line_idx
+        })
+        .map(|s| s.block.height_in_lines.max(1) as f64 * f64::from(LINE_HEIGHT))
+        .sum()
+}
+
+pub fn line_y_offset_in_block(
+    block: &TerminalBlock,
+    line_idx: usize,
+    slots: &[TerminalInlineQuoteSlot],
+) -> f64 {
+    f64::from(HEADER_HEIGHT + BODY_PAD_TOP)
+        + line_idx as f64 * f64::from(LINE_HEIGHT)
+        + slots_height_before_line(block, line_idx, slots)
+}
+
+pub fn slot_y_offset_in_block(
+    block: &TerminalBlock,
+    slot_index: usize,
+    slots: &[TerminalInlineQuoteSlot],
+) -> Option<f64> {
+    if block.is_collapsed || block.lines.is_empty() {
+        return None;
+    }
+    let target = slots.get(slot_index)?;
+    if target.block.block_id != block.id {
+        return None;
+    }
+    let max_line = block.lines.len().saturating_sub(1);
+    let anchor = target.block.after_line_idx.min(max_line);
+    let mut y =
+        f64::from(HEADER_HEIGHT + BODY_PAD_TOP) + (anchor + 1) as f64 * f64::from(LINE_HEIGHT);
+    for (idx, s) in slots.iter().enumerate() {
+        if s.block.block_id != block.id {
+            continue;
+        }
+        let s_anchor = s.block.after_line_idx.min(max_line);
+        if s_anchor < anchor || (s_anchor == anchor && idx < slot_index) {
+            y += s.block.height_in_lines.max(1) as f64 * f64::from(LINE_HEIGHT);
+        }
+    }
+    Some(y)
+}
+
+pub fn line_idx_for_body_y(
+    block: &TerminalBlock,
+    rel_body_y: f64,
+    slots: &[TerminalInlineQuoteSlot],
+) -> usize {
+    if rel_body_y <= 0.0 || block.lines.len() <= 1 {
+        return 0;
+    }
+    if !slots.iter().any(|s| s.block.block_id == block.id) {
+        return ((rel_body_y / f64::from(LINE_HEIGHT))
+            .floor()
+            .max(0.0) as usize)
+            .min(block.lines.len() - 1);
+    }
+    let mut lo = 0usize;
+    let mut hi = block.lines.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let next_top = (mid + 1) as f64 * f64::from(LINE_HEIGHT)
+            + slots_height_before_line(block, mid + 1, slots);
+        if next_top <= rel_body_y {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.min(block.lines.len() - 1)
+}
+
+fn visible_line_range_in_block(
+    block: &TerminalBlock,
+    rel_vp_top: f64,
+    rel_vp_bottom: f64,
+    slots: &[TerminalInlineQuoteSlot],
+) -> Range<usize> {
+    if block.lines.is_empty() {
+        return 0..0;
+    }
+    if !slots.iter().any(|s| s.block.block_id == block.id) {
+        let first = (rel_vp_top / f64::from(LINE_HEIGHT))
+            .floor()
+            .max(0.0) as usize;
+        let last = ((rel_vp_bottom / f64::from(LINE_HEIGHT))
+            .ceil()
+            .max(0.0) as usize)
+            .min(block.lines.len());
+        return first.min(last)..last;
+    }
+    let lh = f64::from(LINE_HEIGHT);
+    let mut lo = 0usize;
+    let mut hi = block.lines.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let line_bottom =
+            (mid + 1) as f64 * lh + slots_height_before_line(block, mid, slots);
+        if line_bottom <= rel_vp_top {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let first = lo;
+
+    let mut lo2 = first;
+    let mut hi2 = block.lines.len();
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2;
+        let line_top = mid as f64 * lh + slots_height_before_line(block, mid, slots);
+        if line_top < rel_vp_bottom {
+            lo2 = mid + 1;
+        } else {
+            hi2 = mid;
+        }
+    }
+    let last = lo2.min(block.lines.len());
+    first.min(last)..last
+}
+
+fn block_height_with_slots(block: &TerminalBlock, slots: &[TerminalInlineQuoteSlot]) -> f64 {
     if block.is_collapsed || block.lines.is_empty() {
         f64::from(HEADER_HEIGHT + BORDER_HEIGHT)
     } else {
         f64::from(HEADER_HEIGHT + BODY_PAD_TOP + BODY_PAD_BOTTOM + BORDER_HEIGHT)
             + block.lines.len() as f64 * f64::from(LINE_HEIGHT)
+            + block_slots_height(block, slots)
     }
 }
 
-fn compute_block_ranges(blocks: &[TerminalBlock]) -> (Vec<BlockRange>, f64) {
+pub fn compute_block_ranges_with_slots(
+    blocks: &[TerminalBlock],
+    slots: &[TerminalInlineQuoteSlot],
+) -> (Vec<BlockRange>, f64) {
     let mut ranges = Vec::with_capacity(blocks.len());
     let mut y = 0.0_f64;
     for (idx, block) in blocks.iter().enumerate() {
-        let h = block_height(block);
+        let h = block_height_with_slots(block, slots);
         ranges.push(BlockRange {
             block_idx: idx,
             block_id: block.id,
@@ -635,6 +1017,40 @@ fn hit_test_header_button(
 /// Callback invoked for per-block header actions (toggle collapse, copy output).
 pub type BlockActionCallback<V> = Rc<dyn Fn(&mut V, u64, &mut Window, &mut Context<V>)>;
 
+/// Callback invoked when an inline quote slot's measured height changes.
+pub type SlotResizeCallback<V> = Rc<dyn Fn(&mut V, u64, usize, &mut Context<V>)>;
+
+pub struct PreparedTerminalSlot {
+    pub bounds: Bounds<Pixels>,
+    pub icon_origin: Point<Pixels>,
+    pub element: AnyElement,
+}
+
+impl std::fmt::Debug for PreparedTerminalSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedTerminalSlot")
+            .field("bounds", &self.bounds)
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct TerminalBlocksPrepaintState {
+    pub hitbox: Hitbox,
+    pub slot_clip_bounds: Bounds<Pixels>,
+    pub slots: Vec<PreparedTerminalSlot>,
+    pub ranges: Rc<Vec<BlockRange>>,
+    pub total_content_h: f64,
+    pub has_session: bool,
+}
+
+impl std::fmt::Debug for TerminalBlocksPrepaintState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalBlocksPrepaintState")
+            .field("slots", &self.slots.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Custom virtualized GPUI element that renders visible terminal blocks & output lines.
 pub struct TerminalBlocksElement<V: 'static> {
     pub view: Entity<V>,
@@ -643,6 +1059,8 @@ pub struct TerminalBlocksElement<V: 'static> {
     pub get_session: fn(&V) -> Option<&BlockTerminalSession>,
     pub get_scroll_state: fn(&V) -> Option<&TerminalScrollState>,
     pub get_scroll_state_mut: fn(&mut V) -> Option<&mut TerminalScrollState>,
+    pub get_inline_slots: fn(&V) -> &[TerminalInlineQuoteSlot],
+    pub on_resize_slot: SlotResizeCallback<V>,
     pub on_toggle_collapse: BlockActionCallback<V>,
     pub on_copy_block: BlockActionCallback<V>,
 }
@@ -654,9 +1072,13 @@ impl<V: 'static> std::fmt::Debug for TerminalBlocksElement<V> {
     }
 }
 
+const SLOT_LEFT_OFFSET: f32 = HORIZONTAL_PAD + 14.0;
+const SLOT_RIGHT_PAD: f32 = 14.0;
+const QUOTE_ICON_LEFT: f32 = 10.0;
+
 impl<V: 'static> Element for TerminalBlocksElement<V> {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type PrepaintState = TerminalBlocksPrepaintState;
 
     fn id(&self) -> Option<gpui::ElementId> {
         None
@@ -690,32 +1112,27 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
-        _cx: &mut App,
-    ) -> Self::PrepaintState {
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        hitbox: &mut Self::PrepaintState,
-        window: &mut Window,
         cx: &mut App,
-    ) {
-        let theme = self.theme;
+    ) -> Self::PrepaintState {
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let get_session = self.get_session;
         let get_scroll_state = self.get_scroll_state;
         let get_scroll_state_mut = self.get_scroll_state_mut;
+        let get_inline_slots = self.get_inline_slots;
 
-        let (ranges_rc, total_content_h, ranges_key, ranges_miss) = {
+        let (ranges_rc, total_content_h, ranges_key, ranges_miss, current_scroll_y, slot_specs, has_session) = {
             let v = self.view.read(cx);
             let Some(session) = get_session(v) else {
-                window.paint_quad(fill(bounds, theme.background));
-                return;
+                return TerminalBlocksPrepaintState {
+                    hitbox,
+                    slot_clip_bounds: bounds,
+                    slots: Vec::new(),
+                    ranges: Rc::new(Vec::new()),
+                    total_content_h: 0.0,
+                    has_session: false,
+                };
             };
+            let inline_slots = get_inline_slots(v);
             let key = (
                 session.blocks.len(),
                 session.blocks.iter().fold(0u64, |acc, b| {
@@ -724,21 +1141,54 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                         .wrapping_add(b.version)
                         .wrapping_add(u64::from(b.is_collapsed) << 32)
                 }),
+                slots_geometry_hash(inline_slots),
             );
-            if let Some(state) = get_scroll_state(v)
+            let (ranges_rc, total_h, miss) = if let Some(state) = get_scroll_state(v)
                 && state.cached_ranges.key == key
                 && !state.cached_ranges.ranges.is_empty()
             {
                 (
                     state.cached_ranges.ranges.clone(),
                     state.cached_ranges.total_h,
-                    key,
                     false,
                 )
             } else {
-                let (ranges, total_h) = compute_block_ranges(&session.blocks);
-                (Rc::new(ranges), total_h, key, true)
-            }
+                let (ranges, total_h) =
+                    compute_block_ranges_with_slots(&session.blocks, inline_slots);
+                (Rc::new(ranges), total_h, true)
+            };
+
+            let viewport_h = f64::from(f32::from(bounds.size.height)).max(1.0);
+            let max_scroll_y = (total_h - viewport_h).max(0.0);
+            let scroll_y = get_scroll_state(v).map_or(0.0, |s| {
+                if s.scroll_to_bottom_pending {
+                    max_scroll_y
+                } else {
+                    s.current_scroll_y.clamp(0.0, max_scroll_y)
+                }
+            });
+
+            let specs: Vec<(u64, f64, usize, RenderTerminalInlineQuoteFn)> = inline_slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot_idx, slot)| {
+                    let b_idx = session
+                        .blocks
+                        .iter()
+                        .position(|b| b.id == slot.block.block_id)?;
+                    let block = &session.blocks[b_idx];
+                    let range = ranges_rc.get(b_idx)?;
+                    let y_rel = slot_y_offset_in_block(block, slot_idx, inline_slots)?;
+                    Some((
+                        slot.block.id,
+                        range.y_start + y_rel,
+                        slot.block.height_in_lines.max(1),
+                        slot.render.clone(),
+                    ))
+                })
+                .collect();
+
+            (ranges_rc, total_h, key, miss, scroll_y, specs, true)
         };
 
         let viewport_h = f64::from(f32::from(bounds.size.height)).max(1.0);
@@ -746,9 +1196,9 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             (f64::from(f32::from(bounds.size.width)) - f64::from(HORIZONTAL_PAD * 2.0)).max(1.0);
         let max_scroll_y = (total_content_h - viewport_h).max(0.0);
 
-        let max_scroll_x = self.view.update(cx, |this, _| {
+        self.view.update(cx, |this, _| {
             let Some(state) = get_scroll_state_mut(this) else {
-                return 0.0;
+                return;
             };
             if ranges_miss {
                 state.cached_ranges.ranges = ranges_rc.clone();
@@ -774,8 +1224,126 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             if state.current_scroll_x > max_x {
                 state.current_scroll_x = max_x;
             }
-            max_x
         });
+
+        let slot_clip_bounds = if let Some((_, sticky_offset_y)) =
+            sticky_header_range(&ranges_rc, current_scroll_y)
+        {
+            let clip_top = (sticky_offset_y + HEADER_HEIGHT + BORDER_HEIGHT).max(0.0);
+            let next_h = (f32::from(bounds.size.height) - clip_top).max(0.0);
+            Bounds::new(
+                point(bounds.origin.x, bounds.origin.y + px(clip_top)),
+                size(bounds.size.width, px(next_h)),
+            )
+        } else {
+            bounds
+        };
+
+        let mut prepared_slots = Vec::new();
+        if !slot_specs.is_empty() {
+            let slot_x = bounds.origin.x + px(SLOT_LEFT_OFFSET);
+            let slot_width =
+                (bounds.size.width - px(SLOT_LEFT_OFFSET + SLOT_RIGHT_PAD)).max(px(40.0));
+            let mut resized: Vec<(u64, usize)> = Vec::new();
+
+            for (slot_id, abs_y, height_in_lines, render_fn) in slot_specs {
+                let slot_y = abs_y - current_scroll_y;
+                let slot_h_f = height_in_lines as f32 * LINE_HEIGHT;
+                if slot_y + f64::from(slot_h_f) < 0.0 || slot_y >= viewport_h {
+                    continue;
+                }
+
+                let mut el = render_fn(window, cx);
+                let measured = el.layout_as_root(
+                    size(
+                        AvailableSpace::Definite(slot_width),
+                        AvailableSpace::MinContent,
+                    ),
+                    window,
+                    cx,
+                );
+                let needed_lines =
+                    ((f32::from(measured.height) / LINE_HEIGHT).ceil() as usize).max(1);
+                if needed_lines != height_in_lines {
+                    resized.push((slot_id, needed_lines));
+                }
+
+                let alloc_h = px(slot_h_f);
+                let origin = point(slot_x, bounds.origin.y + px(slot_y as f32));
+                window.with_content_mask(Some(ContentMask { bounds: slot_clip_bounds }), |window| {
+                    el.prepaint_as_root(
+                        origin,
+                        size(
+                            AvailableSpace::Definite(slot_width),
+                            AvailableSpace::Definite(alloc_h),
+                        ),
+                        window,
+                        cx,
+                    );
+                });
+                prepared_slots.push(PreparedTerminalSlot {
+                    bounds: Bounds::new(origin, size(slot_width, alloc_h))
+                        .intersect(&slot_clip_bounds),
+                    icon_origin: point(bounds.origin.x + px(QUOTE_ICON_LEFT), origin.y),
+                    element: el,
+                });
+            }
+
+            if !resized.is_empty() {
+                let view = self.view.clone();
+                let on_resize_slot = self.on_resize_slot.clone();
+                cx.defer(move |cx| {
+                    view.update(cx, |v, cx| {
+                        for (id, h) in resized {
+                            on_resize_slot(v, id, h, cx);
+                        }
+                    });
+                });
+            }
+        }
+
+        TerminalBlocksPrepaintState {
+            hitbox,
+            slot_clip_bounds,
+            slots: prepared_slots,
+            ranges: ranges_rc,
+            total_content_h,
+            has_session,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint_state: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let theme = self.theme;
+        if !prepaint_state.has_session {
+            window.paint_quad(fill(bounds, theme.background));
+            return;
+        }
+        let hitbox = &prepaint_state.hitbox;
+        let get_session = self.get_session;
+        let get_scroll_state = self.get_scroll_state;
+        let get_scroll_state_mut = self.get_scroll_state_mut;
+        let get_inline_slots = self.get_inline_slots;
+        let ranges_rc = prepaint_state.ranges.clone();
+        let total_content_h = prepaint_state.total_content_h;
+
+        let viewport_h = f64::from(f32::from(bounds.size.height)).max(1.0);
+        let code_viewport_w =
+            (f64::from(f32::from(bounds.size.width)) - f64::from(HORIZONTAL_PAD * 2.0)).max(1.0);
+        let max_scroll_y = (total_content_h - viewport_h).max(0.0);
+        let max_scroll_x = {
+            let v = self.view.read(cx);
+            get_scroll_state(v)
+                .map_or(0.0, |s| (s.max_line_width - code_viewport_w).max(0.0))
+        };
 
         // 1. Scroll wheel / trackpad listener
         let view_scroll = self.view.clone();
@@ -884,6 +1452,8 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
         let view_down = self.view.clone();
         let down_hitbox = hitbox.clone();
         let down_ranges = ranges_rc.clone();
+        let slot_bounds_for_click: Vec<Bounds<Pixels>> =
+            prepaint_state.slots.iter().map(|s| s.bounds).collect();
         let on_toggle_collapse = self.on_toggle_collapse.clone();
         let on_copy_block = self.on_copy_block.clone();
         let self_input_focus = self.input_focus.clone();
@@ -891,6 +1461,12 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             if phase != DispatchPhase::Bubble
                 || event.button != MouseButton::Left
                 || !down_hitbox.is_hovered(window)
+            {
+                return;
+            }
+            if slot_bounds_for_click
+                .iter()
+                .any(|b| b.contains(&event.position))
             {
                 return;
             }
@@ -958,6 +1534,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             if let Some(cache) = shape_cache {
                 let pt = {
                     let v = view_down.read(cx);
+                    let slots = get_inline_slots(v);
                     get_session(v).and_then(|session| {
                         let mut cache_ref = cache.borrow_mut();
                         hit_test_terminal_position(
@@ -965,6 +1542,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                             bounds,
                             &down_ranges,
                             session,
+                            slots,
                             current_scroll_y,
                             current_scroll_x,
                             &mut cache_ref,
@@ -992,24 +1570,28 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                     TerminalPoint::new(pt.block_idx, pt.line_idx, range.start);
                                 let base_end =
                                     TerminalPoint::new(pt.block_idx, pt.line_idx, range.end);
-                                state.selection = Some(TerminalSelection {
+                                let sel = TerminalSelection {
                                     anchor: base_start,
                                     head: base_end,
-                                });
+                                };
+                                state.output_selection_armed = !sel.is_empty();
+                                state.selection = Some(sel);
                                 state.selection_mode = TerminalSelectionMode::Word {
                                     base_start,
                                     base_end,
                                 };
                             }
                             n if n >= 3 => {
-                                state.selection = Some(TerminalSelection {
+                                let sel = TerminalSelection {
                                     anchor: TerminalPoint::new(pt.block_idx, pt.line_idx, 0),
                                     head: TerminalPoint::new(
                                         pt.block_idx,
                                         pt.line_idx,
                                         line_text.len(),
                                     ),
-                                });
+                                };
+                                state.output_selection_armed = !sel.is_empty();
+                                state.selection = Some(sel);
                                 state.selection_mode = TerminalSelectionMode::Line {
                                     base_block: pt.block_idx,
                                     base_line: pt.line_idx,
@@ -1020,12 +1602,15 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                 if event.modifiers.shift
                                     && let Some(prev) = state.selection
                                 {
-                                    state.selection = Some(TerminalSelection {
+                                    let sel = TerminalSelection {
                                         anchor: prev.anchor,
                                         head: pt,
-                                    });
+                                    };
+                                    state.output_selection_armed = !sel.is_empty();
+                                    state.selection = Some(sel);
                                 } else {
                                     state.selection = Some(TerminalSelection::caret(pt));
+                                    state.output_selection_armed = false;
                                 }
                             }
                         }
@@ -1081,6 +1666,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     let prefer_down = anchor_pt.is_none_or(|a| target_block >= a.block_idx);
                     let pt = {
                         let v = view_move.read(cx);
+                        let slots = get_inline_slots(v);
                         get_session(v).and_then(|session| {
                             let mut cache_ref = cache.borrow_mut();
                             hit_test_terminal_position(
@@ -1088,6 +1674,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                 bounds,
                                 &move_ranges,
                                 session,
+                                slots,
                                 current_scroll_y,
                                 current_scroll_x,
                                 &mut cache_ref,
@@ -1165,6 +1752,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                             ),
                                         }
                                     };
+                                    state.output_selection_armed = !sel.is_empty();
                                     state.selection = Some(sel);
                                     // Auto-scroll
                                     if event.position.y < bounds.origin.y {
@@ -1194,6 +1782,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                     return;
                                 }
                             };
+                            state.output_selection_armed = !next_sel.is_empty();
                             state.selection = Some(next_sel);
                             if event.position.y < bounds.origin.y {
                                 let overscroll =
@@ -1439,10 +2028,34 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
 
         {
             let v = self.view.read(cx);
+            let inline_slots = get_inline_slots(v);
             let search_state = get_scroll_state(v)
                 .filter(|s| s.search_open && !s.search_matches.is_empty())
                 .map(|s| (&s.search_matches[..], s.active_search_match));
             if let Some(session) = get_session(v) {
+                let resolved_quote_highlights: Vec<ResolvedQuoteHighlight> = inline_slots
+                    .iter()
+                    .filter_map(|slot| {
+                        let s_idx = session
+                            .blocks
+                            .iter()
+                            .position(|b| b.id == slot.highlight.start_block_id)?;
+                        let e_idx = session
+                            .blocks
+                            .iter()
+                            .position(|b| b.id == slot.highlight.end_block_id)?;
+                        ((s_idx, slot.highlight.start_line_idx)
+                            <= (e_idx, slot.highlight.end_line_idx))
+                        .then_some(ResolvedQuoteHighlight {
+                            start_block_idx: s_idx,
+                            start_line_idx: slot.highlight.start_line_idx,
+                            start_col: slot.highlight.start_col,
+                            end_block_idx: e_idx,
+                            end_line_idx: slot.highlight.end_line_idx,
+                            end_col: slot.highlight.end_col,
+                        })
+                    })
+                    .collect();
                 let mut cache_ref = shape_cache.borrow_mut();
 
                 if let Some((sticky_range, offset_y)) =
@@ -1531,15 +2144,14 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     // Body lines
                     if !block.is_collapsed && !block.lines.is_empty() {
                         let lines_y_start = range.y_start + f64::from(HEADER_HEIGHT + BODY_PAD_TOP);
-                        let first_line = ((viewport_top - lines_y_start) / f64::from(LINE_HEIGHT))
-                            .floor()
-                            .max(0.0) as usize;
-                        let last_line = ((viewport_bottom - lines_y_start) / f64::from(LINE_HEIGHT))
-                            .ceil()
-                            .max(0.0) as usize;
-                        let last_line = last_line.min(block.lines.len());
+                        let line_range = visible_line_range_in_block(
+                            block,
+                            viewport_top - lines_y_start,
+                            viewport_bottom - lines_y_start,
+                            inline_slots,
+                        );
 
-                        for line_idx in first_line..last_line {
+                        for line_idx in line_range {
                             let line = &block.lines[line_idx];
                             let shaped = if let Some(cached) =
                                 cache_ref.get(block.id, line_idx, block.version, theme.is_dark)
@@ -1602,14 +2214,46 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                             } else {
                                 Vec::new()
                             };
+                            let mut quote_x_ranges = Vec::new();
+                            if !resolved_quote_highlights.is_empty() {
+                                let cur = (range.block_idx, line_idx);
+                                for qh in &resolved_quote_highlights {
+                                    if cur < (qh.start_block_idx, qh.start_line_idx)
+                                        || cur > (qh.end_block_idx, qh.end_line_idx)
+                                    {
+                                        continue;
+                                    }
+                                    let from_col =
+                                        if cur == (qh.start_block_idx, qh.start_line_idx) {
+                                            clamp_char_boundary(&line.raw_text, qh.start_col)
+                                        } else {
+                                            0
+                                        };
+                                    let to_col = if cur == (qh.end_block_idx, qh.end_line_idx) {
+                                        clamp_char_boundary(&line.raw_text, qh.end_col)
+                                    } else {
+                                        line.raw_text.len()
+                                    };
+                                    let x1 = shaped.x_for_index(from_col);
+                                    let mut x2 = shaped.x_for_index(to_col);
+                                    if cur < (qh.end_block_idx, qh.end_line_idx) {
+                                        x2 += px(6.0);
+                                    }
+                                    if x2 > x1 {
+                                        quote_x_ranges.push((x1, x2));
+                                    }
+                                }
+                            }
                             let line_y = bounds.origin.y
-                                + px((lines_y_start + line_idx as f64 * f64::from(LINE_HEIGHT)
+                                + px((range.y_start
+                                    + line_y_offset_in_block(block, line_idx, inline_slots)
                                     - current_scroll_y)
                                     as f32);
                             prepared_lines.push(PreparedLine {
                                 y_top: line_y,
                                 shaped,
                                 sel_x_range,
+                                quote_x_ranges,
                                 search_x_ranges,
                             });
                         }
@@ -1674,6 +2318,16 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                         theme.selection_background,
                     ));
                 }
+                for &(x1, x2) in &pl.quote_x_ranges {
+                    let q_bounds =
+                        Bounds::new(point(text_origin_x + x1, pl.y_top), size(x2 - x1, line_h));
+                    window.paint_quad(fill(q_bounds, gpui::rgba(0xffc79936)));
+                    let ul_bounds = Bounds::new(
+                        point(text_origin_x + x1, pl.y_top + line_h - px(1.5)),
+                        size(x2 - x1, px(1.5)),
+                    );
+                    window.paint_quad(fill(ul_bounds, gpui::rgba(0xffc799b8)));
+                }
                 let _ = pl.shaped.paint(
                     point(text_origin_x, pl.y_top),
                     line_h,
@@ -1681,6 +2335,42 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     None,
                     window,
                     cx,
+                );
+            }
+
+            // Inline quote slots + left `❝` marker (clipped below sticky header)
+            if !prepaint_state.slots.is_empty() {
+                let icon_run = TextRun {
+                    len: "❝".len(),
+                    font: ui_font.clone().bold(),
+                    color: gpui::rgba(0xffc799ff).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let icon_shaped = window.text_system().shape_line(
+                    SharedString::from("❝"),
+                    px(11.0),
+                    &[icon_run],
+                    None,
+                );
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: prepaint_state.slot_clip_bounds,
+                    }),
+                    |window| {
+                        for slot in &mut prepaint_state.slots {
+                            let _ = icon_shaped.paint(
+                                slot.icon_origin,
+                                line_h,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            slot.element.paint(window, cx);
+                        }
+                    },
                 );
             }
 
@@ -1867,10 +2557,20 @@ struct PreparedHeader {
     status_shaped: ShapedLine,
 }
 
+struct ResolvedQuoteHighlight {
+    start_block_idx: usize,
+    start_line_idx: usize,
+    start_col: usize,
+    end_block_idx: usize,
+    end_line_idx: usize,
+    end_col: usize,
+}
+
 struct PreparedLine {
     y_top: Pixels,
     shaped: ShapedLine,
     sel_x_range: Option<(Pixels, Pixels)>,
+    quote_x_ranges: Vec<(Pixels, Pixels)>,
     search_x_ranges: Vec<(Pixels, Pixels, bool)>,
 }
 
@@ -2154,6 +2854,7 @@ fn hit_test_terminal_position(
     bounds: Bounds<Pixels>,
     ranges: &[BlockRange],
     session: &BlockTerminalSession,
+    slots: &[TerminalInlineQuoteSlot],
     current_scroll_y: f64,
     current_scroll_x: f64,
     cache: &mut TerminalShapeCache,
@@ -2196,11 +2897,8 @@ fn hit_test_terminal_position(
     let line_idx = if rel_y < lines_y_start {
         0
     } else {
-        ((rel_y - lines_y_start) / f64::from(LINE_HEIGHT))
-            .floor()
-            .max(0.0) as usize
-    }
-    .min(block.lines.len() - 1);
+        line_idx_for_body_y(block, rel_y - lines_y_start, slots)
+    };
 
     let line = &block.lines[line_idx];
     let rel_x =
