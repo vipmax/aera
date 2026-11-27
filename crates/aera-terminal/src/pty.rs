@@ -34,7 +34,18 @@ impl PtySession {
         rows: u16,
         event_tx: async_channel::Sender<PtyEvent>,
     ) -> Result<Self, String> {
-        Self::spawn_with_env(working_dir, cols, rows, event_tx, &[])
+        Self::spawn_with_shell_and_env(working_dir, cols, rows, event_tx, &[], None)
+    }
+
+    /// Spawns an interactive shell in `working_dir` with an optional shell override.
+    pub fn spawn_with_shell(
+        working_dir: &Path,
+        cols: u16,
+        rows: u16,
+        event_tx: async_channel::Sender<PtyEvent>,
+        shell_override: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::spawn_with_shell_and_env(working_dir, cols, rows, event_tx, &[], shell_override)
     }
 
     /// Spawns an interactive shell in `working_dir` with initial `(cols, rows)` and extra env vars.
@@ -44,6 +55,18 @@ impl PtySession {
         rows: u16,
         event_tx: async_channel::Sender<PtyEvent>,
         extra_env: &[(&str, &str)],
+    ) -> Result<Self, String> {
+        Self::spawn_with_shell_and_env(working_dir, cols, rows, event_tx, extra_env, None)
+    }
+
+    /// Spawns an interactive shell with custom env vars and an optional shell executable override.
+    pub fn spawn_with_shell_and_env(
+        working_dir: &Path,
+        cols: u16,
+        rows: u16,
+        event_tx: async_channel::Sender<PtyEvent>,
+        extra_env: &[(&str, &str)],
+        shell_override: Option<&str>,
     ) -> Result<Self, String> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -55,7 +78,11 @@ impl PtySession {
             })
             .map_err(|err| format!("failed to open pty: {err}"))?;
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
+        let shell = shell_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned()));
         let mut cmd = CommandBuilder::new(&shell);
         cmd.arg("-l");
         if working_dir.exists() {

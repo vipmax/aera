@@ -16,7 +16,7 @@ pub use block_element::{
     TerminalQuoteHighlightRange, TerminalQuoteSelection,
 };
 pub use color::TerminalTheme;
-pub use panel::{TerminalDisplayMode, TerminalPanel, TerminalPanelEvent};
+pub use panel::{TerminalDisplayMode, TerminalOptions, TerminalPanel, TerminalPanelEvent};
 
 pub(crate) fn clamp_finite_f64(value: f64, min: f64, max: f64) -> f64 {
     let lo = if min.is_finite() { min } else { 0.0 };

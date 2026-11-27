@@ -70,6 +70,24 @@ pub enum TerminalDisplayMode {
     Interactive,
 }
 
+/// Configurable defaults for [`TerminalPanel`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalOptions {
+    pub default_display_mode: TerminalDisplayMode,
+    pub font_size: f32,
+    pub shell: Option<String>,
+}
+
+impl Default for TerminalOptions {
+    fn default() -> Self {
+        Self {
+            default_display_mode: TerminalDisplayMode::MultiBuffer,
+            font_size: 12.0,
+            shell: None,
+        }
+    }
+}
+
 /// A single terminal tab owning both a persistent MultiBuffer session and an Interactive PTY.
 pub struct TerminalTab {
     pub id: u64,
@@ -89,6 +107,7 @@ pub struct TerminalTab {
     pub interactive_running: bool,
     pub interactive_exit_code: Option<i32>,
     pub inline_quote_slots: Vec<TerminalInlineQuoteSlot>,
+    pub shell_override: Option<String>,
     sync_flush_generation: u64,
 }
 
@@ -103,15 +122,28 @@ impl std::fmt::Debug for TerminalTab {
 
 impl TerminalTab {
     pub fn new(working_dir: PathBuf, cx: &mut Context<TerminalPanel>) -> Self {
+        Self::new_with_options(working_dir, &TerminalOptions::default(), cx)
+    }
+
+    pub fn new_with_options(
+        working_dir: PathBuf,
+        options: &TerminalOptions,
+        cx: &mut Context<TerminalPanel>,
+    ) -> Self {
         let id = next_tab_id();
         let block_session = BlockTerminalSession::new(working_dir);
         let rx = block_session.event_rx.clone();
         Self::spawn_block_listener(id, rx, cx);
 
-        Self {
+        let mut interactive_state = InteractiveState::default();
+        if options.font_size.is_finite() {
+            interactive_state.font_size = options.font_size.clamp(9.0, 24.0);
+        }
+
+        let mut tab = Self {
             id,
             custom_title: None,
-            display_mode: TerminalDisplayMode::MultiBuffer,
+            display_mode: options.default_display_mode,
             block_session,
             block_view_state: BlockViewState::default(),
             input_focus: cx.focus_handle(),
@@ -121,12 +153,17 @@ impl TerminalTab {
             interactive_rx: None,
             interactive_screen: TerminalScreen::new(100, 30),
             interactive_parser: vte::Parser::new(),
-            interactive_state: InteractiveState::default(),
+            interactive_state,
             interactive_running: false,
             interactive_exit_code: None,
             inline_quote_slots: Vec::new(),
+            shell_override: options.shell.clone(),
             sync_flush_generation: 0,
+        };
+        if tab.display_mode == TerminalDisplayMode::Interactive {
+            tab.ensure_interactive_started(cx);
         }
+        tab
     }
 
     fn spawn_block_listener(
@@ -198,7 +235,13 @@ impl TerminalTab {
         let (tx, rx) = async_channel::unbounded();
         let cols = u16::try_from(self.interactive_screen.cols).unwrap_or(100);
         let rows = u16::try_from(self.interactive_screen.rows).unwrap_or(30);
-        if let Ok(pty) = PtySession::spawn(&self.block_session.current_directory, cols, rows, tx) {
+        if let Ok(pty) = PtySession::spawn_with_shell(
+            &self.block_session.current_directory,
+            cols,
+            rows,
+            tx,
+            self.shell_override.as_deref(),
+        ) {
             let tab_id = self.id;
             self.interactive_pty = Some(pty);
             self.interactive_rx = Some(rx.clone());
@@ -327,6 +370,7 @@ pub struct TerminalPanel {
     pub active_tab_id: u64,
     pub working_dir: PathBuf,
     pub theme: TerminalTheme,
+    pub options: TerminalOptions,
     pub focus_handle: FocusHandle,
     pub inline_quote_enabled: bool,
     pub pending_inline_focus: Option<FocusHandle>,
@@ -346,13 +390,23 @@ impl std::fmt::Debug for TerminalPanel {
 
 impl TerminalPanel {
     pub fn new(working_dir: PathBuf, theme: TerminalTheme, cx: &mut Context<Self>) -> Self {
-        let initial_tab = TerminalTab::new(working_dir.clone(), cx);
+        Self::new_with_options(working_dir, theme, TerminalOptions::default(), cx)
+    }
+
+    pub fn new_with_options(
+        working_dir: PathBuf,
+        theme: TerminalTheme,
+        options: TerminalOptions,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_tab = TerminalTab::new_with_options(working_dir.clone(), &options, cx);
         let active_tab_id = initial_tab.id;
         Self {
             tabs: vec![initial_tab],
             active_tab_id,
             working_dir,
             theme,
+            options,
             focus_handle: cx.focus_handle(),
             inline_quote_enabled: false,
             pending_inline_focus: None,
@@ -543,6 +597,29 @@ impl TerminalPanel {
         cx.notify();
     }
 
+    pub fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
+        if !font_size.is_finite() {
+            return;
+        }
+        let clamped = font_size.clamp(9.0, 24.0);
+        self.options.font_size = clamped;
+        for tab in &mut self.tabs {
+            tab.interactive_state.font_size = clamped;
+        }
+        cx.notify();
+    }
+
+    pub fn set_default_display_mode(&mut self, mode: TerminalDisplayMode) {
+        self.options.default_display_mode = mode;
+    }
+
+    pub fn set_shell(&mut self, shell: Option<String>) {
+        self.options.shell = shell.clone();
+        for tab in &mut self.tabs {
+            tab.shell_override = shell.clone();
+        }
+    }
+
     pub fn set_working_dir(&mut self, working_dir: PathBuf) {
         self.working_dir = working_dir.clone();
         for tab in &mut self.tabs {
@@ -553,7 +630,7 @@ impl TerminalPanel {
     }
 
     pub fn create_tab(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let tab = TerminalTab::new(self.working_dir.clone(), cx);
+        let tab = TerminalTab::new_with_options(self.working_dir.clone(), &self.options, cx);
         let id = tab.id;
         let focus = tab.input_focus.clone();
         self.tabs.push(tab);
@@ -745,6 +822,7 @@ impl TerminalPanel {
                     .min_w(px(40.0))
                     .max_w(px(140.0))
                     .text_size(px(11.0))
+                    .line_height(px(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .track_focus(&self.rename_focus)
@@ -778,7 +856,9 @@ impl TerminalPanel {
                     .into_any_element()
             } else {
                 div()
+                    .min_w_0()
                     .text_size(px(11.0))
+                    .line_height(px(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if is_active {
                         theme.foreground
@@ -793,22 +873,28 @@ impl TerminalPanel {
             let mut pill = div()
                 .id(("term-tab", tab_id))
                 .group("term-tab")
-                .h(px(21.0))
+                .h(px(22.0))
                 .max_w(px(150.0))
-                .px(px(6.0))
+                .pl(px(8.0))
+                .pr(px(4.0))
                 .rounded(px(5.0))
-                .when(is_renaming, |el| el.bg(theme.gutter_foreground.alpha(0.18)))
+                .when(is_renaming, |el| el.bg(theme.foreground.alpha(0.12)))
+                .when(is_active && !is_renaming, |el| {
+                    el.bg(theme.foreground.alpha(0.08))
+                })
                 .hover(|s| {
-                    if !is_active {
-                        s.bg(theme.gutter_foreground.alpha(0.10))
-                    } else {
+                    if is_renaming {
                         s
+                    } else if is_active {
+                        s.bg(theme.foreground.alpha(0.10))
+                    } else {
+                        s.bg(theme.foreground.alpha(0.05))
                     }
                 })
                 .cursor(CursorStyle::PointingHand)
                 .flex()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(4.0))
                 .flex_shrink_0()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -841,8 +927,8 @@ impl TerminalPanel {
                 .justify_center()
                 .child(
                     div()
-                        .w(px(5.5))
-                        .h(px(5.5))
+                        .w(px(6.0))
+                        .h(px(6.0))
                         .rounded(px(3.0))
                         .bg(dot_color)
                         .when(can_close, |el| {

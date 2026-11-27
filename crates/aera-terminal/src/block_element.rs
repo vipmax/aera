@@ -1471,7 +1471,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
 
                 state.last_event_time = Some(now);
                 state.last_scroll_activity = Some(now);
-                window.request_animation_frame();
+                cx.notify();
                 cx.stop_propagation();
             });
         });
@@ -1896,7 +1896,6 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     return;
                 };
                 let mut changed = false;
-                let mut hover_btn_changed = false;
                 if state.is_hovering_scrollbar != is_over_scrollbar {
                     state.is_hovering_scrollbar = is_over_scrollbar;
                     if is_over_scrollbar {
@@ -1907,13 +1906,12 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 if state.hovered_button != hovered_btn {
                     state.hovered_button = hovered_btn;
                     changed = true;
-                    hover_btn_changed = true;
                 }
                 if state.is_dragging_scrollbar {
                     if !event.dragging() {
                         state.is_dragging_scrollbar = false;
                         state.last_scroll_activity = Some(Instant::now());
-                        window.request_animation_frame();
+                        cx.notify();
                         return;
                     }
                     state.last_scroll_activity = Some(Instant::now());
@@ -1927,16 +1925,12 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     state.current_scroll_y = next_pos;
                     state.stick_to_bottom = next_pos >= max_scroll_y - 2.0;
                     state.last_frame_time = None;
-                    window.request_animation_frame();
+                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }
                 if changed {
-                    if hover_btn_changed {
-                        cx.notify();
-                    } else {
-                        window.request_animation_frame();
-                    }
+                    cx.notify();
                 }
             });
         });
