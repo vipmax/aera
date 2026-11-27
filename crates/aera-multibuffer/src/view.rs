@@ -1417,7 +1417,7 @@ impl MultiBufferView {
         let show_cursor = self.search_focus_handle.is_focused(window) && self.cursor_visible;
         let sel_bg = theme.selection_bg;
         let cursor_color = theme.cursor;
-        let font_size = px(12.0);
+        let font_size = px(theme.font_size);
         let ui_font = font("Menlo");
 
         let shaped_line = window.text_system().shape_line(

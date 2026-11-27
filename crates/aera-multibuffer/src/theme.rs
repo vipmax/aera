@@ -1,7 +1,7 @@
 use gpui::{Rgba, rgb, rgba};
 
 /// Color palette used to render [`crate::MultiBufferView`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MultiBufferTheme {
     pub bg_editor: Rgba,
     pub bg_file_header: Rgba,
