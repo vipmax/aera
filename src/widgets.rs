@@ -1,8 +1,9 @@
 //! Small reusable UI components.
 
 use gpui::{
-    App, ClickEvent, CursorStyle, ElementId, InteractiveElement, IntoElement, ParentElement, Rgba,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::*, px,
+    AnyView, App, ClickEvent, Context, CursorStyle, ElementId, InteractiveElement, IntoElement,
+    ParentElement, Render, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::*, px,
 };
 
 use crate::icons::{Icon, render_icon};
@@ -61,6 +62,38 @@ impl RenderOnce for ActionChip {
     }
 }
 
+#[derive(Debug)]
+struct IconTooltip {
+    text: SharedString,
+    theme: &'static Theme,
+}
+
+impl IconTooltip {
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "GPUI tooltip closures expect an AnyView directly"
+    )]
+    fn new(text: SharedString, theme: &'static Theme, cx: &mut App) -> AnyView {
+        cx.new(|_| Self { text, theme }).into()
+    }
+}
+
+impl Render for IconTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(5.0))
+            .bg(theme.card_bg())
+            .border_1()
+            .border_color(theme.card_border())
+            .text_xs()
+            .text_color(theme.foreground)
+            .child(self.text.clone())
+    }
+}
+
 /// A square button showing a single icon.
 #[derive(IntoElement)]
 pub struct IconButton {
@@ -72,6 +105,7 @@ pub struct IconButton {
     width: f32,
     height: f32,
     radius: f32,
+    tooltip: Option<(SharedString, &'static Theme)>,
     on_click: ClickHandler,
 }
 
@@ -92,6 +126,7 @@ impl IconButton {
             width: 24.0,
             height: 24.0,
             radius: 6.0,
+            tooltip: None,
             on_click: Box::new(on_click),
         }
     }
@@ -107,6 +142,12 @@ impl IconButton {
         self.width = width;
         self.height = height;
         self.radius = radius;
+        self
+    }
+
+    /// Optional hover tooltip label.
+    pub fn tooltip(mut self, text: impl Into<SharedString>, theme: &'static Theme) -> Self {
+        self.tooltip = Some((text.into(), theme));
         self
     }
 }
@@ -125,6 +166,9 @@ impl RenderOnce for IconButton {
             .justify_center()
             .cursor(CursorStyle::PointingHand)
             .hover(move |style| style.bg(hover_bg))
+            .when_some(self.tooltip, |el, (text, theme)| {
+                el.tooltip(move |_, cx| IconTooltip::new(text.clone(), theme, cx))
+            })
             .child(render_icon(self.icon, self.icon_size, self.color))
             .on_click(self.on_click)
     }

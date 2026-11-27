@@ -257,6 +257,16 @@ impl Database {
         self.save_app_state("window_bounds", &json)
     }
 
+    /// Loads serialized application settings JSON from `app_state`, if saved.
+    pub fn load_app_settings_json(&self) -> Result<Option<String>> {
+        self.load_app_state("app_settings")
+    }
+
+    /// Persists serialized application settings JSON into `app_state`.
+    pub fn save_app_settings_json(&mut self, json: &str) -> Result<()> {
+        self.save_app_state("app_settings", json)
+    }
+
     /// Loads saved agent sessions metadata (without `items_json`), most recently updated first.
     /// When `cwds` is non-empty, filters to sessions whose `cwd` matches any entry in `cwds`.
     pub fn load_agent_sessions(&self, cwds: &[String]) -> Result<Vec<SavedAgentSession>> {
@@ -903,6 +913,19 @@ mod tests {
         ];
         db.save_panels(&updated).expect("update");
         assert_eq!(db.load_panels().expect("reload"), Some(updated));
+    }
+
+    #[test]
+    fn saves_and_loads_app_settings_json() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        assert_eq!(db.load_app_settings_json().expect("empty"), None);
+
+        db.save_app_settings_json(r#"{"theme_id":"dracula"}"#)
+            .expect("save settings");
+        assert_eq!(
+            db.load_app_settings_json().expect("load").as_deref(),
+            Some(r#"{"theme_id":"dracula"}"#)
+        );
     }
 
     #[test]

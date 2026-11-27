@@ -6,7 +6,7 @@ default:
 
 # Run aera with release optimizations and debug symbols for tracing.
 dev:
-    cargo run --profile profiling
+    RUST_BACKTRACE=1 cargo run --profile profiling
 
 # Build the release binary (or another Cargo profile, e.g. `just build dist`).
 build profile="release":

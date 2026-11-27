@@ -11,6 +11,8 @@ mod history_view;
 mod icons;
 mod layout;
 mod panel;
+mod settings;
+mod settings_view;
 mod storage;
 mod theme;
 mod watcher;
@@ -24,6 +26,7 @@ use gpui::{
 use gpui_platform::application;
 
 use app::AeraApp;
+use settings::AppSettings;
 
 const WINDOW_SIZE: (f32, f32) = (1160.0, 760.0);
 const WINDOW_MIN_SIZE: (f32, f32) = (720.0, 420.0);
@@ -57,13 +60,21 @@ fn main() {
 
         app::init(cx);
 
-        let saved_bounds = storage::default_db_path()
-            .and_then(|p| storage::Database::open(&p).ok())
-            .and_then(|db| db.load_window_bounds().ok())
-            .flatten()
-            .filter(|b| {
-                b.x.is_finite() && b.y.is_finite() && b.width.is_finite() && b.height.is_finite()
-            });
+        let app_settings = AppSettings::load_or_default();
+        let saved_bounds = if app_settings.remember_window_bounds {
+            storage::default_db_path()
+                .and_then(|p| storage::Database::open(&p).ok())
+                .and_then(|db| db.load_window_bounds().ok())
+                .flatten()
+                .filter(|b| {
+                    b.x.is_finite()
+                        && b.y.is_finite()
+                        && b.width.is_finite()
+                        && b.height.is_finite()
+                })
+        } else {
+            None
+        };
         let bounds = match saved_bounds {
             Some(b) => Bounds::new(
                 point(px(b.x), px(b.y)),

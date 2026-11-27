@@ -13,17 +13,19 @@ pub enum PanelContent {
     Editor,
     Agent,
     Terminal,
+    Settings,
 }
 
 impl PanelContent {
     /// Every kind of content, in display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Changes,
         Self::Files,
         Self::History,
         Self::Editor,
         Self::Agent,
         Self::Terminal,
+        Self::Settings,
     ];
 
     /// Number of content kinds.
@@ -43,6 +45,7 @@ impl PanelContent {
             Self::Editor => "editor",
             Self::Agent => "agent",
             Self::Terminal => "terminal",
+            Self::Settings => "settings",
         }
     }
 
@@ -55,6 +58,7 @@ impl PanelContent {
             "editor" => Some(Self::Editor),
             "agent" => Some(Self::Agent),
             "terminal" => Some(Self::Terminal),
+            "settings" => Some(Self::Settings),
             _ => None,
         }
     }
@@ -67,6 +71,7 @@ impl PanelContent {
             Self::Editor => "Editor",
             Self::Agent => "Agent",
             Self::Terminal => "Terminal",
+            Self::Settings => "Settings",
         }
     }
 
@@ -78,6 +83,7 @@ impl PanelContent {
             Self::Editor => "Multi-buffer unified & split diff viewer",
             Self::Agent => "AI coding sessions & chat",
             Self::Terminal => "Integrated interactive shell terminal",
+            Self::Settings => "Themes, editor, terminal & workspace settings",
         }
     }
 
@@ -89,6 +95,7 @@ impl PanelContent {
             Self::Editor => Icon::Editor,
             Self::Agent => Icon::Agent,
             Self::Terminal => Icon::Terminal,
+            Self::Settings => Icon::Settings,
         }
     }
 
@@ -100,6 +107,7 @@ impl PanelContent {
             Self::Editor => 0x3B82F6,
             Self::Agent => 0xA855F7,
             Self::Terminal => 0x22C55E,
+            Self::Settings => 0x38BDF8,
         })
     }
 }

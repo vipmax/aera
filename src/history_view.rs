@@ -122,6 +122,7 @@ impl HistoryState {
 #[derive(Debug)]
 pub struct HistoryTooltip {
     text: SharedString,
+    theme: &'static Theme,
 }
 
 impl HistoryTooltip {
@@ -129,15 +130,15 @@ impl HistoryTooltip {
         clippy::new_ret_no_self,
         reason = "GPUI tooltip closures expect an AnyView directly"
     )]
-    pub fn new(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
+    pub fn new(text: impl Into<SharedString>, theme: &'static Theme, cx: &mut App) -> AnyView {
         let text = text.into();
-        cx.new(|_| Self { text }).into()
+        cx.new(|_| Self { text, theme }).into()
     }
 }
 
 impl Render for HistoryTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::default_theme();
+        let theme = self.theme;
         div()
             .px(px(8.0))
             .py(px(4.0))
@@ -493,7 +494,7 @@ pub fn render_history_row(
                             .text_size(px(10.0))
                             .text_color(theme.foreground.alpha(0.60))
                             .flex_shrink_0()
-                            .tooltip(move |_, cx| HistoryTooltip::new(count_tooltip.clone(), cx))
+                            .tooltip(move |_, cx| HistoryTooltip::new(count_tooltip.clone(), theme, cx))
                             .child(count_label),
                     ),
             )
@@ -600,7 +601,7 @@ pub fn render_history_row(
                             .whitespace_nowrap()
                             .when(!full_date_tip.is_empty(), |el| {
                                 let tip = full_date_tip.clone();
-                                el.tooltip(move |_, cx| HistoryTooltip::new(tip.clone(), cx))
+                                el.tooltip(move |_, cx| HistoryTooltip::new(tip.clone(), theme, cx))
                             })
                             .child(rel_time),
                     )
@@ -620,7 +621,7 @@ pub fn render_history_row(
                                     .text_color(meta_color)
                                     .flex_shrink_0()
                                     .tooltip(move |_, cx| {
-                                        HistoryTooltip::new(files_tooltip.clone(), cx)
+                                        HistoryTooltip::new(files_tooltip.clone(), theme, cx)
                                     })
                                     .child(files_changed.to_string()),
                             )
@@ -659,7 +660,7 @@ pub fn render_history_row(
                             .justify_center()
                             .cursor(CursorStyle::PointingHand)
                             .hover(|s| s.bg(theme.button_hover_bg()))
-                            .tooltip(|_, cx| HistoryTooltip::new("View commit details", cx))
+                            .tooltip(move |_, cx| HistoryTooltip::new("View commit details", theme, cx))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |ev, window, cx| {
                                 cx.stop_propagation();
@@ -914,6 +915,7 @@ pub fn render_commit_detail_popover(
                                                                         } else {
                                                                             "Copy Hash"
                                                                         },
+                                                                        theme,
                                                                         cx,
                                                                     )
                                                                 })
@@ -1026,6 +1028,7 @@ pub fn render_commit_detail_popover(
                                                         } else {
                                                             "Copy Message"
                                                         },
+                                                        theme,
                                                         cx,
                                                     )
                                                 })

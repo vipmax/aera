@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use aera_agent_chat::{
-    AgentPanel, AgentSessionStore, OpenedTerminalInlineQuote, SavedAgentSession,
+    AgentPanel, AgentSessionStore, ChatTheme, OpenedTerminalInlineQuote, SavedAgentSession,
     SessionPersistenceCallbacks, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
     agent_panel::WorktreeOption,
     text_input::{PromptInput, SubmitPrompt},
@@ -16,7 +16,8 @@ use aera_multibuffer::{
 };
 use aera_terminal::{
     LINE_HEIGHT as TERMINAL_LINE_HEIGHT, TerminalInlineQuoteBlock, TerminalInlineQuoteSlot,
-    TerminalPanel, TerminalPanelEvent, TerminalQuoteHighlightRange, TerminalTheme,
+    TerminalOptions, TerminalPanel, TerminalPanelEvent, TerminalQuoteHighlightRange,
+    TerminalTheme,
 };
 use gpui::{
     App, AppContext as _, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges,
@@ -45,6 +46,10 @@ use crate::history_view::{
 use crate::icons::Icon;
 use crate::layout::{DIVIDER_WIDTH, Layout, PanelId};
 use crate::panel::{EventHandler, PanelEvent, PanelView};
+use crate::settings::{
+    AppSettings, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT,
+    TerminalModeSetting, YamlSettingsBundle, chat_theme_from, multibuffer_theme_from,
+};
 use crate::storage::{AgentSessionDb, Database, default_db_path};
 use crate::theme::Theme;
 use crate::watcher::{RepoWatchEvent, RepoWatcher};
@@ -60,7 +65,8 @@ actions!(
         ToggleCenterPanel,
         ToggleRightPanel,
         ResetPanels,
-        GlobalSearch
+        GlobalSearch,
+        OpenSettings
     ]
 );
 
@@ -94,6 +100,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-3", ToggleRightPanel, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-0", ResetPanels, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-shift-f", GlobalSearch, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
     ]);
 }
 
@@ -107,6 +114,8 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("Toggle Center Panel", ToggleCenterPanel),
             MenuItem::action("Toggle Right Panel", ToggleRightPanel),
             MenuItem::action("Show All Panels", ResetPanels),
+            MenuItem::separator(),
+            MenuItem::action("Settings...", OpenSettings),
             MenuItem::separator(),
             MenuItem::action("Quit", Quit),
         ],
@@ -135,7 +144,10 @@ fn compute_vertical_thumb(vp_f: f32, max_f: f32, raw_cur: f32) -> Option<(f32, f
     Some((top_off, thumb_h))
 }
 
-fn render_scroll_overlay(handle: gpui::ScrollHandle) -> impl IntoElement {
+pub(crate) fn render_scroll_overlay(
+    handle: gpui::ScrollHandle,
+    color: gpui::Hsla,
+) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
@@ -153,7 +165,7 @@ fn render_scroll_overlay(handle: gpui::ScrollHandle) -> impl IntoElement {
             window.paint_quad(quad(
                 thumb_bounds,
                 Corners::all(px(3.0)),
-                gpui::hsla(0.0, 0.0, 0.75, 0.30),
+                color,
                 Edges::default(),
                 gpui::transparent_black(),
                 BorderStyle::default(),
@@ -198,10 +210,12 @@ fn panel_icon(id: PanelId, open: bool) -> Icon {
 }
 
 #[derive(Clone, Copy)]
-enum ScrollbarKind {
+pub(crate) enum ScrollbarKind {
     Changes,
     Files,
     History,
+    Settings,
+    SettingsTheme,
     BranchPopover,
     ProjectPopover,
 }
@@ -213,11 +227,30 @@ struct ReviewState {
     deletions: usize,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct SettingsStatusMessage {
+    pub(crate) text: String,
+    pub(crate) is_error: bool,
+}
+
 pub struct AeraApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) workspace: Workspace,
     pub(crate) theme: &'static Theme,
-    agent_store: Entity<AgentSessionStore>,
+    pub(crate) settings: AppSettings,
+    pub(crate) settings_search_open: bool,
+    pub(crate) settings_search_input: Entity<PromptInput>,
+    pub(crate) settings_shell_input: Entity<PromptInput>,
+    pub(crate) settings_theme_picker_open: bool,
+    pub(crate) settings_theme_scroll_handle: gpui::ScrollHandle,
+    pub(crate) settings_theme_scrollbar_visible: bool,
+    settings_theme_scrollbar_seq: usize,
+    pub(crate) settings_scroll_handle: gpui::ScrollHandle,
+    pub(crate) settings_scrollbar_visible: bool,
+    settings_scrollbar_seq: usize,
+    settings_return_state: Option<(PanelId, Option<PanelContent>, bool)>,
+    pub(crate) settings_status: Option<SettingsStatusMessage>,
+    pub(crate) agent_store: Entity<AgentSessionStore>,
     agent_panels: [Option<Entity<AgentPanel>>; 3],
     terminal_panels: [Option<Entity<TerminalPanel>>; 3],
     pub(crate) project_path: Option<PathBuf>,
@@ -283,12 +316,16 @@ impl AeraApp {
             .as_ref()
             .and_then(|db| db.load_recent_projects().ok())
             .unwrap_or_default();
-        let saved_current = db
-            .as_ref()
-            .and_then(|db| db.load_current_project().ok())
-            .flatten()
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir());
+        let settings = AppSettings::load_or_default();
+        let saved_current = if settings.restore_last_project {
+            db.as_ref()
+                .and_then(|db| db.load_current_project().ok())
+                .flatten()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+        } else {
+            None
+        };
         let project_path = saved_current.or_else(|| std::env::current_dir().ok());
         if let Some(ref p) = project_path {
             let s = p.to_string_lossy().to_string();
@@ -371,11 +408,17 @@ impl AeraApp {
         let repo_root = project_path.as_deref().and_then(crate::git::find_repo_root);
         let empty_mb = MultiBuffer::new();
         let display_map = Arc::new(DisplayMap::new(empty_mb.clone()));
-        let theme = Theme::default_theme();
-        let mut mb_theme = MultiBufferTheme::vesper();
-        mb_theme.bg_editor = theme.panel_bg();
-        mb_theme.bg_file_header = theme.panel_header_bg();
-        let multibuffer_theme = Arc::new(mb_theme);
+        let theme = settings.resolved_theme();
+        let multibuffer_theme = Arc::new(multibuffer_theme_from(
+            theme,
+            settings.editor_font_size,
+            settings.editor_line_height,
+        ));
+        let chat_theme = chat_theme_from(theme, multibuffer_theme.clone());
+        ChatTheme::set_global(chat_theme.clone(), cx);
+        agent_store.update(cx, |store, cx| {
+            store.set_theme(chat_theme, cx);
+        });
 
         let mut repo_watcher = None;
         let mut watcher_task = None;
@@ -485,8 +528,24 @@ impl AeraApp {
         })
         .detach();
 
+        let settings_search_input = cx.new(|cx| PromptInput::new("Search settings...", cx));
+        cx.observe(&settings_search_input, |_, _, cx| cx.notify())
+            .detach();
+
+        let settings_shell_input = cx.new(|cx| PromptInput::new("System default ($SHELL)", cx));
+        if !settings.terminal_shell.is_empty() {
+            let initial_shell = settings.terminal_shell.clone();
+            settings_shell_input.update(cx, |input, cx| input.set_value(initial_shell, cx));
+        }
+        cx.observe(&settings_shell_input, |_, _, cx| cx.notify())
+            .detach();
+        cx.subscribe(&settings_shell_input, |this, _, _: &SubmitPrompt, cx| {
+            this.apply_terminal_shell_from_input(cx);
+        })
+        .detach();
+
         let window_bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
-            if window.is_fullscreen() {
+            if window.is_fullscreen() || !this.settings.remember_window_bounds {
                 return;
             }
             let b = window.bounds();
@@ -508,10 +567,26 @@ impl AeraApp {
             }));
         });
 
+        let mut history = HistoryState::new(history_search_input);
+        history.graph_visible = settings.history_show_graph;
+
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             workspace: Workspace::load_or_default(),
             theme,
+            settings,
+            settings_search_open: false,
+            settings_search_input,
+            settings_shell_input,
+            settings_theme_picker_open: false,
+            settings_theme_scroll_handle: gpui::ScrollHandle::new(),
+            settings_theme_scrollbar_visible: false,
+            settings_theme_scrollbar_seq: 0,
+            settings_scroll_handle: gpui::ScrollHandle::new(),
+            settings_scrollbar_visible: false,
+            settings_scrollbar_seq: 0,
+            settings_return_state: None,
+            settings_status: None,
             agent_store,
             agent_panels: [None, None, None],
             terminal_panels: [None, None, None],
@@ -540,7 +615,7 @@ impl AeraApp {
             review_state: None,
             commit_diff: None,
             commit_diff_generation: 0,
-            history: HistoryState::new(history_search_input),
+            history,
             changes_search_open: false,
             changes_search_input,
             changes_scrollbar_visible: false,
@@ -580,7 +655,7 @@ impl AeraApp {
         app
     }
 
-    fn flash_scrollbar(&mut self, kind: ScrollbarKind, cx: &mut Context<Self>) {
+    pub(crate) fn flash_scrollbar(&mut self, kind: ScrollbarKind, cx: &mut Context<Self>) {
         let (vis, seq_ref) = match kind {
             ScrollbarKind::Changes => (
                 &mut self.changes_scrollbar_visible,
@@ -593,6 +668,14 @@ impl AeraApp {
             ScrollbarKind::History => (
                 &mut self.history.scrollbar_visible,
                 &mut self.history.scrollbar_seq,
+            ),
+            ScrollbarKind::Settings => (
+                &mut self.settings_scrollbar_visible,
+                &mut self.settings_scrollbar_seq,
+            ),
+            ScrollbarKind::SettingsTheme => (
+                &mut self.settings_theme_scrollbar_visible,
+                &mut self.settings_theme_scrollbar_seq,
             ),
             ScrollbarKind::BranchPopover => (
                 &mut self.branch_scrollbar_visible,
@@ -623,6 +706,14 @@ impl AeraApp {
                     ScrollbarKind::History => (
                         &mut this.history.scrollbar_visible,
                         this.history.scrollbar_seq,
+                    ),
+                    ScrollbarKind::Settings => (
+                        &mut this.settings_scrollbar_visible,
+                        this.settings_scrollbar_seq,
+                    ),
+                    ScrollbarKind::SettingsTheme => (
+                        &mut this.settings_theme_scrollbar_visible,
+                        this.settings_theme_scrollbar_seq,
                     ),
                     ScrollbarKind::BranchPopover => (
                         &mut this.branch_scrollbar_visible,
@@ -1214,11 +1305,22 @@ impl AeraApp {
         }
     }
 
+    fn terminal_options(&self) -> TerminalOptions {
+        TerminalOptions {
+            default_display_mode: self.settings.terminal_default_mode.into(),
+            font_size: self.settings.terminal_font_size,
+            shell: self.settings.terminal_shell_override(),
+        }
+    }
+
     fn create_terminal_entity(&self, cx: &mut Context<Self>) -> Entity<TerminalPanel> {
         let cwd = self.terminal_cwd();
         let term_theme = terminal_theme_from(self.theme);
-        let entity =
-            cx.new(|cx| TerminalPanel::new(cwd, term_theme, cx).with_inline_quote_enabled(true));
+        let term_options = self.terminal_options();
+        let entity = cx.new(|cx| {
+            TerminalPanel::new_with_options(cwd, term_theme, term_options, cx)
+                .with_inline_quote_enabled(true)
+        });
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&entity, |this, term_ent, ev: &TerminalPanelEvent, cx| match ev {
             TerminalPanelEvent::InlineQuoteRequested { .. } => {
@@ -1354,13 +1456,421 @@ impl AeraApp {
         cx.notify();
     }
 
+    fn settings_panel_slot(&self) -> Option<PanelId> {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| self.workspace.panel(id).content == Some(PanelContent::Settings))
+    }
+
+    fn is_settings_panel_visible(&self) -> bool {
+        self.settings_panel_slot()
+            .is_some_and(|id| self.workspace.panel(id).visible)
+    }
+
+    fn focus_settings_search(&self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.settings_search_open
+            && let Some(window) = window
+        {
+            let focus = self.settings_search_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    fn open_or_focus_settings_panel(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.settings_panel_slot() {
+            if !self.workspace.panel(id).visible {
+                self.workspace.toggle(id);
+                self.workspace.save();
+            }
+            self.focus_settings_search(window, cx);
+            cx.notify();
+            return;
+        }
+        self.open_settings_in_best_slot(window, cx);
+    }
+
+    fn toggle_settings_panel(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(id) = self.settings_panel_slot() {
+            if self.workspace.panel(id).visible {
+                if let Some((ret_id, prev_content, prev_visible)) = self.settings_return_state.take()
+                    && ret_id == id
+                {
+                    match prev_content {
+                        Some(prev) => self.workspace.select_content(id, prev),
+                        None => self.workspace.clear_content(id),
+                    }
+                    if self.workspace.panel(id).visible != prev_visible {
+                        self.workspace.toggle(id);
+                    }
+                } else {
+                    self.workspace.clear_content(id);
+                }
+                self.workspace.save();
+                cx.notify();
+                return;
+            }
+            self.workspace.toggle(id);
+            self.workspace.save();
+            self.focus_settings_search(window, cx);
+            cx.notify();
+            return;
+        }
+        self.open_settings_in_best_slot(window, cx);
+    }
+
+    fn open_settings_in_best_slot(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let slot = PanelId::ALL
+            .into_iter()
+            .filter(|&id| {
+                self.workspace.panel(id).visible && self.workspace.panel(id).content.is_none()
+            })
+            .min_by_key(|id| match id {
+                PanelId::Center => 0,
+                PanelId::Right => 1,
+                PanelId::Left => 2,
+            })
+            .or_else(|| {
+                [PanelId::Center, PanelId::Right, PanelId::Left]
+                    .into_iter()
+                    .find(|&id| self.workspace.panel(id).content.is_none())
+            })
+            .unwrap_or(PanelId::Center);
+
+        let prev_panel = self.workspace.panel(slot);
+        self.settings_return_state = Some((slot, prev_panel.content, prev_panel.visible));
+        self.workspace.select_content(slot, PanelContent::Settings);
+        if !self.workspace.panel(slot).visible {
+            self.workspace.toggle(slot);
+        }
+        self.workspace.save();
+        self.focus_settings_search(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn update_settings(
+        &mut self,
+        cx: &mut Context<Self>,
+        mutate: impl FnOnce(&mut AppSettings),
+    ) {
+        mutate(&mut self.settings);
+        self.settings = self.settings.clone().clamped();
+        self.settings.save();
+        self.apply_settings(cx);
+    }
+
+    fn apply_settings(&mut self, cx: &mut Context<Self>) {
+        self.theme = self.settings.resolved_theme();
+        let mb_theme = Arc::new(multibuffer_theme_from(
+            self.theme,
+            self.settings.editor_font_size,
+            self.settings.editor_line_height,
+        ));
+        self.multibuffer_theme = mb_theme.clone();
+
+        for editor in self.editor_panels.iter().flatten() {
+            editor.update(cx, |view, cx| view.set_theme(mb_theme.clone(), cx));
+        }
+        if let Some(review) = &self.review_state {
+            review
+                .view
+                .update(cx, |view, cx| view.set_theme(mb_theme.clone(), cx));
+        }
+        if let Some(commit_diff) = &self.commit_diff {
+            commit_diff
+                .view
+                .update(cx, |view, cx| view.set_theme(mb_theme.clone(), cx));
+        }
+        for gs in self.global_searches.iter().flatten() {
+            gs.view
+                .update(cx, |view, cx| view.set_theme(mb_theme.clone(), cx));
+        }
+        let chat_theme = chat_theme_from(self.theme, mb_theme);
+        ChatTheme::set_global(chat_theme.clone(), cx);
+        self.agent_store
+            .update(cx, |store, cx| store.set_theme(chat_theme, cx));
+
+        let term_theme = terminal_theme_from(self.theme);
+        let term_font_size = self.settings.terminal_font_size;
+        let term_mode: aera_terminal::TerminalDisplayMode =
+            self.settings.terminal_default_mode.into();
+        let term_shell = self.settings.terminal_shell_override();
+        for terminal in self.terminal_panels.iter().flatten() {
+            terminal.update(cx, |tp, cx| {
+                tp.set_theme(term_theme, cx);
+                tp.set_font_size(term_font_size, cx);
+                tp.set_default_display_mode(term_mode);
+                tp.set_shell(term_shell.clone());
+            });
+        }
+
+        self.history.graph_visible = self.settings.history_show_graph;
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_search_open = !self.settings_search_open;
+        if self.settings_search_open {
+            let focus = self.settings_search_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            self.settings_search_input
+                .update(cx, |input, cx| input.set_value("", cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_settings_search(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_search_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.focus_settings_search(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_all_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings = AppSettings::default();
+        self.settings.save();
+        self.settings_status = None;
+        self.settings_shell_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.agent_store.update(cx, |store, cx| {
+            store.set_avatar_size(aera_agent_chat::avatar_settings::DEFAULT_AVATAR_SIZE, cx);
+        });
+        self.apply_settings(cx);
+    }
+
+    pub(crate) fn clear_settings_status(&mut self, cx: &mut Context<Self>) {
+        self.settings_status = None;
+        cx.notify();
+    }
+
+    fn default_yaml_dialog_dir(&self) -> PathBuf {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let desktop = home.join("Desktop");
+            if desktop.is_dir() {
+                return desktop;
+            }
+            if home.is_dir() {
+                return home;
+            }
+        }
+        self.project_path
+            .clone()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub(crate) fn export_settings_yaml(&mut self, cx: &mut Context<Self>) {
+        let avatar_size = self.agent_store.read(cx).avatar_size();
+        let yaml = self.settings.to_yaml(Some(avatar_size));
+        let dir = self.default_yaml_dialog_dir();
+        let rx = cx.prompt_for_new_path(&dir, Some("aera-settings.yaml"));
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let write_path = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(&write_path, yaml) })
+                .await;
+            let file_label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map_or_else(|| path.display().to_string(), ToString::to_string);
+            let _ = this.update(cx, |app, cx| {
+                app.settings_status = Some(match result {
+                    Ok(()) => SettingsStatusMessage {
+                        text: format!("Exported settings to {file_label}"),
+                        is_error: false,
+                    },
+                    Err(err) => SettingsStatusMessage {
+                        text: format!("Failed to export YAML: {err}"),
+                        is_error: true,
+                    },
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn import_settings_yaml(&mut self, cx: &mut Context<Self>) {
+        self.settings_status = None;
+        cx.notify();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import Settings (YAML)".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let read_path = path.clone();
+            let read_res = cx
+                .background_executor()
+                .spawn(async move { std::fs::read_to_string(&read_path) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| match read_res {
+                Ok(raw) => match AppSettings::from_yaml(&raw) {
+                    Ok(bundle) => app.apply_imported_yaml_bundle(bundle, &path, cx),
+                    Err(err) => {
+                        app.settings_status = Some(SettingsStatusMessage {
+                            text: format!("Invalid YAML: {err}"),
+                            is_error: true,
+                        });
+                        cx.notify();
+                    }
+                },
+                Err(err) => {
+                    app.settings_status = Some(SettingsStatusMessage {
+                        text: format!("Failed to read file: {err}"),
+                        is_error: true,
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_imported_yaml_bundle(
+        &mut self,
+        bundle: YamlSettingsBundle,
+        source_path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = bundle.settings.clamped();
+        self.settings.save();
+        let shell = self.settings.terminal_shell.clone();
+        self.settings_shell_input
+            .update(cx, |input, cx| input.set_value(shell, cx));
+        if let Some(avatar_size) = bundle.agent_avatar_size {
+            self.agent_store.update(cx, |store, cx| {
+                store.set_avatar_size(avatar_size, cx);
+            });
+        }
+        let file_label = source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| source_path.display().to_string(), ToString::to_string);
+        self.settings_status = Some(SettingsStatusMessage {
+            text: format!("Imported settings from {file_label}"),
+            is_error: false,
+        });
+        self.apply_settings(cx);
+    }
+
+    pub(crate) fn set_theme_id(&mut self, theme_id: &str, cx: &mut Context<Self>) {
+        let id = theme_id.to_string();
+        self.update_settings(cx, |s| s.theme_id = id);
+    }
+
+    pub(crate) fn step_editor_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| {
+            s.editor_font_size = (s.editor_font_size + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            if s.editor_line_height < s.editor_font_size + 2.0 {
+                s.editor_line_height =
+                    (s.editor_font_size + 4.0).clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+            }
+        });
+    }
+
+    pub(crate) fn step_editor_line_height(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| {
+            let min_lh = (s.editor_font_size + 2.0).max(MIN_LINE_HEIGHT);
+            s.editor_line_height = (s.editor_line_height + delta).clamp(min_lh, MAX_LINE_HEIGHT);
+        });
+    }
+
+    pub(crate) fn step_terminal_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| {
+            s.terminal_font_size =
+                (s.terminal_font_size + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        });
+    }
+
+    pub(crate) fn set_terminal_default_mode(
+        &mut self,
+        mode: TerminalModeSetting,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings(cx, |s| s.terminal_default_mode = mode);
+    }
+
+    pub(crate) fn apply_terminal_shell_from_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self.settings_shell_input.read(cx).value().trim().to_string();
+        self.settings_shell_input
+            .update(cx, |input, cx| input.set_value(raw.clone(), cx));
+        self.update_settings(cx, |s| s.terminal_shell = raw);
+    }
+
+    pub(crate) fn reset_terminal_shell(&mut self, cx: &mut Context<Self>) {
+        self.settings_shell_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.update_settings(cx, |s| s.terminal_shell.clear());
+    }
+
+    pub(crate) fn toggle_history_show_graph(&mut self, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| s.history_show_graph = !s.history_show_graph);
+    }
+
+    pub(crate) fn step_agent_avatar_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let current = self.agent_store.read(cx).avatar_size();
+        self.agent_store.update(cx, |store, cx| {
+            store.set_avatar_size(current + delta, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_restore_last_project(&mut self, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| s.restore_last_project = !s.restore_last_project);
+    }
+
+    pub(crate) fn toggle_remember_window_bounds(&mut self, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| s.remember_window_bounds = !s.remember_window_bounds);
+    }
+
     fn handle_panel_event(&mut self, event: PanelEvent, cx: &mut Context<Self>) {
         match event {
             PanelEvent::SelectContent { panel, content } => {
+                if content != PanelContent::Settings
+                    && self
+                        .settings_return_state
+                        .is_some_and(|(id, _, _)| id == panel)
+                {
+                    self.settings_return_state = None;
+                }
                 self.workspace.select_content(panel, content);
                 self.workspace.save();
             }
             PanelEvent::ClearContent(panel) => {
+                if self
+                    .settings_return_state
+                    .is_some_and(|(id, _, _)| id == panel)
+                {
+                    self.settings_return_state = None;
+                }
                 self.workspace.clear_content(panel);
                 self.workspace.save();
             }
@@ -1912,6 +2422,26 @@ impl AeraApp {
         .frame(22.0, 22.0, 5.0)
     }
 
+    fn render_settings_button(&self, cx: &mut Context<Self>) -> IconButton {
+        let theme = self.theme;
+        let open = self.is_settings_panel_visible();
+        let color = if open {
+            theme.accent
+        } else {
+            theme.gutter_active_foreground.alpha(0.65)
+        };
+
+        IconButton::new(
+            "toolbar-settings-button",
+            Icon::Settings,
+            color,
+            theme,
+            cx.listener(|this, _, window, cx| this.toggle_settings_panel(Some(window), cx)),
+        )
+        .icon_size(14.5)
+        .frame(22.0, 22.0, 5.0)
+    }
+
     fn render_toolbar(&self, left_inset: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let buttons = PanelId::ALL.map(|id| self.render_panel_button(id, cx));
@@ -1943,7 +2473,14 @@ impl AeraApp {
                     this.close_branch_popover(cx);
                 }),
             )
-            .child(div().flex().items_center().gap(px(1.0)).children(buttons))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(1.0))
+                    .children(buttons)
+                    .child(self.render_settings_button(cx)),
+            )
             .child(
                 div()
                     .flex()
@@ -2044,8 +2581,8 @@ impl AeraApp {
             Divider::Right => ("divider-right", "divider-right-group"),
         };
         let active = self.workspace.is_dragging_divider(divider);
-        let line_color = if active { accent } else { theme.panel_bg() };
-        let line_width = if active { px(1.5) } else { px(0.) };
+        let line_color = if active { accent } else { theme.header_border };
+        let line_width = if active { px(1.5) } else { px(1.0) };
 
         div()
             .id(id)
@@ -2190,6 +2727,12 @@ impl AeraApp {
                     .hide_icon(true)
                     .header_extra(header_extra)
                     .body(terminal_panel.clone());
+            } else if state.content == Some(PanelContent::Settings) {
+                panel = panel
+                    .title("SETTINGS")
+                    .hide_icon(true)
+                    .header_extra(self.render_settings_header_extra(id, cx))
+                    .body(self.render_settings_panel(id, cx));
             }
             row = row.child(panel);
             if position + 1 < visible.len() {
@@ -2357,14 +2900,14 @@ impl AeraApp {
                                 .when(additions > 0, |stats| {
                                     stats.child(
                                         div()
-                                            .text_color(gpui::rgb(0x99ffe4))
+                                            .text_color(theme.diff_added_gutter)
                                             .child(format!("+{additions}")),
                                     )
                                 })
                                 .when(deletions > 0, |stats| {
                                     stats.child(
                                         div()
-                                            .text_color(gpui::rgb(0xff8080))
+                                            .text_color(theme.diff_deleted_gutter)
                                             .child(format!("-{deletions}")),
                                     )
                                 }),
@@ -2477,14 +3020,14 @@ impl AeraApp {
                                 .when(additions > 0, |stats| {
                                     stats.child(
                                         div()
-                                            .text_color(gpui::rgb(0x99ffe4))
+                                            .text_color(theme.diff_added_gutter)
                                             .child(format!("+{additions}")),
                                     )
                                 })
                                 .when(deletions > 0, |stats| {
                                     stats.child(
                                         div()
-                                            .text_color(gpui::rgb(0xff8080))
+                                            .text_color(theme.diff_deleted_gutter)
                                             .child(format!("-{deletions}")),
                                     )
                                 }),
@@ -2590,14 +3133,14 @@ impl AeraApp {
                                 .when(total_additions > 0, |stats| {
                                     stats.child(
                                         div()
-                                            .text_color(gpui::rgb(0x99ffe4))
+                                            .text_color(theme.diff_added_gutter)
                                             .child(format!("+{total_additions}")),
                                     )
                                 })
                                 .when(total_deletions > 0, |stats| {
                                     stats.child(
                                         div()
-                                            .text_color(gpui::rgb(0xff8080))
+                                            .text_color(theme.diff_deleted_gutter)
                                             .child(format!("-{total_deletions}")),
                                     )
                                 }),
@@ -2688,14 +3231,14 @@ impl AeraApp {
                                 .when(total_additions > 0, |stats| {
                                     stats.child(
                                         div()
-                                            .text_color(gpui::rgb(0x99ffe4))
+                                            .text_color(theme.diff_added_gutter)
                                             .child(format!("+{total_additions}")),
                                     )
                                 })
                                 .when(total_deletions > 0, |stats| {
                                     stats.child(
                                         div()
-                                            .text_color(gpui::rgb(0xff8080))
+                                            .text_color(theme.diff_deleted_gutter)
                                             .child(format!("-{total_deletions}")),
                                     )
                                 }),
@@ -2833,13 +3376,7 @@ impl AeraApp {
                                     } else {
                                         theme.panel_bg()
                                     };
-                                    let badge_color: gpui::Rgba = match file.status {
-                                        GitChangeStatus::Added => gpui::rgb(0x99ffe4),
-                                        GitChangeStatus::Deleted => gpui::rgb(0xff8080),
-                                        GitChangeStatus::Modified | GitChangeStatus::Renamed => {
-                                            gpui::rgb(0xffc799)
-                                        }
-                                    };
+                                    let badge_color = git_status_color(file.status, theme);
                                     let (dir_name, file_name) = match file.path.rsplit_once('/') {
                                         Some((dir, name)) if !dir.is_empty() => {
                                             (Some(dir.to_string()), name.to_string())
@@ -2929,14 +3466,14 @@ impl AeraApp {
                                                     .when(additions > 0, |el| {
                                                         el.child(
                                                             div()
-                                                                .text_color(gpui::rgb(0x99ffe4))
+                                                                .text_color(theme.diff_added_gutter)
                                                                 .child(format!("+{additions}")),
                                                         )
                                                     })
                                                     .when(deletions > 0, |el| {
                                                         el.child(
                                                             div()
-                                                                .text_color(gpui::rgb(0xff8080))
+                                                                .text_color(theme.diff_deleted_gutter)
                                                                 .child(format!("-{deletions}")),
                                                         )
                                                     }),
@@ -2986,7 +3523,10 @@ impl AeraApp {
                     .track_scroll(scroll_handle),
                 )
                 .when(self.changes_scrollbar_visible, |el| {
-                    el.child(render_uniform_scrollbar_overlay(scroll_for_canvas))
+                    el.child(render_uniform_scrollbar_overlay(
+                        scroll_for_canvas,
+                        self.theme.foreground.alpha(0.30).into(),
+                    ))
                 })
                 .into_any_element()
         };
@@ -3221,7 +3761,10 @@ impl AeraApp {
                     .track_scroll(scroll_handle),
                 )
                 .when(self.files_scrollbar_visible, |el| {
-                    el.child(render_uniform_scrollbar_overlay(scroll_for_canvas))
+                    el.child(render_uniform_scrollbar_overlay(
+                        scroll_for_canvas,
+                        self.theme.foreground.alpha(0.30).into(),
+                    ))
                 })
                 .into_any_element()
         };
@@ -3378,8 +3921,8 @@ impl AeraApp {
     }
 
     fn toggle_history_graph(&mut self, cx: &mut Context<Self>) {
-        self.history.graph_visible = !self.history.graph_visible;
-        cx.notify();
+        let next = !self.history.graph_visible;
+        self.update_settings(cx, |s| s.history_show_graph = next);
     }
 
     fn select_working_changes(&mut self, cx: &mut Context<Self>) {
@@ -3872,7 +4415,10 @@ impl AeraApp {
                     .track_scroll(scroll_handle),
                 )
                 .when(self.history.scrollbar_visible, |el| {
-                    el.child(render_uniform_scrollbar_overlay(scroll_for_canvas))
+                    el.child(render_uniform_scrollbar_overlay(
+                        scroll_for_canvas,
+                        self.theme.foreground.alpha(0.30).into(),
+                    ))
                 })
                 .into_any_element()
         };
@@ -4156,7 +4702,7 @@ impl AeraApp {
                                             form.child(
                                                 div()
                                                     .text_size(px(10.5))
-                                                    .text_color(gpui::rgb(0xff8080))
+                                                    .text_color(theme.diff_deleted_gutter)
                                                     .child(err),
                                             )
                                         })
@@ -4461,7 +5007,10 @@ impl AeraApp {
                             }),
                             )
                             .when(self.branch_scrollbar_visible, |el| {
-                                el.child(render_scroll_overlay(self.branch_scroll_handle.clone()))
+                                el.child(render_scroll_overlay(
+                                    self.branch_scroll_handle.clone(),
+                                    theme.foreground.alpha(0.30).into(),
+                                ))
                             }),
                     ),
             )
@@ -4543,7 +5092,7 @@ impl AeraApp {
                             .bg(theme.row_alt_bg())
                             .border_1()
                             .border_color(if self.project_error.is_some() {
-                                gpui::rgb(0xff8080).alpha(0.7)
+                                theme.diff_deleted_gutter.alpha(0.7)
                             } else {
                                 border_color
                             })
@@ -4616,7 +5165,7 @@ impl AeraApp {
                             div()
                                 .px(px(4.0))
                                 .text_size(px(11.0))
-                                .text_color(gpui::rgb(0xff8080))
+                                .text_color(theme.diff_deleted_gutter)
                                 .child(err),
                         )
                     })
@@ -4791,6 +5340,7 @@ impl AeraApp {
                                     .when(self.recent_projects_scrollbar_visible, |el| {
                                         el.child(render_scroll_overlay(
                                             self.recent_projects_scroll_handle.clone(),
+                                            theme.foreground.alpha(0.30).into(),
                                         ))
                                     }),
                             )
@@ -4926,13 +5476,52 @@ impl Render for AeraApp {
             .relative()
             .track_focus(&self.focus_handle)
             .key_context(KEY_CONTEXT)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    if this.history.context_menu.is_some() {
+                    if this.project_popover_open {
+                        let had_focus = this
+                            .project_path_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                        this.close_project_popover(cx);
+                        if had_focus {
+                            window.focus(&this.focus_handle, cx);
+                        }
+                        cx.stop_propagation();
+                    } else if this.branch_popover_open {
+                        let had_focus = this
+                            .branch_filter_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                            || this
+                                .new_worktree_branch_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(window)
+                            || this
+                                .new_worktree_base_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(window);
+                        this.close_branch_popover(cx);
+                        if had_focus {
+                            window.focus(&this.focus_handle, cx);
+                        }
+                        cx.stop_propagation();
+                    } else if this.history.context_menu.is_some() {
                         this.close_commit_context_menu(cx);
+                        cx.stop_propagation();
                     } else if this.history.popover.is_some() {
                         this.close_commit_detail_popover(cx);
-                    } else if this.history.search_open {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    if this.history.search_open {
                         this.history.search_open = false;
                         this.history.search_task = None;
                         this.history
@@ -4940,6 +5529,18 @@ impl Render for AeraApp {
                             .update(cx, |input, cx| input.set_value("", cx));
                         this.history.graph_rows = build_graph_layout(&this.history.commits, true);
                         cx.notify();
+                    } else if this.settings_search_open
+                        && this
+                            .settings_search_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                    {
+                        if this.settings_search_input.read(cx).value().is_empty() {
+                            this.toggle_settings_search(window, cx);
+                        } else {
+                            this.clear_settings_search(Some(window), cx);
+                        }
                     }
                 }
             }))
@@ -4967,6 +5568,9 @@ impl Render for AeraApp {
             }))
             .on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
                 this.toggle_global_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_or_focus_settings_panel(Some(window), cx);
             }))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(
@@ -5019,11 +5623,11 @@ fn render_files_empty_state(no_root: bool, is_searching: bool, theme: &Theme) ->
         .into_any_element()
 }
 
-fn git_status_color(status: GitChangeStatus) -> gpui::Rgba {
+fn git_status_color(status: GitChangeStatus, theme: &Theme) -> gpui::Rgba {
     match status {
-        GitChangeStatus::Added => gpui::rgb(0x99ffe4),
-        GitChangeStatus::Deleted => gpui::rgb(0xff8080),
-        GitChangeStatus::Modified | GitChangeStatus::Renamed => gpui::rgb(0xffc799),
+        GitChangeStatus::Added => theme.diff_added_gutter,
+        GitChangeStatus::Deleted => theme.diff_deleted_gutter,
+        GitChangeStatus::Modified | GitChangeStatus::Renamed => theme.diff_modified_gutter,
     }
 }
 
@@ -5038,7 +5642,7 @@ fn render_file_row_badges(visuals: FileRowVisuals, theme: &Theme) -> gpui::Div {
             trailing.child(div().size(px(5.0)).rounded_full().bg(theme.accent))
         })
         .when_some(visuals.git_status, |trailing, status| {
-            let badge_color = git_status_color(status);
+            let badge_color = git_status_color(status, theme);
             trailing.child(
                 div()
                     .px(px(4.0))
@@ -5118,7 +5722,7 @@ fn render_file_tree_row(
         file_icon_color(&row.entry.name, theme)
     };
     let name_color = if !is_dir && let Some(status) = visuals.git_status {
-        git_status_color(status)
+        git_status_color(status, theme)
     } else {
         theme.foreground
     };
@@ -5191,6 +5795,7 @@ fn render_file_tree_row(
 
 fn render_uniform_scrollbar_overlay(
     scroll_for_canvas: gpui::UniformListScrollHandle,
+    color: gpui::Hsla,
 ) -> gpui::AnyElement {
     canvas(
         |_, _, _| {},
@@ -5210,7 +5815,7 @@ fn render_uniform_scrollbar_overlay(
             window.paint_quad(quad(
                 thumb_bounds,
                 Corners::all(px(3.0)),
-                gpui::hsla(0.0, 0.0, 0.75, 0.30),
+                color,
                 Edges::default(),
                 gpui::transparent_black(),
                 BorderStyle::default(),
