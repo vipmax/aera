@@ -13,7 +13,7 @@ use crate::acp_registry::{
     default_bin_dir, default_registry_icons_dir, download_registry_icons, fetch_registry,
     install_agent, is_cache_fresh, remove_agent_bin, run_on_tokio,
 };
-use crate::chat_view::{ChatLayoutWidths, ChatView, ConfigMenuOpened, ConfigOptionSelected, ReviewDiffsRequested, WorkingTreeChanged};
+use crate::chat_view::{ChatLayoutWidths, ChatView, ConfigMenuOpened, ConfigOptionSelected, RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged};
 use crate::turn_diff::TurnDiffBackend;
 use crate::model::AuthorRole;
 use crate::theme::ChatTheme;
@@ -196,6 +196,8 @@ pub struct AgentSessionStore {
     pub(super) work_in: Option<WorkInTarget>,
     on_create_worktree: Option<CreateWorktreeFn>,
     turn_diff_backend: Option<Arc<dyn TurnDiffBackend>>,
+    file_icon_renderer: Option<RenderFileIconFn>,
+    file_icon_painter: Option<aera_multibuffer::PaintFileIconFn>,
     registry_agents: Vec<ACPRegistryAgentEntry>,
     registry_icon_paths: BTreeMap<String, SharedString>,
     registry_fetched_at: u64,
@@ -284,6 +286,8 @@ impl AgentSessionStore {
             work_in: None,
             on_create_worktree: None,
             turn_diff_backend: None,
+            file_icon_renderer: None,
+            file_icon_painter: None,
             registry_agents,
             registry_icon_paths,
             registry_fetched_at,
@@ -456,6 +460,23 @@ impl AgentSessionStore {
         for sess in &self.sessions {
             let b = backend.clone();
             sess.chat.update(cx, |chat, cx| chat.set_turn_diff_backend(b, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn set_file_icon_providers(
+        &mut self,
+        renderer: Option<RenderFileIconFn>,
+        painter: Option<aera_multibuffer::PaintFileIconFn>,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_icon_renderer = renderer.clone();
+        self.file_icon_painter = painter.clone();
+        for sess in &self.sessions {
+            let r = renderer.clone();
+            let p = painter.clone();
+            sess.chat
+                .update(cx, |chat, cx| chat.set_file_icon_providers(r, p, cx));
         }
         cx.notify();
     }
@@ -1033,6 +1054,7 @@ impl AgentSessionStore {
                 .with_layout_widths(layout_widths)
                 .with_working_dir(chat_cwd)
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
+                .with_file_icon_providers(self.file_icon_renderer.clone(), self.file_icon_painter.clone())
                 .with_saved_config_options(saved_config)
                 .with_avatar_settings(
                     "mock".to_string(),
@@ -1117,6 +1139,7 @@ impl AgentSessionStore {
                 .with_theme(chat_theme)
                 .with_layout_widths(layout_widths)
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
+                .with_file_icon_providers(self.file_icon_renderer.clone(), self.file_icon_painter.clone())
                 .with_saved_config_options(saved_config)
                 .with_avatar_settings(
                     agent_id_str,
@@ -1243,6 +1266,7 @@ impl AgentSessionStore {
                     .with_theme(chat_theme)
                     .with_layout_widths(layout_widths)
                     .with_turn_diff_backend(self.turn_diff_backend.clone())
+                    .with_file_icon_providers(self.file_icon_renderer.clone(), self.file_icon_painter.clone())
                     .with_saved_config_options(saved_config)
                     .with_avatar_settings(
                         agent_id_str,
@@ -1268,6 +1292,7 @@ impl AgentSessionStore {
                     .with_layout_widths(layout_widths)
                     .with_working_dir(chat_cwd)
                     .with_turn_diff_backend(self.turn_diff_backend.clone())
+                    .with_file_icon_providers(self.file_icon_renderer.clone(), self.file_icon_painter.clone())
                     .with_saved_config_options(saved_config)
                     .with_avatar_settings(
                         agent_id_str,

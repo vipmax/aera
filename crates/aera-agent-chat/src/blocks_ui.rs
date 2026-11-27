@@ -1444,6 +1444,13 @@ impl ChatView {
                 let filename = file.filename().to_string();
                 let dir = file.directory();
                 let file_path = file.path.clone();
+                let file_icon = self.file_icon_renderer.as_ref().map(|render_icon| {
+                    render_icon(
+                        &file.path,
+                        13.0,
+                        if is_reverted { t.muted } else { t.dim }.into(),
+                    )
+                });
                 let show_row_stats = !is_reverted && (file.additions > 0 || file.deletions > 0);
                 let row_id = SharedString::from(format!("ef-row-{item_id}-{file_ix}"));
 
@@ -1473,7 +1480,8 @@ impl ChatView {
                                 .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.))
+                                .gap(px(7.))
+                                .when_some(file_icon, |d, icon| d.child(icon))
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -2038,9 +2046,11 @@ impl ChatView {
                         })
                     })
                     .collect();
+                let file_icon_painter = self.file_icon_painter.clone();
                 let entity = cx.new(|cx| {
                     let mut view = aera_multibuffer::MultiBufferView::new(dm, theme, cx)
-                        .with_inline_quote_enabled(true);
+                        .with_inline_quote_enabled(true)
+                        .with_file_icon_painter(file_icon_painter);
                     for (
                         draft_id,
                         slot_input,

@@ -154,6 +154,12 @@ pub struct QuoteHighlightRange {
 
 pub type RenderInlineQuoteFn = Arc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 
+/// Custom painter for rendering a file icon inside a multi-buffer header.
+///
+/// Arguments: `(file_path, bounds, alpha, default_color, fade_bg, window, cx)`.
+pub type PaintFileIconFn =
+    Arc<dyn Fn(&str, Bounds<gpui::Pixels>, f32, gpui::Rgba, Option<gpui::Rgba>, &mut Window, &mut App) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct InlineQuoteSlot {
     pub block: InlineQuoteBlock,
@@ -243,6 +249,7 @@ pub struct MultiBufferView {
     pub inline_quote_enabled: bool,
     pub inline_quote_slots: Vec<InlineQuoteSlot>,
     pub pending_inline_focus: Option<FocusHandle>,
+    pub file_icon_painter: Option<PaintFileIconFn>,
 }
 
 impl std::fmt::Debug for MultiBufferView {
@@ -328,6 +335,7 @@ impl MultiBufferView {
             inline_quote_enabled: false,
             inline_quote_slots: Vec::new(),
             pending_inline_focus: None,
+            file_icon_painter: None,
         }
     }
 
@@ -339,6 +347,20 @@ impl MultiBufferView {
     pub fn with_inline_quote_enabled(mut self, enabled: bool) -> Self {
         self.inline_quote_enabled = enabled;
         self
+    }
+
+    pub fn with_file_icon_painter(mut self, painter: Option<PaintFileIconFn>) -> Self {
+        self.file_icon_painter = painter;
+        self
+    }
+
+    pub fn set_file_icon_painter(
+        &mut self,
+        painter: Option<PaintFileIconFn>,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_icon_painter = painter;
+        cx.notify();
     }
 
     pub fn set_pending_inline_focus(&mut self, focus: FocusHandle, cx: &mut Context<Self>) {
@@ -2363,5 +2385,44 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(*removed_events.borrow(), vec![vec![77]]);
+    }
+
+    #[gpui::test]
+    fn test_custom_file_icon_painter_invoked_for_headers(cx: &mut gpui::TestAppContext) {
+        use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+        let mut mb = MultiBuffer::new();
+        let buf = Buffer::new("src/main.rs", vec!["fn main() {}".into()], 1, 0, 0);
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "src/main.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            None,
+            true,
+        ));
+        let dm = Arc::new(DisplayMap::new(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let painted_paths: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let paths_for_painter = Arc::clone(&painted_paths);
+        let painter: PaintFileIconFn = Arc::new(move |file_path, bounds, _, _, _, _, _| {
+            assert!(f32::from(bounds.size.width) > 0.0);
+            assert!(f32::from(bounds.size.height) > 0.0);
+            if let Ok(mut guard) = paths_for_painter.lock() {
+                guard.push(file_path.to_string());
+            }
+        });
+
+        let (_view, _window) = cx.add_window_view(|_, cx| {
+            MultiBufferView::new(dm, theme, cx).with_file_icon_painter(Some(painter))
+        });
+        cx.run_until_parked();
+
+        let recorded = painted_paths.lock().expect("lock").clone();
+        assert!(
+            recorded.iter().any(|p| p == "src/main.rs"),
+            "expected header icon painter to receive src/main.rs, got {recorded:?}"
+        );
     }
 }

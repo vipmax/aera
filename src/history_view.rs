@@ -1165,9 +1165,9 @@ pub fn render_commit_detail_popover(
                                                             .flex()
                                                             .items_center()
                                                             .gap(px(6.0))
-                                                            .child(render_icon(
-                                                                Icon::File,
-                                                                11.0,
+                                                            .child(aera_file_icons::render_file_icon(
+                                                                &file.path,
+                                                                12.0,
                                                                 theme.foreground.alpha(0.55),
                                                             ))
                                                             .child(

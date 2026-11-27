@@ -16,6 +16,7 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d31d1074
 agent-client-protocol = { version = "5.5.1", features = ["process"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 aera-agent-chat = { path = "crates/aera-agent-chat" }
+aera-file-icons = { path = "crates/aera-file-icons" }
 aera-multibuffer = { path = "crates/aera-multibuffer" }
 aera-terminal = { path = "crates/aera-terminal" }
 
@@ -36,6 +37,7 @@ serde_json = "1"
 flate2 = "1"
 sha2 = "0.10"
 aera-agent-chat = { workspace = true }
+aera-file-icons = { workspace = true }
 aera-multibuffer = { workspace = true }
 aera-terminal = { workspace = true }
 notify = "8"

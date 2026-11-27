@@ -4,9 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use aera_multibuffer::{Buffer, Excerpt, FileDiffStatus};
-use gpui::{Rgba, rgb};
-
-use crate::theme::Theme;
 
 const MAX_SEARCH_MATCHES: usize = 150;
 const MAX_SEARCH_VISITED_DIRS: usize = 5_000;
@@ -553,35 +550,6 @@ pub fn load_clean_file_buffer(full_path: &Path, relative_path: &str) -> Option<(
         true,
     );
     Some((buffer, excerpt))
-}
-
-/// Returns a subtle language/extension-based icon colour for a file row.
-pub fn file_icon_color(file_name: &str, theme: &Theme) -> Rgba {
-    let lower = file_name.to_ascii_lowercase();
-    match lower.as_str() {
-        "cargo.toml" | "cargo.lock" => return rgb(0xDEA584),
-        "package.json" | "package-lock.json" | "tsconfig.json" => return rgb(0x61AFEF),
-        ".gitignore" | ".gitattributes" | ".gitmodules" => return rgb(0xF05032),
-        "dockerfile" | "docker-compose.yml" | "docker-compose.yaml" => return rgb(0x389BFF),
-        _ => {}
-    }
-
-    let ext = lower.rsplit_once('.').map_or("", |(_, e)| e);
-    match ext {
-        "rs" => rgb(0xDEA584),
-        "swift" => rgb(0xFA7343),
-        "ts" | "tsx" | "mts" | "cts" | "c" | "h" | "cpp" | "cc" | "hpp" => rgb(0x519ABA),
-        "js" | "jsx" | "mjs" | "cjs" | "json" | "jsonc" => rgb(0xEBCB8B),
-        "py" => rgb(0x4B8BBE),
-        "go" => rgb(0x00ADD8),
-        "toml" | "yaml" | "yml" | "ini" => rgb(0xA074C4),
-        "md" | "markdown" | "mdx" | "txt" => rgb(0x88C0D0),
-        "html" | "htm" | "svg" => rgb(0xE06C75),
-        "css" | "scss" | "sass" => rgb(0x61AFEF),
-        "sh" | "bash" | "zsh" | "fish" => rgb(0x98C379),
-        "sql" | "db" | "sqlite" => rgb(0xD19A66),
-        _ => theme.gutter_foreground,
-    }
 }
 
 #[cfg(test)]

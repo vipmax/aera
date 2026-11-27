@@ -19,7 +19,6 @@ pub enum Icon {
     CollapseAll,
     Close,
     Copy,
-    File,
     Folder,
     FolderOpen,
     GitBranch,
@@ -58,7 +57,6 @@ impl Icon {
             Self::CollapseAll => include_bytes!("../assets/icons/collapse_all.svg"),
             Self::Close => include_bytes!("../assets/icons/close.svg"),
             Self::Copy => include_bytes!("../assets/icons/copy.svg"),
-            Self::File => include_bytes!("../assets/icons/file.svg"),
             Self::Folder => include_bytes!("../assets/icons/folder.svg"),
             Self::FolderOpen => include_bytes!("../assets/icons/folder_open.svg"),
             Self::GitBranch => include_bytes!("../assets/icons/git_branch.svg"),
@@ -93,7 +91,7 @@ pub fn render_icon(icon: Icon, size: f32, color: Rgba) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 33] = [
+    const ALL: [Icon; 32] = [
         Icon::Changes,
         Icon::Files,
         Icon::History,
@@ -109,7 +107,6 @@ mod tests {
         Icon::CollapseAll,
         Icon::Close,
         Icon::Copy,
-        Icon::File,
         Icon::Folder,
         Icon::FolderOpen,
         Icon::GitBranch,

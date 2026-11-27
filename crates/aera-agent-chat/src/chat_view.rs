@@ -11,6 +11,9 @@ use crate::avatar_settings::{
     load_avatar_image_from_path,
 };
 
+/// Custom element renderer for file icons in chat cards.
+pub type RenderFileIconFn = Arc<dyn Fn(&str, f32, gpui::Rgba) -> AnyElement + Send + Sync>;
+
 use agent_client_protocol::v1::schema::{
     ContentBlock, ImageContent, SessionId, SessionUpdate, TextContent,
 };
@@ -248,6 +251,8 @@ pub struct ChatView {
     replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
     pub working_dir: Option<PathBuf>,
     pub(crate) turn_diff_backend: Option<Arc<dyn TurnDiffBackend>>,
+    pub(crate) file_icon_renderer: Option<RenderFileIconFn>,
+    pub(crate) file_icon_painter: Option<aera_multibuffer::PaintFileIconFn>,
     pub(crate) active_turn_snapshot: Option<(i32, PathBuf, TurnDiffSnapshot)>,
     pub(crate) live_diff_in_flight: bool,
     pub(crate) live_diff_pending: bool,
@@ -455,6 +460,31 @@ impl ChatView {
         self
     }
 
+    pub fn with_file_icon_providers(
+        mut self,
+        renderer: Option<RenderFileIconFn>,
+        painter: Option<aera_multibuffer::PaintFileIconFn>,
+    ) -> Self {
+        self.file_icon_renderer = renderer;
+        self.file_icon_painter = painter;
+        self
+    }
+
+    pub fn set_file_icon_providers(
+        &mut self,
+        renderer: Option<RenderFileIconFn>,
+        painter: Option<aera_multibuffer::PaintFileIconFn>,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_icon_renderer = renderer;
+        self.file_icon_painter = painter.clone();
+        for (_, mb_view) in self.tool_multibuffers.borrow().values() {
+            let p = painter.clone();
+            mb_view.update(cx, |view, cx| view.set_file_icon_painter(p, cx));
+        }
+        cx.notify();
+    }
+
     pub fn with_layout_widths(mut self, widths: ChatLayoutWidths) -> Self {
         self.layout_widths = widths.clamped();
         self
@@ -598,6 +628,8 @@ impl ChatView {
             replay_buffer: Vec::new(),
             working_dir: None,
             turn_diff_backend: None,
+            file_icon_renderer: None,
+            file_icon_painter: None,
             active_turn_snapshot: None,
             live_diff_in_flight: false,
             live_diff_pending: false,
@@ -746,6 +778,8 @@ impl ChatView {
             replay_buffer: Vec::new(),
             working_dir,
             turn_diff_backend: None,
+            file_icon_renderer: None,
+            file_icon_painter: None,
             active_turn_snapshot: None,
             live_diff_in_flight: false,
             live_diff_pending: false,

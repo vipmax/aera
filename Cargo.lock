@@ -70,6 +70,7 @@ name = "aera"
 version = "0.1.0"
 dependencies = [
  "aera-agent-chat",
+ "aera-file-icons",
  "aera-multibuffer",
  "aera-terminal",
  "async-channel",
@@ -106,6 +107,14 @@ dependencies = [
  "tar",
  "tokio",
  "zip",
+]
+
+[[package]]
+name = "aera-file-icons"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "gpui_platform",
 ]
 
 [[package]]

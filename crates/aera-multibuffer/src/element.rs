@@ -3,7 +3,8 @@ use crate::multibuffer::{DiffLineKind, FileDiffStatus};
 use crate::syntax::{SyntaxHighlighter, TokenType};
 use crate::theme::MultiBufferTheme;
 use crate::view::{
-    DisplayPoint, MultiBufferView, QuoteHighlightRange, ScrollAxis, Selection, SelectionMode,
+    DisplayPoint, MultiBufferView, PaintFileIconFn, QuoteHighlightRange, ScrollAxis, Selection,
+    SelectionMode,
     clamp_char_boundary, prev_char_boundary, word_range_at,
 };
 use gpui::{
@@ -1029,6 +1030,7 @@ impl Element for MultiBufferElement {
             search_matches,
             current_match,
             quote_highlights,
+            file_icon_painter,
         ) = {
             let v = self.view.read(cx);
             let (matches, current) = if v.search.open
@@ -1051,6 +1053,7 @@ impl Element for MultiBufferElement {
                 matches,
                 current,
                 qh,
+                v.file_icon_painter.clone(),
             )
         };
         let mut cache_ref = self.cache.borrow_mut();
@@ -1265,6 +1268,7 @@ impl Element for MultiBufferElement {
                             exact_top,
                             bounds.size.width,
                             row_h,
+                            file_path,
                             *is_collapsed,
                             *can_close,
                             is_close_hovered,
@@ -1274,6 +1278,7 @@ impl Element for MultiBufferElement {
                             stats.as_ref(),
                             &code_font,
                             theme,
+                            file_icon_painter.as_ref(),
                             window,
                             cx,
                         );
@@ -1613,6 +1618,7 @@ impl Element for MultiBufferElement {
                     header_origin_y,
                     bounds.size.width,
                     header_h,
+                    &sticky.file_path,
                     sticky.is_collapsed,
                     sticky.can_close,
                     is_close_hovered,
@@ -1622,6 +1628,7 @@ impl Element for MultiBufferElement {
                     sticky.stats.as_ref(),
                     &code_font,
                     theme,
+                    file_icon_painter.as_ref(),
                     window,
                     cx,
                 );
@@ -1849,6 +1856,7 @@ fn paint_header_contents(
     origin_y: Pixels,
     width: Pixels,
     line_h: Pixels,
+    file_path: &str,
     is_collapsed: bool,
     can_close: bool,
     is_close_hovered: bool,
@@ -1858,6 +1866,7 @@ fn paint_header_contents(
     stats: Option<&HeaderStats>,
     code_font: &gpui::Font,
     theme: &MultiBufferTheme,
+    file_icon_painter: Option<&PaintFileIconFn>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1867,14 +1876,39 @@ fn paint_header_contents(
 
     let mut faded_chevron = chevron_color;
     faded_chevron.a *= text_alpha;
-    paint_chevron(
-        point(origin_x + px(17.0), origin_y + line_h * 0.5),
-        is_collapsed,
-        faded_chevron,
-        window,
-    );
+    let title_offset_x = if let Some(paint_icon) = file_icon_painter {
+        paint_chevron(
+            point(origin_x + px(16.0), origin_y + line_h * 0.5),
+            is_collapsed,
+            faded_chevron,
+            window,
+        );
+        let icon_size = px(13.0);
+        let icon_bounds = Bounds::new(
+            point(origin_x + px(28.0), origin_y + (line_h - icon_size) * 0.5),
+            size(icon_size, icon_size),
+        );
+        paint_icon(
+            file_path,
+            icon_bounds,
+            text_alpha,
+            theme.fg_secondary,
+            Some(theme.bg_file_header),
+            window,
+            cx,
+        );
+        px(47.0)
+    } else {
+        paint_chevron(
+            point(origin_x + px(17.0), origin_y + line_h * 0.5),
+            is_collapsed,
+            faded_chevron,
+            window,
+        );
+        px(34.0)
+    };
 
-    let title_x = origin_x + px(34.0);
+    let title_x = origin_x + title_offset_x;
     let name_width = title.shaped.x_for_index(title.name_len);
     let close_reserved = if can_close {
         px(CLOSE_BTN_HIT_LEFT)
@@ -1885,7 +1919,7 @@ fn paint_header_contents(
         Some(s) => px(6.0) + s.shaped.width + px(10.0) + close_reserved,
         None => px(10.0) + close_reserved,
     };
-    let max_title_w = (width - px(34.0) - right_reserved).max(px(0.0));
+    let max_title_w = (width - title_offset_x - right_reserved).max(px(0.0));
 
     let mut faded_title_color = title.color;
     faded_title_color.a *= text_alpha;
@@ -2044,7 +2078,7 @@ fn paint_header_contents(
         }
     }
 
-    if can_close && width > px(CLOSE_BTN_HIT_LEFT + 34.0) {
+    if can_close && width > title_offset_x + px(CLOSE_BTN_HIT_LEFT) {
         let center = point(
             origin_x + width - px(CLOSE_BTN_CENTER_RIGHT),
             origin_y + line_h * 0.5,

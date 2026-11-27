@@ -29,7 +29,7 @@ use gpui::{
 
 use crate::content::PanelContent;
 use crate::files::{
-    FileSearchRequest, FileTreeState, VisibleFileRow, file_icon_color, load_clean_file_buffer,
+    FileSearchRequest, FileTreeState, VisibleFileRow, load_clean_file_buffer,
     load_directories_batch, repo_relative_path, search_project_files,
 };
 use crate::git::{ComparisonTarget, GitBranchMetadata, GitChangeStatus, GitChangedFile};
@@ -351,6 +351,11 @@ impl AeraApp {
                 cx,
             );
             store.set_turn_diff_backend(Some(std::sync::Arc::new(crate::git::GitTurnDiffBackend)), cx);
+            store.set_file_icon_providers(
+                Some(Arc::new(aera_file_icons::render_file_icon)),
+                Some(Arc::new(aera_file_icons::paint_file_icon)),
+                cx,
+            );
             store.set_worktree_creator(|base_root| {
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1168,7 +1173,11 @@ impl AeraApp {
     fn create_editor_entity(&self, cx: &mut Context<Self>) -> Entity<MultiBufferView> {
         let dm = self.display_map.clone();
         let theme = self.multibuffer_theme.clone();
-        let entity = cx.new(|cx| MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true));
+        let entity = cx.new(|cx| {
+            MultiBufferView::new(dm, theme, cx)
+                .with_inline_quote_enabled(true)
+                .with_file_icon_painter(Some(Arc::new(aera_file_icons::paint_file_icon)))
+        });
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&entity, |this, mb_ent, ev: &MultiBufferEvent, cx| match ev {
             MultiBufferEvent::CloseFileRequested(path) => {
@@ -2883,8 +2892,11 @@ impl AeraApp {
             }
         } else {
             let theme = self.multibuffer_theme.clone();
-            let view =
-                cx.new(|cx| MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true));
+            let view = cx.new(|cx| {
+                MultiBufferView::new(dm, theme, cx)
+                    .with_inline_quote_enabled(true)
+                    .with_file_icon_painter(Some(Arc::new(aera_file_icons::paint_file_icon)))
+            });
             if let Some(excerpt_idx) = target_excerpt {
                 view.update(cx, |v, cx| v.scroll_to_excerpt(excerpt_idx, cx));
             }
@@ -3573,7 +3585,7 @@ impl AeraApp {
                                                     .min_w_0()
                                                     .flex()
                                                     .items_center()
-                                                    .gap_2()
+                                                    .gap_1p5()
                                                     .child(
                                                         div()
                                                             .w(px(12.0))
@@ -3586,6 +3598,11 @@ impl AeraApp {
                                                             .text_color(badge_color)
                                                             .child(file.status.badge()),
                                                     )
+                                                    .child(aera_file_icons::render_file_icon(
+                                                        &file.path,
+                                                        14.0,
+                                                        theme.gutter_foreground,
+                                                    ))
                                                     .child(
                                                         div()
                                                             .flex_1()
@@ -4153,7 +4170,11 @@ impl AeraApp {
                     });
                 let dm = Arc::new(DisplayMap::new(snapshot.multi_buffer.clone()));
                 let theme = app.multibuffer_theme.clone();
-                let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true));
+                let view = cx.new(|cx| {
+                    MultiBufferView::new(dm, theme, cx)
+                        .with_inline_quote_enabled(true)
+                        .with_file_icon_painter(Some(Arc::new(aera_file_icons::paint_file_icon)))
+                });
                 cx.observe(&view, |_, _, cx| cx.notify()).detach();
                 cx.subscribe(&view, |this, mb_ent, ev: &MultiBufferEvent, cx| match ev {
                     MultiBufferEvent::InlineQuoteRequested { .. } => {
@@ -5877,15 +5898,15 @@ fn render_file_tree_row(
     };
     let indent_px = f32::from(u16::try_from(row.level.min(32)).unwrap_or(32)) * 14.0;
     let is_dir = row.entry.is_directory;
-    let icon = match (is_dir, row.is_expanded) {
-        (true, true) => Icon::FolderOpen,
-        (true, false) => Icon::Folder,
-        (false, _) => Icon::File,
-    };
-    let icon_color = if is_dir {
-        theme.accent.alpha(0.85)
+    let row_icon: gpui::AnyElement = if is_dir {
+        let icon = if row.is_expanded {
+            Icon::FolderOpen
+        } else {
+            Icon::Folder
+        };
+        crate::icons::render_icon(icon, 14.0, theme.accent.alpha(0.85)).into_any_element()
     } else {
-        file_icon_color(&row.entry.name, theme)
+        aera_file_icons::render_file_icon(&row.entry.name, 14.0, theme.gutter_foreground)
     };
     let name_color = if !is_dir && let Some(status) = visuals.git_status {
         git_status_color(status, theme)
@@ -5934,7 +5955,7 @@ fn render_file_tree_row(
                     .when(indent_px > 0.0, |el| {
                         el.child(div().w(px(indent_px)).flex_shrink_0())
                     })
-                    .child(crate::icons::render_icon(icon, 14.0, icon_color))
+                    .child(row_icon)
                     .child(render_file_row_label(
                         name,
                         search_parent,

@@ -56,7 +56,10 @@ impl GlobalSearchState {
         cx: &mut Context<AeraApp>,
     ) -> Self {
         let dm = Arc::new(DisplayMap::new(MultiBuffer::new()));
-        let view = cx.new(|cx| MultiBufferView::new(dm, mb_theme, cx));
+        let view = cx.new(|cx| {
+            MultiBufferView::new(dm, mb_theme, cx)
+                .with_file_icon_painter(Some(std::sync::Arc::new(aera_file_icons::paint_file_icon)))
+        });
         let query_input =
             cx.new(|cx| PromptInput::new("Find in project...", cx).with_compact(true));
         let include_input =
