@@ -225,6 +225,8 @@ struct ReviewState {
     file_count: usize,
     additions: usize,
     deletions: usize,
+    turn_key: Option<(gpui::EntityId, i32)>,
+    turn_label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -348,6 +350,7 @@ impl AeraApp {
                 },
                 cx,
             );
+            store.set_turn_diff_backend(Some(std::sync::Arc::new(crate::git::GitTurnDiffBackend)), cx);
             store.set_worktree_creator(|base_root| {
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -400,7 +403,14 @@ impl AeraApp {
         cx.subscribe(
             &agent_store,
             |this, _, ev: &aera_agent_chat::ReviewDiffsRequested, cx| {
-                this.open_review_diffs(&ev.diffs, cx);
+                this.open_review_diffs(ev, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, _: &aera_agent_chat::WorkingTreeChanged, cx| {
+                this.reload_repo(cx);
             },
         )
         .detach();
@@ -2742,33 +2752,120 @@ impl AeraApp {
         row
     }
 
-    fn open_review_diffs(&mut self, diffs: &[aera_agent_chat::ToolDiff], cx: &mut Context<Self>) {
-        if diffs.is_empty() {
-            return;
+    fn open_review_diffs(
+        &mut self,
+        ev: &aera_agent_chat::ReviewDiffsRequested,
+        cx: &mut Context<Self>,
+    ) {
+        if ev.is_live_update {
+            let matches_open = self
+                .review_state
+                .as_ref()
+                .is_some_and(|r| ev.turn_key.is_some() && r.turn_key == ev.turn_key);
+            if !matches_open {
+                return;
+            }
+            if ev.raw_patch.as_deref().is_none_or(|p| p.trim().is_empty()) && ev.diffs.is_empty() {
+                self.review_state = None;
+                cx.notify();
+                return;
+            }
         }
-        let (dm, additions, deletions) = aera_agent_chat::build_review_display_map(diffs);
-        let theme = self.multibuffer_theme.clone();
-        let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true));
-        cx.observe(&view, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&view, |this, mb_ent, ev: &MultiBufferEvent, cx| match ev {
-            MultiBufferEvent::InlineQuoteRequested { .. } => {
-                this.handle_multibuffer_inline_quote(&mb_ent, ev, cx);
-            }
-            MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
-                this.handle_multibuffer_slots_removed(ids, cx);
-            }
-            MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
-                this.handle_multibuffer_slots_remapped(remapped, cx);
-            }
-            MultiBufferEvent::CloseFileRequested(_) => {}
-        })
-        .detach();
-        self.review_state = Some(ReviewState {
-            view,
-            file_count: diffs.len(),
-            additions,
-            deletions,
+
+        let diffs = &ev.diffs;
+        let raw_patch = ev.raw_patch.as_deref();
+        let focus_path = ev.focus_path.as_deref();
+
+        let (dm, file_count, additions, deletions) =
+            if let Some(patch) = raw_patch.filter(|p| !p.trim().is_empty()) {
+                let (mb, files) =
+                    crate::git::parse_diff_bytes(patch.as_bytes(), &HashSet::new(), false);
+                let count = files.len();
+                if count > 0 {
+                    let adds = files.iter().map(|f| f.additions).sum();
+                    let dels = files.iter().map(|f| f.deletions).sum();
+                    (Arc::new(DisplayMap::new(mb)), count, adds, dels)
+                } else if !diffs.is_empty() {
+                    let (dm, adds, dels) = aera_agent_chat::build_review_display_map(diffs);
+                    let count = dm.multi_buffer.excerpts.len();
+                    (dm, count, adds, dels)
+                } else {
+                    return;
+                }
+            } else if !diffs.is_empty() {
+                let (dm, adds, dels) = aera_agent_chat::build_review_display_map(diffs);
+                let count = dm.multi_buffer.excerpts.len();
+                (dm, count, adds, dels)
+            } else {
+                return;
+            };
+
+        let target_excerpt = focus_path.and_then(|target| {
+            let norm = target.trim().trim_start_matches("./");
+            dm.multi_buffer
+                .excerpts
+                .iter()
+                .position(|ex| ex.file_path == norm || ex.file_path == target)
+                .or_else(|| {
+                    dm.multi_buffer.excerpts.iter().position(|ex| {
+                        norm.ends_with(&format!("/{}", ex.file_path))
+                            || ex.file_path.ends_with(&format!("/{norm}"))
+                    })
+                })
         });
+
+        let reuse_existing = self
+            .review_state
+            .as_ref()
+            .is_some_and(|r| ev.turn_key.is_some() && r.turn_key == ev.turn_key);
+
+        if reuse_existing && let Some(review) = self.review_state.as_mut() {
+            review.view.update(cx, |v, cx| {
+                v.set_display_map(dm, cx);
+                if let Some(excerpt_idx) = target_excerpt {
+                    v.scroll_to_excerpt(excerpt_idx, cx);
+                }
+            });
+            review.file_count = file_count;
+            review.additions = additions;
+            review.deletions = deletions;
+            if ev.turn_label.is_some() {
+                review.turn_label.clone_from(&ev.turn_label);
+            }
+            if ev.is_live_update {
+                cx.notify();
+                return;
+            }
+        } else {
+            let theme = self.multibuffer_theme.clone();
+            let view =
+                cx.new(|cx| MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true));
+            if let Some(excerpt_idx) = target_excerpt {
+                view.update(cx, |v, cx| v.scroll_to_excerpt(excerpt_idx, cx));
+            }
+            cx.observe(&view, |_, _, cx| cx.notify()).detach();
+            cx.subscribe(&view, |this, mb_ent, ev: &MultiBufferEvent, cx| match ev {
+                MultiBufferEvent::InlineQuoteRequested { .. } => {
+                    this.handle_multibuffer_inline_quote(&mb_ent, ev, cx);
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                    this.handle_multibuffer_slots_removed(ids, cx);
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
+                    this.handle_multibuffer_slots_remapped(remapped, cx);
+                }
+                MultiBufferEvent::CloseFileRequested(_) => {}
+            })
+            .detach();
+            self.review_state = Some(ReviewState {
+                view,
+                file_count,
+                additions,
+                deletions,
+                turn_key: ev.turn_key,
+                turn_label: ev.turn_label.clone(),
+            });
+        }
 
         let existing_editor = PanelId::ALL
             .into_iter()
@@ -2827,12 +2924,14 @@ impl AeraApp {
             .gap_2()
             .child(
                 div()
+                    .flex_1()
                     .flex()
                     .items_center()
                     .gap_2()
                     .min_w_0()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(theme.gutter_foreground)
                             .whitespace_nowrap()
@@ -2841,17 +2940,16 @@ impl AeraApp {
                     .child(
                         div()
                             .id(("close-review-pill", panel_id.index()))
-                            .h(px(20.0))
+                            .flex_shrink_0()
+                            .h(px(22.0))
                             .px(px(7.0))
-                            .rounded(px(999.0))
-                            .bg(theme.button_bg())
-                            .border_1()
-                            .border_color(theme.card_border())
+                            .rounded(px(5.0))
+                            .bg(theme.foreground.alpha(0.08))
                             .flex()
                             .items_center()
                             .gap_1()
                             .cursor(CursorStyle::PointingHand)
-                            .hover(|s| s.bg(theme.button_hover_bg()))
+                            .hover(|s| s.bg(theme.foreground.alpha(0.10)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.review_state = None;
                                 cx.notify();
@@ -2868,7 +2966,32 @@ impl AeraApp {
                                     .text_color(theme.gutter_foreground)
                                     .child("×"),
                             ),
-                    ),
+                    )
+                    .when_some(review.turn_label.as_ref(), |el, label| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(theme.gutter_foreground.alpha(0.75))
+                                        .whitespace_nowrap()
+                                        .child("turn"),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_color(theme.foreground.alpha(0.78))
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .child(label.clone()),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -2962,17 +3085,15 @@ impl AeraApp {
                     .child(
                         div()
                             .id(("close-commit-diff-pill", panel_id.index()))
-                            .h(px(20.0))
+                            .h(px(22.0))
                             .px(px(7.0))
-                            .rounded(px(999.0))
-                            .bg(theme.button_bg())
-                            .border_1()
-                            .border_color(theme.card_border())
+                            .rounded(px(5.0))
+                            .bg(theme.foreground.alpha(0.08))
                             .flex()
                             .items_center()
                             .gap_1()
                             .cursor(CursorStyle::PointingHand)
-                            .hover(|s| s.bg(theme.button_hover_bg()))
+                            .hover(|s| s.bg(theme.foreground.alpha(0.10)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.select_working_changes(cx);
                             }))

@@ -1080,6 +1080,8 @@ mod tests {
                 image: None,
                 image_size: None,
                 image_data: None,
+                edited_files: None,
+                checkpoint: None,
                 expanded: false,
             },
             ChatBlockItem {
@@ -1106,6 +1108,8 @@ mod tests {
                     mime_type: "image/png".to_string(),
                     hash: None,
                 }),
+                edited_files: None,
+                checkpoint: None,
                 expanded: false,
             },
         ];

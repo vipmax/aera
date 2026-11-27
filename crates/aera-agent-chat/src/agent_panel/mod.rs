@@ -2819,4 +2819,79 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn restore_saved_acp_session_preserves_turn_diff_backend(cx: &mut TestAppContext) {
+        use crate::acp_registry::InstalledAgent;
+        use crate::turn_diff::{EditedFilesSummary, TurnDiffBackend, TurnDiffSnapshot};
+        use std::sync::Arc;
+
+        struct NoopBackend;
+        impl TurnDiffBackend for NoopBackend {
+            fn capture_snapshot(&self, _working_dir: &std::path::Path) -> Option<TurnDiffSnapshot> {
+                None
+            }
+            fn compute_summary(
+                &self,
+                _working_dir: &std::path::Path,
+                _snapshot: &TurnDiffSnapshot,
+            ) -> Option<EditedFilesSummary> {
+                None
+            }
+            fn revert_turn(
+                &self,
+                _working_dir: Option<&std::path::Path>,
+                _summary: &mut EditedFilesSummary,
+            ) -> bool {
+                false
+            }
+            fn restore_turn(
+                &self,
+                _working_dir: Option<&std::path::Path>,
+                _summary: &mut EditedFilesSummary,
+            ) -> bool {
+                false
+            }
+        }
+
+        cx.update(crate::init);
+        let store = cx.new(|cx| {
+            let mut s = AgentSessionStore::new(cx);
+            s.set_turn_diff_backend(Some(Arc::new(NoopBackend)), cx);
+            s.push_installed_agent_for_test(InstalledAgent {
+                id: "test-acp".to_string(),
+                name: "Test ACP".to_string(),
+                version: "1.0.0".to_string(),
+                description: String::new(),
+                provider: String::new(),
+                command: "/nonexistent-acp-bin".to_string(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                is_npx: false,
+                profile: None,
+            });
+            s
+        });
+        let (_, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+        let saved = SavedAgentSession {
+            id: "acp-saved-1".to_string(),
+            agent_id: "test-acp".to_string(),
+            agent_name: "Test ACP".to_string(),
+            profile: String::new(),
+            cwd: "/tmp".to_string(),
+            title: "Saved ACP".to_string(),
+            created_at: 1,
+            updated_at: 1,
+            message_count: 1,
+            prompt_count: 1,
+            items_json: "[]".to_string(),
+        };
+
+        window.update(|window, cx| {
+            let sid = store.update(cx, |store, cx| store.restore_saved_session(&saved, window, cx));
+            let chat = store.read(cx).get(sid).expect("restored session").chat.clone();
+            assert!(chat.read(cx).turn_diff_backend.is_some());
+        });
+    }
+
 }

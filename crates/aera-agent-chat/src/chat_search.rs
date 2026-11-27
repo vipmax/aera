@@ -220,6 +220,8 @@ mod tests {
             image: None,
             image_size: None,
             image_data: None,
+            edited_files: None,
+            checkpoint: None,
             expanded: false,
         }
     }

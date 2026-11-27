@@ -13,7 +13,8 @@ use crate::acp_registry::{
     default_bin_dir, default_registry_icons_dir, download_registry_icons, fetch_registry,
     install_agent, is_cache_fresh, remove_agent_bin, run_on_tokio,
 };
-use crate::chat_view::{ChatView, ConfigMenuOpened, ConfigOptionSelected, ReviewDiffsRequested};
+use crate::chat_view::{ChatView, ConfigMenuOpened, ConfigOptionSelected, ReviewDiffsRequested, WorkingTreeChanged};
+use crate::turn_diff::TurnDiffBackend;
 use crate::model::AuthorRole;
 use crate::theme::ChatTheme;
 
@@ -88,6 +89,7 @@ pub struct AgentSession {
     pub(super) activity_seq: u64,
     pub(super) last_seen_msg_count: usize,
     pub last_persisted_count: usize,
+    pub last_persisted_revision: u64,
     pub chat: Entity<ChatView>,
 }
 
@@ -193,6 +195,7 @@ pub struct AgentSessionStore {
     worktrees: Vec<WorktreeOption>,
     pub(super) work_in: Option<WorkInTarget>,
     on_create_worktree: Option<CreateWorktreeFn>,
+    turn_diff_backend: Option<Arc<dyn TurnDiffBackend>>,
     registry_agents: Vec<ACPRegistryAgentEntry>,
     registry_icon_paths: BTreeMap<String, SharedString>,
     registry_fetched_at: u64,
@@ -219,6 +222,7 @@ impl std::fmt::Debug for AgentSessionStore {
 
 impl EventEmitter<ConfigMenuOpened> for AgentSessionStore {}
 impl EventEmitter<ReviewDiffsRequested> for AgentSessionStore {}
+impl EventEmitter<WorkingTreeChanged> for AgentSessionStore {}
 
 impl AgentSessionStore {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -278,6 +282,7 @@ impl AgentSessionStore {
             worktrees: Vec::new(),
             work_in: None,
             on_create_worktree: None,
+            turn_diff_backend: None,
             registry_agents,
             registry_icon_paths,
             registry_fetched_at,
@@ -418,6 +423,24 @@ impl AgentSessionStore {
         self.reload_saved_sessions(cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_installed_agent_for_test(&mut self, agent: InstalledAgent) {
+        self.installed_agents.push(agent);
+    }
+
+    pub fn set_turn_diff_backend(
+        &mut self,
+        backend: Option<Arc<dyn TurnDiffBackend>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.turn_diff_backend = backend.clone();
+        for sess in &self.sessions {
+            let b = backend.clone();
+            sess.chat.update(cx, |chat, cx| chat.set_turn_diff_backend(b, cx));
+        }
+        cx.notify();
+    }
+
     fn project_cwds(&self) -> Vec<String> {
         let mut cwds = Vec::new();
         if let Some(ref cwd) = self.default_cwd {
@@ -494,7 +517,7 @@ impl AgentSessionStore {
         chat: &Entity<ChatView>,
         cx: &mut Context<Self>,
     ) {
-        let (is_streaming, is_connecting, msg_count, acp_sid) = {
+        let (is_streaming, is_connecting, msg_count, metadata_rev, acp_sid) = {
             let view = chat.read(cx);
             let count = view
                 .model
@@ -506,6 +529,7 @@ impl AgentSessionStore {
                 view.model.is_streaming,
                 view.is_connecting,
                 count,
+                view.model.metadata_revision,
                 view.model.session_id.0.to_string(),
             )
         };
@@ -534,7 +558,9 @@ impl AgentSessionStore {
                 activity_bumped = true;
             }
             let first_save = sess.last_persisted_count == 0;
-            let finished_update = !is_streaming && msg_count != sess.last_persisted_count;
+            let finished_update = !is_streaming
+                && (msg_count != sess.last_persisted_count
+                    || metadata_rev != sess.last_persisted_revision);
             sess.persistent_id.is_some() && (first_save || finished_update)
         };
         if activity_bumped {
@@ -556,7 +582,7 @@ impl AgentSessionStore {
             return;
         };
 
-        let (title, message_count, prompt_count, items_json, agent_id) = {
+        let (title, message_count, prompt_count, items_json, agent_id, metadata_rev) = {
             let view = sess.chat.read(cx);
             let message_count = view
                 .model
@@ -579,6 +605,7 @@ impl AgentSessionStore {
                 prompt_count,
                 view.model.serialize_items(),
                 view.agent_id.clone(),
+                view.model.metadata_revision,
             )
         };
 
@@ -597,6 +624,7 @@ impl AgentSessionStore {
         };
 
         self.sessions[ix].last_persisted_count = message_count;
+        self.sessions[ix].last_persisted_revision = metadata_rev;
         if let Some(cb) = &self.session_persistence {
             (cb.save)(&record);
         }
@@ -618,15 +646,16 @@ impl AgentSessionStore {
             .sessions
             .iter()
             .filter_map(|s| {
-                let count = s
-                    .chat
-                    .read(cx)
-                    .model
+                let model = &s.chat.read(cx).model;
+                let count = model
                     .items
                     .iter()
                     .filter(|item| item.kind != crate::model::BlockKind::Loading)
                     .count();
-                (s.persistent_id.is_some() && count > 0 && count != s.last_persisted_count)
+                (s.persistent_id.is_some()
+                    && count > 0
+                    && (count != s.last_persisted_count
+                        || model.metadata_revision != s.last_persisted_revision))
                     .then_some(s.id)
             })
             .collect();
@@ -975,10 +1004,14 @@ impl AgentSessionStore {
         let agent_paths = self.saved_agent_avatar_paths();
         let avatar_size = self.saved_avatar_size();
         let chat_theme = self.theme.clone();
+        let cwd = self.default_cwd.clone().unwrap_or_default();
+        let chat_cwd = (!cwd.as_os_str().is_empty()).then(|| cwd.clone());
         let chat = cx.new(|cx| {
             ChatView::new(window, cx)
                 .with_titlebar(false)
                 .with_theme(chat_theme)
+                .with_working_dir(chat_cwd)
+                .with_turn_diff_backend(self.turn_diff_backend.clone())
                 .with_saved_config_options(saved_config)
                 .with_avatar_settings(
                     "mock".to_string(),
@@ -987,6 +1020,7 @@ impl AgentSessionStore {
                     user_path,
                     agent_paths,
                     avatar_size,
+                    cx,
                 )
         });
         let sub = cx.observe(&chat, move |store, chat, cx| {
@@ -1002,8 +1036,10 @@ impl AgentSessionStore {
         let sub_review = cx.subscribe(&chat, |_, _, ev: &ReviewDiffsRequested, cx| {
             cx.emit(ev.clone());
         });
+        let sub_wt = cx.subscribe(&chat, |_, _, _: &WorkingTreeChanged, cx| {
+            cx.emit(WorkingTreeChanged);
+        });
 
-        let cwd = self.default_cwd.clone().unwrap_or_default();
         let now = unix_now_secs();
         let activity_seq = self.bump_activity_seq();
         self.sessions.push(AgentSession {
@@ -1019,12 +1055,14 @@ impl AgentSessionStore {
             activity_seq,
             last_seen_msg_count: 0,
             last_persisted_count: 0,
+            last_persisted_revision: 0,
             chat,
         });
         self._chat_subscriptions.push((id, sub));
         self._chat_subscriptions.push((id, sub_cfg));
         self._chat_subscriptions.push((id, sub_menu));
         self._chat_subscriptions.push((id, sub_review));
+        self._chat_subscriptions.push((id, sub_wt));
         cx.notify();
         id
     }
@@ -1055,6 +1093,7 @@ impl AgentSessionStore {
             ChatView::new_acp(launch_cfg, window, cx)
                 .with_titlebar(false)
                 .with_theme(chat_theme)
+                .with_turn_diff_backend(self.turn_diff_backend.clone())
                 .with_saved_config_options(saved_config)
                 .with_avatar_settings(
                     agent_id_str,
@@ -1063,6 +1102,7 @@ impl AgentSessionStore {
                     user_path,
                     agent_paths,
                     avatar_size,
+                    cx,
                 )
         });
         let sub = cx.observe(&chat, move |store, chat, cx| {
@@ -1078,6 +1118,9 @@ impl AgentSessionStore {
         });
         let sub_review = cx.subscribe(&chat, |_, _, ev: &ReviewDiffsRequested, cx| {
             cx.emit(ev.clone());
+        });
+        let sub_wt = cx.subscribe(&chat, |_, _, _: &WorkingTreeChanged, cx| {
+            cx.emit(WorkingTreeChanged);
         });
 
         let now = unix_now_secs();
@@ -1095,12 +1138,14 @@ impl AgentSessionStore {
             activity_seq,
             last_seen_msg_count: 0,
             last_persisted_count: 0,
+            last_persisted_revision: 0,
             chat,
         });
         self._chat_subscriptions.push((id, sub));
         self._chat_subscriptions.push((id, sub_cfg));
         self._chat_subscriptions.push((id, sub_menu));
         self._chat_subscriptions.push((id, sub_review));
+        self._chat_subscriptions.push((id, sub_wt));
         cx.notify();
         id
     }
@@ -1172,6 +1217,7 @@ impl AgentSessionStore {
                 ChatView::new_acp(launch_cfg, window, cx)
                     .with_titlebar(false)
                     .with_theme(chat_theme)
+                    .with_turn_diff_backend(self.turn_diff_backend.clone())
                     .with_saved_config_options(saved_config)
                     .with_avatar_settings(
                         agent_id_str,
@@ -1180,6 +1226,7 @@ impl AgentSessionStore {
                         user_path,
                         agent_paths,
                         avatar_size,
+                        cx,
                     )
                     .with_restored_items(&sid, &json)
             })
@@ -1188,10 +1235,13 @@ impl AgentSessionStore {
             let json = restored_json;
             let agent_id_str = saved.agent_id.clone();
             let agent_label_str = saved.agent_name.clone();
+            let chat_cwd = (!cwd.as_os_str().is_empty()).then(|| cwd.clone());
             cx.new(|cx| {
                 ChatView::new(window, cx)
                     .with_titlebar(false)
                     .with_theme(chat_theme)
+                    .with_working_dir(chat_cwd)
+                    .with_turn_diff_backend(self.turn_diff_backend.clone())
                     .with_saved_config_options(saved_config)
                     .with_avatar_settings(
                         agent_id_str,
@@ -1200,11 +1250,13 @@ impl AgentSessionStore {
                         user_path,
                         agent_paths,
                         avatar_size,
+                        cx,
                     )
                     .with_restored_items(&sid, &json)
             })
         };
 
+        let initial_rev = chat.read(cx).model.metadata_revision;
         let sub = cx.observe(&chat, move |store, chat, cx| {
             store.on_chat_updated(id, &chat, cx);
             cx.notify();
@@ -1217,6 +1269,9 @@ impl AgentSessionStore {
         });
         let sub_review = cx.subscribe(&chat, |_, _, ev: &ReviewDiffsRequested, cx| {
             cx.emit(ev.clone());
+        });
+        let sub_wt = cx.subscribe(&chat, |_, _, _: &WorkingTreeChanged, cx| {
+            cx.emit(WorkingTreeChanged);
         });
 
         let activity_seq = self.bump_activity_seq();
@@ -1233,12 +1288,14 @@ impl AgentSessionStore {
             activity_seq,
             last_seen_msg_count: saved.message_count,
             last_persisted_count: saved.message_count,
+            last_persisted_revision: initial_rev,
             chat,
         });
         self._chat_subscriptions.push((id, sub));
         self._chat_subscriptions.push((id, sub_cfg));
         self._chat_subscriptions.push((id, sub_menu));
         self._chat_subscriptions.push((id, sub_review));
+        self._chat_subscriptions.push((id, sub_wt));
         cx.notify();
         id
     }

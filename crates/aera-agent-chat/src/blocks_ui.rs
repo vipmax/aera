@@ -29,7 +29,7 @@ use crate::selection::{
     ResolvedSelection, SelectableText, TrackQuoteBounds, TrackRowBounds,
     parse_markdown_inline_with_links_streaming_themed,
 };
-use crate::text_input::{INLINE_IMAGE_FALLBACK_SIZE, fit_inline_image_size};
+use crate::text_input::{INLINE_IMAGE_FALLBACK_SIZE, build_inline_image_container, fit_inline_image_size};
 use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 
 const READ_PILL_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9 2.5 V5.5 H12 M6.2 8.2 H10.2 M6.2 10.8 H9.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -221,16 +221,19 @@ impl ChatView {
         let hide_inline_avatar = sticky.is_sticking && sticky.active_turn_id == Some(item.turn_id);
         let show_inline_avatar = item.is_first_in_turn && !hide_inline_avatar;
         // Center the first line vertically against the avatar (center at av / 2).
-        let text_top = (av * 0.5 - 10.25).max(0.0);
+        let text_top = (av * 0.5 - 10.0).max(0.0);
         let body_top_pad = if item.is_first_in_turn {
             match item.kind {
                 BlockKind::Heading => px((av * 0.5 - 11.0).max(0.0)),
                 BlockKind::ToolGroup | BlockKind::ToolCall | BlockKind::Thought => {
                     px((text_top - 2.0).max(0.0))
                 }
+                BlockKind::EditedFiles => px((text_top - 4.0).max(0.0)),
                 BlockKind::Code | BlockKind::Plan => px((text_top - 9.0).max(0.0)),
                 _ => px(text_top.round()),
             }
+        } else if item.kind == BlockKind::EditedFiles {
+            px(4.)
         } else {
             px(0.)
         };
@@ -272,6 +275,7 @@ impl ChatView {
             BlockKind::Thought => self.render_thought(idx, item, cx),
             BlockKind::Plan => self.render_plan_block(item),
             BlockKind::Image => self.render_image_block(item),
+            BlockKind::EditedFiles => self.render_edited_files_card(item, cx),
             BlockKind::Loading => div()
                 .text_size(px(13.5))
                 .text_color(self.theme.muted)
@@ -294,10 +298,24 @@ impl ChatView {
         } else {
             AuraState::Hidden
         };
+        let has_user_checkpoint = item.author == AuthorRole::User
+            && self.turn_diff_backend.is_some()
+            && self.model.checkpoint_for_turn(item.turn_id).is_some();
+        let user_turn_id = item.turn_id;
         let row_div = div()
             .w_full()
             .min_w_0()
             .relative()
+            .when(has_user_checkpoint, |d| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&this.focus_handle, cx);
+                        this.open_checkpoint_menu(user_turn_id, ev.position, cx);
+                    }),
+                )
+            })
             .when(idx == 0, |d| d.pt(px(14.)))
             .pb(bottom_pad)
             .px(px(18.))
@@ -318,6 +336,8 @@ impl ChatView {
                     })
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .pl(px(text_pl))
                             .pr(px(12.))
                             .pt(body_top_pad)
@@ -704,7 +724,7 @@ impl ChatView {
         let (text_size, line_h, weight, base_color) = if is_heading {
             (px(15.5), px(22.), FontWeight::SEMIBOLD, self.theme.fg)
         } else {
-            (px(13.5), px(20.5), FontWeight::NORMAL, self.theme.text)
+            (px(13.5), px(20.), FontWeight::NORMAL, self.theme.text)
         };
         let allow_incomplete_links = self.model.is_streaming && idx + 1 == self.model.items.len();
         let rendered = self.cached_text_render(
@@ -1086,6 +1106,7 @@ impl ChatView {
                                     .gap(px(8.))
                                     .when(added_lines > 0 || deleted_lines > 0, |d| {
                                         let diffs_for_review = item.tool_diffs.clone();
+                                        let tool_turn_id = item.turn_id;
                                         d.child(
                                             div()
                                                 .id(("tc-review", item.id))
@@ -1100,10 +1121,18 @@ impl ChatView {
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation();
                                                 })
-                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
+                                                    let turn_label = this
+                                                        .model
+                                                        .preceding_user_turn_text(tool_turn_id);
                                                     cx.emit(ReviewDiffsRequested {
                                                         diffs: diffs_for_review.clone(),
+                                                        raw_patch: None,
+                                                        focus_path: None,
+                                                        turn_label,
+                                                        turn_key: None,
+                                                        is_live_update: false,
                                                     });
                                                 }))
                                                 .when(added_lines > 0, |el| {
@@ -1214,11 +1243,281 @@ impl ChatView {
             .into_any_element()
     }
 
+    fn render_edited_files_card(
+        &self,
+        item: &ChatBlockItem,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(summary) = item.edited_files.as_ref() else {
+            return div().into_any_element();
+        };
+        let t = &self.theme;
+        let item_id = item.id;
+        let is_live_streaming = self.model.active_streaming_turn_id() == Some(item.turn_id);
+        let is_reverting = self.reverting_item_ids.contains(&item_id);
+        let is_reverted = summary.is_reverted || summary.checkpoint_reverted;
+        let show_revert_btn = self.turn_diff_backend.is_some() && !is_live_streaming && summary.can_undo_or_redo();
+        let show_review_btn = !summary.files.is_empty();
+        let total_additions = summary.total_additions();
+        let total_deletions = summary.total_deletions();
+        let show_header_stats = !is_reverted && (total_additions > 0 || total_deletions > 0);
+
+        let card_bg = t.bg.blend(t.accent.alpha(0.06));
+        let card_border = t.bg.blend(t.accent.alpha(0.24));
+        let btn_bg = t.bg.blend(t.fg.alpha(0.06));
+        let btn_hover = t.bg.blend(t.fg.alpha(0.12));
+        let btn_border = t.fg.alpha(0.08);
+        let row_hover = t.fg.alpha(0.05);
+        let divider_bg = t.fg.alpha(0.08);
+
+        let fg_added: Hsla = self.tool_mb_theme.fg_added.into();
+        let fg_deleted: Hsla = self.tool_mb_theme.fg_deleted.into();
+        let revert_label = if is_reverting {
+            if is_reverted { "Redoing..." } else { "Undoing..." }
+        } else if is_reverted {
+            "Redo"
+        } else {
+            "Undo"
+        };
+        let revert_color = if is_reverting {
+            t.muted
+        } else if is_reverted {
+            t.info
+        } else {
+            fg_deleted
+        };
+
+        let mut card = div()
+            .id(("edited-files-card", item_id))
+            .w_full()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(card_border)
+            .bg(card_bg)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_reverted { t.muted } else { t.fg })
+                            .truncate()
+                            .child(summary.display_title()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .when(show_revert_btn, |d| {
+                                d.child(
+                                    div()
+                                        .id(("ef-revert", item_id))
+                                        .h(px(24.))
+                                        .px(px(10.))
+                                        .rounded(px(6.))
+                                        .bg(btn_bg)
+                                        .border_1()
+                                        .border_color(btn_border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(!is_reverting, |btn| {
+                                            btn.cursor_pointer().hover(move |s| s.bg(btn_hover))
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_revert_edited_files(item_id, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(revert_color)
+                                                .child(revert_label),
+                                        ),
+                                )
+                            })
+                            .when(show_review_btn, |d| {
+                                d.child(
+                                    div()
+                                        .id(("ef-review", item_id))
+                                        .h(px(24.))
+                                        .px(px(10.))
+                                        .rounded(px(6.))
+                                        .bg(btn_bg)
+                                        .border_1()
+                                        .border_color(btn_border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(btn_hover))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.review_edited_files(item_id, None, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.fg)
+                                                .child("Review"),
+                                        ),
+                                )
+                            })
+                            .when(show_header_stats, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .when(total_additions > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .font(font("Menlo"))
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg_added)
+                                                    .child(format!("+{total_additions}")),
+                                            )
+                                        })
+                                        .when(total_deletions > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .font(font("Menlo"))
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg_deleted)
+                                                    .child(format!("-{total_deletions}")),
+                                            )
+                                        }),
+                                )
+                            }),
+                    ),
+            );
+
+        if !summary.files.is_empty() {
+            card = card.child(div().h(px(1.)).mx(px(10.)).bg(divider_bg));
+            let mut rows = div().w_full().px(px(4.)).py(px(4.)).flex().flex_col().gap(px(2.));
+            for (file_ix, file) in summary.files.iter().enumerate() {
+                let filename = file.filename().to_string();
+                let dir = file.directory();
+                let file_path = file.path.clone();
+                let show_row_stats = !is_reverted && (file.additions > 0 || file.deletions > 0);
+                let row_id = SharedString::from(format!("ef-row-{item_id}-{file_ix}"));
+
+                rows = rows.child(
+                    div()
+                        .id(row_id)
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(row_hover))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.review_edited_files(item_id, Some(file_path.clone()), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font(font("Menlo"))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_reverted { t.muted } else { t.fg })
+                                        .whitespace_nowrap()
+                                        .child(filename),
+                                )
+                                .when(!dir.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font(font("Menlo"))
+                                            .text_size(px(11.5))
+                                            .text_color(t.muted)
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(dir),
+                                    )
+                                }),
+                        )
+                        .when(show_row_stats, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(file.additions > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .font(font("Menlo"))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(fg_added)
+                                                .child(format!("+{}", file.additions)),
+                                        )
+                                    })
+                                    .when(file.deletions > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .font(font("Menlo"))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(fg_deleted)
+                                                .child(format!("-{}", file.deletions)),
+                                        )
+                                    }),
+                            )
+                        }),
+                );
+            }
+            card = card.child(rows);
+        }
+
+        card.into_any_element()
+    }
+
     pub fn render_composer_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let row_idx = self.model.items.len();
         let av = self.avatar_size;
         let text_pl = av + 14.0;
-        let text_top = (av * 0.5 - 10.25).max(0.0).round();
+        let text_top = (av * 0.5 - 10.0).max(0.0).round();
         let composer_pl = text_pl - 6.0;
         let composer_pt = (text_top - 6.0).max(0.0);
 
@@ -1338,8 +1637,10 @@ impl ChatView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .pl(px(composer_pl))
-                            .pr(px(12.))
+                            .pr(px(6.))
                             .pt(px(if has_inline_drafts {
                                 (text_top - 4.0).max(0.0)
                             } else {
@@ -1534,16 +1835,14 @@ impl ChatView {
         let (w, h) = item.image_size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
         let (disp_w, disp_h) = fit_inline_image_size(w, h);
 
-        div()
-            .w(px(disp_w))
-            .h(px(disp_h))
-            .rounded(px(8.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(self.theme.border)
-            .bg(self.theme.surface)
-            .child(img(image.clone()).w(px(disp_w)).h(px(disp_h)))
-            .into_any_element()
+        build_inline_image_container(
+            image.clone(),
+            disp_w,
+            disp_h,
+            self.theme.border,
+            self.theme.surface,
+        )
+        .into_any_element()
     }
 
     fn render_plan_block(&self, item: &ChatBlockItem) -> AnyElement {

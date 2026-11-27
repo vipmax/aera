@@ -2263,6 +2263,8 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
             image: None,
             image_size: None,
             image_data: None,
+            edited_files: None,
+            checkpoint: None,
             expanded: true,
         });
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
@@ -2417,6 +2419,8 @@ fn test_multibuffer_inline_quote_escape_dismisses_and_restores_focus(cx: &mut Te
             image: None,
             image_size: None,
             image_data: None,
+            edited_files: None,
+            checkpoint: None,
             expanded: true,
         });
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
@@ -2729,6 +2733,8 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             image: None,
             image_size: None,
             image_data: None,
+            edited_files: None,
+            checkpoint: None,
             expanded: false,
         });
         v.model.items.push(ChatBlockItem {
@@ -2751,6 +2757,8 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             image: None,
             image_size: None,
             image_data: None,
+            edited_files: None,
+            checkpoint: None,
             expanded: true,
         });
         v.model.items.push(ChatBlockItem {
@@ -2777,6 +2785,8 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             image: None,
             image_size: None,
             image_data: None,
+            edited_files: None,
+            checkpoint: None,
             expanded: true,
         });
         v.model.items.push(ChatBlockItem {
@@ -2799,6 +2809,8 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             image: None,
             image_size: None,
             image_data: None,
+            edited_files: None,
+            checkpoint: None,
             expanded: false,
         });
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
@@ -3563,3 +3575,650 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
     }
 }
 
+
+#[gpui::test]
+fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAppContext) {
+    use crate::chat_view::{ReviewDiffsRequested, WorkingTreeChanged};
+    use crate::model::BlockKind;
+    use crate::text_input::PromptPart;
+    use crate::turn_diff::{EditedFileItem, EditedFilesSummary, TurnDiffBackend, TurnDiffSnapshot};
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+        ToolCall, ToolCallContent, ToolCallId,
+    };
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    struct MockTurnDiffBackend {
+        reverted_calls: Mutex<usize>,
+        restored_calls: Mutex<usize>,
+    }
+
+    impl TurnDiffBackend for MockTurnDiffBackend {
+        fn capture_snapshot(&self, _working_dir: &Path) -> Option<TurnDiffSnapshot> {
+            Some(TurnDiffSnapshot::new(1u64))
+        }
+
+        fn compute_summary(
+            &self,
+            _working_dir: &Path,
+            _snapshot: &TurnDiffSnapshot,
+        ) -> Option<EditedFilesSummary> {
+            Some(EditedFilesSummary {
+                files: vec![
+                    EditedFileItem {
+                        path: "src/main.rs".to_string(),
+                        additions: 1,
+                        deletions: 1,
+                    },
+                    EditedFileItem {
+                        path: "src/helper.rs".to_string(),
+                        additions: 1,
+                        deletions: 0,
+                    },
+                ],
+                raw_diff: Some(
+                    "diff --git a/src/helper.rs b/src/helper.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/helper.rs\n@@ -0,0 +1,1 @@\n+pub fn help() -> i32 { 42 }\n"
+                        .to_string(),
+                ),
+                can_revert: true,
+                ..Default::default()
+            })
+        }
+
+        fn revert_turn(&self, _working_dir: Option<&Path>, summary: &mut EditedFilesSummary) -> bool {
+            *self.reverted_calls.lock().expect("lock") += 1;
+            summary.is_reverted = true;
+            true
+        }
+
+        fn restore_turn(&self, _working_dir: Option<&Path>, summary: &mut EditedFilesSummary) -> bool {
+            *self.restored_calls.lock().expect("lock") += 1;
+            summary.is_reverted = false;
+            true
+        }
+    }
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    // 1. Without a TurnDiffBackend, finishing a turn with tool calls/diffs skips EditedFiles completely.
+    let (plain_view, cx) = cx.add_window_view(ChatView::new);
+    cx.update(|window, cx| {
+        plain_view.update(cx, |v, cx| {
+            let (_, mut ops) =
+                v.model.begin_user_parts_and_agent_turn(&[PromptPart::Text("edit".to_string())]);
+            let prev_turn = v.model.active_streaming_turn_id();
+            let sid = SessionId::new("s-no-backend");
+            ops.extend(v.model.apply_acp_notification(SessionNotification::new(
+                sid,
+                SessionUpdate::ToolCall(
+                    ToolCall::new(ToolCallId::new("tc-1"), "Write src/main.rs").content(vec![
+                        ToolCallContent::Diff(agent_client_protocol::v1::schema::Diff::new(
+                            "src/main.rs",
+                            "new",
+                        )),
+                    ]),
+                ),
+            )));
+            ops.extend(v.model.finish_acp_turn("end_turn"));
+            v.apply_ops(ops);
+            v.finalize_turn_diff(prev_turn, false, cx);
+            assert!(
+                !v.model.items.iter().any(|b| b.kind == BlockKind::EditedFiles),
+                "EditedFiles card must not be created when turn_diff_backend is None"
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // 2. With a TurnDiffBackend configured, cards render and delegate Review/Undo/Redo cleanly.
+    let backend = Arc::new(MockTurnDiffBackend {
+        reverted_calls: Mutex::new(0),
+        restored_calls: Mutex::new(0),
+    });
+    let summary = backend
+        .compute_summary(Path::new("/tmp"), &TurnDiffSnapshot::new(1u64))
+        .expect("summary");
+
+    let backend_dyn: Arc<dyn TurnDiffBackend> = backend.clone();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ChatView::new(window, cx).with_turn_diff_backend(Some(backend_dyn))
+    });
+
+    let review_events: Arc<Mutex<Vec<ReviewDiffsRequested>>> = Arc::new(Mutex::new(Vec::new()));
+    let wt_changes: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let review_events_sub = review_events.clone();
+    let wt_changes_sub = wt_changes.clone();
+
+    let card_id = cx.update(|window, cx| {
+        cx.subscribe(&view, move |_, ev: &ReviewDiffsRequested, _| {
+            review_events_sub.lock().expect("lock").push(ev.clone());
+        })
+        .detach();
+        cx.subscribe(&view, move |_, _: &WorkingTreeChanged, _| {
+            *wt_changes_sub.lock().expect("lock") += 1;
+        })
+        .detach();
+
+        let id = view.update(cx, |v, cx| {
+            let (_, mut ops) =
+                v.model.begin_user_parts_and_agent_turn(&[PromptPart::Text("edit".to_string())]);
+            let turn_id = v.model.active_streaming_turn_id().expect("turn");
+            let sid = SessionId::new("s-ui-ef");
+            ops.extend(v.model.apply_acp_notification(SessionNotification::new(
+                sid,
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("Done editing."),
+                ))),
+            )));
+            ops.extend(v.model.upsert_edited_files_for_turn(turn_id, summary));
+            ops.extend(v.model.finish_acp_turn("end_turn"));
+            v.apply_ops(ops);
+            cx.notify();
+            v.model
+                .items
+                .iter()
+                .find(|b| b.kind == BlockKind::EditedFiles)
+                .expect("edited files block")
+                .id
+        });
+        window.draw(cx).clear(cx);
+        id
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.review_edited_files(card_id, Some("src/helper.rs".to_string()), cx);
+        });
+    });
+    let events = review_events.lock().expect("lock");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].focus_path.as_deref(), Some("src/helper.rs"));
+    assert_eq!(events[0].turn_label.as_deref(), Some("edit"));
+    assert!(events[0].turn_key.is_some());
+    assert!(!events[0].is_live_update);
+    assert!(events[0].raw_patch.as_deref().is_some_and(|p| p.contains("src/helper.rs")));
+    drop(events);
+
+    let rev_before = cx.update(|_, cx| view.read(cx).model.metadata_revision);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| v.toggle_revert_edited_files(card_id, cx));
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let card = v.model.items.iter().find(|b| b.id == card_id).expect("card");
+        assert!(card.edited_files.as_ref().expect("summary").is_reverted);
+        assert!(v.model.metadata_revision > rev_before);
+    });
+    assert_eq!(*wt_changes.lock().expect("lock"), 1);
+    assert_eq!(*backend.reverted_calls.lock().expect("lock"), 1);
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| v.toggle_revert_edited_files(card_id, cx));
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let card = v.model.items.iter().find(|b| b.id == card_id).expect("card");
+        assert!(!card.edited_files.as_ref().expect("summary").is_reverted);
+    });
+    assert_eq!(*wt_changes.lock().expect("lock"), 2);
+    assert_eq!(*backend.restored_calls.lock().expect("lock"), 1);
+}
+
+#[gpui::test]
+fn test_live_turn_diff_emits_review_update_and_turn_label(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpCommand;
+    use crate::chat_view::ReviewDiffsRequested;
+    use crate::turn_diff::{EditedFileItem, EditedFilesSummary, TurnDiffBackend, TurnDiffSnapshot};
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+        ToolCall, ToolCallId,
+    };
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    struct LiveBackend {
+        step: Mutex<usize>,
+    }
+
+    impl TurnDiffBackend for LiveBackend {
+        fn capture_snapshot(&self, _working_dir: &Path) -> Option<TurnDiffSnapshot> {
+            Some(TurnDiffSnapshot::new(1u64))
+        }
+
+        fn compute_summary(
+            &self,
+            _working_dir: &Path,
+            _snapshot: &TurnDiffSnapshot,
+        ) -> Option<EditedFilesSummary> {
+            let step = *self.step.lock().expect("lock");
+            let mut files = vec![EditedFileItem {
+                path: "src/a.rs".to_string(),
+                additions: 1,
+                deletions: 0,
+            }];
+            let mut raw = String::from(
+                "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,2 @@\n a\n+b\n",
+            );
+            if step >= 1 {
+                files.push(EditedFileItem {
+                    path: "src/b.rs".to_string(),
+                    additions: 2,
+                    deletions: 0,
+                });
+                raw.push_str(
+                    "diff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1,1 +1,3 @@\n x\n+y\n+z\n",
+                );
+            }
+            Some(EditedFilesSummary {
+                files,
+                raw_diff: Some(raw),
+                can_revert: true,
+                ..Default::default()
+            })
+        }
+
+        fn revert_turn(&self, _working_dir: Option<&Path>, _summary: &mut EditedFilesSummary) -> bool {
+            false
+        }
+
+        fn restore_turn(&self, _working_dir: Option<&Path>, _summary: &mut EditedFilesSummary) -> bool {
+            false
+        }
+    }
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let temp_dir = std::env::temp_dir().join(format!("aera-live-review-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let backend = Arc::new(LiveBackend {
+        step: Mutex::new(0),
+    });
+    let backend_dyn: Arc<dyn TurnDiffBackend> = backend.clone();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let review_events: Arc<Mutex<Vec<ReviewDiffsRequested>>> = Arc::new(Mutex::new(Vec::new()));
+    let review_events_sub = review_events.clone();
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx)
+            .with_working_dir(Some(temp_dir.clone()))
+            .with_turn_diff_backend(Some(backend_dyn));
+        v.acp_cmd_tx = Some(cmd_tx);
+        v.is_acp_session = true;
+        v.model.items.clear();
+        v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
+        v
+    });
+
+    cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &ReviewDiffsRequested, _| {
+            review_events_sub.lock().expect("lock").push(ev.clone());
+        })
+        .detach();
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state
+                .update(cx, |inp, cx| inp.set_value("fix bug\nplease", cx));
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert!(matches!(cmd_rx.try_recv().ok(), Some(AcpCommand::SendPrompt(_))));
+
+    // Simulate a tool call during streaming -> triggers live diff & ReviewDiffsRequested { is_live_update: true }
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = SessionId::new("s-live");
+            let ops = v.model.apply_acp_notification(SessionNotification::new(
+                sid,
+                SessionUpdate::ToolCall(ToolCall::new(ToolCallId::new("t1"), "Edit src/a.rs")),
+            ));
+            v.apply_ops(ops);
+            v.schedule_live_turn_diff(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    // Second edit during streaming -> updates card and emits a second live Review update
+    *backend.step.lock().expect("lock") = 1;
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = SessionId::new("s-live");
+            let ops = v.model.apply_acp_notification(SessionNotification::new(
+                sid,
+                SessionUpdate::ToolCall(ToolCall::new(ToolCallId::new("t2"), "Edit src/b.rs")),
+            ));
+            v.apply_ops(ops);
+            v.schedule_live_turn_diff(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    let events = review_events.lock().expect("lock");
+    assert_eq!(events.len(), 2);
+    assert!(events[0].is_live_update);
+    assert_eq!(events[0].turn_label.as_deref(), Some("fix bug please"));
+    assert!(events[0].raw_patch.as_deref().is_some_and(|p| p.contains("src/a.rs")));
+    assert!(events[1].is_live_update);
+    assert_eq!(events[1].turn_key, events[0].turn_key);
+    assert!(events[1].raw_patch.as_deref().is_some_and(|p| p.contains("src/b.rs")));
+    drop(events);
+
+    // Finish turn without new edits -> summary unchanged, no duplicate live update emitted
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = SessionId::new("s-live");
+            let prev_turn = v.model.active_streaming_turn_id();
+            let mut ops = v.model.apply_acp_notification(SessionNotification::new(
+                sid,
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("Done."),
+                ))),
+            ));
+            ops.extend(v.model.finish_acp_turn("end_turn"));
+            v.apply_ops(ops);
+            v.finalize_turn_diff(prev_turn, true, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(review_events.lock().expect("lock").len(), 2);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+fn test_inline_images_match_size_and_position_between_input_and_chat(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
+        v
+    });
+
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(320, 180, image::Rgba([90, 160, 230, 255]));
+    img.write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    )
+    .expect("encode test png");
+    let (expected_w, expected_h) = crate::text_input::fit_inline_image_size(320, 180);
+
+    // 1. Measure inline image bounds while sitting in the composer input.
+    let composer_bounds = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("look at this:", cx);
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+            });
+        });
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let bounds = crate::text_input::take_recorded_image_bounds();
+        assert_eq!(bounds.len(), 1, "expected 1 inline image in composer");
+        bounds[0]
+    });
+
+    assert!((f32::from(composer_bounds.size.width) - expected_w).abs() <= 1.0);
+    assert!((f32::from(composer_bounds.size.height) - expected_h).abs() <= 1.0);
+
+    // 2. Submit message and measure inline image bounds rendered in chat history.
+    let chat_bounds = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.submit_input(cx);
+        });
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let bounds = crate::text_input::take_recorded_image_bounds();
+        assert_eq!(bounds.len(), 1, "expected 1 inline image in chat");
+        bounds[0]
+    });
+
+    assert!(
+        (f32::from(chat_bounds.size.width) - f32::from(composer_bounds.size.width)).abs() <= 1.0,
+        "width mismatch: composer={:?}, chat={:?}",
+        composer_bounds.size,
+        chat_bounds.size
+    );
+    assert!(
+        (f32::from(chat_bounds.size.height) - f32::from(composer_bounds.size.height)).abs() <= 1.0,
+        "height mismatch: composer={:?}, chat={:?}",
+        composer_bounds.size,
+        chat_bounds.size
+    );
+    assert!(
+        (f32::from(chat_bounds.origin.x) - f32::from(composer_bounds.origin.x)).abs() <= 1.0,
+        "horizontal alignment mismatch: composer_x={:?}, chat_x={:?}",
+        composer_bounds.origin.x,
+        chat_bounds.origin.x
+    );
+}
+
+#[gpui::test]
+fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpCommand;
+    use crate::chat_view::WorkingTreeChanged;
+    use crate::turn_diff::{EditedFilesSummary, TurnDiffBackend, TurnDiffSnapshot};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    struct MockCheckpointBackend {
+        current_state: Mutex<String>,
+        restore_calls: Mutex<Vec<String>>,
+    }
+
+    impl TurnDiffBackend for MockCheckpointBackend {
+        fn capture_snapshot(&self, _working_dir: &Path) -> Option<TurnDiffSnapshot> {
+            let state = self.current_state.lock().expect("lock").clone();
+            Some(TurnDiffSnapshot::new(state))
+        }
+
+        fn compute_summary(
+            &self,
+            _working_dir: &Path,
+            _snapshot: &TurnDiffSnapshot,
+        ) -> Option<EditedFilesSummary> {
+            None
+        }
+
+        fn revert_turn(&self, _working_dir: Option<&Path>, _summary: &mut EditedFilesSummary) -> bool {
+            false
+        }
+
+        fn restore_turn(&self, _working_dir: Option<&Path>, _summary: &mut EditedFilesSummary) -> bool {
+            false
+        }
+
+        fn snapshot_to_checkpoint(&self, snapshot: &TurnDiffSnapshot) -> Option<serde_json::Value> {
+            let state = snapshot.downcast_ref::<String>()?;
+            Some(serde_json::json!({ "state": state }))
+        }
+
+        fn restore_checkpoint(&self, _working_dir: &Path, checkpoint: &serde_json::Value) -> bool {
+            let Some(state) = checkpoint.get("state").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            *self.current_state.lock().expect("lock") = state.to_string();
+            self.restore_calls.lock().expect("lock").push(state.to_string());
+            true
+        }
+    }
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let temp_dir = std::env::temp_dir().join(format!("aera-cp-ui-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    let backend = Arc::new(MockCheckpointBackend {
+        current_state: Mutex::new("initial".to_string()),
+        restore_calls: Mutex::new(Vec::new()),
+    });
+    let backend_dyn: Arc<dyn TurnDiffBackend> = backend.clone();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let wt_changes: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let wt_changes_sub = wt_changes.clone();
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx)
+            .with_working_dir(Some(temp_dir.clone()))
+            .with_turn_diff_backend(Some(backend_dyn));
+        v.acp_cmd_tx = Some(cmd_tx);
+        v.is_acp_session = true;
+        v.model.items.clear();
+        v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
+        v
+    });
+
+    cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, _: &WorkingTreeChanged, _| {
+            *wt_changes_sub.lock().expect("lock") += 1;
+        })
+        .detach();
+    });
+
+    // Submit prompt 1 while working tree is "initial".
+    let turn1_id = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |inp, cx| inp.set_value("first prompt", cx));
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+        view.read(cx).model.last_user_turn_id().expect("user turn 1")
+    });
+    cx.run_until_parked();
+    assert!(matches!(cmd_rx.try_recv().ok(), Some(AcpCommand::SendPrompt(_))));
+
+    // Attach an EditedFiles summary for agent turn 1 and finish ACP turn 1.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let agent_turn = v.model.active_streaming_turn_id().expect("agent turn");
+            let ef_ops = v.model.upsert_edited_files_for_turn(
+                agent_turn,
+                EditedFilesSummary {
+                    files: vec![crate::turn_diff::EditedFileItem {
+                        path: "src/lib.rs".to_string(),
+                        additions: 3,
+                        deletions: 1,
+                    }],
+                    can_revert: true,
+                    ..Default::default()
+                },
+            );
+            v.apply_ops(ef_ops);
+            let ops = v.model.finish_acp_turn("end_turn");
+            v.apply_ops(ops);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        let cp = view
+            .read(cx)
+            .model
+            .checkpoint_for_turn(turn1_id)
+            .expect("checkpoint should be attached to user turn 1");
+        assert_eq!(cp.snapshot, serde_json::json!({ "state": "initial" }));
+        assert!(cp.undo_restore_snapshot.is_none());
+    });
+    *backend.current_state.lock().expect("lock") = "after_turn_1".to_string();
+
+    // Open checkpoint menu via open_checkpoint_menu, then dismiss with Esc.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            window.focus(&v.input_state.focus_handle(cx), cx);
+            v.open_checkpoint_menu(turn1_id, gpui::point(px(40.), px(40.)), cx);
+        });
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).checkpoint_menu.is_some());
+    });
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).checkpoint_menu.is_none());
+    });
+
+    // Restore checkpoint for turn 1 -> moves backend state back to "initial" and stores "after_turn_1" for Undo Restore.
+    let rev_before = cx.update(|_, cx| view.read(cx).model.metadata_revision);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| v.restore_checkpoint_for_turn(turn1_id, cx));
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let cp = v.model.checkpoint_for_turn(turn1_id).expect("checkpoint");
+        assert_eq!(cp.snapshot, serde_json::json!({ "state": "initial" }));
+        assert_eq!(
+            cp.undo_restore_snapshot,
+            Some(serde_json::json!({ "state": "after_turn_1" }))
+        );
+        assert!(v.model.metadata_revision > rev_before);
+        assert_eq!(v.model.user_checkpoints_snapshot().len(), 1);
+        let ef = v
+            .model
+            .items
+            .iter()
+            .find(|b| b.kind == crate::model::BlockKind::EditedFiles)
+            .and_then(|b| b.edited_files.as_ref())
+            .expect("edited files block");
+        assert!(ef.checkpoint_reverted);
+        assert_eq!(ef.display_title(), "1 file (Reverted)");
+        assert!(!ef.can_undo_or_redo());
+    });
+    assert_eq!(backend.current_state.lock().expect("lock").as_str(), "initial");
+    assert_eq!(*wt_changes.lock().expect("lock"), 1);
+
+    // Undo Restore -> brings backend state back to "after_turn_1" and clears undo_restore_snapshot.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| v.undo_restore_checkpoint_for_turn(turn1_id, cx));
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let cp = v.model.checkpoint_for_turn(turn1_id).expect("checkpoint");
+        assert!(cp.undo_restore_snapshot.is_none());
+        let ef = v
+            .model
+            .items
+            .iter()
+            .find(|b| b.kind == crate::model::BlockKind::EditedFiles)
+            .and_then(|b| b.edited_files.as_ref())
+            .expect("edited files block");
+        assert!(!ef.checkpoint_reverted);
+        assert_eq!(ef.display_title(), "Edited 1 file");
+        assert!(ef.can_undo_or_redo());
+    });
+    assert_eq!(backend.current_state.lock().expect("lock").as_str(), "after_turn_1");
+    assert_eq!(*wt_changes.lock().expect("lock"), 2);
+    assert_eq!(
+        *backend.restore_calls.lock().expect("lock"),
+        vec!["initial".to_string(), "after_turn_1".to_string()]
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

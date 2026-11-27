@@ -233,8 +233,17 @@ impl ChatView {
         cx.notify();
     }
 
+    pub(crate) fn sync_composer_top_padding(&self, cx: &mut Context<Self>) {
+        let text_top = (self.avatar_size * 0.5 - 10.0).max(0.0).round();
+        let pad = if text_top < 6.0 { Some(text_top) } else { None };
+        self.input_state.update(cx, |input, cx| {
+            input.set_top_padding(pad, cx);
+        });
+    }
+
     pub fn set_avatar_size(&mut self, size: f32, cx: &mut Context<Self>) {
         self.avatar_size = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        self.sync_composer_top_padding(cx);
         cx.notify();
     }
 
@@ -299,6 +308,7 @@ impl ChatView {
             .round()
             .clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
         self.avatar_size = size_rounded;
+        self.sync_composer_top_padding(cx);
         cx.emit(ConfigOptionSelected {
             option_id: "__avatar_size__".to_string(),
             value: format!("{}", size_rounded as u32),

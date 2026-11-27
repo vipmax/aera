@@ -43,6 +43,65 @@ pub fn fit_inline_image_size(width: u32, height: u32) -> (f32, f32) {
     ((w * scale).round(), (h * scale).round())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_RECORDED_IMAGE_BOUNDS: std::cell::RefCell<Vec<Bounds<Pixels>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn clear_recorded_image_bounds() {
+    TEST_RECORDED_IMAGE_BOUNDS.with(|b| b.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn take_recorded_image_bounds() -> Vec<Bounds<Pixels>> {
+    TEST_RECORDED_IMAGE_BOUNDS.with(|b| std::mem::take(&mut *b.borrow_mut()))
+}
+
+pub(crate) fn build_inline_image_container(
+    image: Arc<Image>,
+    disp_w: f32,
+    disp_h: f32,
+    border: gpui::Hsla,
+    surface: gpui::Hsla,
+) -> gpui::Div {
+    let aspect = (disp_w / disp_h.max(1.0)).max(0.01);
+    let container = div()
+        .relative()
+        .w(px(disp_w))
+        .max_w_full()
+        .aspect_ratio(aspect)
+        .rounded(px(8.))
+        .overflow_hidden()
+        .bg(surface)
+        .child(
+            img(image)
+                .size_full()
+                .object_fit(gpui::ObjectFit::Contain),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border),
+        );
+    #[cfg(test)]
+    let container = container.child(
+        gpui::canvas(
+            |_, _, _| {},
+            |bounds, _, _, _| {
+                TEST_RECORDED_IMAGE_BOUNDS.with(|b| b.borrow_mut().push(bounds));
+            },
+        )
+        .absolute()
+        .inset_0(),
+    );
+    container
+}
+
 #[derive(Clone, Debug)]
 pub struct InlineImage {
     pub id: u64,
@@ -163,6 +222,7 @@ pub struct PromptInput {
     last_edit_was_typing_burst: bool,
     compact: bool,
     inline_line_height: Option<f32>,
+    top_padding: Option<f32>,
     _blink_task: gpui::Task<()>,
 }
 
@@ -226,6 +286,7 @@ impl PromptInput {
             last_edit_was_typing_burst: false,
             compact: false,
             inline_line_height: None,
+            top_padding: None,
             _blink_task,
         }
     }
@@ -239,6 +300,13 @@ impl PromptInput {
         self.compact = true;
         self.inline_line_height = Some(line_height);
         self
+    }
+
+    pub fn set_top_padding(&mut self, top_padding: Option<f32>, cx: &mut Context<Self>) {
+        if self.top_padding != top_padding {
+            self.top_padding = top_padding;
+            cx.notify();
+        }
     }
 
     fn snapshot(&self) -> UndoSnapshot {
@@ -1756,23 +1824,16 @@ impl Render for PromptInput {
                             fit_inline_image_size(inline_img.width, inline_img.height);
                         let img_id = inline_img.id;
                         children.push(
-                            div()
-                                .id(("prompt-img", img_id))
-                                .group("prompt-img-grp")
-                                .relative()
-                                .w(px(disp_w))
-                                .h(px(disp_h))
-                                .rounded(px(8.))
-                                .overflow_hidden()
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.surface)
-                                .child(
-                                    img(inline_img.gpui_image.clone())
-                                        .w(px(disp_w))
-                                        .h(px(disp_h)),
-                                )
-                                .child(
+                            build_inline_image_container(
+                                inline_img.gpui_image.clone(),
+                                disp_w,
+                                disp_h,
+                                theme.border,
+                                theme.surface,
+                            )
+                            .id(("prompt-img", img_id))
+                            .group("prompt-img-grp")
+                            .child(
                                     div()
                                         .id(("prompt-img-rm", img_id))
                                         .absolute()
@@ -1842,7 +1903,15 @@ impl Render for PromptInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .py(px(if self.inline_line_height.is_some() {
+            .min_w_0()
+            .pt(px(self.top_padding.unwrap_or(if self.inline_line_height.is_some() {
+                0.
+            } else if self.compact {
+                1.
+            } else {
+                6.
+            })))
+            .pb(px(if self.inline_line_height.is_some() {
                 0.
             } else if self.compact {
                 1.
@@ -1866,7 +1935,7 @@ impl Render for PromptInput {
             .line_height(px(self.inline_line_height.unwrap_or(if self.compact {
                 18.
             } else {
-                20.5
+                20.
             })))
             .flex()
             .flex_col()

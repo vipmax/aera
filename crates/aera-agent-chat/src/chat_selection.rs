@@ -41,6 +41,11 @@ impl ChatView {
             self.close_find(window, cx);
             return;
         }
+        if self.checkpoint_menu.is_some() {
+            self.last_escape_at = None;
+            self.close_checkpoint_menu(cx);
+            return;
+        }
         if self.config_menu.is_some() {
             self.last_escape_at = None;
             self.close_config_menu(cx);

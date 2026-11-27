@@ -26,6 +26,7 @@ pub enum BlockKind {
     Thought,
     Plan,
     Image,
+    EditedFiles,
     Loading,
 }
 
@@ -204,6 +205,10 @@ pub struct ChatBlockItem {
     pub image_size: Option<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_data: Option<PersistedImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_files: Option<crate::turn_diff::EditedFilesSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<crate::turn_diff::TurnCheckpoint>,
     pub expanded: bool,
 }
 
@@ -214,6 +219,20 @@ pub struct PersistedImage {
     pub mime_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedEditedFilesTurn {
+    pub assistant_index: usize,
+    pub text_signature: String,
+    pub summary: crate::turn_diff::EditedFilesSummary,
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedUserCheckpoint {
+    pub user_index: usize,
+    pub text_signature: String,
+    pub checkpoint: crate::turn_diff::TurnCheckpoint,
 }
 
 #[derive(Debug, Clone)]
@@ -299,6 +318,7 @@ pub struct ChatSessionModel {
     pub stream_seq: u32,
     pub config_options: Vec<SessionConfigOption>,
     pub context_usage: Option<ContextUsage>,
+    pub metadata_revision: u64,
 }
 
 impl Default for ChatSessionModel {
@@ -335,6 +355,7 @@ impl Default for ChatSessionModel {
                 used: 147_456,
                 total: 204_800,
             }),
+            metadata_revision: 0,
         }
     }
 }
@@ -760,6 +781,489 @@ impl ChatSessionModel {
         self.rebuild_tool_and_group_indices();
     }
 
+    pub fn turn_has_tool_calls(&self, turn_id: i32) -> bool {
+        self.items.iter().any(|b| {
+            b.turn_id == turn_id
+                && matches!(b.kind, BlockKind::ToolCall | BlockKind::ToolGroup)
+        })
+    }
+
+    pub fn turn_tool_diffs(&self, turn_id: i32) -> Vec<ToolDiff> {
+        let mut diffs = Vec::new();
+        for item in &self.items {
+            if item.turn_id != turn_id {
+                continue;
+            }
+            if item.kind == BlockKind::ToolCall {
+                diffs.extend(item.tool_diffs.iter().cloned());
+            } else if item.kind == BlockKind::ToolGroup
+                && let Some(children) = self.collapsed_groups.get(&item.group_id)
+            {
+                for child in children {
+                    diffs.extend(child.tool_diffs.iter().cloned());
+                }
+            }
+        }
+        diffs
+    }
+
+    pub fn upsert_edited_files_for_turn(
+        &mut self,
+        turn_id: i32,
+        summary: crate::turn_diff::EditedFilesSummary,
+    ) -> Vec<ListOp> {
+        if summary.files.is_empty() {
+            return self.remove_edited_files_for_turn(turn_id);
+        }
+        if let Some(existing_idx) = self
+            .items
+            .iter()
+            .position(|b| b.turn_id == turn_id && b.kind == BlockKind::EditedFiles)
+        {
+            if self.items[existing_idx]
+                .edited_files
+                .as_ref()
+                .is_some_and(|s| s.is_reverted || s == &summary)
+            {
+                return Vec::new();
+            }
+            self.items[existing_idx].edited_files = Some(summary);
+            self.metadata_revision = self.metadata_revision.wrapping_add(1);
+            return vec![ListOp::Remeasure(existing_idx..existing_idx + 1)];
+        }
+
+        let Some(first_ix) = self.items.iter().position(|b| b.turn_id == turn_id) else {
+            return Vec::new();
+        };
+        let mut end_ix = first_ix + 1;
+        while end_ix < self.items.len() && self.items[end_ix].turn_id == turn_id {
+            end_ix += 1;
+        }
+        let insert_idx = if self.items[end_ix - 1].kind == BlockKind::Loading {
+            end_ix - 1
+        } else {
+            end_ix
+        };
+
+        let id = self.alloc_id();
+        let item = ChatBlockItem {
+            id,
+            kind: BlockKind::EditedFiles,
+            turn_id,
+            group_id: 0,
+            author: AuthorRole::Agent,
+            is_first_in_turn: false,
+            is_last_in_turn: false,
+            markdown: String::new(),
+            raw_text: String::new(),
+            code_lang: String::new(),
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            tool_diffs: Vec::new(),
+            plan_lines: Vec::new(),
+            image: None,
+            image_size: None,
+            image_data: None,
+            edited_files: Some(summary),
+            checkpoint: None,
+            expanded: false,
+        };
+        self.items.insert(insert_idx, item);
+        self.recompute_turn_boundaries();
+        self.rebuild_tool_and_group_indices();
+        self.loading_placeholder_idx = self.items.iter().rposition(|b| b.kind == BlockKind::Loading);
+        self.metadata_revision = self.metadata_revision.wrapping_add(1);
+
+        let mut ops = Vec::new();
+        if insert_idx > 0 && self.items[insert_idx - 1].turn_id == turn_id {
+            ops.push(ListOp::Remeasure((insert_idx - 1)..insert_idx));
+        }
+        ops.push(ListOp::Splice {
+            range: insert_idx..insert_idx,
+            count: 1,
+        });
+        ops
+    }
+
+    pub fn remove_edited_files_for_turn(&mut self, turn_id: i32) -> Vec<ListOp> {
+        let Some(idx) = self
+            .items
+            .iter()
+            .position(|b| b.turn_id == turn_id && b.kind == BlockKind::EditedFiles)
+        else {
+            return Vec::new();
+        };
+        if self.items[idx]
+            .edited_files
+            .as_ref()
+            .is_some_and(|s| s.is_reverted)
+        {
+            return Vec::new();
+        }
+        self.items.remove(idx);
+        self.recompute_turn_boundaries();
+        self.rebuild_tool_and_group_indices();
+        self.loading_placeholder_idx = self.items.iter().rposition(|b| b.kind == BlockKind::Loading);
+        self.metadata_revision = self.metadata_revision.wrapping_add(1);
+
+        let mut ops = vec![ListOp::Splice {
+            range: idx..idx + 1,
+            count: 0,
+        }];
+        if idx > 0
+            && idx <= self.items.len()
+            && self.items[idx - 1].turn_id == turn_id
+        {
+            ops.push(ListOp::Remeasure((idx - 1)..idx));
+        }
+        ops
+    }
+
+    pub fn set_edited_files_for_item(
+        &mut self,
+        item_id: u64,
+        summary: crate::turn_diff::EditedFilesSummary,
+    ) -> Vec<ListOp> {
+        let Some(idx) = self
+            .items
+            .iter()
+            .position(|b| b.id == item_id && b.kind == BlockKind::EditedFiles)
+        else {
+            return Vec::new();
+        };
+        self.items[idx].edited_files = Some(summary);
+        self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        vec![ListOp::Remeasure(idx..idx + 1)]
+    }
+
+    pub fn edited_files_snapshot(&self) -> Vec<SavedEditedFilesTurn> {
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        let mut assistant_index = 0usize;
+        while idx < self.items.len() {
+            let turn_id = self.items[idx].turn_id;
+            let author = self.items[idx].author.clone();
+            let start = idx;
+            while idx < self.items.len() && self.items[idx].turn_id == turn_id {
+                idx += 1;
+            }
+            if author != AuthorRole::Agent {
+                continue;
+            }
+            let slice = &self.items[start..idx];
+            if let Some(summary) = slice
+                .iter()
+                .find(|b| b.kind == BlockKind::EditedFiles)
+                .and_then(|b| b.edited_files.clone())
+            {
+                let text_signature = slice
+                    .iter()
+                    .filter(|b| !matches!(b.kind, BlockKind::EditedFiles | BlockKind::Loading))
+                    .map(|b| b.raw_text.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                out.push(SavedEditedFilesTurn {
+                    assistant_index,
+                    text_signature,
+                    summary,
+                });
+            }
+            assistant_index += 1;
+        }
+        out
+    }
+
+    pub fn restore_edited_files(&mut self, saved: &[SavedEditedFilesTurn]) {
+        if saved.is_empty() {
+            return;
+        }
+        let mut replayed: Vec<(i32, usize, String, bool)> = Vec::new();
+        let mut idx = 0usize;
+        let mut assistant_index = 0usize;
+        while idx < self.items.len() {
+            let turn_id = self.items[idx].turn_id;
+            let author = self.items[idx].author.clone();
+            let start = idx;
+            while idx < self.items.len() && self.items[idx].turn_id == turn_id {
+                idx += 1;
+            }
+            if author != AuthorRole::Agent {
+                continue;
+            }
+            let slice = &self.items[start..idx];
+            let has_card = slice.iter().any(|b| b.kind == BlockKind::EditedFiles);
+            let text_signature = slice
+                .iter()
+                .filter(|b| !matches!(b.kind, BlockKind::EditedFiles | BlockKind::Loading))
+                .map(|b| b.raw_text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            replayed.push((turn_id, assistant_index, text_signature, has_card));
+            assistant_index += 1;
+        }
+        if replayed.is_empty() {
+            return;
+        }
+
+        let mut used = vec![false; replayed.len()];
+        let mut to_apply: Vec<(i32, crate::turn_diff::EditedFilesSummary)> = Vec::new();
+        let mut matched_saved = vec![false; saved.len()];
+
+        // Pass 1: exact (assistant_index, text_signature)
+        for (s_ix, entry) in saved.iter().enumerate() {
+            if let Some((r_ix, (turn_id, _, _, has_card))) = replayed
+                .iter()
+                .enumerate()
+                .find(|(r_ix, (_, a_ix, sig, _))| {
+                    !used[*r_ix] && *a_ix == entry.assistant_index && *sig == entry.text_signature
+                })
+            {
+                used[r_ix] = true;
+                matched_saved[s_ix] = true;
+                if !*has_card {
+                    to_apply.push((*turn_id, entry.summary.clone()));
+                }
+            }
+        }
+
+        // Pass 2: fallback by non-empty text_signature or assistant_index
+        for (s_ix, entry) in saved.iter().enumerate() {
+            if matched_saved[s_ix] {
+                continue;
+            }
+            let found = if !entry.text_signature.is_empty() {
+                replayed.iter().enumerate().find(|(r_ix, (_, _, sig, _))| {
+                    !used[*r_ix] && *sig == entry.text_signature
+                })
+            } else {
+                None
+            }
+            .or_else(|| {
+                replayed.iter().enumerate().find(|(r_ix, (_, a_ix, _, _))| {
+                    !used[*r_ix] && *a_ix == entry.assistant_index
+                })
+            });
+            if let Some((r_ix, (turn_id, _, _, has_card))) = found {
+                used[r_ix] = true;
+                if !*has_card {
+                    to_apply.push((*turn_id, entry.summary.clone()));
+                }
+            }
+        }
+
+        for (turn_id, summary) in to_apply {
+            let _ = self.upsert_edited_files_for_turn(turn_id, summary);
+        }
+    }
+
+    pub fn last_user_turn_id(&self) -> Option<i32> {
+        self.items
+            .iter()
+            .rev()
+            .find(|b| b.author == AuthorRole::User)
+            .map(|b| b.turn_id)
+    }
+
+    pub fn checkpoint_for_turn(&self, turn_id: i32) -> Option<&crate::turn_diff::TurnCheckpoint> {
+        self.items
+            .iter()
+            .find(|b| b.turn_id == turn_id && b.author == AuthorRole::User && b.checkpoint.is_some())
+            .and_then(|b| b.checkpoint.as_ref())
+    }
+
+    pub fn set_checkpoint_for_turn(
+        &mut self,
+        turn_id: i32,
+        checkpoint: crate::turn_diff::TurnCheckpoint,
+    ) -> Vec<ListOp> {
+        let Some(idx) = self
+            .items
+            .iter()
+            .position(|b| b.turn_id == turn_id && b.author == AuthorRole::User)
+        else {
+            return Vec::new();
+        };
+        self.items[idx].checkpoint = Some(checkpoint);
+        self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        vec![ListOp::Remeasure(idx..idx + 1)]
+    }
+
+    pub fn set_checkpoint_reverted_after_turn(
+        &mut self,
+        user_turn_id: i32,
+        reverted: bool,
+    ) -> Vec<ListOp> {
+        let Some(user_idx) = self
+            .items
+            .iter()
+            .position(|b| b.turn_id == user_turn_id && b.author == AuthorRole::User)
+        else {
+            return Vec::new();
+        };
+        let mut ops = Vec::new();
+        let mut changed = false;
+        for (idx, item) in self.items.iter_mut().enumerate().skip(user_idx + 1) {
+            if item.kind == BlockKind::EditedFiles
+                && let Some(summary) = item.edited_files.as_mut()
+                && summary.checkpoint_reverted != reverted
+            {
+                summary.checkpoint_reverted = reverted;
+                ops.push(ListOp::Remeasure(idx..idx + 1));
+                changed = true;
+            }
+        }
+        if changed {
+            self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        }
+        ops
+    }
+
+    pub fn user_turn_text(&self, turn_id: i32) -> String {
+        self.items
+            .iter()
+            .filter(|b| b.turn_id == turn_id && b.author == AuthorRole::User && b.kind != BlockKind::Image)
+            .map(|b| b.raw_text.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn preceding_user_turn_text(&self, turn_id: i32) -> Option<String> {
+        let pos = self.items.iter().position(|b| b.turn_id == turn_id)?;
+        let user_turn_id = if self.items[pos].author == AuthorRole::User {
+            turn_id
+        } else {
+            self.items[..pos]
+                .iter()
+                .rev()
+                .find(|b| b.author == AuthorRole::User)
+                .map(|b| b.turn_id)?
+        };
+        let raw = self.user_turn_text(user_turn_id);
+        let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!collapsed.is_empty()).then_some(collapsed)
+    }
+
+    pub fn user_checkpoints_snapshot(&self) -> Vec<SavedUserCheckpoint> {
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        let mut user_index = 0usize;
+        while idx < self.items.len() {
+            let turn_id = self.items[idx].turn_id;
+            let author = self.items[idx].author.clone();
+            let start = idx;
+            while idx < self.items.len() && self.items[idx].turn_id == turn_id {
+                idx += 1;
+            }
+            if author != AuthorRole::User {
+                continue;
+            }
+            let slice = &self.items[start..idx];
+            if let Some(cp) = slice.iter().find_map(|b| b.checkpoint.clone()) {
+                let text_signature = slice
+                    .iter()
+                    .filter(|b| b.kind != BlockKind::Image)
+                    .map(|b| b.raw_text.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                out.push(SavedUserCheckpoint {
+                    user_index,
+                    text_signature,
+                    checkpoint: cp,
+                });
+            }
+            user_index += 1;
+        }
+        out
+    }
+
+    pub fn restore_user_checkpoints(&mut self, saved: &[SavedUserCheckpoint]) {
+        if saved.is_empty() {
+            return;
+        }
+        let mut replayed: Vec<(i32, usize, String, bool)> = Vec::new();
+        let mut idx = 0usize;
+        let mut user_index = 0usize;
+        while idx < self.items.len() {
+            let turn_id = self.items[idx].turn_id;
+            let author = self.items[idx].author.clone();
+            let start = idx;
+            while idx < self.items.len() && self.items[idx].turn_id == turn_id {
+                idx += 1;
+            }
+            if author != AuthorRole::User {
+                continue;
+            }
+            let slice = &self.items[start..idx];
+            let has_cp = slice.iter().any(|b| b.checkpoint.is_some());
+            let text_signature = slice
+                .iter()
+                .filter(|b| b.kind != BlockKind::Image)
+                .map(|b| b.raw_text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            replayed.push((turn_id, user_index, text_signature, has_cp));
+            user_index += 1;
+        }
+        if replayed.is_empty() {
+            return;
+        }
+
+        let mut used = vec![false; replayed.len()];
+        let mut to_apply: Vec<(i32, crate::turn_diff::TurnCheckpoint)> = Vec::new();
+        let mut matched_saved = vec![false; saved.len()];
+
+        // Pass 1: exact (user_index, text_signature)
+        for (s_ix, entry) in saved.iter().enumerate() {
+            if let Some((r_ix, (turn_id, _, _, has_cp))) =
+                replayed.iter().enumerate().find(|(r_ix, (_, u_ix, sig, _))| {
+                    !used[*r_ix] && *u_ix == entry.user_index && *sig == entry.text_signature
+                })
+            {
+                used[r_ix] = true;
+                matched_saved[s_ix] = true;
+                if !*has_cp {
+                    to_apply.push((*turn_id, entry.checkpoint.clone()));
+                }
+            }
+        }
+
+        // Pass 2: fallback by non-empty text_signature or user_index
+        for (s_ix, entry) in saved.iter().enumerate() {
+            if matched_saved[s_ix] {
+                continue;
+            }
+            let found = if !entry.text_signature.is_empty() {
+                replayed.iter().enumerate().find(|(r_ix, (_, _, sig, _))| {
+                    !used[*r_ix] && *sig == entry.text_signature
+                })
+            } else {
+                None
+            }
+            .or_else(|| {
+                replayed.iter().enumerate().find(|(r_ix, (_, u_ix, _, _))| {
+                    !used[*r_ix] && *u_ix == entry.user_index
+                })
+            });
+            if let Some((r_ix, (turn_id, _, _, has_cp))) = found {
+                used[r_ix] = true;
+                if !*has_cp {
+                    to_apply.push((*turn_id, entry.checkpoint.clone()));
+                }
+            }
+        }
+
+        for (turn_id, cp) in to_apply {
+            let _ = self.set_checkpoint_for_turn(turn_id, cp);
+        }
+    }
+
     fn recompute_turn_boundaries(&mut self) {
         let len = self.items.len();
         for i in 0..len {
@@ -917,6 +1421,8 @@ impl ChatSessionModel {
                             image: None,
                             image_size: None,
                             image_data: None,
+                            edited_files: None,
+                            checkpoint: None,
                             expanded: false,
                         };
                         self.push_block(item, &mut ops);
@@ -948,6 +1454,8 @@ impl ChatSessionModel {
                             mime_type: img.mime_type.clone(),
                             hash: None,
                         }),
+                        edited_files: None,
+                        checkpoint: None,
                         expanded: false,
                     };
                     self.push_block(item, &mut ops);
@@ -980,6 +1488,8 @@ impl ChatSessionModel {
             image: None,
             image_size: None,
             image_data: None,
+            edited_files: None,
+            checkpoint: None,
             expanded: false,
         };
         let loading_idx = self.push_block(loading_item, &mut ops);
@@ -1108,11 +1618,19 @@ impl ChatSessionModel {
             .iter()
             .rposition(|b| b.kind == BlockKind::Loading)
         {
+            let removed_turn = self.items[loading_idx].turn_id;
             self.items.remove(loading_idx);
             ops.push(ListOp::Splice {
                 range: loading_idx..loading_idx + 1,
                 count: 0,
             });
+            if loading_idx > 0
+                && loading_idx <= self.items.len()
+                && self.items[loading_idx - 1].turn_id == removed_turn
+            {
+                self.items[loading_idx - 1].is_last_in_turn = true;
+                ops.push(ListOp::Remeasure((loading_idx - 1)..loading_idx));
+            }
         }
         self.rebuild_tool_and_group_indices();
         self.is_streaming = false;
@@ -1190,9 +1708,23 @@ impl ChatSessionModel {
                         .rposition(|b| b.kind == BlockKind::Loading && b.turn_id == item.turn_id)
                 });
             if let Some(loading_idx) = loading_idx {
+                let is_edited_files = item.kind == BlockKind::EditedFiles;
                 item.is_first_in_turn = true;
                 item.is_last_in_turn = true;
                 self.items[loading_idx] = item;
+                if !is_edited_files
+                    && loading_idx > 0
+                    && self.items[loading_idx - 1].turn_id == self.items[loading_idx].turn_id
+                    && self.items[loading_idx - 1].kind == BlockKind::EditedFiles
+                {
+                    let card_idx = loading_idx - 1;
+                    self.items.swap(card_idx, loading_idx);
+                    self.recompute_turn_boundaries();
+                    self.rebuild_tool_and_group_indices();
+                    ops.push(ListOp::Remeasure(card_idx..loading_idx + 1));
+                    return card_idx;
+                }
+                self.recompute_turn_boundaries();
                 ops.push(ListOp::Remeasure(loading_idx..loading_idx + 1));
                 return loading_idx;
             }
@@ -1203,6 +1735,27 @@ impl ChatSessionModel {
             .items
             .last()
             .is_some_and(|prev| prev.turn_id == turn_id);
+
+        // Keep an EditedFiles card pinned at the tail of its turn if more blocks stream in.
+        if item.kind != BlockKind::EditedFiles
+            && has_turn_items
+            && self
+                .items
+                .last()
+                .is_some_and(|prev| prev.turn_id == turn_id && prev.kind == BlockKind::EditedFiles)
+        {
+            let card_idx = self.items.len() - 1;
+            item.is_first_in_turn = false;
+            item.is_last_in_turn = false;
+            self.items.insert(card_idx, item);
+            self.recompute_turn_boundaries();
+            self.rebuild_tool_and_group_indices();
+            ops.push(ListOp::Splice {
+                range: card_idx..card_idx,
+                count: 1,
+            });
+            return card_idx;
+        }
 
         item.is_first_in_turn = !has_turn_items;
         item.is_last_in_turn = true;
@@ -1340,6 +1893,8 @@ impl ChatSessionModel {
                         image: None,
                         image_size: None,
                         image_data: None,
+                        edited_files: None,
+                        checkpoint: None,
                         expanded: false,
                     };
                     let idx = self.push_block(item, &mut ops);
@@ -1481,6 +2036,8 @@ impl ChatSessionModel {
                     image: None,
                     image_size: None,
                     image_data: None,
+                    edited_files: None,
+                    checkpoint: None,
                     expanded: false,
                 };
 
@@ -1531,6 +2088,8 @@ impl ChatSessionModel {
                         image: None,
                         image_size: None,
                         image_data: None,
+                        edited_files: None,
+                        checkpoint: None,
                         expanded: false,
                     };
                     let header_idx = self.push_block(header, &mut ops);
@@ -1627,6 +2186,8 @@ impl ChatSessionModel {
                         image: None,
                         image_size: None,
                         image_data: None,
+                        edited_files: None,
+                        checkpoint: None,
                         expanded: true,
                     };
                     let idx = self.push_block(item, &mut ops);
@@ -1676,6 +2237,8 @@ impl ChatSessionModel {
                 mime_type: mime_type.to_string(),
                 hash: None,
             }),
+            edited_files: None,
+            checkpoint: None,
             expanded: false,
         }
     }
@@ -1713,6 +2276,8 @@ impl ChatSessionModel {
             image: None,
             image_size: None,
             image_data: None,
+            edited_files: None,
+            checkpoint: None,
             expanded: false,
         }
     }
@@ -2946,5 +3511,129 @@ mod tests {
             .filter(|b| b.kind == BlockKind::Image && b.image.is_some())
             .count();
         assert_eq!(img_count_after_replayed, 2);
+    }
+
+    #[test]
+    fn edited_files_stays_pinned_at_end_of_turn_and_roundtrips_json_and_replay() {
+        use crate::turn_diff::{EditedFileItem, EditedFilesSummary};
+        use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+        let sid = SessionId::new("s-ef");
+        let mut model = ChatSessionModel::default();
+        model.begin_user_parts_and_agent_turn(&[PromptPart::Text("edit files".to_string())]);
+        let agent_turn_id = model.active_streaming_turn_id().expect("streaming turn");
+
+        let summary = EditedFilesSummary {
+            files: vec![EditedFileItem {
+                path: "src/lib.rs".to_string(),
+                additions: 12,
+                deletions: 3,
+            }],
+            can_revert: true,
+            ..Default::default()
+        };
+
+        // Upsert while Loading is present: Loading stays last, EditedFiles sits before Loading.
+        let _ = model.upsert_edited_files_for_turn(agent_turn_id, summary.clone());
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("Updated lib.rs cleanly."),
+            ))),
+        ));
+        model.finish_acp_turn("end_turn");
+
+        let turn_blocks: Vec<&ChatBlockItem> = model
+            .items
+            .iter()
+            .filter(|b| b.turn_id == agent_turn_id)
+            .collect();
+        assert_eq!(turn_blocks.len(), 2);
+        assert_eq!(turn_blocks[0].kind, BlockKind::Text);
+        assert!(!turn_blocks[0].is_last_in_turn);
+        assert_eq!(turn_blocks[1].kind, BlockKind::EditedFiles);
+        assert!(turn_blocks[1].is_last_in_turn);
+        assert_eq!(turn_blocks[1].edited_files.as_ref(), Some(&summary));
+
+        // JSON serialize / restore roundtrip preserves edited_files summary.
+        let json = model.serialize_items();
+        let mut restored = ChatSessionModel::default();
+        let _ = restored.restore_items(&json);
+        let restored_card = restored
+            .items
+            .iter()
+            .find(|b| b.kind == BlockKind::EditedFiles)
+            .expect("restored card");
+        assert_eq!(restored_card.edited_files.as_ref(), Some(&summary));
+
+        // ACP replay snapshot / restore preserves card at end of matching assistant turn.
+        let snap = model.edited_files_snapshot();
+        assert_eq!(snap.len(), 1);
+        let _ = model.clear_for_replay();
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("edit files"),
+            ))),
+        ));
+        model.apply_acp_notification(SessionNotification::new(
+            sid,
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("Updated lib.rs cleanly."),
+            ))),
+        ));
+        model.restore_edited_files(&snap);
+        let replayed_card = model
+            .items
+            .iter()
+            .find(|b| b.kind == BlockKind::EditedFiles)
+            .expect("replayed card");
+        assert_eq!(replayed_card.edited_files.as_ref(), Some(&summary));
+        assert!(replayed_card.is_last_in_turn);
+    }
+
+    #[test]
+    fn user_checkpoints_roundtrip_json_and_acp_replay() {
+        use crate::turn_diff::TurnCheckpoint;
+        use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+        let sid = SessionId::new("s-cp");
+        let mut model = ChatSessionModel::default();
+        model.begin_user_parts_and_agent_turn(&[PromptPart::Text("first prompt".to_string())]);
+        let user_turn = model.last_user_turn_id().expect("user turn");
+        let cp = TurnCheckpoint {
+            snapshot: serde_json::json!({ "base_commit_hash": "abc123", "is_git_repository": true }),
+            undo_restore_snapshot: Some(serde_json::json!({ "base_commit_hash": "def456", "is_git_repository": true })),
+        };
+        let rev_before = model.metadata_revision;
+        let ops = model.set_checkpoint_for_turn(user_turn, cp.clone());
+        assert!(!ops.is_empty());
+        assert!(model.metadata_revision > rev_before);
+        assert_eq!(model.checkpoint_for_turn(user_turn), Some(&cp));
+
+        let json = model.serialize_items();
+        let mut restored = ChatSessionModel::default();
+        restored.restore_items(&json);
+        let r_turn = restored.last_user_turn_id().expect("restored user turn");
+        assert_eq!(restored.checkpoint_for_turn(r_turn), Some(&cp));
+
+        let snap = restored.user_checkpoints_snapshot();
+        assert_eq!(snap.len(), 1);
+        let _ = restored.clear_for_replay();
+        restored.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("first prompt"),
+            ))),
+        ));
+        restored.apply_acp_notification(SessionNotification::new(
+            sid,
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("reply"),
+            ))),
+        ));
+        restored.restore_user_checkpoints(&snap);
+        let replayed_turn = restored.last_user_turn_id().expect("replayed user turn");
+        assert_eq!(restored.checkpoint_for_turn(replayed_turn), Some(&cp));
     }
 }
