@@ -497,7 +497,8 @@ fn test_expand_and_collapse_short_chat_tool_group_has_no_scroll_jump_or_top_void
         view.model = model;
         let total = view.model.items.len() + 1;
         view.list_state =
-            gpui::ListState::new(total, gpui::ListAlignment::Top, px(400.)).measure_all();
+            crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Top, px(400.))
+                .with_uniform_item_height(px(48.));
         view.is_top_aligned = true;
         view
     });
@@ -599,7 +600,8 @@ fn test_multiline_run_command_renders_as_single_line_row(cx: &mut TestAppContext
         view.model = model;
         let total = view.model.items.len() + 1;
         view.list_state =
-            gpui::ListState::new(total, gpui::ListAlignment::Top, px(400.)).measure_all();
+            crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Top, px(400.))
+                .with_uniform_item_height(px(48.));
         view.is_top_aligned = true;
         view
     });
@@ -2048,7 +2050,8 @@ fn test_short_streaming_chat_inline_quote_overflow_does_not_yank_scroll(cx: &mut
         view.model = model;
         let total = view.model.items.len() + 1;
         view.list_state =
-            gpui::ListState::new(total, gpui::ListAlignment::Top, px(400.)).measure_all();
+            crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Top, px(400.))
+                .with_uniform_item_height(px(48.));
         view.is_top_aligned = true;
         view
     });

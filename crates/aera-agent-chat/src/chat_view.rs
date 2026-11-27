@@ -18,9 +18,9 @@ use gpui::{
     ClipboardItem,
     Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, EntityInputHandler as _,
     EventEmitter, FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, Image,
-    ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset, ListState,
+    ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
     MouseButton, Pixels, Point, SharedString, Subscription, WeakEntity, Window, WindowControlArea,
-    actions, anchored, deferred, div, list, prelude::*, px, svg,
+    actions, anchored, deferred, div, prelude::*, px, svg,
 };
 
 use crate::acp_client::{
@@ -29,6 +29,7 @@ use crate::acp_client::{
 };
 use crate::acp_mock;
 use crate::blocks_ui::AuraState;
+use crate::chat_list::{ChatListState, chat_list};
 use crate::chat_search::{ChatSearchResults, ChatSearchState, recompute_matches};
 use crate::chat_selection::SelectionMode;
 use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp};
@@ -144,6 +145,7 @@ pub(crate) struct CheckpointMenuState {
 pub type RenderedRowBounds = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
 
 pub(crate) const CHAT_LIST_OVERDRAW: Pixels = px(120.);
+pub(crate) const CHAT_LIST_ESTIMATED_ROW_HEIGHT: Pixels = px(48.);
 
 pub(crate) struct CachedTextBlock {
     pub(crate) source: String,
@@ -165,7 +167,7 @@ pub(crate) struct CachedCodeBlock {
 
 pub struct ChatView {
     pub model: ChatSessionModel,
-    pub list_state: ListState,
+    pub list_state: ChatListState,
     pub focus_handle: FocusHandle,
     pub input_state: Entity<PromptInput>,
     pub search: ChatSearchState,
@@ -373,8 +375,8 @@ impl ChatView {
         self.apply_ops(vec![op]);
         if !self.model.items.is_empty() {
             let total = self.model.items.len() + 1;
-            self.list_state =
-                ListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW).measure_all();
+            self.list_state = ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
+                .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
             self.is_top_aligned = false;
             self.scroll_handler_attached = false;
         }
@@ -477,8 +479,8 @@ impl ChatView {
         model.load_initial_demo();
 
         let total_rows = model.items.len() + 1;
-        let list_state =
-            ListState::new(total_rows, ListAlignment::Bottom, CHAT_LIST_OVERDRAW).measure_all();
+        let list_state = ChatListState::new(total_rows, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
+            .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
 
         let input_state = cx.new(|cx| PromptInput::new("Ask anything…", cx));
 
@@ -584,7 +586,8 @@ impl ChatView {
         model.context_usage = None;
         model.status_text = "Connecting…".to_string();
 
-        let list_state = ListState::new(1, ListAlignment::Top, CHAT_LIST_OVERDRAW).measure_all();
+        let list_state = ChatListState::new(1, ListAlignment::Top, CHAT_LIST_OVERDRAW)
+            .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
 
         let input_state = cx.new(|cx| PromptInput::new("Queue a follow-up… (Enter)", cx));
         let sub_submit = cx.subscribe(&input_state, |this, _, _: &SubmitPrompt, cx| {
@@ -1355,7 +1358,8 @@ impl ChatView {
                 && (self.model.is_streaming || self.follow_tail_on_overflow);
             self.follow_tail_on_overflow = false;
             let bottom_state =
-                ListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW).measure_all();
+                ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
+                    .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
             self.list_state = bottom_state;
             self.is_top_aligned = false;
             self.attach_scroll_handler(cx);
@@ -1377,8 +1381,8 @@ impl ChatView {
             && self.list_state.max_offset_for_scrollbar().y <= px(0.)
         {
             let total = self.model.items.len() + 1;
-            self.list_state =
-                ListState::new(total, ListAlignment::Top, CHAT_LIST_OVERDRAW).measure_all();
+            self.list_state = ChatListState::new(total, ListAlignment::Top, CHAT_LIST_OVERDRAW)
+                .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
             self.is_top_aligned = true;
             self.follow_tail_on_overflow = false;
             self.attach_scroll_handler(cx);
@@ -1641,8 +1645,8 @@ impl ChatView {
 
         if !self.is_top_aligned && was_expanded && prev_max_y <= estimated_removed_h {
             self.list_state =
-                ListState::new(new_list_count, ListAlignment::Top, CHAT_LIST_OVERDRAW)
-                    .measure_all();
+                ChatListState::new(new_list_count, ListAlignment::Top, CHAT_LIST_OVERDRAW)
+                    .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
             self.is_top_aligned = true;
             self.follow_tail_on_overflow = false;
             self.scroll_handler_attached = false;
@@ -5130,7 +5134,7 @@ impl Render for ChatView {
 
         let entity = cx.entity().clone();
         let sticky_for_list = sticky.clone();
-        let chat_list = list(self.list_state.clone(), move |idx, _window, cx| {
+        let chat_list = chat_list(self.list_state.clone(), move |idx, _window, cx| {
             entity.update(cx, |this, cx| {
                 if idx == this.model.items.len() {
                     this.render_composer_row(cx)
@@ -5140,11 +5144,7 @@ impl Render for ChatView {
                     div().into_any_element()
                 }
             })
-        })
-        .size_full()
-        .min_w_0()
-        .min_h_0()
-        .overflow_hidden();
+        });
 
         let sticky_aura_state = if sticky.is_sticking && sticky.active_role == AuthorRole::Agent {
             if self.model.active_streaming_turn_id().is_some()

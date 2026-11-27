@@ -4,10 +4,12 @@ use std::rc::Rc;
 
 use gpui::{
     App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId, FontStyle,
-    FontWeight, GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId, ListState,
+    FontWeight, GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId,
     MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout,
     UnderlineStyle, Window, fill, point, px, quad, size,
 };
+
+use crate::chat_list::ChatListState;
 
 use crate::chat_search::ChatSearchResults;
 use crate::model::{BlockKind, ChatBlockItem};
@@ -157,7 +159,7 @@ impl Element for PrepaintReset {
 }
 
 pub struct PostListSync {
-    list_state: ListState,
+    list_state: ChatListState,
     show_scrollbar: bool,
     on_prepaint: Option<PrepaintCallback>,
 }
@@ -172,7 +174,7 @@ impl std::fmt::Debug for PostListSync {
 
 impl PostListSync {
     pub fn new(
-        list_state: ListState,
+        list_state: ChatListState,
         show_scrollbar: bool,
         on_prepaint: impl FnMut(&mut Window, &mut App) + 'static,
     ) -> Self {
