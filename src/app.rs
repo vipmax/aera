@@ -426,8 +426,10 @@ impl AeraApp {
         ));
         let chat_theme = chat_theme_from(theme, multibuffer_theme.clone());
         ChatTheme::set_global(chat_theme.clone(), cx);
+        let layout_widths = settings.chat_layout_widths();
         agent_store.update(cx, |store, cx| {
             store.set_theme(chat_theme, cx);
+            store.set_layout_widths(layout_widths, cx);
         });
 
         let mut repo_watcher = None;
@@ -538,11 +540,11 @@ impl AeraApp {
         })
         .detach();
 
-        let settings_search_input = cx.new(|cx| PromptInput::new("Search settings...", cx));
+        let settings_search_input = cx.new(|cx| PromptInput::new("Search settings...", cx).with_compact(true));
         cx.observe(&settings_search_input, |_, _, cx| cx.notify())
             .detach();
 
-        let settings_shell_input = cx.new(|cx| PromptInput::new("System default ($SHELL)", cx));
+        let settings_shell_input = cx.new(|cx| PromptInput::new("System default ($SHELL)", cx).with_compact(true));
         if !settings.terminal_shell.is_empty() {
             let initial_shell = settings.terminal_shell.clone();
             settings_shell_input.update(cx, |input, cx| input.set_value(initial_shell, cx));
@@ -1604,8 +1606,11 @@ impl AeraApp {
         }
         let chat_theme = chat_theme_from(self.theme, mb_theme);
         ChatTheme::set_global(chat_theme.clone(), cx);
-        self.agent_store
-            .update(cx, |store, cx| store.set_theme(chat_theme, cx));
+        let layout_widths = self.settings.chat_layout_widths();
+        self.agent_store.update(cx, |store, cx| {
+            store.set_theme(chat_theme, cx);
+            store.set_layout_widths(layout_widths, cx);
+        });
 
         let term_theme = terminal_theme_from(self.theme);
         let term_font_size = self.settings.terminal_font_size;
@@ -1851,6 +1856,46 @@ impl AeraApp {
             store.set_avatar_size(current + delta, cx);
         });
         cx.notify();
+    }
+
+    pub(crate) fn step_agent_chat_text_width(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| {
+            s.agent_chat_text_width = Some(step_optional_chat_width(
+                s.agent_chat_text_width,
+                delta,
+                aera_agent_chat::DEFAULT_CUSTOM_CHAT_TEXT_WIDTH,
+            ));
+        });
+    }
+
+    pub(crate) fn toggle_agent_chat_text_width_full(&mut self, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| {
+            s.agent_chat_text_width = if s.agent_chat_text_width.is_some() {
+                None
+            } else {
+                Some(aera_agent_chat::DEFAULT_CUSTOM_CHAT_TEXT_WIDTH)
+            };
+        });
+    }
+
+    pub(crate) fn step_agent_chat_tool_width(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| {
+            s.agent_chat_tool_width = Some(step_optional_chat_width(
+                s.agent_chat_tool_width,
+                delta,
+                aera_agent_chat::DEFAULT_CUSTOM_CHAT_TOOL_WIDTH,
+            ));
+        });
+    }
+
+    pub(crate) fn toggle_agent_chat_tool_width_full(&mut self, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| {
+            s.agent_chat_tool_width = if s.agent_chat_tool_width.is_some() {
+                None
+            } else {
+                Some(aera_agent_chat::DEFAULT_CUSTOM_CHAT_TOOL_WIDTH)
+            };
+        });
     }
 
     pub(crate) fn toggle_restore_last_project(&mut self, cx: &mut Context<Self>) {
@@ -5984,6 +6029,16 @@ fn preserve_manual_files_on_snapshot(
     }
 
     missing_manual
+}
+
+fn step_optional_chat_width(current: Option<f32>, delta: f32, default_custom: f32) -> f32 {
+    match current {
+        Some(w) => (w + delta).round().clamp(
+            aera_agent_chat::MIN_CHAT_CONTENT_WIDTH,
+            aera_agent_chat::MAX_CHAT_CONTENT_WIDTH,
+        ),
+        None => default_custom,
+    }
 }
 
 #[cfg(test)]

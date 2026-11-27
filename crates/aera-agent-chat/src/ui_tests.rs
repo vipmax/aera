@@ -4225,3 +4225,178 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[gpui::test]
+fn test_custom_layout_widths_cap_text_and_tool_blocks_independently(cx: &mut TestAppContext) {
+    use crate::chat_view::{ChatLayoutWidths, MAX_CHAT_CONTENT_WIDTH, MIN_CHAT_CONTENT_WIDTH};
+    use crate::model::{AuthorRole, BlockKind, ChatBlockItem};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        let long_text = "word ".repeat(60);
+        let long_code = "let value_with_long_name = compute_something_interesting_across_width(arg1, arg2, arg3, arg4, arg5);".to_string();
+        v.model.items.push(ChatBlockItem {
+            id: 5001,
+            kind: BlockKind::Text,
+            turn_id: 1,
+            group_id: 0,
+            author: AuthorRole::Agent,
+            is_first_in_turn: true,
+            is_last_in_turn: false,
+            markdown: long_text.clone(),
+            raw_text: long_text,
+            code_lang: String::new(),
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            tool_diffs: Vec::new(),
+            plan_lines: Vec::new(),
+            image: None,
+            image_size: None,
+            image_data: None,
+            edited_files: None,
+            checkpoint: None,
+            expanded: false,
+        });
+        v.model.items.push(ChatBlockItem {
+            id: 5002,
+            kind: BlockKind::Code,
+            turn_id: 1,
+            group_id: 0,
+            author: AuthorRole::Agent,
+            is_first_in_turn: false,
+            is_last_in_turn: true,
+            markdown: String::new(),
+            raw_text: long_code,
+            code_lang: "rust".to_string(),
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            tool_diffs: Vec::new(),
+            plan_lines: Vec::new(),
+            image: None,
+            image_size: None,
+            image_data: None,
+            edited_files: None,
+            checkpoint: None,
+            expanded: false,
+        });
+        v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
+        v
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let vp = view.read(cx).list_state.viewport_bounds();
+        assert!(
+            vp.size.width > px(700.),
+            "expected wide test viewport, got {:?}",
+            vp.size.width
+        );
+
+        // Out-of-range / non-finite values are clamped cleanly.
+        view.update(cx, |v, cx| {
+            v.set_layout_widths(
+                ChatLayoutWidths {
+                    text_max_width: Some(120.0),
+                    tool_max_width: Some(f32::NAN),
+                },
+                cx,
+            );
+        });
+        assert_eq!(
+            view.read(cx).layout_widths,
+            ChatLayoutWidths {
+                text_max_width: Some(MIN_CHAT_CONTENT_WIDTH),
+                tool_max_width: None,
+            }
+        );
+
+        // Apply distinct text vs tool/code caps.
+        view.update(cx, |v, cx| {
+            v.set_layout_widths(
+                ChatLayoutWidths {
+                    text_max_width: Some(380.0),
+                    tool_max_width: Some(620.0),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+
+        let av = view.read(cx).avatar_size;
+        let expected_left = vp.left() + px(18.0 + av + 14.0);
+        let blocks = view.read(cx).rendered_texts.borrow();
+        let text_bounds = blocks
+            .iter()
+            .find(|b| b.item_id == 5001)
+            .expect("rendered text bounds")
+            .bounds;
+        let code_bounds = blocks
+            .iter()
+            .find(|b| b.item_id == 5002)
+            .expect("rendered code bounds")
+            .bounds;
+
+        assert!(
+            (text_bounds.left() - expected_left).abs() <= px(1.0),
+            "expected left-aligned text {:?}, got {:?}",
+            expected_left,
+            text_bounds.left()
+        );
+        assert!(
+            text_bounds.size.width <= px(380.0),
+            "text width {:?} exceeded 380px cap",
+            text_bounds.size.width
+        );
+        assert!(
+            code_bounds.size.width > px(400.0) && code_bounds.size.width <= px(620.0),
+            "expected code block width in (400, 620], got {:?}",
+            code_bounds.size.width
+        );
+        drop(blocks);
+
+        // Reset back to Full width -> text expands past 500px.
+        view.update(cx, |v, cx| {
+            v.set_layout_widths(ChatLayoutWidths::default(), cx);
+        });
+        window.draw(cx).clear(cx);
+        let full_text_bounds = view
+            .read(cx)
+            .rendered_texts
+            .borrow()
+            .iter()
+            .find(|b| b.item_id == 5001)
+            .expect("full text bounds")
+            .bounds;
+        assert!(
+            full_text_bounds.size.width > px(500.0),
+            "expected full-width text > 500px, got {:?}",
+            full_text_bounds.size.width
+        );
+
+        // Upper bound clamping check.
+        view.update(cx, |v, cx| {
+            v.set_layout_widths(
+                ChatLayoutWidths {
+                    text_max_width: Some(5000.0),
+                    tool_max_width: Some(5000.0),
+                },
+                cx,
+            );
+        });
+        assert_eq!(
+            view.read(cx).layout_widths,
+            ChatLayoutWidths {
+                text_max_width: Some(MAX_CHAT_CONTENT_WIDTH),
+                tool_max_width: Some(MAX_CHAT_CONTENT_WIDTH),
+            }
+        );
+    });
+}

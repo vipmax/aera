@@ -2894,4 +2894,77 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn store_set_layout_widths_propagates_to_open_and_new_sessions(cx: &mut TestAppContext) {
+        use crate::chat_view::{ChatLayoutWidths, MIN_CHAT_CONTENT_WIDTH};
+
+        cx.update(crate::init);
+
+        let store = cx.new(AgentSessionStore::new);
+        let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+        let first_id = window.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+            panel.read(cx).active_session_id().expect("first session")
+        });
+
+        let expected = ChatLayoutWidths {
+            text_max_width: Some(MIN_CHAT_CONTENT_WIDTH),
+            tool_max_width: Some(900.0),
+        };
+
+        window.update(|window, cx| {
+            store.update(cx, |store, cx| {
+                store.set_layout_widths(
+                    ChatLayoutWidths {
+                        text_max_width: Some(120.0),
+                        tool_max_width: Some(900.0),
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(store.read(cx).layout_widths(), expected);
+            let first_chat = store
+                .read(cx)
+                .get(first_id)
+                .expect("first session")
+                .chat
+                .clone();
+            assert_eq!(first_chat.read(cx).layout_widths, expected);
+
+            let second_id = store.update(cx, |store, cx| store.launch_mock_agent(window, cx));
+            let saved = SavedAgentSession {
+                id: "mock-restored-width-1".to_string(),
+                agent_id: "mock".to_string(),
+                agent_name: "Mock Agent".to_string(),
+                profile: "Default".to_string(),
+                cwd: String::new(),
+                title: "Restored".to_string(),
+                created_at: 1,
+                updated_at: 1,
+                message_count: 1,
+                prompt_count: 1,
+                items_json: "[]".to_string(),
+            };
+            let restored_id = store.update(cx, |store, cx| {
+                store.restore_saved_session(&saved, window, cx)
+            });
+
+            let second_chat = store
+                .read(cx)
+                .get(second_id)
+                .expect("second session")
+                .chat
+                .clone();
+            let restored_chat = store
+                .read(cx)
+                .get(restored_id)
+                .expect("restored session")
+                .chat
+                .clone();
+            assert_eq!(second_chat.read(cx).layout_widths, expected);
+            assert_eq!(restored_chat.read(cx).layout_widths, expected);
+        });
+    }
+
 }

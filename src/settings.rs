@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use aera_agent_chat::ChatTheme;
+use aera_agent_chat::{ChatLayoutWidths, ChatTheme, clamp_optional_chat_width};
 use aera_multibuffer::MultiBufferTheme;
 use aera_terminal::TerminalDisplayMode;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,8 @@ pub struct AppSettings {
     pub terminal_default_mode: TerminalModeSetting,
     pub terminal_shell: String,
     pub history_show_graph: bool,
+    pub agent_chat_text_width: Option<f32>,
+    pub agent_chat_tool_width: Option<f32>,
     pub restore_last_project: bool,
     pub remember_window_bounds: bool,
 }
@@ -61,6 +63,8 @@ impl Default for AppSettings {
             terminal_default_mode: TerminalModeSetting::MultiBuffer,
             terminal_shell: String::new(),
             history_show_graph: true,
+            agent_chat_text_width: None,
+            agent_chat_tool_width: None,
             restore_last_project: true,
             remember_window_bounds: true,
         }
@@ -96,7 +100,17 @@ impl AppSettings {
         )
         .round();
         self.terminal_shell = self.terminal_shell.trim().to_string();
+        self.agent_chat_text_width = clamp_optional_chat_width(self.agent_chat_text_width);
+        self.agent_chat_tool_width = clamp_optional_chat_width(self.agent_chat_tool_width);
         self
+    }
+
+    pub fn chat_layout_widths(&self) -> ChatLayoutWidths {
+        ChatLayoutWidths {
+            text_max_width: self.agent_chat_text_width,
+            tool_max_width: self.agent_chat_tool_width,
+        }
+        .clamped()
     }
 
     pub fn resolved_theme(&self) -> &'static Theme {
@@ -179,6 +193,16 @@ impl AppSettings {
             format_yaml_scalar(&normalized.terminal_shell)
         );
         let _ = writeln!(out, "history_show_graph: {}", normalized.history_show_graph);
+        let _ = writeln!(
+            out,
+            "agent_chat_text_width: {}",
+            format_optional_width_yaml(normalized.agent_chat_text_width)
+        );
+        let _ = writeln!(
+            out,
+            "agent_chat_tool_width: {}",
+            format_optional_width_yaml(normalized.agent_chat_tool_width)
+        );
         if let Some(avatar_size) = agent_avatar_size
             && avatar_size.is_finite()
         {
@@ -212,6 +236,10 @@ impl AppSettings {
 pub struct YamlSettingsBundle {
     pub settings: AppSettings,
     pub agent_avatar_size: Option<f32>,
+}
+
+fn format_optional_width_yaml(value: Option<f32>) -> String {
+    value.map_or_else(|| "full".to_string(), format_yaml_num)
 }
 
 fn format_yaml_num(value: f32) -> String {
@@ -399,6 +427,21 @@ fn parse_yaml_bool(scalar: YamlScalar, key: &str, line_no: usize) -> Result<bool
     }
 }
 
+fn parse_yaml_optional_width(
+    scalar: YamlScalar,
+    key: &str,
+    line_no: usize,
+) -> Result<Option<f32>, String> {
+    match scalar {
+        YamlScalar::Null => Ok(None),
+        YamlScalar::Str(ref val) if val.trim().eq_ignore_ascii_case("full") => Ok(None),
+        other @ YamlScalar::Str(_) => {
+            let parsed = parse_yaml_f32(other, key, line_no)?;
+            Ok(clamp_optional_chat_width(Some(parsed)))
+        }
+    }
+}
+
 fn parse_yaml_f32(scalar: YamlScalar, key: &str, line_no: usize) -> Result<f32, String> {
     let YamlScalar::Str(val) = scalar else {
         return Err(format!("Line {line_no}: `{key}` requires a number"));
@@ -504,6 +547,16 @@ fn parse_yaml_bundle(yaml: &str) -> Result<YamlSettingsBundle, String> {
             "history_show_graph" => {
                 settings.history_show_graph =
                     parse_yaml_bool(scalar, "history_show_graph", line_no)?;
+                matched_keys += 1;
+            }
+            "agent_chat_text_width" => {
+                settings.agent_chat_text_width =
+                    parse_yaml_optional_width(scalar, "agent_chat_text_width", line_no)?;
+                matched_keys += 1;
+            }
+            "agent_chat_tool_width" => {
+                settings.agent_chat_tool_width =
+                    parse_yaml_optional_width(scalar, "agent_chat_tool_width", line_no)?;
                 matched_keys += 1;
             }
             "agent_avatar_size" => {
@@ -738,6 +791,8 @@ pub enum SettingId {
     TerminalShell,
     HistoryShowGraph,
     AgentAvatarSize,
+    AgentChatTextWidth,
+    AgentChatToolWidth,
     RestoreLastProject,
     RememberWindowBounds,
     YamlConfig,
@@ -854,6 +909,26 @@ pub const SETTINGS_CATALOG: &[SettingDescriptor] = &[
         title: "Chat Avatar Size",
         description: "Avatar diameter in pixels inside Agent Chat conversations (synced with chat popover)",
         keywords: &["agent", "chat", "avatar", "size", "px", "icon", "profile"],
+    },
+    SettingDescriptor {
+        id: SettingId::AgentChatTextWidth,
+        category: SettingCategory::Agent,
+        title: "Chat Message Width",
+        description: "Maximum width in pixels for prose messages, quotes, and composer (or Full)",
+        keywords: &[
+            "agent", "chat", "text", "message", "width", "max", "column", "prose", "composer",
+            "full", "px",
+        ],
+    },
+    SettingDescriptor {
+        id: SettingId::AgentChatToolWidth,
+        category: SettingCategory::Agent,
+        title: "Tool Call Width",
+        description: "Maximum width in pixels for tool calls, code blocks, thoughts, and edited files (or Full)",
+        keywords: &[
+            "agent", "chat", "tool", "call", "code", "diff", "edited", "width", "max", "full",
+            "px",
+        ],
     },
     SettingDescriptor {
         id: SettingId::RestoreLastProject,
@@ -1074,6 +1149,8 @@ mod tests {
             terminal_default_mode: TerminalModeSetting::Interactive,
             terminal_shell: "  /bin/zsh  ".to_string(),
             history_show_graph: false,
+            agent_chat_text_width: Some(120.0),
+            agent_chat_tool_width: Some(f32::NAN),
             restore_last_project: false,
             remember_window_bounds: true,
         }
@@ -1084,6 +1161,11 @@ mod tests {
         assert_eq!(bad.editor_line_height, MIN_LINE_HEIGHT);
         assert_eq!(bad.terminal_font_size, MAX_FONT_SIZE);
         assert_eq!(bad.terminal_shell, "/bin/zsh");
+        assert_eq!(
+            bad.agent_chat_text_width,
+            Some(aera_agent_chat::MIN_CHAT_CONTENT_WIDTH)
+        );
+        assert_eq!(bad.agent_chat_tool_width, None);
     }
 
     #[test]
@@ -1110,6 +1192,8 @@ mod tests {
             terminal_default_mode: TerminalModeSetting::Interactive,
             terminal_shell: "/bin/bash".to_string(),
             history_show_graph: false,
+            agent_chat_text_width: Some(680.0),
+            agent_chat_tool_width: Some(960.0),
             restore_last_project: false,
             remember_window_bounds: false,
         };
@@ -1165,6 +1249,8 @@ mod tests {
             terminal_default_mode: TerminalModeSetting::Interactive,
             terminal_shell: "/opt/homebrew/bin/fish".to_string(),
             history_show_graph: false,
+            agent_chat_text_width: Some(740.0),
+            agent_chat_tool_width: None,
             restore_last_project: false,
             remember_window_bounds: true,
         };
@@ -1219,6 +1305,37 @@ future_nested:
         assert!(by_export.iter().any(|s| s.id == SettingId::YamlConfig));
         let by_import = filter_settings("import");
         assert!(by_import.iter().any(|s| s.id == SettingId::YamlConfig));
+    }
+
+    #[test]
+    fn yaml_import_parses_chat_widths_as_full_null_or_clamped_px() {
+        let yaml = "agent_chat_text_width: full\nagent_chat_tool_width: 2400\n";
+        let parsed = AppSettings::from_yaml(yaml).expect("parse chat widths");
+        assert_eq!(parsed.settings.agent_chat_text_width, None);
+        assert_eq!(
+            parsed.settings.agent_chat_tool_width,
+            Some(aera_agent_chat::MAX_CHAT_CONTENT_WIDTH)
+        );
+
+        let yaml_null = "agent_chat_text_width: null
+agent_chat_tool_width: 880
+";
+        let parsed_null = AppSettings::from_yaml(yaml_null).expect("parse null width");
+        assert_eq!(parsed_null.settings.agent_chat_text_width, None);
+        assert_eq!(parsed_null.settings.agent_chat_tool_width, Some(880.0));
+
+        assert!(AppSettings::from_yaml("agent_chat_text_width: wide
+").is_err());
+    }
+
+    #[test]
+    fn search_finds_chat_width_settings() {
+        let by_width = filter_settings("width");
+        assert!(by_width.iter().any(|s| s.id == SettingId::AgentChatTextWidth));
+        assert!(by_width.iter().any(|s| s.id == SettingId::AgentChatToolWidth));
+
+        let by_tool = filter_settings("tool call width");
+        assert!(by_tool.iter().any(|s| s.id == SettingId::AgentChatToolWidth));
     }
 
     #[test]

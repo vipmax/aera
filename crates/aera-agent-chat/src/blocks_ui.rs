@@ -301,6 +301,20 @@ impl ChatView {
         let has_user_checkpoint = item.author == AuthorRole::User
             && self.turn_diff_backend.is_some()
             && self.model.checkpoint_for_turn(item.turn_id).is_some();
+        let max_content_width = match item.kind {
+            BlockKind::ToolCall
+            | BlockKind::ToolGroup
+            | BlockKind::Code
+            | BlockKind::EditedFiles
+            | BlockKind::Thought => self.layout_widths.tool_max_width,
+            BlockKind::Text
+            | BlockKind::Heading
+            | BlockKind::ListItem
+            | BlockKind::Quote
+            | BlockKind::Plan
+            | BlockKind::Image
+            | BlockKind::Loading => self.layout_widths.text_max_width,
+        };
         let user_turn_id = item.turn_id;
         let row_div = div()
             .w_full()
@@ -343,7 +357,15 @@ impl ChatView {
                             .pt(body_top_pad)
                             .flex()
                             .flex_col()
-                            .child(body),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .when_some(max_content_width, |d, w| d.max_w(px(w)))
+                                    .flex()
+                                    .flex_col()
+                                    .child(body),
+                            ),
                     ),
             );
         TrackRowBounds::new(idx, self.rendered_row_bounds.clone(), row_div).into_any_element()
@@ -1520,6 +1542,7 @@ impl ChatView {
         let text_top = (av * 0.5 - 10.0).max(0.0).round();
         let composer_pl = text_pl - 6.0;
         let composer_pt = (text_top - 6.0).max(0.0);
+        let text_max_width = self.layout_widths.text_max_width;
 
         let ordered_drafts = self.ordered_inline_quote_drafts();
         let has_inline_drafts = !ordered_drafts.is_empty();
@@ -1594,7 +1617,13 @@ impl ChatView {
                                 px(8.)
                             },
                         )
-                        .child(self.render_permission_card(perm, cx)),
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
+                                .child(self.render_permission_card(perm, cx)),
+                        ),
                 )
             })
             .when(!self.queued_prompts.is_empty(), |d| {
@@ -1609,7 +1638,13 @@ impl ChatView {
                         } else {
                             px(8.)
                         })
-                        .child(self.render_queued_prompts_card(cx)),
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
+                                .child(self.render_queued_prompts_card(cx)),
+                        ),
                 )
             })
             .when_some(self.stashed_input_draft.as_ref(), |d, draft| {
@@ -1620,7 +1655,13 @@ impl ChatView {
                         .pr(px(12.))
                         .pt(px(2.))
                         .pb(px(10.))
-                        .child(self.render_stashed_draft_bar(draft, cx)),
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
+                                .child(self.render_stashed_draft_bar(draft, cx)),
+                        ),
                 )
             })
             .child(
@@ -1648,8 +1689,16 @@ impl ChatView {
                             }))
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
-                            .children(composer_blocks),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .when_some(text_max_width, |d, w| d.max_w(px(w + 12.0)))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .children(composer_blocks),
+                            ),
                     ),
             );
         TrackRowBounds::new(row_idx, self.rendered_row_bounds.clone(), composer_div)

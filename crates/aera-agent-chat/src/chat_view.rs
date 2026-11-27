@@ -147,6 +147,35 @@ pub type RenderedRowBounds = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
 pub(crate) const CHAT_LIST_OVERDRAW: Pixels = px(120.);
 pub(crate) const CHAT_LIST_ESTIMATED_ROW_HEIGHT: Pixels = px(48.);
 
+pub const MIN_CHAT_CONTENT_WIDTH: f32 = 360.0;
+pub const MAX_CHAT_CONTENT_WIDTH: f32 = 1600.0;
+pub const DEFAULT_CUSTOM_CHAT_TEXT_WIDTH: f32 = 720.0;
+pub const DEFAULT_CUSTOM_CHAT_TOOL_WIDTH: f32 = 920.0;
+pub const CHAT_CONTENT_WIDTH_STEP: f32 = 20.0;
+
+pub fn clamp_optional_chat_width(width: Option<f32>) -> Option<f32> {
+    width
+        .filter(|w| w.is_finite())
+        .map(|w| w.round().clamp(MIN_CHAT_CONTENT_WIDTH, MAX_CHAT_CONTENT_WIDTH))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChatLayoutWidths {
+    /// Maximum width in pixels for prose messages, quotes, and composer (`None` = full width).
+    pub text_max_width: Option<f32>,
+    /// Maximum width in pixels for tool calls, tool groups, code blocks, and edited files (`None` = full width).
+    pub tool_max_width: Option<f32>,
+}
+
+impl ChatLayoutWidths {
+    pub fn clamped(self) -> Self {
+        Self {
+            text_max_width: clamp_optional_chat_width(self.text_max_width),
+            tool_max_width: clamp_optional_chat_width(self.tool_max_width),
+        }
+    }
+}
+
 pub(crate) struct CachedTextBlock {
     pub(crate) source: String,
     pub(crate) is_heading: bool,
@@ -186,6 +215,7 @@ pub struct ChatView {
     pub agent_avatar_bytes: Arc<Vec<u8>>,
     pub user_avatar_bytes: Arc<Vec<u8>>,
     pub avatar_size: f32,
+    pub layout_widths: ChatLayoutWidths,
     pub agent_id: String,
     pub agent_label: String,
     pub available_agent_profiles: Vec<(String, String)>,
@@ -425,6 +455,22 @@ impl ChatView {
         self
     }
 
+    pub fn with_layout_widths(mut self, widths: ChatLayoutWidths) -> Self {
+        self.layout_widths = widths.clamped();
+        self
+    }
+
+    pub fn set_layout_widths(&mut self, widths: ChatLayoutWidths, cx: &mut Context<Self>) {
+        let normalized = widths.clamped();
+        if self.layout_widths == normalized {
+            return;
+        }
+        self.layout_widths = normalized;
+        self.list_state
+            .remeasure_items(0..self.list_state.item_count());
+        cx.notify();
+    }
+
     pub fn with_theme(mut self, theme: ChatTheme) -> Self {
         self.tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
         self.theme = theme;
@@ -520,6 +566,7 @@ impl ChatView {
             agent_avatar_bytes: Arc::new(AGENT_AVATAR_PNG.to_vec()),
             user_avatar_bytes: Arc::new(USER_AVATAR_PNG.to_vec()),
             avatar_size: DEFAULT_AVATAR_SIZE,
+            layout_widths: ChatLayoutWidths::default(),
             agent_id: "mock".to_string(),
             agent_label: "Mock Agent".to_string(),
             available_agent_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],
@@ -667,6 +714,7 @@ impl ChatView {
             agent_avatar_bytes: Arc::new(AGENT_AVATAR_PNG.to_vec()),
             user_avatar_bytes: Arc::new(USER_AVATAR_PNG.to_vec()),
             avatar_size: DEFAULT_AVATAR_SIZE,
+            layout_widths: ChatLayoutWidths::default(),
             agent_id: "mock".to_string(),
             agent_label: "Mock Agent".to_string(),
             available_agent_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],

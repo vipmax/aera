@@ -91,8 +91,9 @@ impl AeraApp {
                 .child(
                     div()
                         .w_full()
-                        .h(px(28.0))
+                        .min_h(px(28.0))
                         .px_2()
+                        .py(px(2.0))
                         .rounded(px(6.0))
                         .bg(theme.row_alt_bg())
                         .border_1()
@@ -431,6 +432,38 @@ impl AeraApp {
                 )
                 .into_any_element()
             }
+
+            SettingId::AgentChatTextWidth => self
+                .render_width_card(
+                    card,
+                    header,
+                    ("agent-chat-text-width", panel_id.index()),
+                    self.settings.agent_chat_text_width,
+                    cx.listener(|this, _, _, cx| {
+                        this.step_agent_chat_text_width(-aera_agent_chat::CHAT_CONTENT_WIDTH_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.step_agent_chat_text_width(aera_agent_chat::CHAT_CONTENT_WIDTH_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| this.toggle_agent_chat_text_width_full(cx)),
+                )
+                .into_any_element(),
+
+            SettingId::AgentChatToolWidth => self
+                .render_width_card(
+                    card,
+                    header,
+                    ("agent-chat-tool-width", panel_id.index()),
+                    self.settings.agent_chat_tool_width,
+                    cx.listener(|this, _, _, cx| {
+                        this.step_agent_chat_tool_width(-aera_agent_chat::CHAT_CONTENT_WIDTH_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.step_agent_chat_tool_width(aera_agent_chat::CHAT_CONTENT_WIDTH_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| this.toggle_agent_chat_tool_width_full(cx)),
+                )
+                .into_any_element(),
 
             SettingId::RestoreLastProject => card
                 .child(
@@ -827,6 +860,139 @@ impl AeraApp {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_width_card(
+        &self,
+        card: Div,
+        header: Div,
+        id_prefix: (&'static str, usize),
+        width: Option<f32>,
+        on_dec: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+        on_inc: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+        on_toggle_full: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> Div {
+        let theme = self.theme;
+        let is_full = width.is_none();
+        let can_dec = width.is_none_or(|w| w > aera_agent_chat::MIN_CHAT_CONTENT_WIDTH);
+        let can_inc = width.is_some_and(|w| w < aera_agent_chat::MAX_CHAT_CONTENT_WIDTH);
+        let value_label = width.map_or_else(|| "Full".to_string(), |w| format!("{w:.0} px"));
+
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id((id_prefix.0, id_prefix.1 * 10 + 4))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(if is_full {
+                        theme.accent.alpha(0.18)
+                    } else {
+                        theme.button_bg()
+                    })
+                    .border_1()
+                    .border_color(if is_full {
+                        theme.accent.alpha(0.45)
+                    } else {
+                        theme.card_border()
+                    })
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!is_full, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(on_toggle_full)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(if is_full {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_full {
+                                theme.accent
+                            } else {
+                                theme.gutter_foreground
+                            })
+                            .child("Full"),
+                    ),
+            )
+            .child(
+                div()
+                    .id((id_prefix.0, id_prefix.1 * 10 + 1))
+                    .size(px(24.0))
+                    .rounded(px(5.0))
+                    .bg(theme.button_bg())
+                    .border_1()
+                    .border_color(theme.card_border())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if can_dec {
+                        theme.foreground
+                    } else {
+                        theme.gutter_foreground.alpha(0.45)
+                    })
+                    .when(can_dec, |el| {
+                        el.cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(theme.button_hover_bg()))
+                            .on_click(on_dec)
+                    })
+                    .child("−"),
+            )
+            .child(
+                div()
+                    .min_w(px(52.0))
+                    .text_center()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(value_label),
+            )
+            .child(
+                div()
+                    .id((id_prefix.0, id_prefix.1 * 10 + 2))
+                    .size(px(24.0))
+                    .rounded(px(5.0))
+                    .bg(theme.button_bg())
+                    .border_1()
+                    .border_color(theme.card_border())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if can_inc {
+                        theme.foreground
+                    } else {
+                        theme.gutter_foreground.alpha(0.45)
+                    })
+                    .when(can_inc, |el| {
+                        el.cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(theme.button_hover_bg()))
+                            .on_click(on_inc)
+                    })
+                    .child("+"),
+            );
+
+        card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().flex_1().min_w(px(140.0)).child(header))
+                .child(controls),
+        )
+    }
+
     fn render_terminal_mode_control(
         &self,
         panel_id: PanelId,
@@ -911,8 +1077,9 @@ impl AeraApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(28.0))
-                    .px_2()
+                    .min_h(px(28.0))
+                    .px_1p5()
+                    .py(px(2.0))
                     .rounded(px(6.0))
                     .bg(theme.panel_bg())
                     .border_1()

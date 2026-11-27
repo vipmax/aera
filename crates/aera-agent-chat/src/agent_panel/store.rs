@@ -13,7 +13,7 @@ use crate::acp_registry::{
     default_bin_dir, default_registry_icons_dir, download_registry_icons, fetch_registry,
     install_agent, is_cache_fresh, remove_agent_bin, run_on_tokio,
 };
-use crate::chat_view::{ChatView, ConfigMenuOpened, ConfigOptionSelected, ReviewDiffsRequested, WorkingTreeChanged};
+use crate::chat_view::{ChatLayoutWidths, ChatView, ConfigMenuOpened, ConfigOptionSelected, ReviewDiffsRequested, WorkingTreeChanged};
 use crate::turn_diff::TurnDiffBackend;
 use crate::model::AuthorRole;
 use crate::theme::ChatTheme;
@@ -207,6 +207,7 @@ pub struct AgentSessionStore {
     install_tasks: Vec<gpui::Task<()>>,
     _auto_update_task: Option<gpui::Task<()>>,
     theme: ChatTheme,
+    layout_widths: ChatLayoutWidths,
     _chat_subscriptions: Vec<(usize, Subscription)>,
 }
 
@@ -294,6 +295,7 @@ impl AgentSessionStore {
             install_tasks: Vec::new(),
             _auto_update_task: None,
             theme: ChatTheme::global(cx),
+            layout_widths: ChatLayoutWidths::default(),
             _chat_subscriptions: Vec::new(),
         };
         if has_persistence {
@@ -397,6 +399,23 @@ impl AgentSessionStore {
         for sess in &self.sessions {
             sess.chat
                 .update(cx, |chat, cx| chat.set_theme(theme.clone(), cx));
+        }
+        cx.notify();
+    }
+
+    pub fn layout_widths(&self) -> ChatLayoutWidths {
+        self.layout_widths
+    }
+
+    pub fn set_layout_widths(&mut self, widths: ChatLayoutWidths, cx: &mut Context<Self>) {
+        let normalized = widths.clamped();
+        if self.layout_widths == normalized {
+            return;
+        }
+        self.layout_widths = normalized;
+        for sess in &self.sessions {
+            sess.chat
+                .update(cx, |chat, cx| chat.set_layout_widths(normalized, cx));
         }
         cx.notify();
     }
@@ -1004,12 +1023,14 @@ impl AgentSessionStore {
         let agent_paths = self.saved_agent_avatar_paths();
         let avatar_size = self.saved_avatar_size();
         let chat_theme = self.theme.clone();
+        let layout_widths = self.layout_widths;
         let cwd = self.default_cwd.clone().unwrap_or_default();
         let chat_cwd = (!cwd.as_os_str().is_empty()).then(|| cwd.clone());
         let chat = cx.new(|cx| {
             ChatView::new(window, cx)
                 .with_titlebar(false)
                 .with_theme(chat_theme)
+                .with_layout_widths(layout_widths)
                 .with_working_dir(chat_cwd)
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
                 .with_saved_config_options(saved_config)
@@ -1087,12 +1108,14 @@ impl AgentSessionStore {
         let agent_paths = self.saved_agent_avatar_paths();
         let avatar_size = self.saved_avatar_size();
         let chat_theme = self.theme.clone();
+        let layout_widths = self.layout_widths;
         let agent_id_str = agent.id.clone();
         let agent_label_str = agent.name.clone();
         let chat = cx.new(|cx| {
             ChatView::new_acp(launch_cfg, window, cx)
                 .with_titlebar(false)
                 .with_theme(chat_theme)
+                .with_layout_widths(layout_widths)
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
                 .with_saved_config_options(saved_config)
                 .with_avatar_settings(
@@ -1206,6 +1229,7 @@ impl AgentSessionStore {
         };
 
         let chat_theme = self.theme.clone();
+        let layout_widths = self.layout_widths;
         let chat = if let Some(ref agent) = matched_agent {
             let mut launch_cfg = AcpLaunchConfig::from_installed(agent, cwd.clone());
             launch_cfg.resume_session_id = Some(saved.id.clone());
@@ -1217,6 +1241,7 @@ impl AgentSessionStore {
                 ChatView::new_acp(launch_cfg, window, cx)
                     .with_titlebar(false)
                     .with_theme(chat_theme)
+                    .with_layout_widths(layout_widths)
                     .with_turn_diff_backend(self.turn_diff_backend.clone())
                     .with_saved_config_options(saved_config)
                     .with_avatar_settings(
@@ -1240,6 +1265,7 @@ impl AgentSessionStore {
                 ChatView::new(window, cx)
                     .with_titlebar(false)
                     .with_theme(chat_theme)
+                    .with_layout_widths(layout_widths)
                     .with_working_dir(chat_cwd)
                     .with_turn_diff_backend(self.turn_diff_backend.clone())
                     .with_saved_config_options(saved_config)

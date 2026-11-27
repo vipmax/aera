@@ -33,7 +33,11 @@ pub use agent_panel::{
     AgentPanel, AgentSessionStore, SavedAgentSession, SessionPersistenceCallbacks,
 };
 pub use blocks_ui::build_review_display_map;
-pub use chat_view::{ChatView, ReviewDiffsRequested, WorkingTreeChanged};
+pub use chat_view::{
+    CHAT_CONTENT_WIDTH_STEP, ChatLayoutWidths, ChatView, DEFAULT_CUSTOM_CHAT_TEXT_WIDTH,
+    DEFAULT_CUSTOM_CHAT_TOOL_WIDTH, MAX_CHAT_CONTENT_WIDTH, MIN_CHAT_CONTENT_WIDTH,
+    ReviewDiffsRequested, WorkingTreeChanged, clamp_optional_chat_width,
+};
 pub use model::{
     BlockKind, ChatBlockItem, PersistedImage, SavedEditedFilesTurn, SavedUserCheckpoint, ToolDiff,
     decode_base64, encode_base64, extract_search_snippet,
