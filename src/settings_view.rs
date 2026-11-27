@@ -11,8 +11,8 @@ use crate::icons::{Icon, render_icon};
 use crate::layout::PanelId;
 use crate::settings::{
     AppSettings, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, MAX_FONT_SIZE, MAX_LINE_HEIGHT,
-    MIN_FONT_SIZE, MIN_LINE_HEIGHT, SETTINGS_CATALOG, SettingCategory, SettingDescriptor,
-    SettingId, TerminalModeSetting, filter_settings, filter_shortcuts, filter_themes,
+    MIN_FONT_SIZE, MIN_LINE_HEIGHT, SettingCategory, SettingDescriptor, SettingId,
+    TerminalModeSetting, filter_settings, filter_shortcuts, filter_themes,
 };
 use crate::theme::Theme;
 use crate::widgets::IconButton;
@@ -24,19 +24,6 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
-        let query = self
-            .settings_search_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let matched = filter_settings(&query).len();
-        let total = SETTINGS_CATALOG.len();
-        let count_label = if query.is_empty() {
-            format!("{total} items")
-        } else {
-            format!("{matched} / {total}")
-        };
         let is_default = self.settings == AppSettings::default();
         let search_color = if self.settings_search_open {
             theme.accent
@@ -49,76 +36,38 @@ impl AeraApp {
             .min_w_0()
             .flex()
             .items_center()
-            .justify_between()
-            .gap_2()
+            .justify_end()
+            .gap_1()
             .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.gutter_foreground)
-                    .whitespace_nowrap()
-                    .child(count_label),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        IconButton::new(
-                            ("settings-import-yaml", panel_id.index()),
-                            Icon::Import,
-                            theme.gutter_foreground,
-                            theme,
-                            cx.listener(|this, _, _, cx| this.import_settings_yaml(cx)),
-                        )
-                        .icon_size(13.0)
-                        .frame(22.0, 22.0, 5.0)
-                        .tooltip("Import YAML", theme),
-                    )
-                    .child(
-                        IconButton::new(
-                            ("settings-export-yaml", panel_id.index()),
-                            Icon::Export,
-                            theme.gutter_foreground,
-                            theme,
-                            cx.listener(|this, _, _, cx| this.export_settings_yaml(cx)),
-                        )
-                        .icon_size(13.0)
-                        .frame(22.0, 22.0, 5.0)
-                        .tooltip("Export YAML", theme),
-                    )
-                    .child(
-                        IconButton::new(
-                            ("settings-search", panel_id.index()),
-                            Icon::Search,
-                            search_color,
-                            theme,
-                            cx.listener(|this, _, window, cx| {
-                                this.toggle_settings_search(window, cx);
-                            }),
-                        )
-                        .icon_size(13.0)
-                        .frame(22.0, 22.0, 5.0)
-                        .tooltip("Search settings", theme),
-                    )
-                    .when(!is_default, |row| {
-                        row.child(
-                            IconButton::new(
-                                ("settings-reset-all", panel_id.index()),
-                                Icon::Reset,
-                                theme.gutter_foreground,
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.reset_all_settings(cx);
-                                }),
-                            )
-                            .icon_size(13.0)
-                            .frame(22.0, 22.0, 5.0)
-                            .tooltip("Reset all settings", theme),
-                        )
+                IconButton::new(
+                    ("settings-search", panel_id.index()),
+                    Icon::Search,
+                    search_color,
+                    theme,
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_settings_search(window, cx);
                     }),
+                )
+                .icon_size(13.0)
+                .frame(22.0, 22.0, 5.0)
+                .tooltip("Search settings", theme),
             )
+            .when(!is_default, |row| {
+                row.child(
+                    IconButton::new(
+                        ("settings-reset-all", panel_id.index()),
+                        Icon::Reset,
+                        theme.gutter_foreground,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.reset_all_settings(cx);
+                        }),
+                    )
+                    .icon_size(13.0)
+                    .frame(22.0, 22.0, 5.0)
+                    .tooltip("Reset all settings", theme),
+                )
+            })
     }
 
     pub(crate) fn render_settings_panel(
@@ -1142,5 +1091,3 @@ fn render_theme_kind_badge(candidate: &Theme, ui_theme: &Theme) -> impl IntoElem
         .text_color(ui_theme.gutter_foreground)
         .child(if candidate.is_dark { "Dark" } else { "Light" })
 }
-
-
