@@ -29,6 +29,7 @@ use crate::block_element::{
 };
 use crate::block_session::{BlockTerminalSession, folder_display_name};
 use crate::color::TerminalTheme;
+use crate::clamp_finite_f32;
 use crate::completion::{CompletionItem, complete};
 
 /// Which nested submenu is currently open in the folder menu.
@@ -1593,9 +1594,8 @@ fn hit_test_input_pos(
         return 0;
     }
     let rel_y = f32::from(pos.y - bounds.origin.y) + scroll_y;
-    let line_idx = (rel_y / INPUT_LINE_H)
-        .floor()
-        .clamp(0.0, (offsets.len() - 1) as f32) as usize;
+    let line_idx = clamp_finite_f32((rel_y / INPUT_LINE_H).floor(), 0.0, (offsets.len() - 1) as f32)
+        as usize;
     let (start, end) = offsets[line_idx];
     let rel_x = (pos.x - bounds.origin.x + px(scroll_x)).max(px(0.0));
     let col = shaped_lines
@@ -1711,10 +1711,15 @@ impl<V: 'static> Element for TerminalInputElement<V> {
             .iter()
             .map(|s| f32::from(s.width))
             .fold(0.0_f32, f32::max);
-        let max_scroll_x = (max_line_w + 6.0 - vp_w).max(0.0);
+        let max_scroll = if max_scroll.is_finite() { max_scroll.max(0.0) } else { 0.0 };
+        let max_scroll_x = if max_line_w.is_finite() && vp_w.is_finite() {
+            (max_line_w + 6.0 - vp_w).max(0.0)
+        } else {
+            0.0
+        };
 
-        let mut scroll_y = raw_scroll_y.clamp(0.0, max_scroll);
-        let mut scroll_x = raw_scroll_x.clamp(0.0, max_scroll_x);
+        let mut scroll_y = clamp_finite_f32(raw_scroll_y, 0.0, max_scroll);
+        let mut scroll_x = clamp_finite_f32(raw_scroll_x, 0.0, max_scroll_x);
 
         if ensure_cursor
             && let Some((c_line_idx, &(l_start, _))) = offsets
@@ -1727,7 +1732,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
             if c_top < scroll_y {
                 scroll_y = c_top;
             } else if c_bot > scroll_y + vp_h {
-                scroll_y = (c_bot - vp_h).clamp(0.0, max_scroll);
+                scroll_y = clamp_finite_f32(c_bot - vp_h, 0.0, max_scroll);
             }
 
             if let Some(shaped) = shaped_lines.get(c_line_idx) {
@@ -1735,7 +1740,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 if cx_px < scroll_x + 4.0 {
                     scroll_x = (cx_px - 8.0).max(0.0);
                 } else if cx_px + 4.0 > scroll_x + vp_w {
-                    scroll_x = (cx_px + 8.0 - vp_w).clamp(0.0, max_scroll_x);
+                    scroll_x = clamp_finite_f32(cx_px + 8.0 - vp_w, 0.0, max_scroll_x);
                 }
             }
         }
@@ -1767,6 +1772,12 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
                 ScrollDelta::Lines(pt) => (pt.x * 24.0, pt.y * INPUT_LINE_H * 2.0),
             };
+            if !dx.is_finite() {
+                dx = 0.0;
+            }
+            if !dy.is_finite() {
+                dy = 0.0;
+            }
             if event.modifiers.shift && dx == 0.0 && dy != 0.0 {
                 dx = dy;
                 dy = 0.0;
@@ -1777,10 +1788,12 @@ impl<V: 'static> Element for TerminalInputElement<V> {
             view_scroll.update(cx, |this, cx| {
                 if let Some(state) = get_view_state_mut(this) {
                     if max_scroll > 0.0 && dy.abs() >= 0.01 {
-                        state.input_scroll_y = (state.input_scroll_y - dy).clamp(0.0, max_scroll);
+                        state.input_scroll_y =
+                            clamp_finite_f32(state.input_scroll_y - dy, 0.0, max_scroll);
                     }
                     if max_scroll_x > 0.0 && dx.abs() >= 0.01 {
-                        state.input_scroll_x = (state.input_scroll_x - dx).clamp(0.0, max_scroll_x);
+                        state.input_scroll_x =
+                            clamp_finite_f32(state.input_scroll_x - dx, 0.0, max_scroll_x);
                     }
                     cx.notify();
                     cx.stop_propagation();
@@ -2061,3 +2074,4 @@ impl<V: 'static> Element for TerminalInputElement<V> {
         });
     }
 }
+

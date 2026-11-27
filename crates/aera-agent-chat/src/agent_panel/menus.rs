@@ -393,17 +393,31 @@ impl AgentPanel {
                                             let max_f =
                                                 f32::from(scroll_for_canvas.max_offset().y);
                                             let vp_f = f32::from(bounds.size.height);
-                                            if max_f <= 0.5 || vp_f <= 16.0 {
+                                            if !max_f.is_finite()
+                                                || !vp_f.is_finite()
+                                                || max_f <= 0.5
+                                                || vp_f <= 16.0
+                                            {
                                                 return;
                                             }
-                                            let cur_f = (-f32::from(scroll_for_canvas.offset().y))
-                                                .clamp(0.0, max_f);
+                                            let raw_cur =
+                                                -f32::from(scroll_for_canvas.offset().y);
+                                            let cur_f = if raw_cur.is_finite() {
+                                                raw_cur.clamp(0.0, max_f)
+                                            } else {
+                                                0.0
+                                            };
                                             let track_h = (vp_f - 8.0).max(12.0);
+                                            let min_thumb = 24.0_f32.min(track_h);
                                             let thumb_h = (track_h * (vp_f / (max_f + vp_f)))
-                                                .clamp(24.0, track_h);
+                                                .clamp(min_thumb, track_h);
                                             let max_travel = (track_h - thumb_h).max(0.0);
-                                            let top_off =
-                                                (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
+                                            let ratio = cur_f / max_f;
+                                            let top_off = if ratio.is_finite() {
+                                                ratio.clamp(0.0, 1.0)
+                                            } else {
+                                                0.0
+                                            } * max_travel;
                                             let thumb_bounds = gpui::Bounds::new(
                                                 gpui::point(
                                                     bounds.right() - px(5.0),

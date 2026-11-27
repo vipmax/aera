@@ -114,19 +114,38 @@ fn set_menus(cx: &mut App) {
     }]);
 }
 
+fn compute_vertical_thumb(vp_f: f32, max_f: f32, raw_cur: f32) -> Option<(f32, f32)> {
+    if !vp_f.is_finite() || !max_f.is_finite() || max_f <= 0.5 || vp_f <= 16.0 {
+        return None;
+    }
+    let cur_f = if raw_cur.is_finite() {
+        raw_cur.clamp(0.0, max_f)
+    } else {
+        0.0
+    };
+    let min_thumb = 28.0_f32.min(vp_f);
+    let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(min_thumb, vp_f);
+    let max_travel = (vp_f - thumb_h).max(0.0);
+    let ratio = cur_f / max_f;
+    let top_off = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    } * max_travel;
+    Some((top_off, thumb_h))
+}
+
 fn render_scroll_overlay(handle: gpui::ScrollHandle) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
             let max_f = f32::from(handle.max_offset().y);
             let vp_f = f32::from(bounds.size.height);
-            if max_f <= 0.5 || vp_f <= 16.0 {
+            let Some((top_off, thumb_h)) =
+                compute_vertical_thumb(vp_f, max_f, -f32::from(handle.offset().y))
+            else {
                 return;
-            }
-            let cur_f = (-f32::from(handle.offset().y)).clamp(0.0, max_f);
-            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(28.0, vp_f);
-            let max_travel = (vp_f - thumb_h).max(0.0);
-            let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
+            };
             let thumb_bounds = Bounds::new(
                 point(bounds.right() - px(8.0), bounds.top() + px(top_off)),
                 size(px(6.0), px(thumb_h)),
@@ -5179,13 +5198,11 @@ fn render_uniform_scrollbar_overlay(
             let base = &scroll_for_canvas.0.borrow().base_handle;
             let max_f = f32::from(base.max_offset().y);
             let vp_f = f32::from(bounds.size.height);
-            if max_f <= 0.5 || vp_f <= 16.0 {
+            let Some((top_off, thumb_h)) =
+                compute_vertical_thumb(vp_f, max_f, -f32::from(base.offset().y))
+            else {
                 return;
-            }
-            let cur_f = (-f32::from(base.offset().y)).clamp(0.0, max_f);
-            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(28.0, vp_f);
-            let max_travel = (vp_f - thumb_h).max(0.0);
-            let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
+            };
             let thumb_bounds = Bounds::new(
                 point(bounds.right() - px(8.0), bounds.top() + px(top_off)),
                 size(px(6.0), px(thumb_h)),
@@ -5302,5 +5319,20 @@ mod tests {
                 .iter()
                 .any(|ex| ex.file_path == "src/diff.rs")
         );
+    }
+
+    #[test]
+    fn compute_vertical_thumb_handles_small_viewport_and_nan() {
+        use super::compute_vertical_thumb;
+        // Previously panicked with `min > max` when 16.0 < vp_f < 28.0.
+        let (top, thumb) = compute_vertical_thumb(20.0, 100.0, 50.0).expect("visible");
+        assert_eq!(thumb, 20.0);
+        assert_eq!(top, 0.0);
+
+        let (top, thumb) = compute_vertical_thumb(200.0, 100.0, f32::NAN).expect("sanitized");
+        assert!(thumb.is_finite() && top == 0.0);
+
+        assert!(compute_vertical_thumb(f32::NAN, 100.0, 0.0).is_none());
+        assert!(compute_vertical_thumb(200.0, f32::NAN, 0.0).is_none());
     }
 }

@@ -1779,7 +1779,12 @@ impl ChatView {
 
         let line_h = self.tool_mb_theme.line_height;
         let max_height = 320.0 + inline_quote_lines as f32 * line_h;
-        let height = (total_display_lines as f32 * line_h).clamp(line_h, max_height);
+        let height = if line_h.is_finite() && max_height.is_finite() {
+            let lo = line_h.min(max_height);
+            (total_display_lines as f32 * line_h).clamp(lo, max_height)
+        } else {
+            320.0
+        };
 
         div()
             .id(("tc-mb", item.id))

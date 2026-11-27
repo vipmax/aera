@@ -234,19 +234,28 @@ impl Element for PostListSync {
             return;
         }
         let vp = self.list_state.viewport_bounds();
-        let max_y = self.list_state.max_offset_for_scrollbar().y;
+        let max_y = self.list_state.max_offset_for_scrollbar().y.max(px(0.));
         let vp_h = vp.size.height;
         if max_y > px(1.) && vp_h > px(14.) {
             let count = self.list_state.item_count();
             let cur_y = if self.list_state.logical_scroll_top().item_ix >= count {
                 max_y
             } else {
-                (-self.list_state.scroll_px_offset_for_scrollbar().y).clamp(px(0.), max_y)
+                let raw_y = -self.list_state.scroll_px_offset_for_scrollbar().y;
+                if f32::from(raw_y).is_finite() {
+                    raw_y.clamp(px(0.), max_y)
+                } else {
+                    px(0.)
+                }
             };
             let max_f: f32 = max_y.into();
             let vp_f: f32 = vp_h.into();
             let cur_f: f32 = cur_y.into();
-            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(28.0, vp_f);
+            if !max_f.is_finite() || !vp_f.is_finite() || !cur_f.is_finite() || vp_f <= 0.0 {
+                return;
+            }
+            let min_thumb = 28.0_f32.min(vp_f);
+            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(min_thumb, vp_f);
             let max_travel = (vp_f - thumb_h).max(0.0);
             let top_off = if max_f > 0.0 {
                 (cur_f / max_f).clamp(0.0, 1.0) * max_travel

@@ -205,19 +205,23 @@ impl ChatView {
         let vp = self.list_state.viewport_bounds();
         if let Some(delta) = self.autoscroll_delta(pos) {
             let cur_y = self.current_scroll_y();
-            let max_y = self.list_state.max_offset_for_scrollbar().y;
-            let target_y = (cur_y + delta).clamp(px(0.), max_y);
+            let raw_max = self.list_state.max_offset_for_scrollbar().y;
+            let max_y = if f32::from(raw_max).is_finite() {
+                raw_max.max(px(0.))
+            } else {
+                px(0.)
+            };
+            let sum_y = cur_y + delta;
+            let target_y = if f32::from(sum_y).is_finite() {
+                sum_y.clamp(px(0.), max_y)
+            } else {
+                px(0.)
+            };
             self.list_state
                 .set_offset_from_scrollbar(Point::new(px(0.), -target_y));
         }
 
-        let hit_pos = Point::new(
-            pos.x,
-            pos.y.clamp(
-                vp.top() + px(2.),
-                (vp.bottom() - px(2.)).max(vp.top() + px(2.)),
-            ),
-        );
+        let hit_pos = Point::new(pos.x, clamp_hit_y(pos.y, vp.top(), vp.bottom()));
         let hit = {
             let blocks = self.rendered_texts.borrow();
             hit_test_blocks(&blocks, hit_pos)
@@ -406,5 +410,37 @@ impl ChatView {
         {
             cx.open_url(&url);
         }
+    }
+}
+
+fn clamp_hit_y(pos_y: Pixels, vp_top: Pixels, vp_bottom: Pixels) -> Pixels {
+    let min_y = if f32::from(vp_top).is_finite() {
+        vp_top + px(2.)
+    } else {
+        px(0.)
+    };
+    let max_y = if f32::from(vp_bottom).is_finite() {
+        (vp_bottom - px(2.)).max(min_y)
+    } else {
+        min_y
+    };
+    if f32::from(pos_y).is_finite() {
+        pos_y.clamp(min_y, max_y)
+    } else {
+        min_y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_hit_y;
+    use gpui::px;
+
+    #[test]
+    fn clamp_hit_y_handles_nan_and_small_viewport() {
+        assert_eq!(clamp_hit_y(px(50.0), px(10.0), px(100.0)), px(50.0));
+        assert_eq!(clamp_hit_y(px(50.0), px(10.0), px(11.0)), px(12.0));
+        assert_eq!(clamp_hit_y(px(f32::NAN), px(10.0), px(100.0)), px(12.0));
+        assert_eq!(clamp_hit_y(px(50.0), px(f32::NAN), px(f32::NAN)), px(0.0));
     }
 }

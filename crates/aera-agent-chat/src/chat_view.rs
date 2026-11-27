@@ -1368,11 +1368,21 @@ impl ChatView {
 
     pub fn current_scroll_y(&self) -> Pixels {
         let count = self.model.items.len() + 1;
-        let max_y = self.list_state.max_offset_for_scrollbar().y;
+        let raw_max = self.list_state.max_offset_for_scrollbar().y;
+        let max_y = if f32::from(raw_max).is_finite() {
+            raw_max.max(px(0.))
+        } else {
+            px(0.)
+        };
         if self.list_state.logical_scroll_top().item_ix >= count {
             max_y
         } else {
-            (-self.list_state.scroll_px_offset_for_scrollbar().y).clamp(px(0.), max_y)
+            let raw_cur = -self.list_state.scroll_px_offset_for_scrollbar().y;
+            if f32::from(raw_cur).is_finite() {
+                raw_cur.clamp(px(0.), max_y)
+            } else {
+                px(0.)
+            }
         }
     }
 
@@ -1381,8 +1391,18 @@ impl ChatView {
         if self.list_state.logical_scroll_top().item_ix >= count {
             return true;
         }
-        let max_y = self.list_state.max_offset_for_scrollbar().y;
-        let cur_y = (-self.list_state.scroll_px_offset_for_scrollbar().y).clamp(px(0.), max_y);
+        let raw_max = self.list_state.max_offset_for_scrollbar().y;
+        let max_y = if f32::from(raw_max).is_finite() {
+            raw_max.max(px(0.))
+        } else {
+            px(0.)
+        };
+        let raw_cur = -self.list_state.scroll_px_offset_for_scrollbar().y;
+        let cur_y = if f32::from(raw_cur).is_finite() {
+            raw_cur.clamp(px(0.), max_y)
+        } else {
+            px(0.)
+        };
         max_y <= px(2.) || (max_y - cur_y) <= px(16.)
     }
 

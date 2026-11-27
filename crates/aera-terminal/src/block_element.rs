@@ -21,6 +21,7 @@ use gpui::{
 use crate::ansi::BlockLine;
 use crate::block_session::{BlockStatus, BlockTerminalSession, TerminalBlock};
 use crate::color::{TerminalColor, TerminalTheme};
+use crate::{clamp_finite_f32, clamp_finite_f64};
 
 #[cfg(target_os = "macos")]
 const TERM_FONT: &str = "Menlo";
@@ -479,8 +480,12 @@ impl TerminalScrollState {
             return;
         };
         let line_y = range.y_start + line_y_offset_in_block(block, line_idx, slots);
-        let max_scroll = (total_h - self.last_viewport_height).max(0.0);
-        let centered = (line_y - self.last_viewport_height * 0.4).clamp(0.0, max_scroll);
+        let max_scroll = if total_h.is_finite() && self.last_viewport_height.is_finite() {
+            (total_h - self.last_viewport_height).max(0.0)
+        } else {
+            0.0
+        };
+        let centered = clamp_finite_f64(line_y - self.last_viewport_height * 0.4, 0.0, max_scroll);
         self.target_scroll_y = centered;
         self.current_scroll_y = centered;
         self.stick_to_bottom = centered >= max_scroll - 2.0;
@@ -514,9 +519,13 @@ impl TerminalScrollState {
         let slot_bottom =
             slot_top + slot.block.height_in_lines.max(1) as f64 * f64::from(LINE_HEIGHT);
         let vp_h = self.last_viewport_height;
-        let max_scroll = (total_h - vp_h).max(0.0);
+        let max_scroll = if total_h.is_finite() && vp_h.is_finite() {
+            (total_h - vp_h).max(0.0)
+        } else {
+            0.0
+        };
         let top_clearance = f64::from(HEADER_HEIGHT);
-        let mut next_scroll = self.current_scroll_y.clamp(0.0, max_scroll);
+        let mut next_scroll = clamp_finite_f64(self.current_scroll_y, 0.0, max_scroll);
         if slot_top < next_scroll + top_clearance {
             next_scroll = (slot_top - top_clearance).max(0.0);
         } else if slot_bottom > next_scroll + vp_h {
@@ -1158,13 +1167,22 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 (Rc::new(ranges), total_h, true)
             };
 
-            let viewport_h = f64::from(f32::from(bounds.size.height)).max(1.0);
-            let max_scroll_y = (total_h - viewport_h).max(0.0);
+            let raw_vp_h = f64::from(f32::from(bounds.size.height));
+            let viewport_h = if raw_vp_h.is_finite() {
+                raw_vp_h.max(1.0)
+            } else {
+                1.0
+            };
+            let max_scroll_y = if total_h.is_finite() {
+                (total_h - viewport_h).max(0.0)
+            } else {
+                0.0
+            };
             let scroll_y = get_scroll_state(v).map_or(0.0, |s| {
                 if s.scroll_to_bottom_pending {
                     max_scroll_y
                 } else {
-                    s.current_scroll_y.clamp(0.0, max_scroll_y)
+                    clamp_finite_f64(s.current_scroll_y, 0.0, max_scroll_y)
                 }
             });
 
@@ -1335,14 +1353,32 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
         let ranges_rc = prepaint_state.ranges.clone();
         let total_content_h = prepaint_state.total_content_h;
 
-        let viewport_h = f64::from(f32::from(bounds.size.height)).max(1.0);
-        let code_viewport_w =
-            (f64::from(f32::from(bounds.size.width)) - f64::from(HORIZONTAL_PAD * 2.0)).max(1.0);
-        let max_scroll_y = (total_content_h - viewport_h).max(0.0);
+        let raw_vp_h = f64::from(f32::from(bounds.size.height));
+        let viewport_h = if raw_vp_h.is_finite() {
+            raw_vp_h.max(1.0)
+        } else {
+            1.0
+        };
+        let raw_vp_w = f64::from(f32::from(bounds.size.width));
+        let code_viewport_w = if raw_vp_w.is_finite() {
+            (raw_vp_w - f64::from(HORIZONTAL_PAD * 2.0)).max(1.0)
+        } else {
+            1.0
+        };
+        let max_scroll_y = if total_content_h.is_finite() {
+            (total_content_h - viewport_h).max(0.0)
+        } else {
+            0.0
+        };
         let max_scroll_x = {
             let v = self.view.read(cx);
-            get_scroll_state(v)
-                .map_or(0.0, |s| (s.max_line_width - code_viewport_w).max(0.0))
+            get_scroll_state(v).map_or(0.0, |s| {
+                if s.max_line_width.is_finite() {
+                    (s.max_line_width - code_viewport_w).max(0.0)
+                } else {
+                    0.0
+                }
+            })
         };
 
         // 1. Scroll wheel / trackpad listener
@@ -1360,6 +1396,13 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     f64::from(pt.y * LINE_HEIGHT * 3.0),
                 ),
             };
+
+            if !delta_x.is_finite() {
+                delta_x = 0.0;
+            }
+            if !delta_y.is_finite() {
+                delta_y = 0.0;
+            }
 
             if event.modifiers.shift && delta_x == 0.0 && delta_y != 0.0 {
                 delta_x = delta_y;
@@ -1411,7 +1454,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 }
 
                 if can_scroll_y {
-                    let next_y = (state.target_scroll_y - delta_y).clamp(0.0, max_scroll_y);
+                    let next_y = clamp_finite_f64(state.target_scroll_y - delta_y, 0.0, max_scroll_y);
                     state.target_scroll_y = next_y;
                     if is_pixel_delta {
                         state.current_scroll_y = next_y;
@@ -1419,7 +1462,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     state.stick_to_bottom = next_y >= max_scroll_y - 2.0;
                 }
                 if can_scroll_x {
-                    let next_x = (state.target_scroll_x - delta_x).clamp(0.0, max_scroll_x);
+                    let next_x = clamp_finite_f64(state.target_scroll_x - delta_x, 0.0, max_scroll_x);
                     state.target_scroll_x = next_x;
                     if is_pixel_delta {
                         state.current_scroll_x = next_x;
@@ -1440,10 +1483,14 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             point(track_x - px(4.0), bounds.origin.y),
             size(px(SCROLLBAR_WIDTH + 6.0), bounds.size.height),
         );
-        let has_v_scroll = total_content_h > viewport_h + 0.5;
+        let has_v_scroll = total_content_h.is_finite() && total_content_h > viewport_h + 0.5;
         let thumb_h = if has_v_scroll {
-            ((viewport_h / total_content_h) * viewport_h)
-                .clamp(f64::from(MIN_THUMB_HEIGHT), viewport_h)
+            let min_thumb_h = f64::from(MIN_THUMB_HEIGHT).min(viewport_h);
+            clamp_finite_f64(
+                (viewport_h / total_content_h) * viewport_h,
+                min_thumb_h,
+                viewport_h,
+            )
         } else {
             0.0
         };
@@ -1478,7 +1525,8 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                         return;
                     };
                     state.last_scroll_activity = Some(Instant::now());
-                    let progress = (state.current_scroll_y / max_scroll_y).clamp(0.0, 1.0);
+                    let progress =
+                        clamp_finite_f64(state.current_scroll_y / max_scroll_y, 0.0, 1.0);
                     let thumb_top = f64::from(f32::from(bounds.origin.y)) + progress * track_travel;
                     let thumb_bounds = Bounds::new(
                         point(track_x, px(thumb_top as f32)),
@@ -1490,7 +1538,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                         state.scrollbar_drag_offset_y = ev_y - thumb_top;
                     } else {
                         let click_y = ev_y - f64::from(f32::from(bounds.origin.y)) - thumb_h / 2.0;
-                        let ratio = (click_y / track_travel).clamp(0.0, 1.0);
+                        let ratio = clamp_finite_f64(click_y / track_travel, 0.0, 1.0);
                         let next_pos = ratio * max_scroll_y;
                         state.target_scroll_y = next_pos;
                         state.current_scroll_y = next_pos;
@@ -1873,7 +1921,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     let desired_thumb_top = ev_y
                         - f64::from(f32::from(bounds.origin.y))
                         - state.scrollbar_drag_offset_y;
-                    let ratio = (desired_thumb_top / track_travel).clamp(0.0, 1.0);
+                    let ratio = clamp_finite_f64(desired_thumb_top / track_travel, 0.0, 1.0);
                     let next_pos = ratio * max_scroll_y;
                     state.target_scroll_y = next_pos;
                     state.current_scroll_y = next_pos;
@@ -1940,10 +1988,13 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 );
             };
             let now = Instant::now();
-            let dt = state
-                .last_frame_time
-                .map_or(1.0 / 120.0, |t| now.duration_since(t).as_secs_f64())
-                .clamp(0.001, 0.050);
+            let dt = clamp_finite_f64(
+                state
+                    .last_frame_time
+                    .map_or(1.0 / 120.0, |t| now.duration_since(t).as_secs_f64()),
+                0.001,
+                0.050,
+            );
             state.last_frame_time = Some(now);
 
             let time_since_event = state
@@ -2062,7 +2113,8 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     sticky_header_range(&ranges_rc, current_scroll_y)
                     && let Some(block) = session.blocks.get(sticky_range.block_idx)
                 {
-                    let text_alpha = (1.0 + offset_y / HEADER_HEIGHT).clamp(0.0, 1.0);
+                    let text_alpha =
+                        clamp_finite_f32(1.0 + offset_y / HEADER_HEIGHT, 0.0, 1.0);
                     let status_key = match block.status {
                         BlockStatus::Running => 0,
                         BlockStatus::Success => 1,
@@ -2405,7 +2457,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
 
         // 7. Scrollbar thumb overlay
         if has_v_scroll && scrollbar_opacity > 0.01 {
-            let progress = (current_scroll_y / max_scroll_y).clamp(0.0, 1.0);
+            let progress = clamp_finite_f64(current_scroll_y / max_scroll_y, 0.0, 1.0);
             let thumb_top = f64::from(f32::from(bounds.origin.y)) + progress * track_travel;
             let mut thumb_color: gpui::Hsla = theme.foreground.into();
             thumb_color.a = 0.28 * scrollbar_opacity;
@@ -2920,3 +2972,4 @@ fn hit_test_terminal_position(
         clamp_char_boundary(&line.raw_text, col),
     ))
 }
+

@@ -1388,7 +1388,14 @@ impl Render for TerminalPanel {
                 }
                 let line_h = tab.interactive_state.line_height();
                 let delta = ev.delta.pixel_delta(px(line_h));
-                tab.interactive_state.scroll_remainder_px += f32::from(delta.y);
+                let dy = f32::from(delta.y);
+                if !line_h.is_finite() || line_h <= 0.0 || !dy.is_finite() {
+                    return;
+                }
+                if !tab.interactive_state.scroll_remainder_px.is_finite() {
+                    tab.interactive_state.scroll_remainder_px = 0.0;
+                }
+                tab.interactive_state.scroll_remainder_px += dy;
                 let lines = (tab.interactive_state.scroll_remainder_px / line_h).trunc() as isize;
                 if lines == 0 {
                     return;
@@ -1465,7 +1472,9 @@ impl Render for TerminalPanel {
 
                 let max_scroll = tab.interactive_screen.scrollback.len();
                 let cur = isize::try_from(tab.interactive_state.scroll_offset).unwrap_or(0);
-                let next = (cur + lines).clamp(0, isize::try_from(max_scroll).unwrap_or(0));
+                let next = cur
+                    .saturating_add(lines)
+                    .clamp(0, isize::try_from(max_scroll).unwrap_or(0));
                 tab.interactive_state.scroll_offset = usize::try_from(next).unwrap_or(0);
                 this.flash_scrollbar(true, cx);
             },

@@ -2261,13 +2261,24 @@ fn render_scrollbar_overlay(scroll_for_canvas: ScrollHandle) -> impl IntoElement
         move |bounds, (), window, _| {
             let max_f = f32::from(scroll_for_canvas.max_offset().y);
             let vp_f = f32::from(bounds.size.height);
-            if max_f <= 0.5 || vp_f <= 16.0 {
+            if !max_f.is_finite() || !vp_f.is_finite() || max_f <= 0.5 || vp_f <= 16.0 {
                 return;
             }
-            let cur_f = (-f32::from(scroll_for_canvas.offset().y)).clamp(0.0, max_f);
-            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(28.0, vp_f);
+            let raw_cur = -f32::from(scroll_for_canvas.offset().y);
+            let cur_f = if raw_cur.is_finite() {
+                raw_cur.clamp(0.0, max_f)
+            } else {
+                0.0
+            };
+            let min_thumb = 28.0_f32.min(vp_f);
+            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(min_thumb, vp_f);
             let max_travel = (vp_f - thumb_h).max(0.0);
-            let top_off = (cur_f / max_f).clamp(0.0, 1.0) * max_travel;
+            let ratio = cur_f / max_f;
+            let top_off = if ratio.is_finite() {
+                ratio.clamp(0.0, 1.0)
+            } else {
+                0.0
+            } * max_travel;
             let thumb_bounds = Bounds::new(
                 gpui::point(bounds.right() - px(8.), bounds.top() + px(top_off)),
                 size(px(6.), px(thumb_h)),

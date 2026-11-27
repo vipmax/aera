@@ -13,6 +13,7 @@ use gpui::{
     size,
 };
 
+use crate::clamp_finite_f32;
 use crate::color::TerminalTheme;
 use crate::pty::PtySession;
 use crate::screen::{MouseFormat, MouseTrackingMode, TerminalCell, TerminalScreen};
@@ -531,15 +532,21 @@ pub fn render_interactive_terminal<V: 'static>(
                         return;
                     }
                     let vp_f = f32::from(bounds.size.height);
-                    if vp_f <= 16.0 {
+                    if !vp_f.is_finite() || vp_f <= 16.0 {
                         return;
                     }
                     let total = (scrollback_len + visible_rows) as f32;
                     let track_h = (vp_f - 8.0).max(12.0);
-                    let thumb_h = (track_h * (visible_rows as f32 / total)).clamp(24.0, track_h);
+                    let min_thumb = 24.0_f32.min(track_h);
+                    let raw_thumb = if total > 0.0 {
+                        track_h * (visible_rows as f32 / total)
+                    } else {
+                        track_h
+                    };
+                    let thumb_h = clamp_finite_f32(raw_thumb, min_thumb, track_h);
                     let max_travel = (track_h - thumb_h).max(0.0);
-                    let ratio =
-                        1.0 - (scroll_offset as f32 / scrollback_len as f32).clamp(0.0, 1.0);
+                    let scroll_ratio = scroll_offset as f32 / scrollback_len as f32;
+                    let ratio = 1.0 - clamp_finite_f32(scroll_ratio, 0.0, 1.0);
                     let top_off = ratio * max_travel;
                     let thumb_bounds = Bounds::new(
                         point(bounds.right() - px(6.0), bounds.top() + px(4.0 + top_off)),

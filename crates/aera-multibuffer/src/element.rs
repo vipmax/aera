@@ -378,29 +378,36 @@ impl Element for MultiBufferElement {
             .display_map
             .total_height(line_height, HEADER_HEIGHT)
             .max(1.0);
-        let viewport_h = f64::from(f32::from(bounds.size.height));
-        let max_scroll = (total_content_h - viewport_h).max(0.0);
-        let code_viewport_w = (f64::from(f32::from(bounds.size.width))
-            - f64::from(GUTTER_WIDTH + CODE_LEFT_PADDING)
-            - 24.0)
-            .max(1.0);
+        let raw_viewport_h = f64::from(f32::from(bounds.size.height));
+        let viewport_h = if raw_viewport_h.is_finite() {
+            raw_viewport_h.max(0.0)
+        } else {
+            0.0
+        };
+        let max_scroll = if total_content_h.is_finite() {
+            (total_content_h - viewport_h).max(0.0)
+        } else {
+            0.0
+        };
+        let raw_width = f64::from(f32::from(bounds.size.width));
+        let code_viewport_w = if raw_width.is_finite() {
+            (raw_width - f64::from(GUTTER_WIDTH + CODE_LEFT_PADDING) - 24.0).max(1.0)
+        } else {
+            1.0
+        };
 
-        // Clamp scroll if content shrank (e.g. after collapsing a file)
+        // Clamp scroll if content shrank (e.g. after collapsing a file) or if values became non-finite
         let max_scroll_x = self.view.update(cx, |this, _| {
             this.last_viewport_height = viewport_h;
-            if this.target_scroll_y > max_scroll {
-                this.target_scroll_y = max_scroll;
-            }
-            if this.current_scroll_y > max_scroll {
-                this.current_scroll_y = max_scroll;
-            }
-            let max_x = (this.max_code_width - code_viewport_w).max(0.0);
-            if this.target_scroll_x > max_x {
-                this.target_scroll_x = max_x;
-            }
-            if this.current_scroll_x > max_x {
-                this.current_scroll_x = max_x;
-            }
+            this.target_scroll_y = clamp_finite_f64(this.target_scroll_y, 0.0, max_scroll);
+            this.current_scroll_y = clamp_finite_f64(this.current_scroll_y, 0.0, max_scroll);
+            let max_x = if this.max_code_width.is_finite() {
+                (this.max_code_width - code_viewport_w).max(0.0)
+            } else {
+                0.0
+            };
+            this.target_scroll_x = clamp_finite_f64(this.target_scroll_x, 0.0, max_x);
+            this.current_scroll_x = clamp_finite_f64(this.current_scroll_x, 0.0, max_x);
             max_x
         });
 
@@ -738,6 +745,13 @@ impl Element for MultiBufferElement {
                     ),
                 };
 
+                if !delta_x.is_finite() {
+                    delta_x = 0.0;
+                }
+                if !delta_y.is_finite() {
+                    delta_y = 0.0;
+                }
+
                 if event.modifiers.shift && delta_x == 0.0 && delta_y != 0.0 {
                     delta_x = delta_y;
                     delta_y = 0.0;
@@ -789,11 +803,12 @@ impl Element for MultiBufferElement {
                             this.last_scroll_x_activity = Some(now);
                         }
 
-                        let next_target_y = (this.target_scroll_y - delta_y).clamp(0.0, max_scroll);
+                        let next_target_y =
+                            clamp_finite_f64(this.target_scroll_y - delta_y, 0.0, max_scroll);
                         this.target_scroll_y = next_target_y;
 
                         let next_target_x =
-                            (this.target_scroll_x - delta_x).clamp(0.0, max_scroll_x);
+                            clamp_finite_f64(this.target_scroll_x - delta_x, 0.0, max_scroll_x);
                         this.target_scroll_x = next_target_x;
 
                         if is_pixel_delta {
@@ -809,9 +824,13 @@ impl Element for MultiBufferElement {
         });
 
         // 2. Scrollbar dragging & click jump
-        if total_content_h > viewport_h {
-            let thumb_h = ((viewport_h / total_content_h) * viewport_h)
-                .clamp(f64::from(MIN_THUMB_HEIGHT), viewport_h);
+        if total_content_h.is_finite() && viewport_h > 0.0 && total_content_h > viewport_h {
+            let min_thumb_h = f64::from(MIN_THUMB_HEIGHT).min(viewport_h);
+            let thumb_h = clamp_finite_f64(
+                (viewport_h / total_content_h) * viewport_h,
+                min_thumb_h,
+                viewport_h,
+            );
             let track_travel = (viewport_h - thumb_h).max(1.0);
             let max_scroll_f = max_scroll.max(1.0);
 
@@ -831,7 +850,8 @@ impl Element for MultiBufferElement {
                     let ev_y = f64::from(f32::from(event.position.y));
                     view_down.update(cx, |this, cx| {
                         this.last_scroll_activity = Some(Instant::now());
-                        let progress = (this.current_scroll_y / max_scroll_f).clamp(0.0, 1.0);
+                        let progress =
+                            clamp_finite_f64(this.current_scroll_y / max_scroll_f, 0.0, 1.0);
                         let thumb_top =
                             f64::from(f32::from(bounds.origin.y)) + progress * track_travel;
                         let thumb_bounds = Bounds::new(
@@ -845,7 +865,7 @@ impl Element for MultiBufferElement {
                         } else {
                             let click_y =
                                 ev_y - f64::from(f32::from(bounds.origin.y)) - thumb_h / 2.0;
-                            let ratio = (click_y / track_travel).clamp(0.0, 1.0);
+                            let ratio = clamp_finite_f64(click_y / track_travel, 0.0, 1.0);
                             let next_pos = ratio * max_scroll_f;
                             this.target_scroll_y = next_pos;
                             this.current_scroll_y = next_pos;
@@ -884,7 +904,8 @@ impl Element for MultiBufferElement {
                             let desired_thumb_top = ev_y
                                 - f64::from(f32::from(bounds.origin.y))
                                 - this.scrollbar_drag_offset_y;
-                            let ratio = (desired_thumb_top / track_travel).clamp(0.0, 1.0);
+                            let ratio =
+                                clamp_finite_f64(desired_thumb_top / track_travel, 0.0, 1.0);
                             let next_pos = ratio * max_scroll_f;
                             this.target_scroll_y = next_pos;
                             this.current_scroll_y = next_pos;
@@ -920,10 +941,12 @@ impl Element for MultiBufferElement {
             scrollbar_x_opacity,
         ) = self.view.update(cx, |this, _cx| {
             let now = Instant::now();
-            let dt = this
-                .last_frame_time
-                .map_or(1.0 / 120.0, |t| now.duration_since(t).as_secs_f64())
-                .clamp(0.001, 0.050);
+            let dt = clamp_finite_f64(
+                this.last_frame_time
+                    .map_or(1.0 / 120.0, |t| now.duration_since(t).as_secs_f64()),
+                0.001,
+                0.050,
+            );
             this.last_frame_time = Some(now);
 
             let time_since_event = this
@@ -957,7 +980,7 @@ impl Element for MultiBufferElement {
                     1.0_f32
                 } else {
                     let fade_elapsed = (elapsed - SCROLLBAR_IDLE_TIMEOUT).as_secs_f32();
-                    (1.0 - fade_elapsed / SCROLLBAR_FADE_DURATION).clamp(0.0, 1.0)
+                    clamp_finite_f32(1.0 - fade_elapsed / SCROLLBAR_FADE_DURATION, 0.0, 1.0)
                 }
             };
             let opacity = calc_opacity(
@@ -1581,7 +1604,8 @@ impl Element for MultiBufferElement {
             }
 
             if let Some(ref sticky) = cache_ref.sticky_cache {
-                let text_alpha = (1.0 + sticky_offset_y / (HEADER_HEIGHT * 0.45)).clamp(0.0, 1.0);
+                let text_alpha =
+                    clamp_finite_f32(1.0 + sticky_offset_y / (HEADER_HEIGHT * 0.45), 0.0, 1.0);
                 let is_close_hovered = sticky.can_close
                     && hovered_close_file.as_deref() == Some(sticky.file_path.as_str());
                 paint_header_contents(
@@ -1609,12 +1633,21 @@ impl Element for MultiBufferElement {
             let total_content_h = self.display_map.total_height(line_height, HEADER_HEIGHT);
             let viewport_h = f64::from(f32::from(bounds.size.height));
 
-            if scrollbar_opacity > 0.001 && total_content_h > viewport_h {
-                let thumb_h = ((viewport_h / total_content_h) * viewport_h)
-                    .clamp(f64::from(MIN_THUMB_HEIGHT), viewport_h);
+            if scrollbar_opacity > 0.001
+                && total_content_h.is_finite()
+                && viewport_h.is_finite()
+                && viewport_h > 0.0
+                && total_content_h > viewport_h
+            {
+                let min_thumb_h = f64::from(MIN_THUMB_HEIGHT).min(viewport_h);
+                let thumb_h = clamp_finite_f64(
+                    (viewport_h / total_content_h) * viewport_h,
+                    min_thumb_h,
+                    viewport_h,
+                );
                 let track_travel = (viewport_h - thumb_h).max(1.0);
                 let max_scroll_f = (total_content_h - viewport_h).max(1.0);
-                let progress = (current_scroll / max_scroll_f).clamp(0.0, 1.0);
+                let progress = clamp_finite_f64(current_scroll / max_scroll_f, 0.0, 1.0);
                 let thumb_top = f64::from(f32::from(bounds.origin.y)) + progress * track_travel;
 
                 let track_x = bounds.origin.x + bounds.size.width
@@ -1640,18 +1673,26 @@ impl Element for MultiBufferElement {
             }
 
             let max_code_w = self.view.read(cx).max_code_width;
-            let max_x = (max_code_w - code_viewport_w).max(0.0);
-            if scrollbar_x_opacity > 0.001 && max_x > 0.0 {
+            let max_x = if max_code_w.is_finite() {
+                (max_code_w - code_viewport_w).max(0.0)
+            } else {
+                0.0
+            };
+            if scrollbar_x_opacity > 0.001 && max_x > 0.0 && f32::from(bounds.size.width).is_finite() {
                 let track_left = f64::from(f32::from(bounds.origin.x)) + f64::from(GUTTER_WIDTH);
                 let track_w = (f64::from(f32::from(bounds.size.width))
                     - f64::from(GUTTER_WIDTH)
                     - f64::from(SCROLLBAR_WIDTH + SCROLLBAR_PADDING_RIGHT * 2.0))
                 .max(1.0);
-                let total_w = (max_code_w).max(code_viewport_w + 1.0);
-                let thumb_w = ((code_viewport_w / total_w) * track_w)
-                    .clamp(f64::from(MIN_THUMB_HEIGHT), track_w);
+                let total_w = max_code_w.max(code_viewport_w + 1.0);
+                let min_thumb_w = f64::from(MIN_THUMB_HEIGHT).min(track_w);
+                let thumb_w = clamp_finite_f64(
+                    (code_viewport_w / total_w) * track_w,
+                    min_thumb_w,
+                    track_w,
+                );
                 let travel_x = (track_w - thumb_w).max(1.0);
-                let progress_x = (current_scroll_x / max_x).clamp(0.0, 1.0);
+                let progress_x = clamp_finite_f64(current_scroll_x / max_x, 0.0, 1.0);
                 let thumb_left = track_left + progress_x * travel_x;
                 let track_y = bounds.origin.y + bounds.size.height
                     - px(SCROLLBAR_WIDTH + SCROLLBAR_PADDING_RIGHT);
@@ -2272,4 +2313,39 @@ fn shape_code_text(
         &runs,
         None,
     )
+}
+
+fn clamp_finite_f64(value: f64, min: f64, max: f64) -> f64 {
+    let lo = if min.is_finite() { min } else { 0.0 };
+    let hi = if max.is_finite() { max.max(lo) } else { lo };
+    if value.is_finite() {
+        value.clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
+fn clamp_finite_f32(value: f32, min: f32, max: f32) -> f32 {
+    let lo = if min.is_finite() { min } else { 0.0 };
+    let hi = if max.is_finite() { max.max(lo) } else { lo };
+    if value.is_finite() {
+        value.clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
+#[cfg(test)]
+mod scroll_clamp_tests {
+    use super::{clamp_finite_f32, clamp_finite_f64};
+
+    #[test]
+    fn clamp_handles_nan_and_inverted_bounds() {
+        assert_eq!(clamp_finite_f64(f64::NAN, 0.0, 100.0), 0.0);
+        assert_eq!(clamp_finite_f64(f64::INFINITY, 0.0, 100.0), 0.0);
+        assert_eq!(clamp_finite_f64(10.0, 0.0, f64::NAN), 0.0);
+        assert_eq!(clamp_finite_f64(50.0, 0.0, -5.0), 0.0);
+        assert_eq!(clamp_finite_f32(f32::NAN, 0.0, 1.0), 0.0);
+        assert_eq!(clamp_finite_f32(0.5, 2.0, 1.0), 2.0);
+    }
 }
