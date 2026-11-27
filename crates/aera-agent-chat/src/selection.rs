@@ -6,12 +6,12 @@ use gpui::{
     App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId, FontStyle,
     FontWeight, GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId, ListState,
     MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout,
-    UnderlineStyle, Window, fill, point, px, quad, rgba, size,
+    UnderlineStyle, Window, fill, point, px, quad, size,
 };
 
 use crate::chat_search::ChatSearchResults;
 use crate::model::{BlockKind, ChatBlockItem};
-use crate::theme_vesper as v;
+use crate::theme::ChatTheme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextAnchor {
@@ -228,7 +228,7 @@ impl Element for PostListSync {
         _: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) {
         if !self.show_scrollbar {
             return;
@@ -266,10 +266,11 @@ impl Element for PostListSync {
                 gpui::point(vp.right() - px(8.), vp.top() + px(top_off)),
                 size(px(6.), px(thumb_h)),
             );
+            let theme = ChatTheme::global(cx);
             window.paint_quad(quad(
                 thumb_bounds,
                 Corners::all(px(3.)),
-                gpui::hsla(0.0, 0.0, 0.75, 0.30),
+                theme.scrollbar,
                 Edges::default(),
                 gpui::transparent_black(),
                 BorderStyle::default(),
@@ -643,6 +644,7 @@ impl Element for SelectableText {
             window,
             cx,
         );
+        let theme = ChatTheme::global(cx);
         if let Some(ref res) = self.search_results {
             let start = res.matches.partition_point(|m| m.item_idx < self.item_idx);
             let seg_start = self.base_offset;
@@ -656,15 +658,15 @@ impl Element for SelectableText {
                 if local_s < local_e {
                     let is_current = res.current == Some(start + offset);
                     let bg = if is_current {
-                        rgba(0xf59e0b73)
+                        theme.search_match_active_bg
                     } else {
-                        rgba(0xf59e0b40)
+                        theme.search_match_bg
                     };
                     paint_text_range(
                         self.inner.layout(),
                         bounds,
                         &((local_s - seg_start)..(local_e - seg_start)),
-                        bg.into(),
+                        bg,
                         window,
                     );
                 }
@@ -678,7 +680,7 @@ impl Element for SelectableText {
                     self.inner.layout(),
                     bounds,
                     &(s..e),
-                    rgba(0xffc79936).into(),
+                    theme.accent.opacity(0.22),
                     window,
                 );
             }
@@ -688,7 +690,7 @@ impl Element for SelectableText {
                 self.inner.layout(),
                 bounds,
                 sel,
-                rgba(0xffc79940).into(),
+                theme.selection_bg,
                 window,
             );
         }
@@ -714,10 +716,50 @@ pub fn parse_markdown_inline_with_links(
     parse_markdown_inline_with_links_streaming(src, base_color, bold_color, false)
 }
 
+pub fn parse_markdown_inline_with_links_themed(
+    src: &str,
+    base_color: Hsla,
+    bold_color: Hsla,
+    link_color: Hsla,
+    code_color: Hsla,
+    code_bg: Hsla,
+) -> (String, HighlightRuns, Vec<MarkdownLink>) {
+    parse_markdown_inline_with_links_streaming_themed(
+        src,
+        base_color,
+        bold_color,
+        link_color,
+        code_color,
+        code_bg,
+        false,
+    )
+}
+
 pub fn parse_markdown_inline_with_links_streaming(
     src: &str,
     base_color: Hsla,
     bold_color: Hsla,
+    allow_incomplete_links: bool,
+) -> (String, HighlightRuns, Vec<MarkdownLink>) {
+    let defaults = ChatTheme::vesper();
+    parse_markdown_inline_with_links_streaming_themed(
+        src,
+        base_color,
+        bold_color,
+        defaults.info,
+        defaults.success,
+        defaults.control,
+        allow_incomplete_links,
+    )
+}
+
+pub fn parse_markdown_inline_with_links_streaming_themed(
+    src: &str,
+    base_color: Hsla,
+    bold_color: Hsla,
+    link_color: Hsla,
+    code_color: Hsla,
+    code_bg: Hsla,
     allow_incomplete_links: bool,
 ) -> (String, HighlightRuns, Vec<MarkdownLink>) {
     let mut trimmed = src.trim_end();
@@ -735,6 +777,9 @@ pub fn parse_markdown_inline_with_links_streaming(
         trimmed,
         InlineParseCtx {
             bold_color,
+            link_color,
+            code_color,
+            code_bg,
             bold: false,
             italic: false,
             allow_incomplete_links,
@@ -808,6 +853,9 @@ fn fill_span_gaps(
 #[derive(Clone, Copy)]
 struct InlineParseCtx {
     bold_color: Hsla,
+    link_color: Hsla,
+    code_color: Hsla,
+    code_bg: Hsla,
     bold: bool,
     italic: bool,
     allow_incomplete_links: bool,
@@ -834,7 +882,7 @@ fn parse_inline_span(
             plain.push_str(label);
             let end = plain.len();
             if start < end {
-                let link_color = v::c(v::SEARCH_PILL_FG);
+                let link_color = ctx.link_color;
                 highlights.push((
                     start..end,
                     HighlightStyle {
@@ -941,8 +989,8 @@ fn parse_inline_span(
                 highlights.push((
                     start..end,
                     HighlightStyle {
-                        color: Some(v::c(v::MINT)),
-                        background_color: Some(v::c(v::CONTROL)),
+                        color: Some(ctx.code_color),
+                        background_color: Some(ctx.code_bg),
                         font_weight,
                         font_style,
                         ..Default::default()
@@ -1025,14 +1073,16 @@ fn parse_markdown_link(input: &str, allow_incomplete: bool) -> Option<(&str, Opt
 pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
     match item.kind {
         BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
-            let (plain, _) = parse_markdown_inline(&item.markdown, v::c(v::TEXT), v::c(v::FG));
+            let (plain, _) =
+                parse_markdown_inline(&item.markdown, gpui::black(), gpui::black());
             Some(plain)
         }
         BlockKind::Quote => {
             if let Some(focused) = crate::quote::extract_focused_quote(&item.raw_text) {
                 Some(focused.context_text)
             } else {
-                let (plain, _) = parse_markdown_inline(&item.markdown, v::c(v::TEXT), v::c(v::FG));
+                let (plain, _) =
+                    parse_markdown_inline(&item.markdown, gpui::black(), gpui::black());
                 Some(plain)
             }
         }
@@ -1053,7 +1103,7 @@ pub fn merge_selection_highlights(
     };
     let sel_start = sel.start.min(text_len);
     let sel_end = sel.end.min(text_len);
-    let sel_bg: Hsla = rgba(0xffc79940).into();
+    let sel_bg: Hsla = ChatTheme::vesper().selection_bg;
 
     let mut pts = Vec::with_capacity(base.len() * 2 + 4);
     pts.push(0);
@@ -1452,7 +1502,7 @@ mod tests {
     #[test]
     fn parses_markdown_links_cleanly() {
         let src = "- ([chat_selection.rs](file:///tmp/chat_selection.rs), [chat_view.rs](file:///tmp/chat_view.rs)):";
-        let (plain, _hl, links) = parse_markdown_inline_with_links(src, v::c(v::TEXT), v::c(v::FG));
+        let (plain, _hl, links) = parse_markdown_inline_with_links(src, gpui::black(), gpui::black());
         assert_eq!(plain, "- (chat_selection.rs, chat_view.rs):");
         assert_eq!(links.len(), 2);
         assert_eq!(&plain[links[0].range.clone()], "chat_selection.rs");
@@ -1464,7 +1514,7 @@ mod tests {
     #[test]
     fn parses_nested_bold_italic_code_and_links() {
         let src = "- **`agent_panel.rs`**: **[src/git.rs](file:///tmp/git.rs):** *hi `x`*";
-        let (plain, _hl, links) = parse_markdown_inline_with_links(src, v::c(v::TEXT), v::c(v::FG));
+        let (plain, _hl, links) = parse_markdown_inline_with_links(src, gpui::black(), gpui::black());
         assert_eq!(plain, "- agent_panel.rs: src/git.rs: hi x");
         assert_eq!(links.len(), 1);
         assert_eq!(&plain[links[0].range.clone()], "src/git.rs");
@@ -1476,7 +1526,7 @@ mod tests {
         let partial =
             "- [acp_mock.rs](file:///workspace/crates/aera-agent-chat/src/acp_mock.rs#L85-L14";
         let (plain_stream, hl_stream, links_stream) =
-            parse_markdown_inline_with_links_streaming(partial, v::c(v::TEXT), v::c(v::FG), true);
+            parse_markdown_inline_with_links_streaming(partial, gpui::black(), gpui::black(), true);
         assert_eq!(plain_stream, "- acp_mock.rs");
         assert!(links_stream.is_empty());
         assert_eq!(hl_stream.len(), 1);
@@ -1484,14 +1534,14 @@ mod tests {
 
         // Finished messages never hide unclosed links, and spaces invalidate partial link URLs.
         let (plain_done, _, _) =
-            parse_markdown_inline_with_links_streaming(partial, v::c(v::TEXT), v::c(v::FG), false);
+            parse_markdown_inline_with_links_streaming(partial, gpui::black(), gpui::black(), false);
         assert_eq!(plain_done, partial);
 
         let with_space = "- [foo](not a url";
         let (plain_space, _, _) = parse_markdown_inline_with_links_streaming(
             with_space,
-            v::c(v::TEXT),
-            v::c(v::FG),
+            gpui::black(),
+            gpui::black(),
             true,
         );
         assert_eq!(plain_space, with_space);

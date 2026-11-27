@@ -1,10 +1,10 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, Focusable, FontWeight, HighlightStyle,
-    Hsla, Image, ImageFormat, MouseButton, SharedString, StyledText, div, font, img, prelude::*,
-    pulsating_between, px, rgba,
+    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, Focusable, FontWeight,
+    HighlightStyle, Hsla, MouseButton, SharedString, StyledText, div, font, img, prelude::*,
+    pulsating_between, px, svg,
 };
 
 use crate::aura::{AURA_BREATHE_DURATION_MS, render_agent_aura_with_fade};
@@ -27,10 +27,15 @@ use crate::quote::{
 };
 use crate::selection::{
     ResolvedSelection, SelectableText, TrackQuoteBounds, TrackRowBounds,
-    parse_markdown_inline_with_links_streaming,
+    parse_markdown_inline_with_links_streaming_themed,
 };
 use crate::text_input::{INLINE_IMAGE_FALLBACK_SIZE, fit_inline_image_size};
-use crate::theme_vesper as v;
+use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
+
+const READ_PILL_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9 2.5 V5.5 H12 M6.2 8.2 H10.2 M6.2 10.8 H9.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+const SEARCH_PILL_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.2 10.2 L13.2 13.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>"##;
+const EDIT_PILL_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M10.8 2.8 L13.2 5.2 L5.8 12.6 L2.8 13.2 L3.4 10.2 Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+const RUN_PILL_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M4.8 6.5 L7.2 8.3 L4.8 10.1 M8.4 10.2 H11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 
 fn normalize_code_language(lang: &str) -> &'static str {
     let trimmed = lang.trim().to_ascii_lowercase();
@@ -59,22 +64,20 @@ fn normalize_code_language(lang: &str) -> &'static str {
     }
 }
 
-fn token_highlight_style(
-    token: aera_multibuffer::TokenType,
-    theme: &aera_multibuffer::MultiBufferTheme,
-) -> HighlightStyle {
+fn token_highlight_style(token: aera_multibuffer::TokenType, theme: &ChatTheme) -> HighlightStyle {
     use aera_multibuffer::TokenType;
+    let syntax = &theme.syntax;
     let color = match token {
-        TokenType::Plain => v::c(v::TEXT),
-        TokenType::Keyword => theme.syn_keyword.into(),
-        TokenType::Type => theme.syn_type.into(),
-        TokenType::Function => theme.syn_function.into(),
-        TokenType::String => theme.syn_string.into(),
-        TokenType::Number => theme.syn_number.into(),
-        TokenType::Comment => theme.syn_comment.into(),
-        TokenType::Property => theme.syn_property.into(),
-        TokenType::Operator => theme.syn_operator.into(),
-        TokenType::Punctuation => theme.syn_punctuation.into(),
+        TokenType::Plain => theme.text,
+        TokenType::Keyword => syntax.syn_keyword.into(),
+        TokenType::Type => syntax.syn_type.into(),
+        TokenType::Function => syntax.syn_function.into(),
+        TokenType::String => syntax.syn_string.into(),
+        TokenType::Number => syntax.syn_number.into(),
+        TokenType::Comment => syntax.syn_comment.into(),
+        TokenType::Property => syntax.syn_property.into(),
+        TokenType::Operator => syntax.syn_operator.into(),
+        TokenType::Punctuation => syntax.syn_punctuation.into(),
     };
     HighlightStyle {
         color: Some(color),
@@ -85,14 +88,14 @@ fn token_highlight_style(
 fn highlight_code_block(
     raw: &str,
     code_lang: &str,
+    theme: &ChatTheme,
 ) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
     if raw.is_empty() {
         return Vec::new();
     }
     let lang = normalize_code_language(code_lang);
-    let theme = aera_multibuffer::MultiBufferTheme::vesper();
     let default_style = HighlightStyle {
-        color: Some(v::c(v::TEXT)),
+        color: Some(theme.text),
         ..Default::default()
     };
 
@@ -111,7 +114,7 @@ fn highlight_code_block(
             if end > start {
                 out.push((
                     line_start + start..line_start + end,
-                    token_highlight_style(span.token_type, &theme),
+                    token_highlight_style(span.token_type, theme),
                 ));
                 cursor = end;
             }
@@ -161,7 +164,7 @@ impl ChatView {
             .overflow_hidden()
             .flex_shrink_0()
             .cursor(gpui::CursorStyle::PointingHand)
-            .bg(v::c(v::SURFACE))
+            .bg(self.theme.surface)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -182,6 +185,7 @@ impl ChatView {
                     aura_id,
                     av,
                     aura_state == AuraState::Fading,
+                    &self.theme,
                 ))
                 .child(avatar_circle)
                 .into_any_element()
@@ -191,12 +195,17 @@ impl ChatView {
     }
 
     fn render_chevron(&self, expanded: bool) -> AnyElement {
-        let src = if expanded {
-            self.chevron_down.clone()
+        let bytes = if expanded {
+            CHEVRON_DOWN_SVG
         } else {
-            self.chevron_right.clone()
+            CHEVRON_RIGHT_SVG
         };
-        img(src).w(px(12.)).h(px(12.)).into_any_element()
+        svg()
+            .data(bytes)
+            .size(px(12.))
+            .flex_shrink_0()
+            .text_color(self.theme.dim)
+            .into_any_element()
     }
 
     pub(crate) fn render_row(
@@ -261,11 +270,11 @@ impl ChatView {
             BlockKind::ToolGroup => self.render_tool_group(idx, item, cx),
             BlockKind::ToolCall => self.render_tool_call(idx, item, cx),
             BlockKind::Thought => self.render_thought(idx, item, cx),
-            BlockKind::Plan => render_plan_block(item),
-            BlockKind::Image => render_image_block(item),
+            BlockKind::Plan => self.render_plan_block(item),
+            BlockKind::Image => self.render_image_block(item),
             BlockKind::Loading => div()
                 .text_size(px(13.5))
-                .text_color(v::c(v::MUTED))
+                .text_color(self.theme.muted)
                 .child("Thinking...")
                 .with_animation(
                     ("agent-loading-pulse", item.id),
@@ -345,10 +354,13 @@ impl ChatView {
         if cache.len() > self.model.items.len() + 64 {
             cache.clear();
         }
-        let (plain_str, highlights, links) = parse_markdown_inline_with_links_streaming(
+        let (plain_str, highlights, links) = parse_markdown_inline_with_links_streaming_themed(
             &item.markdown,
             base_color,
             bold_color,
+            self.theme.info,
+            self.theme.success,
+            self.theme.control,
             allow_incomplete_links,
         );
         let plain: SharedString = plain_str.into();
@@ -392,7 +404,7 @@ impl ChatView {
         }
         let raw_text: SharedString = item.raw_text.clone().into();
         let lang_upper: SharedString = item.code_lang.to_uppercase().into();
-        let highlights = highlight_code_block(&item.raw_text, &item.code_lang);
+        let highlights = highlight_code_block(&item.raw_text, &item.code_lang, &self.theme);
         cache.insert(
             item.id,
             CachedCodeBlock {
@@ -417,6 +429,7 @@ impl ChatView {
         draft: &InlineQuoteDraft,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let t = &self.theme;
         let draft_id = draft.id;
         let disconnected = self.is_acp_session && self.acp_cmd_tx.is_none();
         let will_queue = self.is_connecting
@@ -440,6 +453,10 @@ impl ChatView {
             format!("Reply to \"{preview_raw}\"").into()
         };
 
+        let send_hover_bg = t.accent_tint_hover_bg;
+        let danger_bg = t.danger_bg;
+        let danger_fg = t.danger;
+
         let card = div()
             .id(("inline-quote-card", draft_id))
             .w_full()
@@ -448,7 +465,7 @@ impl ChatView {
             .pr(px(10.))
             .py(px(8.))
             .rounded(px(8.))
-            .bg(v::c(v::SURFACE))
+            .bg(t.surface)
             .flex()
             .flex_row()
             .gap(px(8.))
@@ -481,7 +498,7 @@ impl ChatView {
                     .my(px(2.))
                     .flex_shrink_0()
                     .rounded(px(1.5))
-                    .bg(v::c(v::PEACH)),
+                    .bg(t.accent),
             )
             .child(
                 div()
@@ -517,7 +534,7 @@ impl ChatView {
                                             .min_w_0()
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(v::c(v::MUTED))
+                                            .text_color(t.muted)
                                             .whitespace_nowrap()
                                             .truncate()
                                             .child(hint_text),
@@ -536,26 +553,22 @@ impl ChatView {
                                             .py(px(2.))
                                             .rounded(px(5.))
                                             .bg(if can_submit {
-                                                v::c(v::EDIT_PILL_BG)
+                                                t.accent_tint_bg
                                             } else {
-                                                v::c(v::CONTROL)
+                                                t.control
                                             })
                                             .border_1()
                                             .border_color(if can_submit {
-                                                v::c(0x4A3625)
+                                                t.accent_tint_border
                                             } else {
-                                                v::c(v::BORDER)
+                                                t.border
                                             })
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if can_submit {
-                                                v::c(v::PEACH)
-                                            } else {
-                                                v::c(v::DIM)
-                                            })
+                                            .text_color(if can_submit { t.accent } else { t.dim })
                                             .when(can_submit, |d| {
                                                 d.cursor_pointer()
-                                                    .hover(|s| s.bg(v::c(0x3A2A1C)))
+                                                    .hover(move |s| s.bg(send_hover_bg))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
@@ -573,11 +586,9 @@ impl ChatView {
                                             .py(px(2.))
                                             .rounded(px(4.))
                                             .text_size(px(12.))
-                                            .text_color(v::c(v::DIM))
+                                            .text_color(t.dim)
                                             .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(v::c(0x281A1A)).text_color(v::c(v::RED))
-                                            })
+                                            .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, window, cx| {
@@ -691,9 +702,9 @@ impl ChatView {
     ) -> AnyElement {
         let is_heading = item.kind == BlockKind::Heading;
         let (text_size, line_h, weight, base_color) = if is_heading {
-            (px(15.5), px(22.), FontWeight::SEMIBOLD, v::c(v::FG))
+            (px(15.5), px(22.), FontWeight::SEMIBOLD, self.theme.fg)
         } else {
-            (px(13.5), px(20.5), FontWeight::NORMAL, v::c(v::TEXT))
+            (px(13.5), px(20.5), FontWeight::NORMAL, self.theme.text)
         };
         let allow_incomplete_links = self.model.is_streaming && idx + 1 == self.model.items.len();
         let rendered = self.cached_text_render(
@@ -701,7 +712,7 @@ impl ChatView {
             is_heading,
             allow_incomplete_links,
             base_color,
-            v::c(v::FG),
+            self.theme.fg,
         );
         let body =
             self.render_split_text_body(idx, item.id, rendered, Vec::new(), resolved_sel, cx);
@@ -724,6 +735,7 @@ impl ChatView {
         resolved_sel: Option<ResolvedSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let t = &self.theme;
         let (content, extra_quote_ranges) =
             if let Some(focused) = extract_focused_quote(&item.raw_text) {
                 let text: SharedString = focused.context_text.into();
@@ -734,7 +746,7 @@ impl ChatView {
                         hl.push((
                             0..r.start,
                             HighlightStyle {
-                                color: Some(v::c(v::MUTED)),
+                                color: Some(t.muted),
                                 ..Default::default()
                             },
                         ));
@@ -742,7 +754,7 @@ impl ChatView {
                     hl.push((
                         r.clone(),
                         HighlightStyle {
-                            color: Some(v::c(v::FG)),
+                            color: Some(t.fg),
                             font_weight: Some(FontWeight::MEDIUM),
                             ..Default::default()
                         },
@@ -751,7 +763,7 @@ impl ChatView {
                         hl.push((
                             r.end..text.len(),
                             HighlightStyle {
-                                color: Some(v::c(v::MUTED)),
+                                color: Some(t.muted),
                                 ..Default::default()
                             },
                         ));
@@ -761,7 +773,7 @@ impl ChatView {
                     hl.push((
                         0..text.len(),
                         HighlightStyle {
-                            color: Some(v::c(v::TEXT)),
+                            color: Some(t.text),
                             ..Default::default()
                         },
                     ));
@@ -769,7 +781,7 @@ impl ChatView {
                 ((text, hl, Vec::new()), quotes)
             } else {
                 (
-                    self.cached_text_render(item, false, false, v::c(v::MUTED), v::c(v::TEXT)),
+                    self.cached_text_render(item, false, false, t.muted, t.text),
                     Vec::new(),
                 )
             };
@@ -790,7 +802,7 @@ impl ChatView {
             .pr(px(10.))
             .py(px(6.))
             .rounded(px(7.))
-            .bg(v::c(v::SURFACE))
+            .bg(t.surface)
             .flex()
             .flex_row()
             .gap(px(8.))
@@ -801,7 +813,7 @@ impl ChatView {
                     .my(px(2.))
                     .flex_shrink_0()
                     .rounded(px(1.5))
-                    .bg(v::c(v::PEACH)),
+                    .bg(t.accent),
             )
             .child(
                 div()
@@ -809,7 +821,7 @@ impl ChatView {
                     .min_w_0()
                     .text_size(px(13.))
                     .line_height(px(19.5))
-                    .text_color(v::c(v::MUTED))
+                    .text_color(t.muted)
                     .child(quote_content),
             )
             .into_any_element()
@@ -822,6 +834,8 @@ impl ChatView {
         resolved_sel: Option<ResolvedSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let t = &self.theme;
+        let accent = t.accent;
         let (raw, lang, base_hl) = self.cached_code_render(item);
         let raw_for_copy = raw.clone();
         let drafts = self.inline_drafts_for_item(item.id);
@@ -844,9 +858,9 @@ impl ChatView {
         let code_card = div()
             .w_full()
             .rounded(px(10.))
-            .bg(v::c(v::SURFACE))
+            .bg(t.surface)
             .border_1()
-            .border_color(v::c(v::BORDER))
+            .border_color(t.border)
             .p(px(10.))
             .flex()
             .flex_col()
@@ -857,13 +871,13 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().text_color(v::c(v::DIM)).child(lang))
+                    .child(div().text_xs().text_color(t.dim).child(lang))
                     .child(
                         div()
                             .id(("copy-code", item.id))
                             .text_xs()
-                            .text_color(v::c(v::MUTED))
-                            .hover(|s| s.text_color(v::c(v::PEACH)))
+                            .text_color(t.muted)
+                            .hover(move |s| s.text_color(accent))
                             .cursor_pointer()
                             .child("Copy")
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -883,7 +897,7 @@ impl ChatView {
                     .font(font("Menlo"))
                     .text_size(px(12.5))
                     .line_height(px(18.))
-                    .text_color(v::c(v::TEXT))
+                    .text_color(t.text)
                     .child(selectable),
             );
 
@@ -930,7 +944,11 @@ impl ChatView {
                     .min_w_0()
                     .font(font("Menlo"))
                     .text_size(px(12.))
-                    .text_color(v::c(if is_active { v::MUTED } else { v::DIM }))
+                    .text_color(if is_active {
+                        self.theme.muted
+                    } else {
+                        self.theme.dim
+                    })
                     .truncate()
                     .child(display_title),
             );
@@ -968,15 +986,17 @@ impl ChatView {
         item: &ChatBlockItem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let t = &self.theme;
         let expanded = item.expanded;
         let indented = item.group_id > 0;
         let (badge_bg, badge_fg) = match item.code_lang.as_str() {
-            "Read" => (v::READ_PILL_BG, v::MINT),
-            "Search" => (v::SEARCH_PILL_BG, v::SEARCH_PILL_FG),
-            "Edit" => (v::EDIT_PILL_BG, v::PEACH),
-            _ => (v::RUN_PILL_BG, v::RUN_PILL_FG),
+            "Read" => (t.success_bg, t.success),
+            "Search" => (t.info_bg, t.info),
+            "Edit" => (t.accent_tint_bg, t.accent),
+            _ => (t.purple_bg, t.purple),
         };
-        let pill_icon = tool_pill_icon(&item.code_lang);
+        let hover_bg = t.hover;
+        let pill_icon_svg = tool_pill_icon_svg(&item.code_lang);
         let has_diffs = !item.tool_diffs.is_empty();
         let has_body = has_diffs || !item.tool_detail.is_empty();
         let (added_lines, deleted_lines) = item
@@ -1022,11 +1042,17 @@ impl ChatView {
                                     .px(px(6.))
                                     .flex_shrink_0()
                                     .rounded(px(5.))
-                                    .bg(v::c(badge_bg))
+                                    .bg(badge_bg)
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .child(img(pill_icon).w(px(11.)).h(px(11.)).flex_shrink_0())
+                                    .child(
+                                        svg()
+                                            .data(pill_icon_svg)
+                                            .size(px(11.))
+                                            .flex_shrink_0()
+                                            .text_color(badge_fg),
+                                    )
                                     .child(
                                         div()
                                             .flex_1()
@@ -1036,7 +1062,7 @@ impl ChatView {
                                             .justify_center()
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(v::c(badge_fg))
+                                            .text_color(badge_fg)
                                             .truncate()
                                             .child(item.code_lang.clone()),
                                     ),
@@ -1048,7 +1074,7 @@ impl ChatView {
                                     .font(font("Menlo"))
                                     .text_size(px(12.))
                                     .when(has_diffs, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                    .text_color(v::c(if has_diffs { v::FG } else { v::MUTED }))
+                                    .text_color(if has_diffs { t.fg } else { t.muted })
                                     .whitespace_nowrap()
                                     .truncate()
                                     .child(header_title),
@@ -1067,7 +1093,7 @@ impl ChatView {
                                                 .py(px(1.))
                                                 .rounded(px(4.))
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                                .hover(move |s| s.bg(hover_bg))
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.))
@@ -1120,6 +1146,8 @@ impl ChatView {
         item: &ChatBlockItem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let t = &self.theme;
+        let surface = t.surface;
         let expanded = item.expanded;
         div()
             .w_full()
@@ -1133,7 +1161,7 @@ impl ChatView {
                     .rounded(px(6.))
                     .px(px(2.))
                     .py(px(2.))
-                    .hover(|s| s.bg(v::c(v::SURFACE)))
+                    .hover(move |s| s.bg(surface))
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -1146,14 +1174,14 @@ impl ChatView {
                             .h(px(20.))
                             .px(px(7.))
                             .rounded(px(5.))
-                            .bg(v::c(v::CONTROL))
+                            .bg(t.control)
                             .flex()
                             .items_center()
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(v::c(v::MUTED))
+                                    .text_color(t.muted)
                                     .child("Thought"),
                             ),
                     )
@@ -1162,7 +1190,7 @@ impl ChatView {
                             .flex_1()
                             .min_w_0()
                             .text_size(px(12.))
-                            .text_color(v::c(v::MUTED))
+                            .text_color(t.muted)
                             .whitespace_nowrap()
                             .truncate()
                             .child(single_line_header(&item.tool_title)),
@@ -1174,12 +1202,12 @@ impl ChatView {
                     div()
                         .w_full()
                         .rounded(px(7.))
-                        .bg(v::c(v::SURFACE))
+                        .bg(t.surface)
                         .border_1()
-                        .border_color(v::c(v::BORDER))
+                        .border_color(t.border)
                         .p(px(8.))
                         .text_size(px(12.))
-                        .text_color(v::c(v::MUTED))
+                        .text_color(t.muted)
                         .child(item.tool_detail.clone()),
                 )
             })
@@ -1332,6 +1360,10 @@ impl ChatView {
         draft: &InlineQuoteDraft,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let t = &self.theme;
+        let badge_hover = t.user_bubble_hover_bg;
+        let danger_bg = t.danger_bg;
+        let danger_fg = t.danger;
         let draft_id = draft.id;
         let snippet_raw = if draft.selected_text.trim().is_empty() {
             draft.context_text.as_str()
@@ -1354,8 +1386,8 @@ impl ChatView {
             .pr(px(8.))
             .py(px(5.))
             .rounded(px(6.))
-            .bg(rgba(0xffffff08))
-            .hover(|s| s.bg(rgba(0xffffff0d)))
+            .bg(t.user_bubble_bg)
+            .hover(move |s| s.bg(badge_hover))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -1375,14 +1407,14 @@ impl ChatView {
                     .my(px(2.))
                     .flex_shrink_0()
                     .rounded(px(1.5))
-                    .bg(v::c(v::PEACH)),
+                    .bg(t.accent),
             )
             .child(
                 div()
                     .flex_shrink_0()
                     .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(v::c(v::PEACH))
+                    .text_color(t.accent)
                     .child("❝"),
             )
             .child(
@@ -1396,7 +1428,7 @@ impl ChatView {
                         div()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(v::c(v::FG))
+                            .text_color(t.fg)
                             .whitespace_nowrap()
                             .truncate()
                             .child(draft.source_label.clone()),
@@ -1405,7 +1437,7 @@ impl ChatView {
                         div()
                             .font(font("Menlo"))
                             .text_size(px(11.))
-                            .text_color(v::c(v::MUTED))
+                            .text_color(t.muted)
                             .whitespace_nowrap()
                             .truncate()
                             .child(snippet),
@@ -1418,14 +1450,14 @@ impl ChatView {
                     .w(px(18.))
                     .h(px(18.))
                     .rounded_full()
-                    .bg(rgba(0xffffff0f))
-                    .hover(|s| s.bg(rgba(0xffffff20)).text_color(v::c(v::RED)))
+                    .bg(t.control)
+                    .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(10.5))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(v::c(v::MUTED))
+                    .text_color(t.muted)
                     .cursor_pointer()
                     .opacity(0.65)
                     .group_hover(group_name, |s| s.opacity(1.0))
@@ -1485,122 +1517,97 @@ fn tool_group_display_title(tool_title: &str, is_active: bool) -> String {
     tool_title.to_string()
 }
 
-fn tool_pill_icon(kind: &str) -> Arc<Image> {
-    static RUN: OnceLock<Arc<Image>> = OnceLock::new();
-    static READ: OnceLock<Arc<Image>> = OnceLock::new();
-    static SEARCH: OnceLock<Arc<Image>> = OnceLock::new();
-    static EDIT: OnceLock<Arc<Image>> = OnceLock::new();
-
-    let svg = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()));
+fn tool_pill_icon_svg(kind: &str) -> &'static [u8] {
     match kind {
-        "Read" => READ
-            .get_or_init(|| {
-                svg(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9 2.5 V5.5 H12 M6.2 8.2 H10.2 M6.2 10.8 H9.2" fill="none" stroke="#99FFE4" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##)
-            })
-            .clone(),
-        "Search" => SEARCH
-            .get_or_init(|| {
-                svg(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4" fill="none" stroke="#7DD3FC" stroke-width="1.5"/><path d="M10.2 10.2 L13.2 13.2" fill="none" stroke="#7DD3FC" stroke-width="1.5" stroke-linecap="round"/></svg>"##)
-            })
-            .clone(),
-        "Edit" => EDIT
-            .get_or_init(|| {
-                svg(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M10.8 2.8 L13.2 5.2 L5.8 12.6 L2.8 13.2 L3.4 10.2 Z" fill="none" stroke="#FFC799" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##)
-            })
-            .clone(),
-        _ => RUN
-            .get_or_init(|| {
-                svg(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2" fill="none" stroke="#C084FC" stroke-width="1.4"/><path d="M4.8 6.5 L7.2 8.3 L4.8 10.1 M8.4 10.2 H11" fill="none" stroke="#C084FC" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##)
-            })
-            .clone(),
+        "Read" => READ_PILL_ICON_SVG,
+        "Search" => SEARCH_PILL_ICON_SVG,
+        "Edit" => EDIT_PILL_ICON_SVG,
+        _ => RUN_PILL_ICON_SVG,
     }
 }
 
-fn render_image_block(item: &ChatBlockItem) -> AnyElement {
-    let Some(image) = &item.image else {
-        return div().into_any_element();
-    };
-    let (w, h) = item.image_size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
-    let (disp_w, disp_h) = fit_inline_image_size(w, h);
-
-    div()
-        .w(px(disp_w))
-        .h(px(disp_h))
-        .rounded(px(8.))
-        .overflow_hidden()
-        .border_1()
-        .border_color(v::c(v::BORDER))
-        .bg(v::c(v::SURFACE))
-        .child(img(image.clone()).w(px(disp_w)).h(px(disp_h)))
-        .into_any_element()
-}
-
-fn render_plan_block(item: &ChatBlockItem) -> AnyElement {
-    let done = item.tool_status == "completed";
-    div()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .rounded(px(10.))
-        .bg(v::c(v::SURFACE))
-        .border_1()
-        .border_color(if done {
-            v::c(0x263B34)
-        } else {
-            v::c(v::BORDER)
-        })
-        .p(px(10.))
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(v::c(v::MINT))
-                        .child("ACP Plan"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(if done { v::c(v::MINT) } else { v::c(v::PEACH) })
-                        .child(if done { "Done" } else { "Running" }),
-                ),
-        )
-        .children(item.plan_lines.iter().map(|line| {
-            let color = if line.done {
-                v::c(v::MINT)
-            } else if line.in_progress {
-                v::c(v::PEACH)
-            } else {
-                v::c(v::DIM)
-            };
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_start()
-                .gap(px(8.))
-                .text_size(px(13.))
-                .child(div().flex_shrink_0().text_color(color).child(line.mark))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(v::c(v::TEXT))
-                        .child(line.text.clone()),
-                )
-        }))
-        .into_any_element()
-}
-
 impl ChatView {
+    fn render_image_block(&self, item: &ChatBlockItem) -> AnyElement {
+        let Some(image) = &item.image else {
+            return div().into_any_element();
+        };
+        let (w, h) = item.image_size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
+        let (disp_w, disp_h) = fit_inline_image_size(w, h);
+
+        div()
+            .w(px(disp_w))
+            .h(px(disp_h))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(self.theme.border)
+            .bg(self.theme.surface)
+            .child(img(image.clone()).w(px(disp_w)).h(px(disp_h)))
+            .into_any_element()
+    }
+
+    fn render_plan_block(&self, item: &ChatBlockItem) -> AnyElement {
+        let t = &self.theme;
+        let done = item.tool_status == "completed";
+        div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded(px(10.))
+            .bg(t.surface)
+            .border_1()
+            .border_color(if done { t.success_border } else { t.border })
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.success)
+                            .child("ACP Plan"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if done { t.success } else { t.accent })
+                            .child(if done { "Done" } else { "Running" }),
+                    ),
+            )
+            .children(item.plan_lines.iter().map(|line| {
+                let color = if line.done {
+                    t.success
+                } else if line.in_progress {
+                    t.accent
+                } else {
+                    t.dim
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .text_size(px(13.))
+                    .child(div().flex_shrink_0().text_color(color).child(line.mark))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(t.text)
+                            .child(line.text.clone()),
+                    )
+            }))
+            .into_any_element()
+    }
+
     fn render_tool_multibuffer(&self, item: &ChatBlockItem, cx: &mut Context<Self>) -> AnyElement {
         let has_diffs = !item.tool_diffs.is_empty();
         let detail = if has_diffs {
@@ -1790,7 +1797,7 @@ impl ChatView {
             .id(("tc-mb", item.id))
             .w_full()
             .h(px(height))
-            .bg(v::c(v::BG))
+            .bg(self.theme.bg)
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(view)

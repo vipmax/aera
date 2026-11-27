@@ -19,7 +19,7 @@ use gpui::{
     EventEmitter, FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, Image,
     ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset, ListState,
     MouseButton, Pixels, Point, SharedString, Subscription, WeakEntity, Window, WindowControlArea,
-    actions, anchored, deferred, div, list, prelude::*, px,
+    actions, anchored, deferred, div, list, prelude::*, px, svg,
 };
 
 use crate::acp_client::{
@@ -46,7 +46,7 @@ use crate::text_input::{
     Down, INLINE_IMAGE_MARKER, InlineImage, Newline, PromptInput, PromptPart, Submit, SubmitPrompt,
     Up,
 };
-use crate::theme_vesper as v;
+use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 
 actions!(
     chat_view,
@@ -73,13 +73,6 @@ pub fn bind_chat_keys(cx: &mut App) {
 
 const AGENT_AVATAR_PNG: &[u8] = include_bytes!("../assets/avatar_agent.png");
 const USER_AVATAR_PNG: &[u8] = include_bytes!("../assets/avatar_user.png");
-const CHEVRON_RIGHT_SVG: &[u8] = include_bytes!("../assets/icon_chevron.svg");
-const CHEVRON_DOWN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
-  <path d="M3.5 6 L8 10.5 L12.5 6" fill="none" stroke="#7E7E88" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>"##;
-const CHEVRON_LEFT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
-  <path d="M10 3.5 L5.5 8 L10 12.5" fill="none" stroke="#7E7E88" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>"##;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StickyAvatarState {
@@ -178,9 +171,7 @@ pub struct ChatView {
     pub available_agent_profiles: Vec<(String, String)>,
     pub saved_agent_avatar_paths: BTreeMap<String, PathBuf>,
     pub(crate) avatar_popover: Option<AvatarPopoverState>,
-    pub chevron_right: Arc<Image>,
-    pub chevron_down: Arc<Image>,
-    pub chevron_left: Arc<Image>,
+    pub theme: ChatTheme,
     pub toast: Option<SharedString>,
     pub toast_seq: u64,
     pub(crate) last_escape_at: Option<Instant>,
@@ -234,15 +225,12 @@ impl std::fmt::Debug for ChatView {
     }
 }
 
-fn tool_multibuffer_theme() -> aera_multibuffer::MultiBufferTheme {
-    let mut theme = aera_multibuffer::MultiBufferTheme::vesper();
-    theme.bg_editor = gpui::rgb(v::BG);
-    theme.bg_file_header = gpui::rgb(v::CONTROL);
-    theme.bg_hunk_header = gpui::rgb(v::SURFACE);
-    theme.border = gpui::rgb(v::BORDER);
-    theme.font_size = 12.0;
-    theme.gutter_font_size = 11.0;
-    theme.line_height = 19.0;
+fn tool_multibuffer_theme(chat_theme: &ChatTheme) -> aera_multibuffer::MultiBufferTheme {
+    let mut theme = (*chat_theme.syntax).clone();
+    theme.bg_editor = chat_theme.bg.into();
+    theme.bg_file_header = chat_theme.control.into();
+    theme.bg_hunk_header = chat_theme.surface.into();
+    theme.border = chat_theme.border.into();
     theme
 }
 
@@ -376,6 +364,43 @@ impl ChatView {
         self
     }
 
+    pub fn with_theme(mut self, theme: ChatTheme) -> Self {
+        self.tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
+        self.theme = theme;
+        self
+    }
+
+    pub fn set_theme(&mut self, theme: ChatTheme, cx: &mut Context<Self>) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme.clone();
+        self.text_render_cache.borrow_mut().clear();
+        self.code_render_cache.borrow_mut().clear();
+        self.input_state.update(cx, |_, cx| cx.notify());
+        self.search.input.update(cx, |_, cx| cx.notify());
+        for draft in &self.inline_quote_drafts {
+            draft.input.update(cx, |_, cx| cx.notify());
+            draft.composer_input.update(cx, |_, cx| cx.notify());
+        }
+        let mb_theme = Arc::new(tool_multibuffer_theme(&theme));
+        self.set_tool_mb_theme(mb_theme, cx);
+    }
+
+    fn set_tool_mb_theme(
+        &mut self,
+        theme: Arc<aera_multibuffer::MultiBufferTheme>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tool_mb_theme = theme.clone();
+        let views: Vec<Entity<aera_multibuffer::MultiBufferView>> =
+            self.tool_multibuffers.borrow().values().map(|(_, view)| view.clone()).collect();
+        for view in views {
+            view.update(cx, |v, cx| v.set_theme(theme.clone(), cx));
+        }
+        cx.notify();
+    }
+
     pub fn with_saved_config_options(mut self, saved: BTreeMap<String, String>) -> Self {
         for opt in &mut self.model.config_options {
             if let Some(val) = saved.get(&opt.id)
@@ -404,8 +429,9 @@ impl ChatView {
         let sub_input = cx.observe(&input_state, |_, _, cx| cx.notify());
         let (search, sub_search) = Self::init_search(cx);
 
-        let svg_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()));
         let png_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
+        let theme = ChatTheme::global(cx);
+        let tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
 
         Self {
             model,
@@ -438,9 +464,7 @@ impl ChatView {
             available_agent_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],
             saved_agent_avatar_paths: BTreeMap::new(),
             avatar_popover: None,
-            chevron_right: svg_img(CHEVRON_RIGHT_SVG),
-            chevron_down: svg_img(CHEVRON_DOWN_SVG),
-            chevron_left: svg_img(CHEVRON_LEFT_SVG),
+            theme,
             toast: None,
             toast_seq: 0,
             last_escape_at: None,
@@ -452,7 +476,7 @@ impl ChatView {
             saved_config_options: BTreeMap::new(),
             tool_multibuffers: RefCell::new(BTreeMap::new()),
             tool_multibuffer_subs: RefCell::new(BTreeMap::new()),
-            tool_mb_theme: Arc::new(tool_multibuffer_theme()),
+            tool_mb_theme,
             text_render_cache: RefCell::new(HashMap::new()),
             code_render_cache: RefCell::new(HashMap::new()),
             show_titlebar: true,
@@ -497,8 +521,9 @@ impl ChatView {
         let sub_input = cx.observe(&input_state, |_, _, cx| cx.notify());
         let (search, sub_search) = Self::init_search(cx);
 
-        let svg_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()));
         let png_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
+        let theme = ChatTheme::global(cx);
+        let tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
 
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -571,9 +596,7 @@ impl ChatView {
             available_agent_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],
             saved_agent_avatar_paths: BTreeMap::new(),
             avatar_popover: None,
-            chevron_right: svg_img(CHEVRON_RIGHT_SVG),
-            chevron_down: svg_img(CHEVRON_DOWN_SVG),
-            chevron_left: svg_img(CHEVRON_LEFT_SVG),
+            theme,
             toast: None,
             toast_seq: 0,
             last_escape_at: None,
@@ -585,7 +608,7 @@ impl ChatView {
             saved_config_options: BTreeMap::new(),
             tool_multibuffers: RefCell::new(BTreeMap::new()),
             tool_multibuffer_subs: RefCell::new(BTreeMap::new()),
-            tool_mb_theme: Arc::new(tool_multibuffer_theme()),
+            tool_mb_theme,
             text_render_cache: RefCell::new(HashMap::new()),
             code_render_cache: RefCell::new(HashMap::new()),
             show_titlebar: false,
@@ -1041,6 +1064,9 @@ impl ChatView {
     }
 
     fn render_config_popover(&self, menu: &ConfigMenuState, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme;
+        let hover_bg = t.hover;
+        let fg = t.fg;
         let anchor = menu.anchor;
         let content = if let Some(active_id) = &menu.active_option_id
             && let Some(opt) = self
@@ -1072,18 +1098,14 @@ impl ChatView {
                         .items_center()
                         .gap(px(8.))
                         .text_size(px(12.))
-                        .text_color(if is_selected {
-                            v::c(v::FG)
-                        } else {
-                            v::c(v::TEXT)
-                        })
-                        .hover(|s| s.bg(v::c(v::HOVER)))
+                        .text_color(if is_selected { t.fg } else { t.text })
+                        .hover(move |s| s.bg(hover_bg))
                         .cursor(CursorStyle::PointingHand)
                         .child(
                             div()
                                 .w(px(14.))
                                 .text_size(px(11.5))
-                                .text_color(v::c(v::MINT))
+                                .text_color(t.success)
                                 .child(if is_selected { "✓" } else { "" }),
                         )
                         .child(div().flex_1().min_w_0().truncate().child(label))
@@ -1109,21 +1131,22 @@ impl ChatView {
                         .gap(px(6.))
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(v::c(v::MUTED))
-                        .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                        .text_color(t.muted)
+                        .hover(move |s| s.bg(hover_bg).text_color(fg))
                         .cursor(CursorStyle::PointingHand)
                         .child(
-                            gpui::img(self.chevron_left.clone())
-                                .w(px(12.))
-                                .h(px(12.))
-                                .flex_shrink_0(),
+                            svg()
+                                .data(CHEVRON_LEFT_SVG)
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(t.muted),
                         )
                         .child(opt_name)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.back_to_config_root(cx);
                         })),
                 )
-                .child(div().h(px(1.)).w_full().my(px(2.)).bg(v::c(v::BORDER)))
+                .child(div().h(px(1.)).w_full().my(px(2.)).bg(t.border))
                 .children(items)
         } else {
             let rows: Vec<_> = self
@@ -1146,15 +1169,16 @@ impl ChatView {
                         .justify_between()
                         .gap(px(12.))
                         .text_size(px(12.5))
-                        .text_color(v::c(v::FG))
-                        .hover(|s| s.bg(v::c(v::HOVER)))
+                        .text_color(t.fg)
+                        .hover(move |s| s.bg(hover_bg))
                         .cursor(CursorStyle::PointingHand)
                         .child(div().flex_1().min_w_0().truncate().child(row_text))
                         .child(
-                            gpui::img(self.chevron_right.clone())
-                                .w(px(12.))
-                                .h(px(12.))
-                                .flex_shrink_0(),
+                            svg()
+                                .data(CHEVRON_RIGHT_SVG)
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(t.muted),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_config_submenu(opt_id.clone(), cx);
@@ -1189,9 +1213,9 @@ impl ChatView {
                             .w(px(264.))
                             .p(px(5.))
                             .rounded(px(10.))
-                            .bg(v::c(v::SURFACE))
+                            .bg(t.surface_elevated)
                             .border_1()
-                            .border_color(v::c(0x303030))
+                            .border_color(t.border_strong)
                             .shadow_md()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -1864,7 +1888,9 @@ impl ChatView {
         slot_input: Entity<PromptInput>,
         line_h: f32,
     ) -> aera_multibuffer::RenderInlineQuoteFn {
-        Arc::new(move |_window, _app| {
+        Arc::new(move |_window, app| {
+            let theme = ChatTheme::global(app);
+            let danger_fg = theme.danger;
             let input_for_drop = slot_input.clone();
             let weak_esc = weak_chat.clone();
             let weak_action = weak_chat.clone();
@@ -1873,7 +1899,7 @@ impl ChatView {
                 .id(("mb-inline-quote", draft_id))
                 .w_full()
                 .rounded(px(4.))
-                .bg(v::c(v::SURFACE))
+                .bg(theme.surface)
                 .flex()
                 .flex_row()
                 .items_stretch()
@@ -1920,7 +1946,7 @@ impl ChatView {
                         .my(px(2.))
                         .flex_shrink_0()
                         .rounded(px(1.5))
-                        .bg(v::c(v::PEACH)),
+                        .bg(theme.accent),
                 )
                 .child(div().flex_1().min_w_0().child(slot_input.clone()))
                 .child(
@@ -1934,8 +1960,8 @@ impl ChatView {
                         .justify_center()
                         .cursor_pointer()
                         .text_size(px(11.))
-                        .text_color(v::c(v::DIM))
-                        .hover(|s| s.text_color(v::c(v::RED)))
+                        .text_color(theme.dim)
+                        .hover(move |s| s.text_color(danger_fg))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
                             let _ = weak_close.update(cx, |this, cx| {
@@ -1954,7 +1980,9 @@ impl ChatView {
         slot_input: Entity<PromptInput>,
         line_h: f32,
     ) -> RenderTerminalInlineQuoteSlotFn {
-        Arc::new(move |_window, _app| {
+        Arc::new(move |_window, app| {
+            let theme = ChatTheme::global(app);
+            let danger_fg = theme.danger;
             let input_for_drop = slot_input.clone();
             let weak_esc = weak_chat.clone();
             let weak_action = weak_chat.clone();
@@ -1963,7 +1991,7 @@ impl ChatView {
                 .id(("term-inline-quote", draft_id))
                 .w_full()
                 .rounded(px(4.))
-                .bg(v::c(v::SURFACE))
+                .bg(theme.surface)
                 .flex()
                 .flex_row()
                 .items_stretch()
@@ -2001,7 +2029,7 @@ impl ChatView {
                         .my(px(2.))
                         .flex_shrink_0()
                         .rounded(px(1.5))
-                        .bg(v::c(v::PEACH)),
+                        .bg(theme.accent),
                 )
                 .child(div().flex_1().min_w_0().child(slot_input.clone()))
                 .child(
@@ -2015,8 +2043,8 @@ impl ChatView {
                         .justify_center()
                         .cursor_pointer()
                         .text_size(px(11.))
-                        .text_color(v::c(v::DIM))
-                        .hover(|s| s.text_color(v::c(v::RED)))
+                        .text_color(theme.dim)
+                        .hover(move |s| s.text_color(danger_fg))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
                             let _ = weak_close.update(cx, |this, cx| {
@@ -3189,14 +3217,16 @@ impl ChatView {
         is_streaming: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let t = &self.theme;
+        let hover_bg = t.hover;
         div()
             .w_full()
             .h(px(40.))
             .pl(px(78.))
             .pr(px(14.))
-            .bg(v::c(v::BG))
+            .bg(t.bg)
             .border_b_1()
-            .border_color(v::c(v::BORDER))
+            .border_color(t.border)
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |ev, window, _| {
                 if ev.click_count == 2 {
@@ -3211,9 +3241,9 @@ impl ChatView {
                     .h(px(28.))
                     .px(px(12.))
                     .rounded_full()
-                    .bg(v::c(v::SURFACE))
+                    .bg(t.surface)
                     .border_1()
-                    .border_color(v::c(v::BORDER))
+                    .border_color(t.border)
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -3221,30 +3251,30 @@ impl ChatView {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(v::c(v::FG))
+                            .text_color(t.fg)
                             .child("📁 aera"),
                     )
-                    .child(div().w(px(1.)).h(px(14.)).bg(v::c(v::BORDER)))
+                    .child(div().w(px(1.)).h(px(14.)).bg(t.border))
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .text_color(v::c(v::MUTED))
+                            .text_color(t.muted)
                             .child("⑂ main"),
                     )
-                    .child(div().w(px(1.)).h(px(14.)).bg(v::c(v::BORDER)))
+                    .child(div().w(px(1.)).h(px(14.)).bg(t.border))
                     .child(
                         div()
                             .h(px(20.))
                             .px(px(8.))
                             .rounded_full()
-                            .bg(v::c(0x241D17))
+                            .bg(t.accent_tint_bg)
                             .border_1()
-                            .border_color(v::c(0x3A2D22))
+                            .border_color(t.accent_tint_border)
                             .flex()
                             .items_center()
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(v::c(v::PEACH))
+                            .text_color(t.accent)
                             .child("ACP Mock v1"),
                     ),
             )
@@ -3259,19 +3289,15 @@ impl ChatView {
                             .h(px(26.))
                             .px(px(10.))
                             .rounded_full()
-                            .bg(v::c(v::CONTROL))
+                            .bg(t.control)
                             .border_1()
-                            .border_color(v::c(v::BORDER))
+                            .border_color(t.border)
                             .flex()
                             .items_center()
                             .text_size(px(12.))
-                            .text_color(if is_streaming {
-                                v::c(v::DIM)
-                            } else {
-                                v::c(v::MUTED)
-                            })
+                            .text_color(if is_streaming { t.dim } else { t.muted })
                             .when(!is_streaming, |d| {
-                                d.cursor_pointer().hover(|s| s.bg(v::c(v::HOVER)))
+                                d.cursor_pointer().hover(move |s| s.bg(hover_bg))
                             })
                             .child(format!("+3 turns ({block_count} blocks)"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3284,19 +3310,15 @@ impl ChatView {
                             .h(px(26.))
                             .px(px(10.))
                             .rounded_full()
-                            .bg(v::c(v::CONTROL))
+                            .bg(t.control)
                             .border_1()
-                            .border_color(v::c(v::BORDER))
+                            .border_color(t.border)
                             .flex()
                             .items_center()
                             .text_size(px(12.))
-                            .text_color(if is_streaming {
-                                v::c(v::DIM)
-                            } else {
-                                v::c(v::MUTED)
-                            })
+                            .text_color(if is_streaming { t.dim } else { t.muted })
                             .when(!is_streaming, |d| {
-                                d.cursor_pointer().hover(|s| s.bg(v::c(v::HOVER)))
+                                d.cursor_pointer().hover(move |s| s.bg(hover_bg))
                             })
                             .child("+1k tools")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3309,20 +3331,16 @@ impl ChatView {
                             .w(px(26.))
                             .h(px(26.))
                             .rounded_full()
-                            .bg(v::c(v::CONTROL))
+                            .bg(t.control)
                             .border_1()
-                            .border_color(v::c(v::BORDER))
+                            .border_color(t.border)
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(13.))
-                            .text_color(if is_streaming {
-                                v::c(v::DIM)
-                            } else {
-                                v::c(v::MUTED)
-                            })
+                            .text_color(if is_streaming { t.dim } else { t.muted })
                             .when(!is_streaming, |d| {
-                                d.cursor_pointer().hover(|s| s.bg(v::c(v::HOVER)))
+                                d.cursor_pointer().hover(move |s| s.bg(hover_bg))
                             })
                             .child("↺")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3334,15 +3352,16 @@ impl ChatView {
     }
 
     fn render_subheader(&self, is_streaming: bool, status_text: SharedString) -> AnyElement {
+        let t = &self.theme;
         div()
             .w_full()
             .min_w_0()
             .overflow_hidden()
             .h(px(36.))
             .px(px(18.))
-            .bg(v::c(v::BG))
+            .bg(t.bg)
             .border_b_1()
-            .border_color(v::c(0x1B1B1B))
+            .border_color(t.border_subtle)
             .flex()
             .items_center()
             .justify_between()
@@ -3359,7 +3378,7 @@ impl ChatView {
                         div()
                             .flex_shrink_0()
                             .text_size(px(16.))
-                            .text_color(v::c(v::DIM))
+                            .text_color(t.dim)
                             .child("‹"),
                     )
                     .child(
@@ -3368,7 +3387,7 @@ impl ChatView {
                             .truncate()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(v::c(v::FG))
+                            .text_color(t.fg)
                             .child("Agent Client Protocol"),
                     )
                     .child(
@@ -3376,8 +3395,8 @@ impl ChatView {
                             .min_w_0()
                             .truncate()
                             .text_size(px(13.))
-                            .text_color(v::c(v::MUTED))
-                            .child("Rust SDK v5 · GPUI · Vesper"),
+                            .text_color(t.muted)
+                            .child("Rust SDK v5 · GPUI"),
                     ),
             )
             .child(
@@ -3391,17 +3410,13 @@ impl ChatView {
                             .w(px(8.))
                             .h(px(8.))
                             .rounded_full()
-                            .bg(if is_streaming {
-                                v::c(v::PEACH)
-                            } else {
-                                v::c(v::MINT)
-                            }),
+                            .bg(if is_streaming { t.accent } else { t.success }),
                     )
                     .child(
                         div()
                             .id("status-label")
                             .text_size(px(12.))
-                            .text_color(v::c(v::MUTED))
+                            .text_color(t.muted)
                             .child(status_text),
                     ),
             )
@@ -3460,6 +3475,12 @@ impl ChatView {
         perm: &PendingPermission,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let t = &self.theme;
+        let danger_bg = t.danger_bg;
+        let danger_fg = t.danger;
+        let danger_border = t.danger_border;
+        let hover_bg = t.hover;
+        let border_strong = t.border_strong;
         let title = SharedString::from(perm.title.clone());
         let stacked = should_stack_permission_options(&perm.options);
         let primary_ix = primary_allow_option_index(&perm.options);
@@ -3486,11 +3507,11 @@ impl ChatView {
                         PermissionKind::RejectOnce | PermissionKind::RejectAlways
                     );
                     let (badge_bg, badge_border, badge_fg) = if is_primary {
-                        (v::c(v::EDIT_PILL_BG), v::c(0x4A3423), v::c(v::PEACH))
+                        (t.accent_tint_bg, t.accent_tint_border, t.accent)
                     } else if is_reject {
-                        (v::c(v::SURFACE), v::c(v::BORDER), v::c(v::RED))
+                        (t.surface, t.border, t.danger)
                     } else {
-                        (v::c(v::SURFACE), v::c(v::BORDER), v::c(v::MUTED))
+                        (t.surface, t.border, t.muted)
                     };
                     div()
                         .id(("perm-opt", ix))
@@ -3499,25 +3520,21 @@ impl ChatView {
                         .px(px(10.))
                         .py(px(7.))
                         .rounded(px(7.))
-                        .bg(v::c(v::CONTROL))
+                        .bg(t.control)
                         .border_1()
                         .border_color(if is_primary {
-                            v::c(0x3D2E22)
+                            t.accent_tint_border
                         } else {
-                            v::c(v::BORDER)
+                            t.border
                         })
                         .cursor_pointer()
                         .hover(move |s| {
-                            s.bg(if is_reject {
-                                v::c(0x241717)
-                            } else {
-                                v::c(v::HOVER)
-                            })
-                            .border_color(if is_reject {
-                                v::c(0x472626)
-                            } else {
-                                v::c(0x3A3A3A)
-                            })
+                            s.bg(if is_reject { danger_bg } else { hover_bg })
+                                .border_color(if is_reject {
+                                    danger_border
+                                } else {
+                                    border_strong
+                                })
                         })
                         .on_mouse_down(
                             MouseButton::Left,
@@ -3553,11 +3570,7 @@ impl ChatView {
                                 .min_w_0()
                                 .text_size(px(12.5))
                                 .line_height(px(17.5))
-                                .text_color(if is_reject {
-                                    v::c(v::MUTED)
-                                } else {
-                                    v::c(v::TEXT)
-                                })
+                                .text_color(if is_reject { t.muted } else { t.text })
                                 .child(label),
                         )
                 }))
@@ -3577,30 +3590,12 @@ impl ChatView {
                         opt.kind,
                         PermissionKind::RejectOnce | PermissionKind::RejectAlways
                     );
-                    let (bg, border, fg, hover_bg, hover_fg) = if is_primary {
-                        (
-                            v::c(v::PEACH),
-                            v::c(v::PEACH),
-                            v::c(v::BG),
-                            gpui::rgb(0xFFD7B5).into(),
-                            v::c(v::BG),
-                        )
+                    let (bg, border, fg, btn_hover_bg, btn_hover_fg) = if is_primary {
+                        (t.accent, t.accent, t.accent_fg, t.accent_hover, t.accent_fg)
                     } else if is_reject {
-                        (
-                            v::c(v::CONTROL),
-                            v::c(v::BORDER),
-                            v::c(v::MUTED),
-                            v::c(0x281A1A),
-                            v::c(v::RED),
-                        )
+                        (t.control, t.border, t.muted, t.danger_bg, t.danger)
                     } else {
-                        (
-                            v::c(v::CONTROL),
-                            v::c(v::BORDER),
-                            v::c(v::FG),
-                            v::c(v::HOVER),
-                            v::c(v::FG),
-                        )
+                        (t.control, t.border, t.fg, t.hover, t.fg)
                     };
                     div()
                         .id(("perm-opt", ix))
@@ -3618,7 +3613,7 @@ impl ChatView {
                             FontWeight::MEDIUM
                         })
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                        .hover(move |s| s.bg(btn_hover_bg).text_color(btn_hover_fg))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -3634,9 +3629,9 @@ impl ChatView {
         div()
             .w_full()
             .rounded(px(10.))
-            .bg(v::c(v::SURFACE))
+            .bg(t.surface)
             .border_1()
-            .border_color(v::c(v::BORDER))
+            .border_color(t.border)
             .px(px(12.))
             .py(px(10.))
             .flex()
@@ -3654,12 +3649,12 @@ impl ChatView {
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(v::c(v::PEACH)))
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(t.accent))
                             .child(
                                 div()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(v::c(v::MUTED))
+                                    .text_color(t.muted)
                                     .child("Permission Required"),
                             )
                             .when_some(perm.tool_kind.as_ref(), |d, kind| {
@@ -3668,12 +3663,12 @@ impl ChatView {
                                         .px(px(6.))
                                         .py(px(1.))
                                         .rounded(px(4.))
-                                        .bg(v::c(v::CONTROL))
+                                        .bg(t.control)
                                         .border_1()
-                                        .border_color(v::c(v::BORDER))
+                                        .border_color(t.border)
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(v::c(v::DIM))
+                                        .text_color(t.dim)
                                         .child(kind.clone()),
                                 )
                             }),
@@ -3685,9 +3680,9 @@ impl ChatView {
                             .py(px(2.))
                             .rounded(px(5.))
                             .text_size(px(11.5))
-                            .text_color(v::c(v::DIM))
+                            .text_color(t.dim)
                             .cursor_pointer()
-                            .hover(|s| s.bg(v::c(0x281A1A)).text_color(v::c(v::RED)))
+                            .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -3705,7 +3700,7 @@ impl ChatView {
                     .text_size(px(13.))
                     .line_height(px(18.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(v::c(v::FG))
+                    .text_color(t.fg)
                     .child(title),
             )
             .when_some(perm.detail.as_ref(), |d, detail| {
@@ -3716,13 +3711,13 @@ impl ChatView {
                         .px(px(9.))
                         .py(px(6.))
                         .rounded(px(6.))
-                        .bg(v::c(v::BG))
+                        .bg(t.bg)
                         .border_1()
-                        .border_color(v::c(v::BORDER))
+                        .border_color(t.border)
                         .font(gpui::font("Menlo"))
                         .text_size(px(11.5))
                         .line_height(px(16.))
-                        .text_color(v::c(v::MUTED))
+                        .text_color(t.muted)
                         .child(detail.clone()),
                 )
             })
@@ -3731,6 +3726,12 @@ impl ChatView {
     }
 
     pub(crate) fn render_queued_prompts_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        let accent_hover = t.accent_hover;
+        let danger_bg = t.danger_bg;
+        let danger_fg = t.danger;
+        let hover_bg = t.hover;
+        let fg = t.fg;
         let is_paused =
             !self.model.is_streaming && !self.is_connecting && self.pending_permission.is_none();
         let can_dispatch_now = is_paused && (!self.is_acp_session || self.acp_cmd_tx.is_some());
@@ -3739,9 +3740,9 @@ impl ChatView {
         div()
             .w_full()
             .rounded(px(10.))
-            .bg(v::c(v::SURFACE))
+            .bg(t.surface)
             .border_1()
-            .border_color(v::c(v::BORDER))
+            .border_color(t.border)
             .px(px(12.))
             .py(px(10.))
             .flex()
@@ -3761,15 +3762,15 @@ impl ChatView {
                             .items_center()
                             .gap(px(7.))
                             .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(if is_paused {
-                                v::c(v::DIM)
+                                t.dim
                             } else {
-                                v::c(v::PEACH)
+                                t.accent
                             }))
                             .child(
                                 div()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(v::c(v::MUTED))
+                                    .text_color(t.muted)
                                     .child(format!("Queued · {count}")),
                             )
                             .child(
@@ -3777,16 +3778,12 @@ impl ChatView {
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
-                                    .bg(v::c(v::CONTROL))
+                                    .bg(t.control)
                                     .border_1()
-                                    .border_color(v::c(v::BORDER))
+                                    .border_color(t.border)
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if is_paused {
-                                        v::c(v::DIM)
-                                    } else {
-                                        v::c(v::PEACH)
-                                    })
+                                    .text_color(if is_paused { t.dim } else { t.accent })
                                     .child(if is_paused { "Paused" } else { "Sends next" }),
                             ),
                     )
@@ -3802,12 +3799,12 @@ impl ChatView {
                                         .px(px(8.))
                                         .py(px(2.))
                                         .rounded(px(5.))
-                                        .bg(v::c(v::PEACH))
+                                        .bg(t.accent)
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(v::c(v::BG))
+                                        .text_color(t.accent_fg)
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(gpui::rgb(0xFFD7B5)))
+                                        .hover(move |s| s.bg(accent_hover))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
@@ -3825,9 +3822,9 @@ impl ChatView {
                                     .py(px(2.))
                                     .rounded(px(5.))
                                     .text_size(px(11.5))
-                                    .text_color(v::c(v::DIM))
+                                    .text_color(t.dim)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(v::c(0x281A1A)).text_color(v::c(v::RED)))
+                                    .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -3845,9 +3842,9 @@ impl ChatView {
                     let is_next = ix == 0 && !is_paused;
                     let (summary, images) = summarize_queued_parts(&item.parts);
                     let (badge_bg, badge_border, badge_fg) = if is_next {
-                        (v::c(v::EDIT_PILL_BG), v::c(0x4A3423), v::c(v::PEACH))
+                        (t.accent_tint_bg, t.accent_tint_border, t.accent)
                     } else {
-                        (v::c(v::SURFACE), v::c(v::BORDER), v::c(v::MUTED))
+                        (t.surface, t.border, t.muted)
                     };
                     let image_count = images.len();
                     let first_image = images.into_iter().next();
@@ -3866,12 +3863,12 @@ impl ChatView {
                         .px(px(8.))
                         .py(px(6.))
                         .rounded(px(7.))
-                        .bg(v::c(v::CONTROL))
+                        .bg(t.control)
                         .border_1()
                         .border_color(if is_next {
-                            v::c(0x3D2E22)
+                            t.accent_tint_border
                         } else {
-                            v::c(v::BORDER)
+                            t.border
                         })
                         .flex()
                         .items_center()
@@ -3907,8 +3904,8 @@ impl ChatView {
                                             .rounded(px(4.))
                                             .overflow_hidden()
                                             .border_1()
-                                            .border_color(v::c(v::BORDER))
-                                            .bg(v::c(v::SURFACE))
+                                            .border_color(t.border)
+                                            .bg(t.surface)
                                             .child(
                                                 gpui::img(img_data.gpui_image)
                                                     .w(px(20.))
@@ -3921,11 +3918,11 @@ impl ChatView {
                                                 .px(px(4.))
                                                 .py(px(1.))
                                                 .rounded(px(4.))
-                                                .bg(v::c(v::SURFACE))
+                                                .bg(t.surface)
                                                 .border_1()
-                                                .border_color(v::c(v::BORDER))
+                                                .border_color(t.border)
                                                 .text_size(px(10.))
-                                                .text_color(v::c(v::MUTED))
+                                                .text_color(t.muted)
                                                 .child(format!("+{image_count}")),
                                         )
                                     }),
@@ -3937,7 +3934,7 @@ impl ChatView {
                                 .min_w_0()
                                 .text_size(px(12.5))
                                 .line_height(px(17.))
-                                .text_color(v::c(v::TEXT))
+                                .text_color(t.text)
                                 .whitespace_nowrap()
                                 .truncate()
                                 .child(display_text),
@@ -3956,9 +3953,9 @@ impl ChatView {
                                             .py(px(2.))
                                             .rounded(px(4.))
                                             .text_size(px(11.5))
-                                            .text_color(v::c(v::MUTED))
+                                            .text_color(t.muted)
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                                            .hover(move |s| s.bg(hover_bg).text_color(fg))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
@@ -3975,14 +3972,14 @@ impl ChatView {
                                         .px(px(7.))
                                         .py(px(2.))
                                         .rounded(px(4.))
-                                        .bg(v::c(v::SURFACE))
+                                        .bg(t.surface)
                                         .border_1()
-                                        .border_color(v::c(v::BORDER))
+                                        .border_color(t.border)
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(v::c(v::MUTED))
+                                        .text_color(t.muted)
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                                        .hover(move |s| s.bg(hover_bg).text_color(fg))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, window, cx| {
@@ -3999,9 +3996,9 @@ impl ChatView {
                                         .py(px(2.))
                                         .rounded(px(4.))
                                         .text_size(px(12.))
-                                        .text_color(v::c(v::DIM))
+                                        .text_color(t.dim)
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(v::c(0x281A1A)).text_color(v::c(v::RED)))
+                                        .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
@@ -4021,6 +4018,9 @@ impl ChatView {
         draft: &[PromptPart],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let t = &self.theme;
+        let hover_bg = t.hover;
+        let fg = t.fg;
         let (summary, images) = summarize_queued_parts(draft);
         let preview = if !summary.is_empty() {
             summary
@@ -4035,9 +4035,9 @@ impl ChatView {
             .px(px(10.))
             .py(px(6.))
             .rounded(px(8.))
-            .bg(v::c(v::SURFACE))
+            .bg(t.surface)
             .border_1()
-            .border_color(v::c(v::BORDER))
+            .border_color(t.border)
             .flex()
             .items_center()
             .justify_between()
@@ -4055,7 +4055,7 @@ impl ChatView {
                             .flex_shrink_0()
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(v::c(v::MUTED))
+                            .text_color(t.muted)
                             .child("Draft saved:"),
                     )
                     .child(
@@ -4063,7 +4063,7 @@ impl ChatView {
                             .flex_1()
                             .min_w_0()
                             .text_size(px(11.5))
-                            .text_color(v::c(v::DIM))
+                            .text_color(t.dim)
                             .whitespace_nowrap()
                             .truncate()
                             .child(preview),
@@ -4076,14 +4076,14 @@ impl ChatView {
                     .px(px(7.))
                     .py(px(2.))
                     .rounded(px(4.))
-                    .bg(v::c(v::CONTROL))
+                    .bg(t.control)
                     .border_1()
-                    .border_color(v::c(v::BORDER))
+                    .border_color(t.border)
                     .text_size(px(11.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(v::c(v::MUTED))
+                    .text_color(t.muted)
                     .cursor_pointer()
-                    .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                    .hover(move |s| s.bg(hover_bg).text_color(fg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
@@ -4216,6 +4216,9 @@ impl ChatView {
     }
 
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        let hover_bg = t.hover;
+        let text_fg = t.text;
         let query_empty = self.search.input.read(cx).value().is_empty();
         let count_text = if query_empty {
             String::new()
@@ -4240,9 +4243,9 @@ impl ChatView {
             .px(px(10.))
             .py(px(5.))
             .rounded(px(8.))
-            .bg(v::c(v::SURFACE))
+            .bg(t.surface)
             .border_1()
-            .border_color(v::c(v::BORDER))
+            .border_color(t.border)
             .shadow_md()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .capture_action(cx.listener(|this, _: &ClearSelection, window, cx| {
@@ -4291,7 +4294,7 @@ impl ChatView {
                 div()
                     .w(px(52.))
                     .text_size(px(11.))
-                    .text_color(v::c(v::MUTED))
+                    .text_color(t.muted)
                     .text_right()
                     .child(count_text),
             )
@@ -4303,8 +4306,8 @@ impl ChatView {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .text_size(px(12.))
-                    .text_color(v::c(v::TEXT))
-                    .hover(|s| s.bg(v::c(v::HOVER)))
+                    .text_color(t.text)
+                    .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -4322,8 +4325,8 @@ impl ChatView {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .text_size(px(12.))
-                    .text_color(v::c(v::TEXT))
-                    .hover(|s| s.bg(v::c(v::HOVER)))
+                    .text_color(t.text)
+                    .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -4341,8 +4344,8 @@ impl ChatView {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .text_size(px(12.))
-                    .text_color(v::c(v::MUTED))
-                    .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::TEXT)))
+                    .text_color(t.muted)
+                    .hover(move |s| s.bg(hover_bg).text_color(text_fg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
@@ -4439,8 +4442,8 @@ impl Render for ChatView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(v::c(v::BG))
-            .text_color(v::c(v::TEXT))
+            .bg(self.theme.bg)
+            .text_color(self.theme.text)
             .when(self.show_titlebar, |d| {
                 d.child(self.render_titlebar(block_count, is_streaming, cx))
                     .child(self.render_subheader(is_streaming, status_text))
@@ -4507,11 +4510,11 @@ impl Render for ChatView {
                                         .px(px(12.))
                                         .py(px(5.))
                                         .rounded_full()
-                                        .bg(v::c(v::HOVER))
+                                        .bg(self.theme.hover)
                                         .border_1()
-                                        .border_color(v::c(v::BORDER))
+                                        .border_color(self.theme.border)
                                         .text_xs()
-                                        .text_color(v::c(v::FG))
+                                        .text_color(self.theme.fg)
                                         .child(msg),
                                 ),
                         )
@@ -4526,16 +4529,19 @@ impl Render for ChatView {
                                 .w(px(34.))
                                 .h(px(34.))
                                 .rounded_full()
-                                .bg(v::c(v::CONTROL))
+                                .bg(self.theme.control)
                                 .border_1()
-                                .border_color(v::c(v::BORDER))
+                                .border_color(self.theme.border)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                .hover({
+                                    let hover_bg = self.theme.hover;
+                                    move |s| s.bg(hover_bg)
+                                })
                                 .text_size(px(15.))
-                                .text_color(v::c(v::FG))
+                                .text_color(self.theme.fg)
                                 .child("↓")
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {

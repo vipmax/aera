@@ -3562,3 +3562,4 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
         other => panic!("unexpected ACP command: {other:?}"),
     }
 }
+

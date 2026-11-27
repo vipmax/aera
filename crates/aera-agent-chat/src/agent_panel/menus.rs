@@ -3,14 +3,12 @@ use std::time::Duration;
 use gpui::{
     Anchor, ClipboardItem, Context, CursorStyle, Focusable as _, FontWeight, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, Point, SharedString,
-    StatefulInteractiveElement, Window, anchored, canvas, deferred, div, img, prelude::*, px,
+    StatefulInteractiveElement, Window, anchored, canvas, deferred, div, prelude::*, px, svg,
 };
 
-use crate::theme_vesper as v;
-
 use super::{
-    AgentPanel, ProfileMenuMode, ProfileMenuState, SessionContextMenu, SessionListKind,
-    WorkInTarget, WorktreeOption,
+    AgentPanel, ProfileMenuMode, ProfileMenuState, SEARCH_ICON_SVG, SessionContextMenu,
+    SessionListKind, WorkInTarget, WorktreeOption,
 };
 
 impl AgentPanel {
@@ -19,6 +17,8 @@ impl AgentPanel {
         menu: &SessionContextMenu,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = self.store.read(cx).theme();
+        let hover_bg = theme.hover;
         let session_id = menu.session_id;
         let short_id = menu.short_id.clone();
         let position = menu.position;
@@ -43,9 +43,9 @@ impl AgentPanel {
                         .w(px(168.))
                         .p(px(4.))
                         .rounded(px(8.))
-                        .bg(v::c(v::SURFACE))
+                        .bg(theme.surface)
                         .border_1()
-                        .border_color(v::c(v::BORDER))
+                        .border_color(theme.border)
                         .shadow_md()
                         .flex()
                         .flex_col()
@@ -60,8 +60,8 @@ impl AgentPanel {
                                 .py(px(6.))
                                 .rounded(px(5.))
                                 .text_size(px(12.))
-                                .text_color(v::c(v::FG))
-                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                .text_color(theme.fg)
+                                .hover(move |s| s.bg(hover_bg))
                                 .cursor(CursorStyle::PointingHand)
                                 .child("Copy Session ID")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -79,8 +79,8 @@ impl AgentPanel {
                                 .py(px(6.))
                                 .rounded(px(5.))
                                 .text_size(px(12.))
-                                .text_color(v::c(v::RED))
-                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                .text_color(theme.danger)
+                                .hover(move |s| s.bg(hover_bg))
                                 .cursor(CursorStyle::PointingHand)
                                 .child("Close Session")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -96,6 +96,8 @@ impl AgentPanel {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let border_color = self.store.read(cx).theme().border_strong;
+
         div()
             .id("sessions-popover-backdrop")
             .absolute()
@@ -129,7 +131,7 @@ impl AgentPanel {
                                 SessionListKind::Popover,
                                 self.active_session,
                                 &self.popover_scroll,
-                                v::c(0x303030).into(),
+                                border_color,
                                 cx,
                             )),
                     ),
@@ -184,6 +186,9 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let store = self.store.read(cx);
+        let theme = store.theme().clone();
+        let hover_bg = theme.hover;
+        let scrollbar_color = theme.scrollbar;
         let repo_name = if store.repo_name().is_empty() {
             "Project".to_string()
         } else {
@@ -237,9 +242,9 @@ impl AgentPanel {
                             .w(px(276.))
                             .p(px(6.))
                             .rounded(px(10.))
-                            .bg(v::c(0x181818))
+                            .bg(theme.surface_elevated)
                             .border_1()
-                            .border_color(v::c(0x303030))
+                            .border_color(theme.border_strong)
                             .shadow_lg()
                             .flex()
                             .flex_col()
@@ -257,7 +262,7 @@ impl AgentPanel {
                                 div()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(v::c(v::MUTED))
+                                    .text_color(theme.muted)
                                     .truncate()
                                     .child(repo_name),
                             )
@@ -265,7 +270,7 @@ impl AgentPanel {
                                 div()
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(v::c(v::DIM))
+                                    .text_color(theme.dim)
                                     .child("Work in"),
                             ),
                     )
@@ -276,13 +281,19 @@ impl AgentPanel {
                                 .h(px(28.))
                                 .px(px(8.))
                                 .rounded(px(6.))
-                                .bg(v::c(v::CONTROL))
+                                .bg(theme.control)
                                 .border_1()
-                                .border_color(v::c(v::BORDER))
+                                .border_color(theme.border)
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(img(self.search_icon.clone()).w(px(11.)).h(px(11.)))
+                                .child(
+                                    svg()
+                                        .data(SEARCH_ICON_SVG)
+                                        .size(px(11.))
+                                        .flex_shrink_0()
+                                        .text_color(theme.muted),
+                                )
                                 .child(
                                     div()
                                         .flex_1()
@@ -329,8 +340,8 @@ impl AgentPanel {
                                             .px(px(8.))
                                             .py(px(4.))
                                             .rounded(px(6.))
-                                            .when(is_selected, |d| d.bg(v::c(v::CONTROL)))
-                                            .hover(|s| s.bg(v::c(v::HOVER)))
+                                            .when(is_selected, |d| d.bg(theme.control))
+                                            .hover(move |s| s.bg(hover_bg))
                                             .cursor(CursorStyle::PointingHand)
                                             .flex()
                                             .items_center()
@@ -361,14 +372,14 @@ impl AgentPanel {
                                                             } else {
                                                                 FontWeight::NORMAL
                                                             })
-                                                            .text_color(v::c(v::FG))
+                                                            .text_color(theme.fg)
                                                             .truncate()
                                                             .child(wt.branch),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_size(px(10.))
-                                                            .text_color(v::c(v::DIM))
+                                                            .text_color(theme.dim)
                                                             .truncate()
                                                             .child(display_path),
                                                     ),
@@ -378,7 +389,7 @@ impl AgentPanel {
                                                     div()
                                                         .text_size(px(11.))
                                                         .font_weight(FontWeight::BOLD)
-                                                        .text_color(v::c(v::PEACH))
+                                                        .text_color(theme.accent)
                                                         .child("✓"),
                                                 )
                                             })
@@ -428,7 +439,7 @@ impl AgentPanel {
                                             window.paint_quad(gpui::quad(
                                                 thumb_bounds,
                                                 gpui::Corners::all(px(1.75)),
-                                                gpui::hsla(0.0, 0.0, 0.75, 0.35),
+                                                scrollbar_color,
                                                 gpui::Edges::default(),
                                                 gpui::transparent_black(),
                                                 gpui::BorderStyle::default(),
@@ -440,7 +451,7 @@ impl AgentPanel {
                                 )
                             }),
                     )
-                    .child(div().w_full().h(px(1.)).bg(v::c(v::BORDER)))
+                    .child(div().w_full().h(px(1.)).bg(theme.border))
                     .child(
                         div()
                             .id("work-in-new-worktree")
@@ -449,11 +460,11 @@ impl AgentPanel {
                             .py(px(6.))
                             .rounded(px(7.))
                             .bg(if is_new_selected {
-                                v::c(v::PEACH).opacity(0.12)
+                                theme.accent.opacity(0.12)
                             } else {
-                                v::c(v::CONTROL)
+                                theme.control
                             })
-                            .hover(|s| s.bg(v::c(v::HOVER)))
+                            .hover(move |s| s.bg(hover_bg))
                             .cursor(CursorStyle::PointingHand)
                             .flex()
                             .items_center()
@@ -476,13 +487,13 @@ impl AgentPanel {
                                         div()
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(v::c(v::FG))
+                                            .text_color(theme.fg)
                                             .child("Work in a New Worktree"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.5))
-                                            .text_color(v::c(v::MUTED))
+                                            .text_color(theme.muted)
                                             .child("Keeps your checkout untouched"),
                                     ),
                             )
@@ -491,7 +502,7 @@ impl AgentPanel {
                                     div()
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(v::c(v::PEACH))
+                                        .text_color(theme.accent)
                                         .child("✓"),
                                 )
                             }),
@@ -505,9 +516,10 @@ impl AgentPanel {
         menu: &ProfileMenuState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let Some(group) = self
-            .store
-            .read(cx)
+        let store = self.store.read(cx);
+        let theme = store.theme().clone();
+        let hover_bg = theme.hover;
+        let Some(group) = store
             .agent_groups()
             .into_iter()
             .find(|g| g.root_id == menu.root_id)
@@ -558,9 +570,9 @@ impl AgentPanel {
                             .w(px(230.))
                             .p(px(6.))
                             .rounded(px(10.))
-                            .bg(v::c(0x181818))
+                            .bg(theme.surface_elevated)
                             .border_1()
-                            .border_color(v::c(0x303030))
+                            .border_color(theme.border_strong)
                             .shadow_md()
                             .flex()
                             .flex_col()
@@ -573,7 +585,7 @@ impl AgentPanel {
                                     .py(px(4.))
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(v::c(v::DIM))
+                                    .text_color(theme.dim)
                                     .child(edit_title),
                             )
                             .when(is_editing, |d| {
@@ -589,9 +601,9 @@ impl AgentPanel {
                                                 .px(px(8.))
                                                 .py(px(5.))
                                                 .rounded(px(6.))
-                                                .bg(v::c(v::SURFACE))
+                                                .bg(theme.surface)
                                                 .border_1()
-                                                .border_color(v::c(v::BORDER))
+                                                .border_color(theme.border)
                                                 .child(profile_input),
                                         )
                                         .child(
@@ -606,10 +618,10 @@ impl AgentPanel {
                                                         .px(px(8.))
                                                         .py(px(4.))
                                                         .rounded(px(5.))
-                                                        .bg(v::c(v::CONTROL))
-                                                        .hover(|s| s.bg(v::c(v::HOVER)))
+                                                        .bg(theme.control)
+                                                        .hover(move |s| s.bg(hover_bg))
                                                         .text_size(px(11.5))
-                                                        .text_color(v::c(v::MUTED))
+                                                        .text_color(theme.muted)
                                                         .cursor(CursorStyle::PointingHand)
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.close_profile_menu(cx);
@@ -622,10 +634,10 @@ impl AgentPanel {
                                                         .px(px(9.))
                                                         .py(px(4.))
                                                         .rounded(px(5.))
-                                                        .bg(v::c(v::PEACH))
+                                                        .bg(theme.accent)
                                                         .text_size(px(11.5))
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(v::c(v::BG))
+                                                        .text_color(theme.accent_fg)
                                                         .cursor(CursorStyle::PointingHand)
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.submit_new_profile(cx);
@@ -648,13 +660,13 @@ impl AgentPanel {
                                             .px(px(8.))
                                             .py(px(5.))
                                             .rounded(px(6.))
-                                            .hover(|s| s.bg(v::c(v::HOVER)))
+                                            .hover(move |s| s.bg(hover_bg))
                                             .cursor(CursorStyle::PointingHand)
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
                                             .text_size(px(12.5))
-                                            .text_color(v::c(v::FG))
+                                            .text_color(theme.fg)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.store.update(cx, |store, cx| {
                                                     store.select_profile(&r_id, &p_id, cx);
@@ -665,7 +677,7 @@ impl AgentPanel {
                                                 div()
                                                     .w(px(12.))
                                                     .text_size(px(11.5))
-                                                    .text_color(v::c(v::PEACH))
+                                                    .text_color(theme.accent)
                                                     .child(if is_selected { "✓" } else { "" }),
                                             )
                                             .child(div().truncate().child(label))
@@ -680,7 +692,7 @@ impl AgentPanel {
                                 ));
 
                                 d.children(profile_rows)
-                                    .child(div().my(px(4.)).h(px(1.)).bg(v::c(v::BORDER)))
+                                    .child(div().my(px(4.)).h(px(1.)).bg(theme.border))
                                     .child(
                                         div()
                                             .id("profile-menu-new")
@@ -688,10 +700,10 @@ impl AgentPanel {
                                             .px(px(8.))
                                             .py(px(4.))
                                             .rounded(px(6.))
-                                            .hover(|s| s.bg(v::c(v::HOVER)))
+                                            .hover(move |s| s.bg(hover_bg))
                                             .cursor(CursorStyle::PointingHand)
                                             .text_size(px(12.5))
-                                            .text_color(v::c(v::FG))
+                                            .text_color(theme.fg)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.enter_new_profile_mode(window, cx);
                                             }))
@@ -705,10 +717,10 @@ impl AgentPanel {
                                                 .px(px(8.))
                                                 .py(px(5.))
                                                 .rounded(px(6.))
-                                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                                .hover(move |s| s.bg(hover_bg))
                                                 .cursor(CursorStyle::PointingHand)
                                                 .text_size(px(12.5))
-                                                .text_color(v::c(v::FG))
+                                                .text_color(theme.fg)
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.enter_rename_profile_mode(
@@ -728,10 +740,10 @@ impl AgentPanel {
                                                 .px(px(8.))
                                                 .py(px(5.))
                                                 .rounded(px(6.))
-                                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                                .hover(move |s| s.bg(hover_bg))
                                                 .cursor(CursorStyle::PointingHand)
                                                 .text_size(px(12.5))
-                                                .text_color(v::c(v::RED))
+                                                .text_color(theme.danger)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.store.update(cx, |store, cx| {
                                                         store.remove_agent(&target_id_delete, cx);

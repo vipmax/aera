@@ -9,11 +9,11 @@ use gpui::{
     Focusable, GlobalElementId, Image, ImageFormat, InspectorElementId, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions,
-    div, fill, img, point, prelude::*, px, relative, rgba, size,
+    div, fill, img, point, prelude::*, px, relative, rgb, size,
 };
 use smallvec::SmallVec;
 
-use crate::theme_vesper as v;
+use crate::theme::ChatTheme;
 
 pub const INLINE_IMAGE_MARKER: char = '\u{FFFC}';
 pub const INLINE_IMAGE_MAX_W: f32 = 440.0;
@@ -1392,16 +1392,17 @@ impl Element for TextSegmentElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let theme = ChatTheme::global(cx);
         let input = self.input.read(cx);
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
 
         let (display_text, color): (SharedString, gpui::Hsla) = if self.show_placeholder {
-            (input.placeholder.clone(), v::c(v::DIM))
+            (input.placeholder.clone(), theme.dim)
         } else {
             (
                 input.content[self.byte_range.clone()].to_string().into(),
-                v::c(v::TEXT),
+                theme.text,
             )
         };
 
@@ -1469,6 +1470,7 @@ impl Element for TextSegmentElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let theme = ChatTheme::global(cx);
         let input = self.input.read(cx);
         let line_height = window.line_height();
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
@@ -1479,7 +1481,7 @@ impl Element for TextSegmentElement {
             let run = TextRun {
                 len: input.placeholder.len(),
                 font: window.text_style().font(),
-                color: v::c(v::DIM),
+                color: theme.dim,
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -1508,7 +1510,7 @@ impl Element for TextSegmentElement {
                             runs.push(TextRun {
                                 len: overlap_start - seg_range.start,
                                 font: window.text_style().font(),
-                                color: v::c(v::TEXT),
+                                color: theme.text,
                                 background_color: None,
                                 underline: None,
                                 strikethrough: None,
@@ -1517,11 +1519,11 @@ impl Element for TextSegmentElement {
                         runs.push(TextRun {
                             len: overlap_end - overlap_start,
                             font: window.text_style().font(),
-                            color: v::c(v::TEXT),
+                            color: theme.text,
                             background_color: None,
                             underline: Some(UnderlineStyle {
                                 thickness: px(1.),
-                                color: Some(v::c(v::TEXT)),
+                                color: Some(theme.text),
                                 wavy: false,
                             }),
                             strikethrough: None,
@@ -1530,7 +1532,7 @@ impl Element for TextSegmentElement {
                             runs.push(TextRun {
                                 len: seg_range.end - overlap_end,
                                 font: window.text_style().font(),
-                                color: v::c(v::TEXT),
+                                color: theme.text,
                                 background_color: None,
                                 underline: None,
                                 strikethrough: None,
@@ -1542,7 +1544,7 @@ impl Element for TextSegmentElement {
                     runs.push(TextRun {
                         len: slice.len(),
                         font: window.text_style().font(),
-                        color: v::c(v::TEXT),
+                        color: theme.text,
                         background_color: None,
                         underline: None,
                         strikethrough: None,
@@ -1570,7 +1572,7 @@ impl Element for TextSegmentElement {
             if cursor_off >= seg_range.start && cursor_off <= seg_range.end {
                 cursor = Some(fill(
                     Bounds::new(bounds.origin, size(px(2.), line_height)),
-                    v::c(v::PEACH),
+                    theme.accent,
                 ));
             }
         } else {
@@ -1594,7 +1596,7 @@ impl Element for TextSegmentElement {
                                 point(bounds.left() + p0.x, cur_y + p0.y),
                                 point(bounds.left() + p1.x, cur_y + p0.y + line_height),
                             ),
-                            rgba(0xFFC79938),
+                            theme.selection_bg,
                         ));
                     } else {
                         selections.push(fill(
@@ -1602,7 +1604,7 @@ impl Element for TextSegmentElement {
                                 point(bounds.left() + p0.x, cur_y + p0.y),
                                 point(bounds.right(), cur_y + p0.y + line_height),
                             ),
-                            rgba(0xFFC79938),
+                            theme.selection_bg,
                         ));
                         if p1.y > p0.y + line_height {
                             selections.push(fill(
@@ -1610,7 +1612,7 @@ impl Element for TextSegmentElement {
                                     point(bounds.left(), cur_y + p0.y + line_height),
                                     point(bounds.right(), cur_y + p1.y),
                                 ),
-                                rgba(0xFFC79938),
+                                theme.selection_bg,
                             ));
                         }
                         selections.push(fill(
@@ -1618,7 +1620,7 @@ impl Element for TextSegmentElement {
                                 point(bounds.left(), cur_y + p1.y),
                                 point(bounds.left() + p1.x, cur_y + p1.y + line_height),
                             ),
-                            rgba(0xFFC79938),
+                            theme.selection_bg,
                         ));
                     }
                 }
@@ -1633,7 +1635,7 @@ impl Element for TextSegmentElement {
                             point(bounds.left() + pt.x, cur_y + pt.y),
                             size(px(2.), line_height),
                         ),
-                        v::c(v::PEACH),
+                        theme.accent,
                     ));
                 }
 
@@ -1646,7 +1648,7 @@ impl Element for TextSegmentElement {
                         point(bounds.left(), bounds.bottom() - line_height),
                         size(px(2.), line_height),
                     ),
-                    v::c(v::PEACH),
+                    theme.accent,
                 ));
             }
         }
@@ -1716,6 +1718,7 @@ impl Element for TextSegmentElement {
 
 impl Render for PromptInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = ChatTheme::global(cx);
         let segs = self.segments();
         self.segment_layouts.clear();
         let show_placeholder = self.content.is_empty() && self.images.is_empty();
@@ -1762,8 +1765,8 @@ impl Render for PromptInput {
                                 .rounded(px(8.))
                                 .overflow_hidden()
                                 .border_1()
-                                .border_color(v::c(v::BORDER))
-                                .bg(v::c(v::SURFACE))
+                                .border_color(theme.border)
+                                .bg(theme.surface)
                                 .child(
                                     img(inline_img.gpui_image.clone())
                                         .w(px(disp_w))
@@ -1778,14 +1781,14 @@ impl Render for PromptInput {
                                         .w(px(18.))
                                         .h(px(18.))
                                         .rounded_full()
-                                        .bg(gpui::rgba(0x141414CC))
-                                        .hover(|s| s.bg(v::c(v::RED)))
+                                        .bg(theme.overlay_scrim)
+                                        .hover(|s| s.bg(theme.danger))
                                         .cursor(CursorStyle::PointingHand)
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .text_size(px(11.))
-                                        .text_color(v::c(v::FG))
+                                        .text_color(rgb(0xFFFFFF))
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })

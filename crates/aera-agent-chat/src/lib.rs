@@ -20,6 +20,7 @@ pub mod model;
 pub mod quote;
 pub mod selection;
 pub mod text_input;
+pub mod theme;
 pub mod theme_vesper;
 #[cfg(test)]
 mod ui_tests;
@@ -31,13 +32,14 @@ pub use agent_panel::{
 };
 pub use blocks_ui::build_review_display_map;
 pub use chat_view::{ChatView, ReviewDiffsRequested};
-pub use quote::{
-    OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
-};
 pub use model::{
     BlockKind, ChatBlockItem, PersistedImage, ToolDiff, decode_base64, encode_base64,
     extract_search_snippet,
 };
+pub use quote::{
+    OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
+};
+pub use theme::ChatTheme;
 
 /// Registers the key bindings required by [`ChatView`] and [`TextInputState`].
 pub fn init(cx: &mut App) {

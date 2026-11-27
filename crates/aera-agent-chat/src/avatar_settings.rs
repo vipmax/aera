@@ -11,7 +11,6 @@ use gpui::{
 use image::imageops::FilterType;
 
 use crate::chat_view::{ChatView, ConfigOptionSelected};
-use crate::theme_vesper as v;
 
 pub const DEFAULT_AVATAR_SIZE: f32 = 46.0;
 pub const MIN_AVATAR_SIZE: f32 = 24.0;
@@ -369,6 +368,7 @@ impl ChatView {
         pop: &AvatarPopoverState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = &self.theme;
         let active_tab = pop.active_tab;
 
         let tab_btn = |id: &'static str, label: &'static str, tab: AvatarPopoverTab| {
@@ -387,16 +387,16 @@ impl ChatView {
                     gpui::FontWeight::MEDIUM
                 })
                 .bg(if is_active {
-                    v::c(v::PEACH)
+                    theme.accent
                 } else {
                     gpui::transparent_black()
                 })
                 .text_color(if is_active {
-                    v::c(v::BG)
+                    theme.accent_fg
                 } else {
-                    v::c(v::MUTED)
+                    theme.muted
                 })
-                .when(!is_active, |d| d.hover(|s| s.text_color(v::c(v::FG))))
+                .when(!is_active, |d| d.hover(|s| s.text_color(theme.fg)))
                 .cursor(CursorStyle::PointingHand)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -413,9 +413,9 @@ impl ChatView {
             .w_full()
             .p(px(3.))
             .rounded(px(8.))
-            .bg(v::c(v::CONTROL))
+            .bg(theme.control)
             .border_1()
-            .border_color(v::c(v::BORDER))
+            .border_color(theme.border)
             .flex()
             .items_center()
             .gap(px(2.))
@@ -524,9 +524,9 @@ impl ChatView {
                                 .w(px(300.))
                                 .p(px(12.))
                                 .rounded(px(12.))
-                                .bg(v::c(v::SURFACE))
+                                .bg(theme.surface)
                                 .border_1()
-                                .border_color(v::c(v::BORDER))
+                                .border_color(theme.border)
                                 .shadow_lg()
                                 .flex()
                                 .flex_col()
@@ -540,7 +540,7 @@ impl ChatView {
                                         .w_full()
                                         .pt(px(8.))
                                         .border_t_1()
-                                        .border_color(v::c(v::BORDER))
+                                        .border_color(theme.border)
                                         .flex()
                                         .items_center()
                                         .justify_between()
@@ -550,13 +550,13 @@ impl ChatView {
                                                 .px(px(12.))
                                                 .py(px(6.))
                                                 .rounded(px(7.))
-                                                .bg(v::c(v::CONTROL))
+                                                .bg(theme.control)
                                                 .border_1()
-                                                .border_color(v::c(v::BORDER))
-                                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                                .border_color(theme.border)
+                                                .hover(|s| s.bg(theme.hover))
                                                 .cursor(CursorStyle::PointingHand)
                                                 .text_size(px(12.))
-                                                .text_color(v::c(v::FG))
+                                                .text_color(theme.fg)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.close_avatar_popover(cx);
                                                 }))
@@ -568,12 +568,12 @@ impl ChatView {
                                                 .px(px(14.))
                                                 .py(px(6.))
                                                 .rounded(px(7.))
-                                                .bg(v::c(v::PEACH))
-                                                .hover(|s| s.bg(v::c(0xFFD8B8)))
+                                                .bg(theme.accent)
+                                                .hover(|s| s.bg(theme.accent_hover))
                                                 .cursor(CursorStyle::PointingHand)
                                                 .text_size(px(12.))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(v::c(v::BG))
+                                                .text_color(theme.accent_fg)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.save_avatar_popover(cx);
                                                 }))
@@ -593,6 +593,7 @@ impl ChatView {
         pop: &AvatarPopoverState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = &self.theme;
         let (scaled_w, scaled_h) = draft.scaled_preview_size();
         let img_left = (CROP_BOX_PX - scaled_w) * 0.5 + draft.offset_x;
         let img_top = (CROP_BOX_PX - scaled_h) * 0.5 + draft.offset_y;
@@ -626,7 +627,7 @@ impl ChatView {
                         .child(
                             div()
                                 .text_size(px(11.5))
-                                .text_color(v::c(v::MUTED))
+                                .text_color(theme.muted)
                                 .child("Agent Profile:"),
                         )
                         .child(
@@ -637,10 +638,10 @@ impl ChatView {
                                 .px(px(8.))
                                 .py(px(4.))
                                 .rounded(px(6.))
-                                .bg(v::c(v::CONTROL))
+                                .bg(theme.control)
                                 .border_1()
-                                .border_color(v::c(v::BORDER))
-                                .hover(|s| s.bg(v::c(v::HOVER)))
+                                .border_color(theme.border)
+                                .hover(|s| s.bg(theme.hover))
                                 .cursor(CursorStyle::PointingHand)
                                 .flex()
                                 .items_center()
@@ -655,14 +656,14 @@ impl ChatView {
                                 .child(
                                     div()
                                         .text_size(px(11.5))
-                                        .text_color(v::c(v::FG))
+                                        .text_color(theme.fg)
                                         .truncate()
                                         .child(selected_label),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(10.))
-                                        .text_color(v::c(v::MUTED))
+                                        .text_color(theme.muted)
                                         .child("▾"),
                                 ),
                         )
@@ -681,17 +682,17 @@ impl ChatView {
                                         .py(px(5.))
                                         .rounded(px(5.))
                                         .bg(if is_sel {
-                                            v::c(v::HOVER)
+                                            theme.hover
                                         } else {
                                             gpui::transparent_black()
                                         })
-                                        .hover(|s| s.bg(v::c(v::HOVER)))
+                                        .hover(|s| s.bg(theme.hover))
                                         .cursor(CursorStyle::PointingHand)
                                         .text_size(px(11.5))
                                         .text_color(if is_sel {
-                                            v::c(v::PEACH)
+                                            theme.accent
                                         } else {
-                                            v::c(v::FG)
+                                            theme.fg
                                         })
                                         .truncate()
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -725,9 +726,9 @@ impl ChatView {
                                     .w(px(190.))
                                     .p(px(4.))
                                     .rounded(px(8.))
-                                    .bg(v::c(v::BG))
+                                    .bg(theme.bg)
                                     .border_1()
-                                    .border_color(v::c(v::BORDER))
+                                    .border_color(theme.border)
                                     .shadow_lg()
                                     .flex()
                                     .flex_col()
@@ -745,9 +746,9 @@ impl ChatView {
                     .h(px(CROP_BOX_PX))
                     .rounded(px(12.))
                     .overflow_hidden()
-                    .bg(v::c(v::CONTROL))
+                    .bg(theme.control)
                     .border_1()
-                    .border_color(v::c(v::BORDER))
+                    .border_color(theme.border)
                     .cursor(CursorStyle::OpenHand)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -795,8 +796,8 @@ impl ChatView {
                             .text_center()
                             .cursor(CursorStyle::PointingHand)
                             .text_size(px(14.))
-                            .text_color(v::c(v::MUTED))
-                            .hover(|s| s.text_color(v::c(v::FG)))
+                            .text_color(theme.muted)
+                            .hover(|s| s.text_color(theme.fg))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(p) = &mut this.avatar_popover {
                                     let d = if p.active_tab == AvatarPopoverTab::UserAvatar {
@@ -861,13 +862,13 @@ impl ChatView {
                                     .w_full()
                                     .h(px(4.))
                                     .rounded_full()
-                                    .bg(v::c(v::CONTROL))
+                                    .bg(theme.control)
                                     .child(
                                         div()
                                             .h_full()
                                             .w(gpui::relative(zoom_frac))
                                             .rounded_full()
-                                            .bg(v::c(v::PEACH)),
+                                            .bg(theme.accent),
                                     )
                                     .child(
                                         div()
@@ -878,7 +879,7 @@ impl ChatView {
                                             .w(px(14.))
                                             .h(px(14.))
                                             .rounded_full()
-                                            .bg(v::c(v::FG))
+                                            .bg(theme.fg)
                                             .shadow_sm(),
                                     ),
                             ),
@@ -890,8 +891,8 @@ impl ChatView {
                             .text_center()
                             .cursor(CursorStyle::PointingHand)
                             .text_size(px(14.))
-                            .text_color(v::c(v::MUTED))
-                            .hover(|s| s.text_color(v::c(v::FG)))
+                            .text_color(theme.muted)
+                            .hover(|s| s.text_color(theme.fg))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(p) = &mut this.avatar_popover {
                                     let d = if p.active_tab == AvatarPopoverTab::UserAvatar {
@@ -913,7 +914,7 @@ impl ChatView {
                             .w(px(36.))
                             .text_right()
                             .text_size(px(11.))
-                            .text_color(v::c(v::MUTED))
+                            .text_color(theme.muted)
                             .child(format!("{zoom_pct}%")),
                     ),
             )
@@ -930,13 +931,13 @@ impl ChatView {
                             .px(px(9.))
                             .py(px(5.))
                             .rounded(px(6.))
-                            .bg(v::c(v::CONTROL))
+                            .bg(theme.control)
                             .border_1()
-                            .border_color(v::c(v::BORDER))
-                            .hover(|s| s.bg(v::c(v::HOVER)))
+                            .border_color(theme.border)
+                            .hover(|s| s.bg(theme.hover))
                             .cursor(CursorStyle::PointingHand)
                             .text_size(px(11.5))
-                            .text_color(v::c(v::FG))
+                            .text_color(theme.fg)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.choose_avatar_image(cx);
                             }))
@@ -948,13 +949,13 @@ impl ChatView {
                             .px(px(9.))
                             .py(px(5.))
                             .rounded(px(6.))
-                            .bg(v::c(v::CONTROL))
+                            .bg(theme.control)
                             .border_1()
-                            .border_color(v::c(v::BORDER))
-                            .hover(|s| s.bg(v::c(v::HOVER)))
+                            .border_color(theme.border)
+                            .hover(|s| s.bg(theme.hover))
                             .cursor(CursorStyle::PointingHand)
                             .text_size(px(11.5))
-                            .text_color(v::c(v::FG))
+                            .text_color(theme.fg)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(p) = &mut this.avatar_popover {
                                     let d = if p.active_tab == AvatarPopoverTab::UserAvatar {
@@ -974,10 +975,10 @@ impl ChatView {
                             .px(px(6.))
                             .py(px(5.))
                             .rounded(px(6.))
-                            .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                            .hover(|s| s.bg(theme.hover).text_color(theme.fg))
                             .cursor(CursorStyle::PointingHand)
                             .text_size(px(11.5))
-                            .text_color(v::c(v::MUTED))
+                            .text_color(theme.muted)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(p) = &mut this.avatar_popover {
                                     if p.active_tab == AvatarPopoverTab::UserAvatar {
@@ -1007,6 +1008,7 @@ impl ChatView {
         pop: &AvatarPopoverState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = &self.theme;
         let size = pop
             .avatar_size
             .round()
@@ -1026,9 +1028,9 @@ impl ChatView {
                     .w_full()
                     .p(px(10.))
                     .rounded(px(8.))
-                    .bg(v::c(v::BG))
+                    .bg(theme.bg)
                     .border_1()
-                    .border_color(v::c(v::BORDER))
+                    .border_color(theme.border)
                     .flex()
                     .flex_col()
                     .gap(px(10.))
@@ -1036,7 +1038,7 @@ impl ChatView {
                         div()
                             .text_size(px(10.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(v::c(v::DIM))
+                            .text_color(theme.dim)
                             .child("LIVE CHAT PREVIEW"),
                     )
                     .child(
@@ -1061,7 +1063,7 @@ impl ChatView {
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(v::c(v::FG))
+                                    .text_color(theme.fg)
                                     .child("User message appearance"),
                             ),
                     )
@@ -1087,7 +1089,7 @@ impl ChatView {
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(v::c(v::TEXT))
+                                    .text_color(theme.text)
                                     .truncate()
                                     .child(format!("{} response", self.agent_label)),
                             ),
@@ -1102,7 +1104,7 @@ impl ChatView {
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(v::c(v::MUTED))
+                            .text_color(theme.muted)
                             .child("Avatar Size:"),
                     )
                     .child(
@@ -1146,13 +1148,13 @@ impl ChatView {
                                     .w_full()
                                     .h(px(4.))
                                     .rounded_full()
-                                    .bg(v::c(v::CONTROL))
+                                    .bg(theme.control)
                                     .child(
                                         div()
                                             .h_full()
                                             .w(gpui::relative(size_frac))
                                             .rounded_full()
-                                            .bg(v::c(v::PEACH)),
+                                            .bg(theme.accent),
                                     )
                                     .child(
                                         div()
@@ -1163,7 +1165,7 @@ impl ChatView {
                                             .w(px(14.))
                                             .h(px(14.))
                                             .rounded_full()
-                                            .bg(v::c(v::FG))
+                                            .bg(theme.fg)
                                             .shadow_sm(),
                                     ),
                             ),
@@ -1173,7 +1175,7 @@ impl ChatView {
                             .w(px(38.))
                             .text_right()
                             .text_size(px(11.5))
-                            .text_color(v::c(v::FG))
+                            .text_color(theme.fg)
                             .child(format!("{} px", size as u32)),
                     ),
             )
@@ -1184,10 +1186,10 @@ impl ChatView {
                         .px(px(6.))
                         .py(px(3.))
                         .rounded(px(5.))
-                        .hover(|s| s.bg(v::c(v::HOVER)).text_color(v::c(v::FG)))
+                        .hover(|s| s.bg(theme.hover).text_color(theme.fg))
                         .cursor(CursorStyle::PointingHand)
                         .text_size(px(11.))
-                        .text_color(v::c(v::MUTED))
+                        .text_color(theme.muted)
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(p) = &mut this.avatar_popover {
                                 p.avatar_size = DEFAULT_AVATAR_SIZE;

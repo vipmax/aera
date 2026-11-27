@@ -15,6 +15,7 @@ use crate::acp_registry::{
 };
 use crate::chat_view::{ChatView, ConfigMenuOpened, ConfigOptionSelected, ReviewDiffsRequested};
 use crate::model::AuthorRole;
+use crate::theme::ChatTheme;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedAgentSession {
@@ -202,6 +203,7 @@ pub struct AgentSessionStore {
     pub(super) updating_agent_ids: BTreeSet<String>,
     install_tasks: Vec<gpui::Task<()>>,
     _auto_update_task: Option<gpui::Task<()>>,
+    theme: ChatTheme,
     _chat_subscriptions: Vec<(usize, Subscription)>,
 }
 
@@ -286,6 +288,7 @@ impl AgentSessionStore {
             updating_agent_ids: BTreeSet::new(),
             install_tasks: Vec::new(),
             _auto_update_task: None,
+            theme: ChatTheme::global(cx),
             _chat_subscriptions: Vec::new(),
         };
         if has_persistence {
@@ -350,6 +353,47 @@ impl AgentSessionStore {
     fn bump_activity_seq(&mut self) -> u64 {
         self.next_activity_seq = self.next_activity_seq.wrapping_add(1);
         self.next_activity_seq
+    }
+
+    pub fn avatar_size(&self) -> f32 {
+        self.saved_avatar_size()
+            .unwrap_or(crate::avatar_settings::DEFAULT_AVATAR_SIZE)
+            .clamp(
+                crate::avatar_settings::MIN_AVATAR_SIZE,
+                crate::avatar_settings::MAX_AVATAR_SIZE,
+            )
+    }
+
+    pub fn set_avatar_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        if !size.is_finite() {
+            return;
+        }
+        let clamped = size.round().clamp(
+            crate::avatar_settings::MIN_AVATAR_SIZE,
+            crate::avatar_settings::MAX_AVATAR_SIZE,
+        );
+        self.save_setting("chat:avatar_size".to_string(), format!("{clamped:.0}"));
+        for sess in &self.sessions {
+            sess.chat
+                .update(cx, |chat, cx| chat.set_avatar_size(clamped, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn theme(&self) -> &ChatTheme {
+        &self.theme
+    }
+
+    pub fn set_theme(&mut self, theme: ChatTheme, cx: &mut Context<Self>) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme.clone();
+        for sess in &self.sessions {
+            sess.chat
+                .update(cx, |chat, cx| chat.set_theme(theme.clone(), cx));
+        }
+        cx.notify();
     }
 
     pub fn saved_sessions(&self) -> &[SavedAgentSession] {
@@ -930,9 +974,11 @@ impl AgentSessionStore {
         let user_path = self.saved_user_avatar_path();
         let agent_paths = self.saved_agent_avatar_paths();
         let avatar_size = self.saved_avatar_size();
+        let chat_theme = self.theme.clone();
         let chat = cx.new(|cx| {
             ChatView::new(window, cx)
                 .with_titlebar(false)
+                .with_theme(chat_theme)
                 .with_saved_config_options(saved_config)
                 .with_avatar_settings(
                     "mock".to_string(),
@@ -1002,11 +1048,13 @@ impl AgentSessionStore {
         let user_path = self.saved_user_avatar_path();
         let agent_paths = self.saved_agent_avatar_paths();
         let avatar_size = self.saved_avatar_size();
+        let chat_theme = self.theme.clone();
         let agent_id_str = agent.id.clone();
         let agent_label_str = agent.name.clone();
         let chat = cx.new(|cx| {
             ChatView::new_acp(launch_cfg, window, cx)
                 .with_titlebar(false)
+                .with_theme(chat_theme)
                 .with_saved_config_options(saved_config)
                 .with_avatar_settings(
                     agent_id_str,
@@ -1112,6 +1160,7 @@ impl AgentSessionStore {
             String::new()
         };
 
+        let chat_theme = self.theme.clone();
         let chat = if let Some(ref agent) = matched_agent {
             let mut launch_cfg = AcpLaunchConfig::from_installed(agent, cwd.clone());
             launch_cfg.resume_session_id = Some(saved.id.clone());
@@ -1122,6 +1171,7 @@ impl AgentSessionStore {
             cx.new(|cx| {
                 ChatView::new_acp(launch_cfg, window, cx)
                     .with_titlebar(false)
+                    .with_theme(chat_theme)
                     .with_saved_config_options(saved_config)
                     .with_avatar_settings(
                         agent_id_str,
@@ -1141,6 +1191,7 @@ impl AgentSessionStore {
             cx.new(|cx| {
                 ChatView::new(window, cx)
                     .with_titlebar(false)
+                    .with_theme(chat_theme)
                     .with_saved_config_options(saved_config)
                     .with_avatar_settings(
                         agent_id_str,

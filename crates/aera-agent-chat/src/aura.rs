@@ -1,7 +1,8 @@
 //! Multi-color glowing aura around the active working agent avatar.
 
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui::{
@@ -11,34 +12,12 @@ use gpui::{
 use image::{Frame, RgbaImage};
 use smallvec::SmallVec;
 
-use crate::theme_vesper as v;
+use crate::theme::ChatTheme;
 
 const TEX_SIZE: u32 = 96;
 const FRAME_COUNT: usize = 60;
 const PEAK_RADIUS: f32 = 0.56;
 pub const AURA_BREATHE_DURATION_MS: u64 = 2400;
-
-const PRIMARY_COLORS: [[f32; 3]; 4] = [
-    hex_rgb(v::PEACH),
-    hex_rgb(v::MINT),
-    hex_rgb(v::RUN_PILL_FG),
-    hex_rgb(v::SEARCH_PILL_FG),
-];
-
-const SECONDARY_COLORS: [[f32; 3]; 4] = [
-    hex_rgb(v::RUN_PILL_FG),
-    hex_rgb(v::PEACH),
-    hex_rgb(v::SEARCH_PILL_FG),
-    hex_rgb(v::MINT),
-];
-
-const fn hex_rgb(hex: u32) -> [f32; 3] {
-    [
-        ((hex >> 16) & 0xFF) as f32 / 255.0,
-        ((hex >> 8) & 0xFF) as f32 / 255.0,
-        (hex & 0xFF) as f32 / 255.0,
-    ]
-}
 
 /// Padding outside the avatar on each side for the glowing aura ring.
 pub fn aura_padding(avatar_size: f32) -> f32 {
@@ -118,14 +97,39 @@ fn build_conic_frames(
     Arc::new(RenderImage::new(frames))
 }
 
-fn primary_aura_image() -> &'static Arc<RenderImage> {
-    static PRIMARY: OnceLock<Arc<RenderImage>> = OnceLock::new();
-    PRIMARY.get_or_init(|| build_conic_frames(&PRIMARY_COLORS, 0.86, true))
+type AuraCacheKey = ([[u8; 3]; 4], bool);
+
+fn quantize_colors(colors: &[[f32; 3]; 4]) -> [[u8; 3]; 4] {
+    colors.map(|c| {
+        [
+            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ]
+    })
 }
 
-fn secondary_aura_image() -> &'static Arc<RenderImage> {
-    static SECONDARY: OnceLock<Arc<RenderImage>> = OnceLock::new();
-    SECONDARY.get_or_init(|| build_conic_frames(&SECONDARY_COLORS, 0.50, false))
+fn cached_aura_image(
+    colors: &[[f32; 3]; 4],
+    layer_opacity: f32,
+    clockwise: bool,
+) -> Arc<RenderImage> {
+    static CACHE: OnceLock<Mutex<HashMap<AuraCacheKey, Arc<RenderImage>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (quantize_colors(colors), clockwise);
+    if let Ok(guard) = cache.lock()
+        && let Some(existing) = guard.get(&key)
+    {
+        return existing.clone();
+    }
+    let built = build_conic_frames(colors, layer_opacity, clockwise);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 16 {
+            guard.clear();
+        }
+        guard.insert(key, built.clone());
+    }
+    built
 }
 
 fn scaled_bounds(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
@@ -140,8 +144,12 @@ fn scaled_bounds(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
 }
 
 /// Renders an animated, dual-layer rotating conic aura positioned around an avatar of `avatar_size`.
-pub fn render_agent_aura(id_prefix: impl Into<SharedString>, avatar_size: f32) -> AnyElement {
-    render_agent_aura_with_fade(id_prefix, avatar_size, false)
+pub fn render_agent_aura(
+    id_prefix: impl Into<SharedString>,
+    avatar_size: f32,
+    theme: &ChatTheme,
+) -> AnyElement {
+    render_agent_aura_with_fade(id_prefix, avatar_size, false, theme)
 }
 
 /// Renders the agent aura, optionally fading opacity smoothly to 0 when `fading` is true.
@@ -149,6 +157,7 @@ pub fn render_agent_aura_with_fade(
     id_prefix: impl Into<SharedString>,
     avatar_size: f32,
     fading: bool,
+    theme: &ChatTheme,
 ) -> AnyElement {
     let prefix = id_prefix.into();
     let fade_id: SharedString = format!("{prefix}-fadeout").into();
@@ -159,8 +168,15 @@ pub fn render_agent_aura_with_fade(
     let id_secondary: SharedString = format!("{prefix}-ccw").into();
     let id_breathe: SharedString = format!("{prefix}-breathe").into();
 
-    let primary_img = primary_aura_image().clone();
-    let secondary_img = secondary_aura_image().clone();
+    let primary_colors = theme.aura_primary_colors();
+    let secondary_colors = theme.aura_secondary_colors();
+    let (primary_op, secondary_op) = if theme.is_dark {
+        (0.86, 0.50)
+    } else {
+        (0.72, 0.42)
+    };
+    let primary_img = cached_aura_image(&primary_colors, primary_op, true);
+    let secondary_img = cached_aura_image(&secondary_colors, secondary_op, false);
 
     let primary_layer = div().absolute().inset_0().with_animation(
         id_primary,
