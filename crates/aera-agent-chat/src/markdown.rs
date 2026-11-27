@@ -1,3 +1,30 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlign {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTable {
+    pub alignments: Vec<TableAlign>,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+impl ParsedTable {
+    pub fn to_raw_tsv(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&self.headers.join("\t"));
+        for row in &self.rows {
+            out.push('\n');
+            out.push_str(&row.join("\t"));
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedBlockKind {
     Heading,
@@ -5,6 +32,7 @@ pub enum ParsedBlockKind {
     ListItem,
     Quote,
     Code,
+    Table,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +127,7 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
                     || strip_heading(next_trim).is_some()
                     || strip_quote_prefix(next_trim).is_some()
                     || strip_list_prefix(next_trim).is_some()
+                    || is_table_start(&lines, i)
                 {
                     break;
                 }
@@ -119,6 +148,35 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
             continue;
         }
 
+        if is_table_start(&lines, i) {
+            let table_start = i;
+            i += 2;
+            while i < lines.len() {
+                let row_trim = lines[i].trim();
+                if row_trim.is_empty()
+                    || row_trim.starts_with("```")
+                    || strip_heading(row_trim).is_some()
+                    || strip_quote_prefix(row_trim).is_some()
+                    || strip_list_prefix(row_trim).is_some()
+                    || !row_trim.contains('|')
+                {
+                    break;
+                }
+                i += 1;
+            }
+            let raw_md = lines[table_start..i].join("\n");
+            let raw_text = parse_table_block(&raw_md)
+                .map(|t| t.to_raw_tsv())
+                .unwrap_or_else(|| raw_md.clone());
+            blocks.push(ParsedBlock {
+                kind: ParsedBlockKind::Table,
+                markdown: raw_md,
+                raw_text,
+                code_lang: String::new(),
+            });
+            continue;
+        }
+
         let mut para_lines = vec![trimmed];
         i += 1;
         while i < lines.len() {
@@ -128,6 +186,7 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
                 || strip_heading(next_trim).is_some()
                 || strip_quote_prefix(next_trim).is_some()
                 || strip_list_prefix(next_trim).is_some()
+                || is_table_start(&lines, i)
             {
                 break;
             }
@@ -154,6 +213,190 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
     }
 
     blocks
+}
+
+fn find_closing_backtick_run(s: &str, start: usize, tick_count: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut run = 0;
+            while i + run < bytes.len() && bytes[i + run] == b'`' {
+                run += 1;
+            }
+            if run == tick_count {
+                return Some(i);
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+pub fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let s = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let bytes = s.as_bytes();
+
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    let mut ended_with_pipe = false;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'|' {
+                cur.push('|');
+                i += 2;
+                ended_with_pipe = false;
+                continue;
+            }
+            if bytes[i + 1] == b'\\' {
+                cur.push_str("\\\\");
+                i += 2;
+                ended_with_pipe = false;
+                continue;
+            }
+        }
+        if bytes[i] == b'`' {
+            let mut tick_count = 0;
+            while i + tick_count < bytes.len() && bytes[i + tick_count] == b'`' {
+                tick_count += 1;
+            }
+            if let Some(close_idx) = find_closing_backtick_run(s, i + tick_count, tick_count) {
+                for _ in 0..tick_count {
+                    cur.push('`');
+                }
+                let mut k = i + tick_count;
+                while k < close_idx {
+                    if bytes[k] == b'\\' && k + 1 < close_idx && bytes[k + 1] == b'|' {
+                        cur.push('|');
+                        k += 2;
+                    } else if let Some(ch) = s[k..close_idx].chars().next() {
+                        cur.push(ch);
+                        k += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                for _ in 0..tick_count {
+                    cur.push('`');
+                }
+                i = close_idx + tick_count;
+                ended_with_pipe = false;
+                continue;
+            }
+            for _ in 0..tick_count {
+                cur.push('`');
+            }
+            i += tick_count;
+            ended_with_pipe = false;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+            i += 1;
+            ended_with_pipe = true;
+            continue;
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        cur.push(ch);
+        i += ch.len_utf8();
+        ended_with_pipe = false;
+    }
+
+    if !ended_with_pipe {
+        cells.push(cur.trim().to_string());
+    }
+
+    cells
+}
+
+pub fn parse_table_delimiter_row(line: &str) -> Option<Vec<TableAlign>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let cells = split_table_row(trimmed);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut alignments = Vec::with_capacity(cells.len());
+    for cell in cells {
+        if cell.is_empty() {
+            return None;
+        }
+        let left = cell.starts_with(':');
+        let right = cell.ends_with(':');
+        let inner = cell.strip_prefix(':').unwrap_or(&cell);
+        let inner = inner.strip_suffix(':').unwrap_or(inner);
+        if inner.is_empty() || !inner.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        let align = match (left, right) {
+            (true, true) => TableAlign::Center,
+            (true, false) => TableAlign::Left,
+            (false, true) => TableAlign::Right,
+            (false, false) => TableAlign::None,
+        };
+        alignments.push(align);
+    }
+    Some(alignments)
+}
+
+fn is_table_start(lines: &[&str], idx: usize) -> bool {
+    if idx + 1 >= lines.len() {
+        return false;
+    }
+    let hdr_trim = lines[idx].trim();
+    let delim_trim = lines[idx + 1].trim();
+    if !hdr_trim.contains('|') || !delim_trim.contains('|') {
+        return false;
+    }
+    let Some(alignments) = parse_table_delimiter_row(delim_trim) else {
+        return false;
+    };
+    let headers = split_table_row(hdr_trim);
+    !alignments.is_empty() && headers.len() == alignments.len()
+}
+
+pub fn parse_table_block(markdown: &str) -> Option<ParsedTable> {
+    let mut lines = markdown.lines();
+    let hdr_line = lines.next()?;
+    let delim_line = lines.next()?;
+    let alignments = parse_table_delimiter_row(delim_line)?;
+    let col_count = alignments.len();
+    if col_count == 0 {
+        return None;
+    }
+    let headers = split_table_row(hdr_line);
+    if headers.len() != col_count {
+        return None;
+    }
+
+    let mut rows = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut cells = split_table_row(line);
+        cells.truncate(col_count);
+        while cells.len() < col_count {
+            cells.push(String::new());
+        }
+        rows.push(cells);
+    }
+
+    Some(ParsedTable {
+        alignments,
+        headers,
+        rows,
+    })
 }
 
 fn strip_quote_prefix(line: &str) -> Option<&str> {
@@ -227,5 +470,64 @@ mod tests {
         );
         assert_eq!(blocks[1].kind, ParsedBlockKind::Paragraph);
         assert_eq!(blocks[1].raw_text, "Please explain this part.");
+    }
+
+    #[test]
+    fn parses_gfm_table_with_alignments_and_surrounding_blocks() {
+        let md = "Intro line\n| Name | Role | Score |\n| :--- | :---: | ---: |\n| Alice | **Admin** | 10 |\n| Bob | `User` | 7 |\nOutro line";
+        let blocks = split_markdown_blocks(md);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].kind, ParsedBlockKind::Paragraph);
+        assert_eq!(blocks[0].raw_text, "Intro line");
+        assert_eq!(blocks[1].kind, ParsedBlockKind::Table);
+        assert_eq!(blocks[2].kind, ParsedBlockKind::Paragraph);
+        assert_eq!(blocks[2].raw_text, "Outro line");
+
+        let table = parse_table_block(&blocks[1].markdown).expect("valid table");
+        assert_eq!(
+            table.alignments,
+            vec![TableAlign::Left, TableAlign::Center, TableAlign::Right]
+        );
+        assert_eq!(table.headers, vec!["Name", "Role", "Score"]);
+        assert_eq!(
+            table.rows,
+            vec![
+                vec!["Alice", "**Admin**", "10"],
+                vec!["Bob", "`User`", "7"],
+            ]
+        );
+    }
+
+    #[test]
+    fn table_row_handles_escaped_pipes_inline_code_missing_outer_pipes_and_ragged_rows() {
+        let md = "Key | Expr | Notes\n--- | --- | ---\n`a | b` | x \\| y\nonly_one | two | three | extra";
+        let blocks = split_markdown_blocks(md);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].kind, ParsedBlockKind::Table);
+
+        let table = parse_table_block(&blocks[0].markdown).expect("valid table");
+        assert_eq!(
+            table.alignments,
+            vec![TableAlign::None, TableAlign::None, TableAlign::None]
+        );
+        assert_eq!(table.headers, vec!["Key", "Expr", "Notes"]);
+        assert_eq!(table.rows[0], vec!["`a | b`", "x | y", ""]);
+        assert_eq!(table.rows[1], vec!["only_one", "two", "three"]);
+    }
+
+    #[test]
+    fn setext_heading_or_hr_without_pipe_is_not_parsed_as_table() {
+        let md = "Some heading | text\n---\n\nAnother paragraph\n---";
+        let blocks = split_markdown_blocks(md);
+        assert!(blocks.iter().all(|b| b.kind != ParsedBlockKind::Table));
+    }
+
+    #[test]
+    fn table_directly_after_list_item_splits_cleanly() {
+        let md = "- Item 1\n| A | B |\n|---|---|\n| 1 | 2 |";
+        let blocks = split_markdown_blocks(md);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].kind, ParsedBlockKind::ListItem);
+        assert_eq!(blocks[1].kind, ParsedBlockKind::Table);
     }
 }

@@ -772,6 +772,27 @@ pub fn parse_markdown_inline_with_links_streaming_themed(
         }
     }
 
+    parse_inline_fragment_themed(
+        trimmed,
+        base_color,
+        bold_color,
+        link_color,
+        code_color,
+        code_bg,
+        allow_incomplete_links,
+    )
+}
+
+pub fn parse_inline_fragment_themed(
+    src: &str,
+    base_color: Hsla,
+    bold_color: Hsla,
+    link_color: Hsla,
+    code_color: Hsla,
+    code_bg: Hsla,
+    allow_incomplete_links: bool,
+) -> (String, HighlightRuns, Vec<MarkdownLink>) {
+    let trimmed = src.trim_end();
     let mut plain = String::with_capacity(trimmed.len());
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut links: Vec<MarkdownLink> = Vec::new();
@@ -802,6 +823,97 @@ pub fn parse_markdown_inline_with_links_streaming_themed(
     }
 
     (plain, highlights, links)
+}
+
+#[derive(Clone, Debug)]
+pub struct TableCellLayout {
+    pub plain: String,
+    pub highlights: HighlightRuns,
+    pub links: Vec<MarkdownLink>,
+    pub base_offset: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedTableLayout {
+    pub alignments: Vec<crate::markdown::TableAlign>,
+    pub header_cells: Vec<TableCellLayout>,
+    pub body_rows: Vec<Vec<TableCellLayout>>,
+    pub plain_text: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_table_layout(
+    markdown: &str,
+    header_color: Hsla,
+    body_color: Hsla,
+    bold_color: Hsla,
+    link_color: Hsla,
+    code_color: Hsla,
+    code_bg: Hsla,
+    allow_incomplete_links: bool,
+) -> Option<ParsedTableLayout> {
+    let parsed = crate::markdown::parse_table_block(markdown)?;
+    let mut plain_text = String::new();
+
+    let mut header_cells = Vec::with_capacity(parsed.headers.len());
+    for (col_ix, cell_md) in parsed.headers.iter().enumerate() {
+        if col_ix > 0 {
+            plain_text.push('\t');
+        }
+        let base_offset = plain_text.len();
+        let (cell_plain, highlights, links) = parse_inline_fragment_themed(
+            cell_md,
+            header_color,
+            bold_color,
+            link_color,
+            code_color,
+            code_bg,
+            allow_incomplete_links,
+        );
+        plain_text.push_str(&cell_plain);
+        header_cells.push(TableCellLayout {
+            plain: cell_plain,
+            highlights,
+            links,
+            base_offset,
+        });
+    }
+
+    let mut body_rows = Vec::with_capacity(parsed.rows.len());
+    for row in &parsed.rows {
+        plain_text.push('\n');
+        let mut row_cells = Vec::with_capacity(row.len());
+        for (col_ix, cell_md) in row.iter().enumerate() {
+            if col_ix > 0 {
+                plain_text.push('\t');
+            }
+            let base_offset = plain_text.len();
+            let (cell_plain, highlights, links) = parse_inline_fragment_themed(
+                cell_md,
+                body_color,
+                bold_color,
+                link_color,
+                code_color,
+                code_bg,
+                allow_incomplete_links,
+            );
+            plain_text.push_str(&cell_plain);
+            row_cells.push(TableCellLayout {
+                plain: cell_plain,
+                highlights,
+                links,
+                base_offset,
+            });
+        }
+        body_rows.push(row_cells);
+    }
+
+    Some(ParsedTableLayout {
+        alignments: parsed.alignments,
+        header_cells,
+        body_rows,
+        plain_text,
+    })
 }
 
 fn find_closing_single_star(s: &str) -> Option<usize> {
@@ -1089,6 +1201,25 @@ pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
             }
         }
         BlockKind::Code => Some(item.raw_text.clone()),
+        BlockKind::Table => {
+            let defaults = ChatTheme::vesper();
+            if let Some(layout) = build_table_layout(
+                &item.markdown,
+                gpui::black(),
+                gpui::black(),
+                gpui::black(),
+                defaults.info,
+                defaults.success,
+                defaults.control,
+                false,
+            ) {
+                Some(layout.plain_text)
+            } else {
+                let (plain, _) =
+                    parse_markdown_inline(&item.markdown, gpui::black(), gpui::black());
+                Some(plain)
+            }
+        }
         _ => None,
     }
 }
@@ -1394,6 +1525,16 @@ pub fn hit_test_direct(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
     None
 }
 
+fn horizontal_distance(bounds: Bounds<Pixels>, x: Pixels) -> Pixels {
+    if x < bounds.left() {
+        bounds.left() - x
+    } else if x > bounds.right() {
+        x - bounds.right()
+    } else {
+        px(0.)
+    }
+}
+
 pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Option<TextAnchor> {
     if blocks.is_empty() {
         return None;
@@ -1401,9 +1542,9 @@ pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
     let mut sorted: Vec<&RenderedTextBlock> = blocks.iter().collect();
     sorted.sort_by_key(|b| (b.idx, b.base_offset));
 
-    // Direct vertical hit inside or overlapping a block's band
+    // Exact 2D containment (handles multi-column table cells sharing a Y band)
     for blk in &sorted {
-        if pos.y >= blk.bounds.top() && pos.y <= blk.bounds.bottom() {
+        if blk.bounds.contains(&pos) {
             let idx = match blk.layout.index_for_position(pos) {
                 Ok(i) | Err(i) => i,
             };
@@ -1414,14 +1555,46 @@ pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
         }
     }
 
-    // Above first visible text block -> start of first block; in gap -> start of next block
-    for blk in &sorted {
-        if pos.y < blk.bounds.top() {
-            return Some(TextAnchor {
-                item_id: blk.item_id,
-                offset: blk.base_offset,
-            });
+    // Vertical band overlap: pick the cell/block closest in X (identical to first match for 1D blocks)
+    let mut y_match: Option<(&RenderedTextBlock, Pixels)> = None;
+    for &blk in &sorted {
+        if pos.y >= blk.bounds.top() && pos.y <= blk.bounds.bottom() {
+            let dx = horizontal_distance(blk.bounds, pos.x);
+            if y_match.is_none_or(|(_, best_dx)| dx < best_dx) {
+                y_match = Some((blk, dx));
+            }
         }
+    }
+    if let Some((blk, _)) = y_match {
+        let idx = match blk.layout.index_for_position(pos) {
+            Ok(i) | Err(i) => i,
+        };
+        return Some(TextAnchor {
+            item_id: blk.item_id,
+            offset: blk.base_offset + clamp_char_boundary(&blk.plain, idx),
+        });
+    }
+
+    // Above first visible text block -> start of first block; in gap -> start of next block (closest column in X)
+    if let Some(&first_after) = sorted.iter().find(|blk| pos.y < blk.bounds.top()) {
+        let mut best = first_after;
+        let mut best_dx = horizontal_distance(first_after.bounds, pos.x);
+        for &blk in &sorted {
+            if blk.item_id == first_after.item_id
+                && pos.y < blk.bounds.top()
+                && blk.bounds.top() < first_after.bounds.bottom()
+            {
+                let dx = horizontal_distance(blk.bounds, pos.x);
+                if dx < best_dx {
+                    best = blk;
+                    best_dx = dx;
+                }
+            }
+        }
+        return Some(TextAnchor {
+            item_id: best.item_id,
+            offset: best.base_offset,
+        });
     }
 
     // Below last visible text block -> end of last block
@@ -1547,5 +1720,66 @@ mod tests {
             true,
         );
         assert_eq!(plain_space, with_space);
+    }
+
+    #[test]
+    fn table_plain_text_and_offsets_produce_clean_tsv_and_selection() {
+        use crate::model::{AuthorRole, ChatBlockItem};
+
+        let item = ChatBlockItem {
+            id: 42,
+            kind: BlockKind::Table,
+            turn_id: 1,
+            group_id: 0,
+            author: AuthorRole::Agent,
+            is_first_in_turn: true,
+            is_last_in_turn: true,
+            markdown: "| Name | Info |\n|---|---|\n| **Alpha** | `# 1` |\n| [Beta](https://example.com) | ok |".into(),
+            raw_text: String::new(),
+            code_lang: String::new(),
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            tool_diffs: Vec::new(),
+            plan_lines: Vec::new(),
+            image: None,
+            image_size: None,
+            image_data: None,
+            edited_files: None,
+            checkpoint: None,
+            expanded: false,
+        };
+        let plain = plain_text_for_item(&item).expect("table plain text");
+        assert_eq!(plain, "Name\tInfo\nAlpha\t# 1\nBeta\tok");
+
+        let layout = build_table_layout(
+            &item.markdown,
+            gpui::black(),
+            gpui::black(),
+            gpui::black(),
+            gpui::black(),
+            gpui::black(),
+            gpui::black(),
+            false,
+        )
+        .expect("table layout");
+        assert_eq!(layout.header_cells[0].base_offset, 0);
+        assert_eq!(layout.header_cells[1].base_offset, "Name\t".len());
+        assert_eq!(layout.body_rows[0][0].base_offset, "Name\tInfo\n".len());
+        assert_eq!(layout.body_rows[0][1].plain, "# 1");
+        assert_eq!(layout.body_rows[1][0].links.len(), 1);
+
+        let sel = ChatSelection {
+            anchor: TextAnchor {
+                item_id: 42,
+                offset: layout.body_rows[0][0].base_offset,
+            },
+            focus: TextAnchor {
+                item_id: 42,
+                offset: layout.body_rows[0][1].base_offset + layout.body_rows[0][1].plain.len(),
+            },
+        };
+        assert_eq!(sel.extract_text(&[item]), "Alpha\t# 1");
     }
 }

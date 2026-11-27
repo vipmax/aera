@@ -21,6 +21,7 @@ pub enum BlockKind {
     ListItem,
     Quote,
     Code,
+    Table,
     ToolGroup,
     ToolCall,
     Thought,
@@ -2254,6 +2255,7 @@ impl ChatSessionModel {
             ParsedBlockKind::ListItem => BlockKind::ListItem,
             ParsedBlockKind::Quote => BlockKind::Quote,
             ParsedBlockKind::Code => BlockKind::Code,
+            ParsedBlockKind::Table => BlockKind::Table,
         };
         let id = self.alloc_id();
         ChatBlockItem {
@@ -3635,5 +3637,41 @@ mod tests {
         restored.restore_user_checkpoints(&snap);
         let replayed_turn = restored.last_user_turn_id().expect("replayed user turn");
         assert_eq!(restored.checkpoint_for_turn(replayed_turn), Some(&cp));
+    }
+
+    #[test]
+    fn streaming_agent_chunks_transition_cleanly_to_table_block() {
+        use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+        let sid = SessionId::new("s-table");
+        let mut model = ChatSessionModel::default();
+        model.items.clear();
+
+        let chunks = [
+            "Summary:\n| Name | Value |\n",
+            "| :--- | ---: |\n",
+            "| alpha | 1 |\n| beta | 2 |",
+        ];
+        for c in chunks {
+            model.apply_acp_notification(SessionNotification::new(
+                sid.clone(),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(c),
+                ))),
+            ));
+        }
+
+        assert_eq!(model.items.len(), 2);
+        assert_eq!(model.items[0].kind, BlockKind::Text);
+        assert_eq!(model.items[0].raw_text, "Summary:");
+        assert_eq!(model.items[1].kind, BlockKind::Table);
+        assert_eq!(model.items[1].raw_text, "Name\tValue\nalpha\t1\nbeta\t2");
+
+        let json = model.serialize_items();
+        let mut restored = ChatSessionModel::default();
+        let _ = restored.restore_items(&json);
+        assert_eq!(restored.items.len(), 2);
+        assert_eq!(restored.items[1].kind, BlockKind::Table);
+        assert_eq!(restored.items[1].markdown, model.items[1].markdown);
     }
 }

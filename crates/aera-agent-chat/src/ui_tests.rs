@@ -4400,3 +4400,259 @@ fn test_custom_layout_widths_cap_text_and_tool_blocks_independently(cx: &mut Tes
         );
     });
 }
+
+
+#[gpui::test]
+fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContext) {
+    use crate::chat_view::ChatLayoutWidths;
+    use crate::model::{AuthorRole, BlockKind, ChatBlockItem};
+    use crate::selection::hit_test_blocks;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        // Narrow table: should shrink-wrap cleanly instead of stretching across tool_max_width.
+        v.model.items.push(ChatBlockItem {
+            id: 6001,
+            kind: BlockKind::Table,
+            turn_id: 1,
+            group_id: 0,
+            author: AuthorRole::Agent,
+            is_first_in_turn: true,
+            is_last_in_turn: false,
+            markdown: "| Key | Val |\n| :--- | ---: |\n| alpha | 10 |\n| beta | 200 |".into(),
+            raw_text: String::new(),
+            code_lang: String::new(),
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            tool_diffs: Vec::new(),
+            plan_lines: Vec::new(),
+            image: None,
+            image_size: None,
+            image_data: None,
+            edited_files: None,
+            checkpoint: None,
+            expanded: false,
+        });
+        // Wide 10-col table: should use tool_max_width (620px) and scroll horizontally without
+        // crushing columns into tiny slivers.
+        v.model.items.push(ChatBlockItem {
+            id: 6002,
+            kind: BlockKind::Table,
+            turn_id: 1,
+            group_id: 0,
+            author: AuthorRole::Agent,
+            is_first_in_turn: false,
+            is_last_in_turn: false,
+            markdown: "| C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 | C9 | C10 |\n|---|---|---|---|---|---|---|---|---|---|\n| alpha_one | beta_two | gamma_three | delta_four | epsilon_five | zeta_six | eta_seven | theta_eight | iota_nine | kappa_ten |".into(),
+            raw_text: String::new(),
+            code_lang: String::new(),
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            tool_diffs: Vec::new(),
+            plan_lines: Vec::new(),
+            image: None,
+            image_size: None,
+            image_data: None,
+            edited_files: None,
+            checkpoint: None,
+            expanded: false,
+        });
+        // Long-description table: prose cells wrap cleanly around max_w(420px) without forcing scroll.
+        v.model.items.push(ChatBlockItem {
+            id: 6003,
+            kind: BlockKind::Table,
+            turn_id: 1,
+            group_id: 0,
+            author: AuthorRole::Agent,
+            is_first_in_turn: false,
+            is_last_in_turn: true,
+            markdown: format!(
+                "| Setting | Description |\n|---|---|\n| `tool_width` | {} |",
+                "Controls max width for tables and code blocks ".repeat(4).trim()
+            ),
+            raw_text: String::new(),
+            code_lang: String::new(),
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            tool_diffs: Vec::new(),
+            plan_lines: Vec::new(),
+            image: None,
+            image_size: None,
+            image_data: None,
+            edited_files: None,
+            checkpoint: None,
+            expanded: false,
+        });
+        v.layout_widths = ChatLayoutWidths {
+            text_max_width: Some(380.0),
+            tool_max_width: Some(620.0),
+        }
+        .clamped();
+        v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
+        v
+    });
+
+    let (wide_c1_center, wide_c10_left_before) = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+
+        let blocks = view.read(cx).rendered_texts.borrow().clone();
+        let narrow_cells: Vec<_> = blocks.iter().filter(|b| b.item_id == 6001).collect();
+        assert_eq!(narrow_cells.len(), 6);
+
+        let narrow_min_x = narrow_cells
+            .iter()
+            .map(|b| b.bounds.left())
+            .min()
+            .expect("min x");
+        let narrow_max_x = narrow_cells
+            .iter()
+            .map(|b| b.bounds.right())
+            .max()
+            .expect("max x");
+        assert!(
+            narrow_max_x - narrow_min_x < px(240.0),
+            "narrow table should shrink-wrap, got span {:?}",
+            narrow_max_x - narrow_min_x
+        );
+        assert!(narrow_cells[1].bounds.left() > narrow_cells[0].bounds.right());
+        assert!(narrow_cells[3].bounds.left() > narrow_cells[2].bounds.right());
+        assert!(
+            (narrow_cells[1].bounds.right() - narrow_cells[5].bounds.right()).abs() <= px(2.0),
+            "right-aligned cells should share right edge: {:?} vs {:?}",
+            narrow_cells[1].bounds,
+            narrow_cells[5].bounds
+        );
+
+        // 2D hit-testing: clicking inside col 1 ("10") selects col 1, NOT col 0 ("alpha")!
+        let col1_center = narrow_cells[3].bounds.center();
+        let hit = hit_test_blocks(&blocks, col1_center).expect("hit col 1");
+        assert_eq!(hit.item_id, 6001);
+        assert!(
+            hit.offset >= narrow_cells[3].base_offset
+                && hit.offset <= narrow_cells[3].base_offset + narrow_cells[3].plain.len(),
+            "hit should land in cell 3 ('10'), got offset {}",
+            hit.offset
+        );
+
+        // Wide 10-col table preserves readable single-line cell widths (> 620px total) inside scroll viewport.
+        let wide_cells: Vec<_> = blocks.iter().filter(|b| b.item_id == 6002).collect();
+        assert_eq!(wide_cells.len(), 20);
+        let wide_span = wide_cells.iter().map(|b| b.bounds.right()).max().expect("max")
+            - wide_cells.iter().map(|b| b.bounds.left()).min().expect("min");
+        assert!(
+            wide_span > px(700.0),
+            "10-col table grid should keep natural column widths and scroll, got span {:?}",
+            wide_span
+        );
+        assert!(
+            wide_cells[10].bounds.size.height < px(24.0),
+            "wide table cell should not crush-wrap, got height {:?}",
+            wide_cells[10].bounds.size.height
+        );
+
+        // Long prose cell wraps cleanly around max_w(420px).
+        let wrapped_cells: Vec<_> = blocks.iter().filter(|b| b.item_id == 6003).collect();
+        assert_eq!(wrapped_cells.len(), 4);
+        assert!(
+            wrapped_cells[3].bounds.size.width <= px(421.0),
+            "long prose cell should wrap within 420px, got {:?}",
+            wrapped_cells[3].bounds.size.width
+        );
+        assert!(
+            wrapped_cells[3].bounds.size.height > px(30.0),
+            "long prose cell should wrap across multiple lines, got {:?}",
+            wrapped_cells[3].bounds.size.height
+        );
+
+        // Search finds matches across table cells.
+        view.update(cx, |v, cx| {
+            v.search.open = true;
+            v.search.input.update(cx, |inp, cx| inp.set_value("beta", cx));
+        });
+
+        (wide_cells[0].bounds.center(), wide_cells[9].bounds.left())
+    });
+
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        let search_res = v.search.results.as_ref().expect("table search results");
+        assert_eq!(search_res.matches.len(), 2);
+        assert_eq!(search_res.matches[0].item_idx, 0);
+        assert_eq!(search_res.matches[1].item_idx, 1);
+    });
+
+    // Horizontal wheel event over the 10-col table scrolls it horizontally (proving the frame is
+    // narrower than the grid content due to tool_max_width clamping).
+    cx.simulate_event(gpui::ScrollEvent {
+        position: wide_c1_center,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(-120.), px(0.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let blocks = view.read(cx).rendered_texts.borrow();
+        let wide_c10_left_after = blocks
+            .iter()
+            .filter(|b| b.item_id == 6002)
+            .nth(9)
+            .expect("C10")
+            .bounds
+            .left();
+        assert!(
+            wide_c10_left_after < wide_c10_left_before - px(50.),
+            "horizontal scroll should shift wide table cells left: before={:?}, after={:?}",
+            wide_c10_left_before,
+            wide_c10_left_after
+        );
+    });
+
+    // Mouse selection across columns + Copy produces clean TSV.
+    let (start_pt, end_pt) = view.read_with(cx, |v, _| {
+        let blocks = v.rendered_texts.borrow();
+        let narrow_cells: Vec<_> = blocks.iter().filter(|b| b.item_id == 6001).collect();
+        let p0 = gpui::Point::new(
+            narrow_cells[2].bounds.left() + px(1.),
+            narrow_cells[2].bounds.center().y,
+        );
+        let p1 = gpui::Point::new(
+            narrow_cells[5].bounds.right() + px(2.),
+            narrow_cells[5].bounds.center().y,
+        );
+        (p0, p1)
+    });
+    cx.simulate_mouse_down(start_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_move(end_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_up(end_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+
+    let selected_tsv = view.read_with(cx, |v, _| {
+        v.selection
+            .map(|s| s.extract_text(&v.model.items))
+            .unwrap_or_default()
+    });
+    assert_eq!(selected_tsv, "alpha\t10\nbeta\t200");
+
+    // Inline quote draft can be opened from table selection and renders below the table card.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_inline_quote_from_selection(window, cx);
+        });
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).inline_quote_drafts.len(), 1);
+        assert_eq!(
+            view.read(cx).inline_quote_drafts[0].selected_text,
+            "alpha\t10\nbeta\t200"
+        );
+    });
+}

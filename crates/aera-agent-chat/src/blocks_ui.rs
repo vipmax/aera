@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,8 +18,8 @@ pub enum AuraState {
 }
 use crate::avatar_settings::AvatarPopoverTab;
 use crate::chat_view::{
-    CachedCodeBlock, CachedTextBlock, ChatView, ClearSelection, ReviewDiffsRequested,
-    StickyAvatarState,
+    CachedCodeBlock, CachedTableBlock, CachedTableCell, CachedTextBlock, ChatView, ClearSelection,
+    ReviewDiffsRequested, StickyAvatarState,
 };
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
 use crate::quote::{
@@ -229,7 +230,7 @@ impl ChatView {
                     px((text_top - 2.0).max(0.0))
                 }
                 BlockKind::EditedFiles => px((text_top - 4.0).max(0.0)),
-                BlockKind::Code | BlockKind::Plan => px((text_top - 9.0).max(0.0)),
+                BlockKind::Code | BlockKind::Table | BlockKind::Plan => px((text_top - 9.0).max(0.0)),
                 _ => px(text_top.round()),
             }
         } else if item.kind == BlockKind::EditedFiles {
@@ -259,7 +260,7 @@ impl ChatView {
                         px(8.)
                     }
                 }
-                BlockKind::Code | BlockKind::Plan => px(8.),
+                BlockKind::Code | BlockKind::Table | BlockKind::Plan => px(8.),
                 _ => px(6.),
             }
         };
@@ -270,6 +271,7 @@ impl ChatView {
             }
             BlockKind::Quote => self.render_quote_block(idx, item, resolved_sel, cx),
             BlockKind::Code => self.render_code_block(idx, item, resolved_sel, cx),
+            BlockKind::Table => self.render_table_block(idx, item, resolved_sel, cx),
             BlockKind::ToolGroup => self.render_tool_group(idx, item, cx),
             BlockKind::ToolCall => self.render_tool_call(idx, item, cx),
             BlockKind::Thought => self.render_thought(idx, item, cx),
@@ -305,6 +307,7 @@ impl ChatView {
             BlockKind::ToolCall
             | BlockKind::ToolGroup
             | BlockKind::Code
+            | BlockKind::Table
             | BlockKind::EditedFiles
             | BlockKind::Thought => self.layout_widths.tool_max_width,
             BlockKind::Text
@@ -457,6 +460,70 @@ impl ChatView {
             },
         );
         (raw_text, lang_upper, highlights)
+    }
+
+    fn cached_table_render(
+        &self,
+        item: &ChatBlockItem,
+        allow_incomplete_links: bool,
+    ) -> Option<Rc<CachedTableBlock>> {
+        let header_color = self.theme.fg;
+        let body_color = self.theme.text;
+        let bold_color = self.theme.fg;
+        {
+            let cache = self.table_render_cache.borrow();
+            if let Some(entry) = cache.get(&item.id)
+                && entry.allow_incomplete_links == allow_incomplete_links
+                && entry.header_color == header_color
+                && entry.body_color == body_color
+                && entry.bold_color == bold_color
+                && entry.source == item.markdown
+            {
+                return Some(entry.clone());
+            }
+        }
+
+        let layout = crate::selection::build_table_layout(
+            &item.markdown,
+            header_color,
+            body_color,
+            bold_color,
+            self.theme.info,
+            self.theme.success,
+            self.theme.control,
+            allow_incomplete_links,
+        )?;
+
+        let to_cached = |cells: Vec<crate::selection::TableCellLayout>| -> Vec<CachedTableCell> {
+            cells
+                .into_iter()
+                .map(|c| CachedTableCell {
+                    plain: c.plain.into(),
+                    highlights: c.highlights,
+                    links: c.links,
+                    base_offset: c.base_offset,
+                })
+                .collect()
+        };
+
+        let cached = Rc::new(CachedTableBlock {
+            source: item.markdown.clone(),
+            allow_incomplete_links,
+            header_color,
+            body_color,
+            bold_color,
+            alignments: layout.alignments,
+            header_cells: to_cached(layout.header_cells),
+            body_rows: layout.body_rows.into_iter().map(to_cached).collect(),
+            plain_len: layout.plain_text.len(),
+        });
+
+        let mut cache = self.table_render_cache.borrow_mut();
+        if cache.len() > self.model.items.len() + 64 {
+            cache.clear();
+        }
+        cache.insert(item.id, cached.clone());
+        Some(cached)
     }
 
     fn inline_drafts_for_item(&self, item_id: u64) -> Vec<&InlineQuoteDraft> {
@@ -952,6 +1019,167 @@ impl ChatView {
             .flex()
             .flex_col()
             .child(code_card)
+            .children(
+                drafts
+                    .into_iter()
+                    .map(|draft| self.render_inline_quote_composer(draft, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn render_table_block(
+        &self,
+        idx: usize,
+        item: &ChatBlockItem,
+        resolved_sel: Option<ResolvedSelection>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let allow_incomplete_links = self.model.is_streaming && idx + 1 == self.model.items.len();
+        let Some(table) = self.cached_table_render(item, allow_incomplete_links) else {
+            return self.render_text_block(idx, item, resolved_sel, cx);
+        };
+        let col_count = table.alignments.len();
+        if col_count == 0 {
+            return self.render_text_block(idx, item, resolved_sel, cx);
+        }
+
+        let t = &self.theme;
+        let drafts = self.inline_drafts_for_item(item.id);
+        let search_results = self.active_search_results();
+        let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, table.plain_len));
+
+        let header_bg = t.surface;
+        let zebra_bg = t.bg.blend(t.fg.alpha(0.025));
+        let border_color = t.border;
+
+        let make_cell = |row_ix: usize,
+                         col_ix: usize,
+                         is_header: bool,
+                         cell: &CachedTableCell|
+         -> AnyElement {
+            let align = table
+                .alignments
+                .get(col_ix)
+                .copied()
+                .unwrap_or(crate::markdown::TableAlign::None);
+            let cell_end = cell.base_offset + cell.plain.len();
+            let cell_range = cell.base_offset..cell_end;
+            let cell_sel = slice_range_for_segment(sel_range.clone(), &cell_range);
+            let cell_quotes: Vec<std::ops::Range<usize>> = drafts
+                .iter()
+                .filter_map(|d| slice_range_for_segment(Some(d.selected_range.clone()), &cell_range))
+                .collect();
+
+            let styled =
+                StyledText::new(cell.plain.clone()).with_highlights(cell.highlights.clone());
+            let selectable = SelectableText::new(
+                styled,
+                item.id,
+                idx,
+                cell.plain.clone(),
+                cell.links.clone(),
+                cell_sel,
+                self.rendered_texts.clone(),
+            )
+            .with_base_offset(cell.base_offset)
+            .with_quote_ranges(cell_quotes)
+            .with_search_results(search_results.clone());
+
+            let inner = div()
+                .w_full()
+                .min_w_0()
+                .max_w(px(420.))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .when(align == crate::markdown::TableAlign::Center, |d| {
+                    d.text_center()
+                })
+                .when(align == crate::markdown::TableAlign::Right, |d| {
+                    d.text_right()
+                })
+                .child(selectable);
+
+            div()
+                .flex()
+                .flex_col()
+                .h_full()
+                .min_w_0()
+                .px(px(10.))
+                .py(px(6.))
+                .when(col_ix > 0, |d| d.border_l_1())
+                .when(row_ix > 0, |d| d.border_t_1())
+                .border_color(border_color)
+                .when(is_header, |d| d.bg(header_bg))
+                .when(!is_header && row_ix.is_multiple_of(2), |d| d.bg(zebra_bg))
+                .when(align == crate::markdown::TableAlign::Center, |d| {
+                    d.items_center()
+                })
+                .when(align == crate::markdown::TableAlign::Right, |d| {
+                    d.items_end()
+                })
+                .text_size(px(13.))
+                .line_height(px(18.5))
+                .font_weight(if is_header {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_header { t.fg } else { t.text })
+                .child(inner)
+                .into_any_element()
+        };
+
+        let mut grid = div()
+            .flex_none()
+            .grid()
+            .grid_cols_max_content(col_count as u16);
+
+        for (col_ix, cell) in table.header_cells.iter().enumerate() {
+            grid = grid.child(make_cell(0, col_ix, true, cell));
+        }
+        for (body_ix, row) in table.body_rows.iter().enumerate() {
+            let row_ix = body_ix + 1;
+            for (col_ix, cell) in row.iter().enumerate() {
+                grid = grid.child(make_cell(row_ix, col_ix, false, cell));
+            }
+        }
+
+        let table_card = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .child(
+                div()
+                    .id(("tbl-frame", item.id))
+                    .max_w_full()
+                    .min_w_0()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(t.bg)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(("tbl-scroll", item.id))
+                            .flex()
+                            .max_w_full()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .child(grid),
+                    ),
+            );
+
+        if drafts.is_empty() {
+            return table_card.into_any_element();
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(table_card)
             .children(
                 drafts
                     .into_iter()

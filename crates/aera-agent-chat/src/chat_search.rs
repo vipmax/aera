@@ -131,7 +131,7 @@ pub(crate) fn recompute_matches(
                     parse_markdown_inline_with_links(&item.markdown, gpui::black(), gpui::black());
                 find_case_insensitive_in_text(&plain, &query_lower, &query_chars, idx, &mut found);
             }
-            BlockKind::Quote => {
+            BlockKind::Quote | BlockKind::Table => {
                 if let Some(plain) = plain_text_for_item(item) {
                     find_case_insensitive_in_text(
                         &plain,
@@ -234,15 +234,21 @@ mod tests {
         let mut code_item = make_block(2, BlockKind::Code);
         code_item.raw_text = "cargo test -p aera".into();
 
-        let items = vec![text_item, code_item];
+        let mut table_item = make_block(3, BlockKind::Table);
+        table_item.markdown = "| Cmd | Scope |\n|---|---|\n| `cargo` | workspace |".into();
+
+        let items = vec![text_item, code_item, table_item];
         let res = recompute_matches(&items, "cargo", Some(1)).expect("matches should exist");
-        assert_eq!(res.matches.len(), 2);
+        assert_eq!(res.matches.len(), 3);
         assert_eq!(res.current, Some(1));
         assert_eq!(res.matches[0].item_idx, 0);
         // "**cargo test**" strips markdown markers -> "Use cargo test now"
         assert_eq!(res.matches[0].start_col, 4);
         assert_eq!(res.matches[0].end_col, 9);
         assert_eq!(res.matches[1].item_idx, 1);
+        assert_eq!(res.matches[2].item_idx, 2);
+        assert_eq!(res.matches[2].start_col, "Cmd\tScope\n".len());
+        assert_eq!(res.matches[2].end_col, "Cmd\tScope\n".len() + "cargo".len());
     }
 
     #[gpui::test]

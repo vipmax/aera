@@ -197,6 +197,25 @@ pub(crate) struct CachedCodeBlock {
     pub(crate) highlights: Vec<(Range<usize>, HighlightStyle)>,
 }
 
+pub(crate) struct CachedTableCell {
+    pub(crate) plain: SharedString,
+    pub(crate) highlights: Vec<(Range<usize>, HighlightStyle)>,
+    pub(crate) links: Vec<MarkdownLink>,
+    pub(crate) base_offset: usize,
+}
+
+pub(crate) struct CachedTableBlock {
+    pub(crate) source: String,
+    pub(crate) allow_incomplete_links: bool,
+    pub(crate) header_color: Hsla,
+    pub(crate) body_color: Hsla,
+    pub(crate) bold_color: Hsla,
+    pub(crate) alignments: Vec<crate::markdown::TableAlign>,
+    pub(crate) header_cells: Vec<CachedTableCell>,
+    pub(crate) body_rows: Vec<Vec<CachedTableCell>>,
+    pub(crate) plain_len: usize,
+}
+
 pub struct ChatView {
     pub model: ChatSessionModel,
     pub list_state: ChatListState,
@@ -241,6 +260,7 @@ pub struct ChatView {
     pub(crate) tool_mb_theme: Arc<aera_multibuffer::MultiBufferTheme>,
     pub(crate) text_render_cache: RefCell<HashMap<u64, CachedTextBlock>>,
     pub(crate) code_render_cache: RefCell<HashMap<u64, CachedCodeBlock>>,
+    pub(crate) table_render_cache: RefCell<HashMap<u64, Rc<CachedTableBlock>>>,
     show_titlebar: bool,
     pub(crate) is_top_aligned: bool,
     follow_tail_on_overflow: bool,
@@ -514,6 +534,7 @@ impl ChatView {
         self.theme = theme.clone();
         self.text_render_cache.borrow_mut().clear();
         self.code_render_cache.borrow_mut().clear();
+        self.table_render_cache.borrow_mut().clear();
         self.input_state.update(cx, |_, cx| cx.notify());
         self.search.input.update(cx, |_, cx| cx.notify());
         for draft in &self.inline_quote_drafts {
@@ -618,6 +639,7 @@ impl ChatView {
             tool_mb_theme,
             text_render_cache: RefCell::new(HashMap::new()),
             code_render_cache: RefCell::new(HashMap::new()),
+            table_render_cache: RefCell::new(HashMap::new()),
             show_titlebar: true,
             is_top_aligned: false,
             follow_tail_on_overflow: false,
@@ -768,6 +790,7 @@ impl ChatView {
             tool_mb_theme,
             text_render_cache: RefCell::new(HashMap::new()),
             code_render_cache: RefCell::new(HashMap::new()),
+            table_render_cache: RefCell::new(HashMap::new()),
             show_titlebar: false,
             is_top_aligned: true,
             follow_tail_on_overflow: false,
@@ -1574,6 +1597,7 @@ impl ChatView {
                 ListOp::Reset(count) => {
                     self.text_render_cache.borrow_mut().clear();
                     self.code_render_cache.borrow_mut().clear();
+                    self.table_render_cache.borrow_mut().clear();
                     self.list_state.reset(count + 1);
                 }
             }
