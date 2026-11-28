@@ -201,14 +201,25 @@ impl ChatListState {
         if distance == px(0.) {
             return;
         }
-        let cur = self.logical_scroll_top();
         let mut s = self.0.borrow_mut();
-        let y = (s.height_before(cur.item_ix) + cur.offset_in_item + distance).max(px(0.));
-        let (item_ix, offset_in_item) = s.index_for_y(y, true);
-        s.set_anchor(Some(ListOffset {
-            item_ix,
-            offset_in_item,
-        }));
+        s.pending_reveal = None;
+        if s.last_bounds.is_some() {
+            let cur_y = if s.scroll_anchor.is_none() && s.alignment == ListAlignment::Bottom {
+                s.max_scroll_offset()
+            } else {
+                let cur = s.logical_scroll_top();
+                s.height_before(cur.item_ix) + cur.offset_in_item
+            };
+            s.scroll_to_y(cur_y + distance);
+        } else {
+            let cur = s.logical_scroll_top();
+            let y = (s.height_before(cur.item_ix) + cur.offset_in_item + distance).max(px(0.));
+            let (item_ix, offset_in_item) = s.index_for_y(y, true);
+            s.set_anchor(Some(ListOffset {
+                item_ix,
+                offset_in_item,
+            }));
+        }
     }
 
     pub fn scroll_to(&self, scroll_top: ListOffset) {
@@ -330,8 +341,9 @@ impl StateInner {
             };
         } else {
             let goal = (self.height_before(ix + 1) - vp_h).max(px(0.));
-            let (start_ix, offset_in_item) = self.index_for_y(goal, false);
-            if start_ix >= top.item_ix {
+            let cur_y = self.height_before(top.item_ix) + top.offset_in_item;
+            if goal > cur_y {
+                let (start_ix, offset_in_item) = self.index_for_y(goal, false);
                 top = ListOffset {
                     item_ix: start_ix,
                     offset_in_item,
@@ -552,10 +564,21 @@ impl Element for ChatList {
         let reveal_ix = s.pending_reveal.take();
         if let Some(ix) = reveal_ix
             && ix < s.items.len()
-            && !s.items[ix].measured
         {
-            s.measure_height(ix, bounds.size.width, &mut self.render_item, window, cx);
-            s.heights_dirty = true;
+            if !s.items[ix].measured {
+                s.measure_height(ix, bounds.size.width, &mut self.render_item, window, cx);
+                s.heights_dirty = true;
+            }
+            let top = s.logical_scroll_top();
+            if ix > top.item_ix && bounds.size.height > px(1.) {
+                let mut acc = s.items[ix].height;
+                let mut cur = ix;
+                while acc < bounds.size.height && cur > 0 {
+                    cur -= 1;
+                    acc += s.measure_height(cur, bounds.size.width, &mut self.render_item, window, cx);
+                }
+                s.heights_dirty = true;
+            }
             s.reveal_item(ix, false);
         }
 
@@ -573,9 +596,27 @@ impl Element for ChatList {
                     let top = s.height_before(ix)
                         - (s.height_before(layout.scroll_top.item_ix)
                             + layout.scroll_top.offset_in_item);
-                    top < px(0.) || (top + *h > bounds.size.height && top > px(0.))
+                    let fits_or_covers = (top >= px(0.) && top + *h <= bounds.size.height)
+                        || (top <= px(0.) && top + *h >= bounds.size.height);
+                    !fits_or_covers
                 });
             if needs_adjust {
+                let top = s.logical_scroll_top();
+                if ix > top.item_ix {
+                    let mut acc = s.items[ix].height;
+                    let mut cur = ix;
+                    while acc < bounds.size.height && cur > 0 {
+                        cur -= 1;
+                        acc += s.measure_height(
+                            cur,
+                            bounds.size.width,
+                            &mut self.render_item,
+                            window,
+                            cx,
+                        );
+                    }
+                    s.heights_dirty = true;
+                }
                 s.reveal_item(ix, false);
                 layout = s.layout_items(bounds, &mut self.render_item, window, cx);
             }
