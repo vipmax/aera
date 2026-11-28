@@ -2967,4 +2967,59 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn store_external_image_viewer_propagates_and_forwards_requests(cx: &mut TestAppContext) {
+        use crate::image_viewer::OpenImageViewerRequested;
+        use std::sync::{Arc, Mutex};
+
+        cx.update(crate::init);
+
+        let store = cx.new(AgentSessionStore::new);
+        let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+        let events: Arc<Mutex<Vec<OpenImageViewerRequested>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_ref = events.clone();
+        let _sub = window.update(|_, cx| {
+            cx.subscribe(&store, move |_, ev: &OpenImageViewerRequested, _| {
+                events_ref.lock().expect("lock").push(ev.clone());
+            })
+        });
+
+        let first_id = window.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+            store.update(cx, |store, cx| store.set_external_image_viewer(true, cx));
+            panel.read(cx).active_session_id().expect("first session")
+        });
+
+        window.update(|window, cx| {
+            let chat = store
+                .read(cx)
+                .get(first_id)
+                .expect("session")
+                .chat
+                .clone();
+            let img = Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                vec![1, 2, 3, 4],
+            ));
+            chat.update(cx, |view, cx| {
+                view.open_image_viewer(
+                    OpenImageViewerRequested {
+                        image: img,
+                        width: 640,
+                        height: 480,
+                        title: Some("Test".to_string()),
+                    },
+                    Some(window),
+                    cx,
+                );
+                assert!(view.image_viewer.is_none());
+            });
+        });
+        cx.run_until_parked();
+        let captured = events.lock().expect("lock");
+        assert_eq!(captured.len(), 1);
+        assert_eq!((captured[0].width, captured[0].height), (640, 480));
+    }
+
 }

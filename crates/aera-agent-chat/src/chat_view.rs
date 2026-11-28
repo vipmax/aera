@@ -47,9 +47,11 @@ use crate::selection::{
     ChatSelection, MarkdownLink, PostListSync, PrepaintReset, QuoteBoundsRegistry,
     RenderedTextBlock, clamp_char_boundary, plain_text_for_item,
 };
+use crate::image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested};
 use crate::text_input::{
-    Down, INLINE_IMAGE_MARKER, InlineImage, Newline, PromptInput, PromptPart, Submit, SubmitPrompt,
-    Up,
+    Down, INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER, InlineImage, Newline,
+    OpenImageRequested, PromptInput, PromptPart, Submit, SubmitPrompt, Up,
+    fit_inline_image_size, step_inline_zoom,
 };
 use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 use crate::turn_diff::{EditedFilesSummary, TurnCheckpoint, TurnDiffBackend, TurnDiffSnapshot};
@@ -138,6 +140,8 @@ impl EventEmitter<ReviewDiffsRequested> for ChatView {}
 pub struct WorkingTreeChanged;
 
 impl EventEmitter<WorkingTreeChanged> for ChatView {}
+
+impl EventEmitter<OpenImageViewerRequested> for ChatView {}
 
 #[derive(Clone, Debug)]
 pub(crate) struct CheckpointMenuState {
@@ -243,6 +247,10 @@ pub struct ChatView {
     pub available_agent_profiles: Vec<(String, String)>,
     pub saved_agent_avatar_paths: BTreeMap<String, PathBuf>,
     pub(crate) avatar_popover: Option<AvatarPopoverState>,
+    pub(crate) inline_image_zooms: HashMap<u64, f32>,
+    pub image_viewer: Option<Entity<ImageViewerModal>>,
+    pub(crate) external_image_viewer: bool,
+    image_viewer_sub: Option<Subscription>,
     pub theme: ChatTheme,
     pub toast: Option<SharedString>,
     pub toast_seq: u64,
@@ -521,6 +529,121 @@ impl ChatView {
         cx.notify();
     }
 
+    pub fn with_external_image_viewer(mut self, external: bool) -> Self {
+        self.external_image_viewer = external;
+        self
+    }
+
+    pub fn set_external_image_viewer(&mut self, external: bool, cx: &mut Context<Self>) {
+        if self.external_image_viewer == external {
+            return;
+        }
+        self.external_image_viewer = external;
+        if external {
+            self.image_viewer = None;
+            self.image_viewer_sub = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_image_viewer(
+        &mut self,
+        req: OpenImageViewerRequested,
+        _window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(req.clone());
+        if self.external_image_viewer {
+            return;
+        }
+        let viewer = cx.new(|cx| ImageViewerModal::new(req, self.theme.clone(), cx));
+        let sub = cx.subscribe(&viewer, |this, _, _: &ImageViewerClosed, cx| {
+            this.image_viewer = None;
+            this.image_viewer_sub = None;
+            cx.notify();
+        });
+        self.image_viewer = Some(viewer);
+        self.image_viewer_sub = Some(sub);
+        cx.notify();
+    }
+
+    pub fn close_image_viewer(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(viewer) = self.image_viewer.take() else {
+            return;
+        };
+        self.image_viewer_sub = None;
+        if let Some(win) = window {
+            let prev = viewer.update(cx, |v, _| v.previous_focus.take());
+            if let Some(prev) = prev {
+                win.focus(&prev, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn inline_image_zoom(&self, item_id: u64) -> f32 {
+        self.inline_image_zooms.get(&item_id).copied().unwrap_or(1.0)
+    }
+
+    pub(crate) fn inline_image_avail_width(&self) -> Option<f32> {
+        let vp_w: f32 = self.list_state.viewport_bounds().size.width.into();
+        let row_avail = (vp_w > 1.0).then(|| (vp_w - (self.avatar_size + 62.0)).max(120.0));
+        match (row_avail, self.layout_widths.text_max_width) {
+            (Some(r), Some(max_w)) => Some(r.min(max_w)),
+            (Some(r), None) => Some(r),
+            (None, Some(max_w)) => Some(max_w),
+            (None, None) => None,
+        }
+    }
+
+    pub fn zoom_inline_image_by(
+        &mut self,
+        item_id: u64,
+        factor: f32,
+        snap_threshold: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self
+            .model
+            .items
+            .iter()
+            .find(|b| b.id == item_id && b.kind == BlockKind::Image)
+        else {
+            return;
+        };
+        let (nat_w, nat_h) = item.image_size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
+        let (base_w, base_h) = fit_inline_image_size(nat_w, nat_h);
+        let avail_w = self.inline_image_avail_width();
+        let cur = self.inline_image_zoom(item_id);
+        let next = step_inline_zoom(
+            cur,
+            factor,
+            base_w,
+            base_h,
+            nat_w,
+            nat_h,
+            avail_w,
+            snap_threshold,
+        );
+        if (next - cur).abs() < 0.001 {
+            return;
+        }
+        if (next - 1.0).abs() < 0.005 {
+            self.inline_image_zooms.remove(&item_id);
+        } else {
+            self.inline_image_zooms.insert(item_id, next);
+        }
+        self.remeasure_item_by_id(item_id);
+        cx.notify();
+    }
+
+    pub fn reset_inline_image_zoom(&mut self, item_id: u64, cx: &mut Context<Self>) {
+        if self.inline_image_zooms.remove(&item_id).is_some() {
+            self.remeasure_item_by_id(item_id);
+            cx.notify();
+        }
+    }
+
     pub fn with_theme(mut self, theme: ChatTheme) -> Self {
         self.tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
         self.theme = theme;
@@ -532,6 +655,9 @@ impl ChatView {
             return;
         }
         self.theme = theme.clone();
+        if let Some(viewer) = &self.image_viewer {
+            viewer.update(cx, |v, cx| v.set_theme(theme.clone(), cx));
+        }
         self.text_render_cache.borrow_mut().clear();
         self.code_render_cache.borrow_mut().clear();
         self.table_render_cache.borrow_mut().clear();
@@ -584,7 +710,27 @@ impl ChatView {
         let sub_submit = cx.subscribe(&input_state, |this, _, _: &SubmitPrompt, cx| {
             this.submit_input(cx);
         });
-        let sub_input = cx.observe(&input_state, |_, _, cx| cx.notify());
+        let sub_img = cx.subscribe(&input_state, |this, _, ev: &OpenImageRequested, cx| {
+            this.open_image_viewer(
+                OpenImageViewerRequested {
+                    image: ev.image.clone(),
+                    width: ev.width,
+                    height: ev.height,
+                    title: ev.label.clone(),
+                },
+                None,
+                cx,
+            );
+        });
+        let mut last_input_layout_rev = input_state.read(cx).layout_revision();
+        let sub_input = cx.observe(&input_state, move |this, ent, cx| {
+            let rev = ent.read(cx).layout_revision();
+            if rev != last_input_layout_rev {
+                last_input_layout_rev = rev;
+                this.remeasure_composer_row();
+            }
+            cx.notify();
+        });
         let (search, sub_search) = Self::init_search(cx);
 
         let png_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
@@ -623,6 +769,10 @@ impl ChatView {
             available_agent_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],
             saved_agent_avatar_paths: BTreeMap::new(),
             avatar_popover: None,
+            inline_image_zooms: HashMap::new(),
+            image_viewer: None,
+            external_image_viewer: false,
+            image_viewer_sub: None,
             theme,
             toast: None,
             toast_seq: 0,
@@ -677,7 +827,7 @@ impl ChatView {
             restore_tail_on_inline_quote_dismiss: false,
             mock_stream_task: None,
             _acp_tasks: Vec::new(),
-            _subscriptions: vec![sub_submit, sub_input, sub_search],
+            _subscriptions: vec![sub_submit, sub_img, sub_input, sub_search],
         }
     }
 
@@ -694,7 +844,27 @@ impl ChatView {
         let sub_submit = cx.subscribe(&input_state, |this, _, _: &SubmitPrompt, cx| {
             this.submit_input(cx);
         });
-        let sub_input = cx.observe(&input_state, |_, _, cx| cx.notify());
+        let sub_img = cx.subscribe(&input_state, |this, _, ev: &OpenImageRequested, cx| {
+            this.open_image_viewer(
+                OpenImageViewerRequested {
+                    image: ev.image.clone(),
+                    width: ev.width,
+                    height: ev.height,
+                    title: ev.label.clone(),
+                },
+                None,
+                cx,
+            );
+        });
+        let mut last_input_layout_rev = input_state.read(cx).layout_revision();
+        let sub_input = cx.observe(&input_state, move |this, ent, cx| {
+            let rev = ent.read(cx).layout_revision();
+            if rev != last_input_layout_rev {
+                last_input_layout_rev = rev;
+                this.remeasure_composer_row();
+            }
+            cx.notify();
+        });
         let (search, sub_search) = Self::init_search(cx);
 
         let png_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
@@ -774,6 +944,10 @@ impl ChatView {
             available_agent_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],
             saved_agent_avatar_paths: BTreeMap::new(),
             avatar_popover: None,
+            inline_image_zooms: HashMap::new(),
+            image_viewer: None,
+            external_image_viewer: false,
+            image_viewer_sub: None,
             theme,
             toast: None,
             toast_seq: 0,
@@ -828,7 +1002,7 @@ impl ChatView {
             restore_tail_on_inline_quote_dismiss: false,
             mock_stream_task: None,
             _acp_tasks: vec![bg_task, ui_task, tick_task],
-            _subscriptions: vec![sub_submit, sub_input, sub_search],
+            _subscriptions: vec![sub_submit, sub_img, sub_input, sub_search],
         }
     }
 
@@ -928,6 +1102,7 @@ impl ChatView {
                             .collect();
                         self.tool_multibuffers.borrow_mut().clear();
                         self.tool_multibuffer_subs.borrow_mut().clear();
+                        self.inline_image_zooms.clear();
                         let _ = self.model.clear_for_replay();
                         for notif in std::mem::take(&mut self.replay_buffer) {
                             let _ = self.model.apply_acp_notification(notif);
@@ -1810,6 +1985,7 @@ impl ChatView {
         }
         self.queued_prompts.clear();
         self.stashed_input_draft = None;
+        self.inline_image_zooms.clear();
         self.clear_all_inline_quote_drafts(cx);
         self.tool_multibuffers.borrow_mut().clear();
         self.tool_multibuffer_subs.borrow_mut().clear();
@@ -1985,20 +2161,47 @@ impl ChatView {
             cx.subscribe(&composer_input, move |this, _, _: &SubmitPrompt, cx| {
                 this.submit_inline_quotes(cx);
             });
+        let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
+            this.open_image_viewer(
+                OpenImageViewerRequested {
+                    image: ev.image.clone(),
+                    width: ev.width,
+                    height: ev.height,
+                    title: ev.label.clone(),
+                },
+                None,
+                cx,
+            );
+        });
+        let sub_composer_img =
+            cx.subscribe(&composer_input, |this, _, ev: &OpenImageRequested, cx| {
+                this.open_image_viewer(
+                    OpenImageViewerRequested {
+                        image: ev.image.clone(),
+                        width: ev.width,
+                        height: ev.height,
+                        title: ev.label.clone(),
+                    },
+                    None,
+                    cx,
+                );
+            });
 
         let composer_peer = composer_input.clone();
+        let mut last_zoom_rev = input.read(cx).zoom_revision();
         let sub_obs = cx.observe(&input, move |this, ent, cx| {
-            let (val, imgs, len, img_count) = {
+            let (val, imgs, len, img_count, zoom_rev) = {
                 let inp = ent.read(cx);
                 let val = inp.value().to_string();
                 let imgs = inp.images().to_vec();
                 let len = val.len();
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
-                (val, imgs, len, img_count)
+                (val, imgs, len, img_count, inp.zoom_revision())
             };
             let synced =
                 composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = false;
+            let mut size_changed = zoom_rev != last_zoom_rev;
+            last_zoom_rev = zoom_rev;
             if let Some(d) = this
                 .inline_quote_drafts
                 .iter_mut()
@@ -2021,18 +2224,20 @@ impl ChatView {
         });
 
         let inline_peer = input.clone();
+        let mut last_composer_zoom_rev = composer_input.read(cx).zoom_revision();
         let sub_composer_obs = cx.observe(&composer_input, move |this, ent, cx| {
-            let (val, imgs, len, img_count) = {
+            let (val, imgs, len, img_count, zoom_rev) = {
                 let inp = ent.read(cx);
                 let val = inp.value().to_string();
                 let imgs = inp.images().to_vec();
                 let len = val.len();
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
-                (val, imgs, len, img_count)
+                (val, imgs, len, img_count, inp.zoom_revision())
             };
             let synced =
                 inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = false;
+            let mut size_changed = zoom_rev != last_composer_zoom_rev;
+            last_composer_zoom_rev = zoom_rev;
             if let Some(d) = this
                 .inline_quote_drafts
                 .iter_mut()
@@ -2072,6 +2277,8 @@ impl ChatView {
             _subscriptions: vec![
                 sub_submit,
                 sub_composer_submit,
+                sub_img,
+                sub_composer_img,
                 sub_obs,
                 sub_composer_obs,
             ],
@@ -2326,21 +2533,48 @@ impl ChatView {
             cx.subscribe(&composer_input, move |this, _, _: &SubmitPrompt, cx| {
                 this.submit_inline_quotes(cx);
             });
+        let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
+            this.open_image_viewer(
+                OpenImageViewerRequested {
+                    image: ev.image.clone(),
+                    width: ev.width,
+                    height: ev.height,
+                    title: ev.label.clone(),
+                },
+                None,
+                cx,
+            );
+        });
+        let sub_composer_img =
+            cx.subscribe(&composer_input, |this, _, ev: &OpenImageRequested, cx| {
+                this.open_image_viewer(
+                    OpenImageViewerRequested {
+                        image: ev.image.clone(),
+                        width: ev.width,
+                        height: ev.height,
+                        title: ev.label.clone(),
+                    },
+                    None,
+                    cx,
+                );
+            });
 
         let composer_peer = composer_input.clone();
+        let mut last_zoom_rev = input.read(cx).zoom_revision();
         let sub_obs = cx.observe(&input, move |this, ent, cx| {
-            let (val, imgs, len, img_count, explicit_lines) = {
+            let (val, imgs, len, img_count, explicit_lines, zoom_rev) = {
                 let inp = ent.read(cx);
                 let val = inp.value().to_string();
                 let imgs = inp.images().to_vec();
                 let len = val.len();
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
                 let explicit_lines = val.matches('\n').count() + 1;
-                (val, imgs, len, img_count, explicit_lines)
+                (val, imgs, len, img_count, explicit_lines, inp.zoom_revision())
             };
             let synced =
                 composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = false;
+            let mut size_changed = zoom_rev != last_zoom_rev;
+            last_zoom_rev = zoom_rev;
             let mut explicit_lines_changed = false;
             let mut grew = false;
             let mut term_cb = None;
@@ -2379,18 +2613,20 @@ impl ChatView {
         });
 
         let inline_peer = input.clone();
+        let mut last_composer_zoom_rev = composer_input.read(cx).zoom_revision();
         let sub_composer_obs = cx.observe(&composer_input, move |this, ent, cx| {
-            let (val, imgs, len, img_count, explicit_lines) = {
+            let (val, imgs, len, img_count, explicit_lines, zoom_rev) = {
                 let inp = ent.read(cx);
                 let val = inp.value().to_string();
                 let imgs = inp.images().to_vec();
                 let len = val.len();
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
                 let explicit_lines = val.matches('\n').count() + 1;
-                (val, imgs, len, img_count, explicit_lines)
+                (val, imgs, len, img_count, explicit_lines, inp.zoom_revision())
             };
             let synced = inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = false;
+            let mut size_changed = zoom_rev != last_composer_zoom_rev;
+            last_composer_zoom_rev = zoom_rev;
             let mut explicit_lines_changed = false;
             let mut grew = false;
             let mut term_cb = None;
@@ -2469,6 +2705,8 @@ impl ChatView {
             _subscriptions: vec![
                 sub_submit,
                 sub_composer_submit,
+                sub_img,
+                sub_composer_img,
                 sub_obs,
                 sub_composer_obs,
             ],
@@ -2576,21 +2814,48 @@ impl ChatView {
             cx.subscribe(&composer_input, move |this, _, _: &SubmitPrompt, cx| {
                 this.submit_inline_quotes(cx);
             });
+        let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
+            this.open_image_viewer(
+                OpenImageViewerRequested {
+                    image: ev.image.clone(),
+                    width: ev.width,
+                    height: ev.height,
+                    title: ev.label.clone(),
+                },
+                None,
+                cx,
+            );
+        });
+        let sub_composer_img =
+            cx.subscribe(&composer_input, |this, _, ev: &OpenImageRequested, cx| {
+                this.open_image_viewer(
+                    OpenImageViewerRequested {
+                        image: ev.image.clone(),
+                        width: ev.width,
+                        height: ev.height,
+                        title: ev.label.clone(),
+                    },
+                    None,
+                    cx,
+                );
+            });
 
         let composer_peer = composer_input.clone();
+        let mut last_zoom_rev = input.read(cx).zoom_revision();
         let sub_obs = cx.observe(&input, move |this, ent, cx| {
-            let (val, imgs, len, img_count, explicit_lines) = {
+            let (val, imgs, len, img_count, explicit_lines, zoom_rev) = {
                 let inp = ent.read(cx);
                 let val = inp.value().to_string();
                 let imgs = inp.images().to_vec();
                 let len = val.len();
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
                 let explicit_lines = val.matches('\n').count() + 1;
-                (val, imgs, len, img_count, explicit_lines)
+                (val, imgs, len, img_count, explicit_lines, inp.zoom_revision())
             };
             let synced =
                 composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = false;
+            let mut size_changed = zoom_rev != last_zoom_rev;
+            last_zoom_rev = zoom_rev;
             let mut explicit_lines_changed = false;
             let mut mb_ent = None;
             let mut cur_item_id = None;
@@ -2635,18 +2900,20 @@ impl ChatView {
         });
 
         let inline_peer = input.clone();
+        let mut last_composer_zoom_rev = composer_input.read(cx).zoom_revision();
         let sub_composer_obs = cx.observe(&composer_input, move |this, ent, cx| {
-            let (val, imgs, len, img_count, explicit_lines) = {
+            let (val, imgs, len, img_count, explicit_lines, zoom_rev) = {
                 let inp = ent.read(cx);
                 let val = inp.value().to_string();
                 let imgs = inp.images().to_vec();
                 let len = val.len();
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
                 let explicit_lines = val.matches('\n').count() + 1;
-                (val, imgs, len, img_count, explicit_lines)
+                (val, imgs, len, img_count, explicit_lines, inp.zoom_revision())
             };
             let synced = inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = false;
+            let mut size_changed = zoom_rev != last_composer_zoom_rev;
+            last_composer_zoom_rev = zoom_rev;
             let mut explicit_lines_changed = false;
             let mut mb_ent = None;
             let mut cur_item_id = None;
@@ -2767,6 +3034,8 @@ impl ChatView {
             _subscriptions: vec![
                 sub_submit,
                 sub_composer_submit,
+                sub_img,
+                sub_composer_img,
                 sub_obs,
                 sub_composer_obs,
             ],
@@ -4757,8 +5026,12 @@ impl ChatView {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .child(
+                                    .child({
+                                        let click_img = img_data.gpui_image.clone();
+                                        let click_w = img_data.width;
+                                        let click_h = img_data.height;
                                         div()
+                                            .id(("queued-img", item_id))
                                             .w(px(20.))
                                             .h(px(20.))
                                             .rounded(px(4.))
@@ -4766,12 +5039,28 @@ impl ChatView {
                                             .border_1()
                                             .border_color(t.border)
                                             .bg(t.surface)
+                                            .cursor(CursorStyle::PointingHand)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_image_viewer(
+                                                    OpenImageViewerRequested {
+                                                        image: click_img.clone(),
+                                                        width: click_w,
+                                                        height: click_h,
+                                                        title: Some("Queued image".to_string()),
+                                                    },
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }))
                                             .child(
                                                 gpui::img(img_data.gpui_image)
                                                     .w(px(20.))
                                                     .h(px(20.)),
-                                            ),
-                                    )
+                                            )
+                                    })
                                     .when(image_count > 1, |d| {
                                         d.child(
                                             div()
@@ -5282,6 +5571,12 @@ impl Render for ChatView {
 
         div()
             .id("chat-view-root")
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.image_viewer.is_some() {
+                    this.close_image_viewer(Some(window), cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(|_: &CloseWindow, window, _| {
                 window.remove_window();
             })
@@ -5416,5 +5711,8 @@ impl Render for ChatView {
                         d.child(self.render_avatar_popover(pop, cx))
                     }),
             )
+            .when_some(self.image_viewer.as_ref(), |d, viewer| {
+                d.child(viewer.clone())
+            })
     }
 }

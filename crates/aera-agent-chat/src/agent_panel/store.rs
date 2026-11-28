@@ -14,6 +14,7 @@ use crate::acp_registry::{
     install_agent, is_cache_fresh, remove_agent_bin, run_on_tokio,
 };
 use crate::chat_view::{ChatLayoutWidths, ChatView, ConfigMenuOpened, ConfigOptionSelected, RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged};
+use crate::image_viewer::OpenImageViewerRequested;
 use crate::turn_diff::TurnDiffBackend;
 use crate::model::AuthorRole;
 use crate::theme::ChatTheme;
@@ -210,6 +211,7 @@ pub struct AgentSessionStore {
     _auto_update_task: Option<gpui::Task<()>>,
     theme: ChatTheme,
     layout_widths: ChatLayoutWidths,
+    external_image_viewer: bool,
     _chat_subscriptions: Vec<(usize, Subscription)>,
 }
 
@@ -226,6 +228,7 @@ impl std::fmt::Debug for AgentSessionStore {
 impl EventEmitter<ConfigMenuOpened> for AgentSessionStore {}
 impl EventEmitter<ReviewDiffsRequested> for AgentSessionStore {}
 impl EventEmitter<WorkingTreeChanged> for AgentSessionStore {}
+impl EventEmitter<OpenImageViewerRequested> for AgentSessionStore {}
 
 impl AgentSessionStore {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -300,6 +303,7 @@ impl AgentSessionStore {
             _auto_update_task: None,
             theme: ChatTheme::global(cx),
             layout_widths: ChatLayoutWidths::default(),
+            external_image_viewer: false,
             _chat_subscriptions: Vec::new(),
         };
         if has_persistence {
@@ -393,6 +397,17 @@ impl AgentSessionStore {
 
     pub fn theme(&self) -> &ChatTheme {
         &self.theme
+    }
+
+    pub fn set_external_image_viewer(&mut self, external: bool, cx: &mut Context<Self>) {
+        if self.external_image_viewer == external {
+            return;
+        }
+        self.external_image_viewer = external;
+        for sess in &self.sessions {
+            sess.chat
+                .update(cx, |chat, cx| chat.set_external_image_viewer(external, cx));
+        }
     }
 
     pub fn set_theme(&mut self, theme: ChatTheme, cx: &mut Context<Self>) {
@@ -1052,6 +1067,7 @@ impl AgentSessionStore {
                 .with_titlebar(false)
                 .with_theme(chat_theme)
                 .with_layout_widths(layout_widths)
+                .with_external_image_viewer(self.external_image_viewer)
                 .with_working_dir(chat_cwd)
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
                 .with_file_icon_providers(self.file_icon_renderer.clone(), self.file_icon_painter.clone())
@@ -1082,6 +1098,9 @@ impl AgentSessionStore {
         let sub_wt = cx.subscribe(&chat, |_, _, _: &WorkingTreeChanged, cx| {
             cx.emit(WorkingTreeChanged);
         });
+        let sub_img = cx.subscribe(&chat, |_, _, ev: &OpenImageViewerRequested, cx| {
+            cx.emit(ev.clone());
+        });
 
         let now = unix_now_secs();
         let activity_seq = self.bump_activity_seq();
@@ -1106,6 +1125,7 @@ impl AgentSessionStore {
         self._chat_subscriptions.push((id, sub_menu));
         self._chat_subscriptions.push((id, sub_review));
         self._chat_subscriptions.push((id, sub_wt));
+        self._chat_subscriptions.push((id, sub_img));
         cx.notify();
         id
     }
@@ -1138,6 +1158,7 @@ impl AgentSessionStore {
                 .with_titlebar(false)
                 .with_theme(chat_theme)
                 .with_layout_widths(layout_widths)
+                .with_external_image_viewer(self.external_image_viewer)
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
                 .with_file_icon_providers(self.file_icon_renderer.clone(), self.file_icon_painter.clone())
                 .with_saved_config_options(saved_config)
@@ -1168,6 +1189,9 @@ impl AgentSessionStore {
         let sub_wt = cx.subscribe(&chat, |_, _, _: &WorkingTreeChanged, cx| {
             cx.emit(WorkingTreeChanged);
         });
+        let sub_img = cx.subscribe(&chat, |_, _, ev: &OpenImageViewerRequested, cx| {
+            cx.emit(ev.clone());
+        });
 
         let now = unix_now_secs();
         let activity_seq = self.bump_activity_seq();
@@ -1192,6 +1216,7 @@ impl AgentSessionStore {
         self._chat_subscriptions.push((id, sub_menu));
         self._chat_subscriptions.push((id, sub_review));
         self._chat_subscriptions.push((id, sub_wt));
+        self._chat_subscriptions.push((id, sub_img));
         cx.notify();
         id
     }
@@ -1265,6 +1290,8 @@ impl AgentSessionStore {
                     .with_titlebar(false)
                     .with_theme(chat_theme)
                     .with_layout_widths(layout_widths)
+                    .with_external_image_viewer(self.external_image_viewer)
+                .with_external_image_viewer(self.external_image_viewer)
                     .with_turn_diff_backend(self.turn_diff_backend.clone())
                     .with_file_icon_providers(self.file_icon_renderer.clone(), self.file_icon_painter.clone())
                     .with_saved_config_options(saved_config)
@@ -1290,6 +1317,8 @@ impl AgentSessionStore {
                     .with_titlebar(false)
                     .with_theme(chat_theme)
                     .with_layout_widths(layout_widths)
+                    .with_external_image_viewer(self.external_image_viewer)
+                .with_external_image_viewer(self.external_image_viewer)
                     .with_working_dir(chat_cwd)
                     .with_turn_diff_backend(self.turn_diff_backend.clone())
                     .with_file_icon_providers(self.file_icon_renderer.clone(), self.file_icon_painter.clone())
@@ -1324,6 +1353,9 @@ impl AgentSessionStore {
         let sub_wt = cx.subscribe(&chat, |_, _, _: &WorkingTreeChanged, cx| {
             cx.emit(WorkingTreeChanged);
         });
+        let sub_img = cx.subscribe(&chat, |_, _, ev: &OpenImageViewerRequested, cx| {
+            cx.emit(ev.clone());
+        });
 
         let activity_seq = self.bump_activity_seq();
         self.sessions.push(AgentSession {
@@ -1347,6 +1379,7 @@ impl AgentSessionStore {
         self._chat_subscriptions.push((id, sub_menu));
         self._chat_subscriptions.push((id, sub_review));
         self._chat_subscriptions.push((id, sub_wt));
+        self._chat_subscriptions.push((id, sub_img));
         cx.notify();
         id
     }

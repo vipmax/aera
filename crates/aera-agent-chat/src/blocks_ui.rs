@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, Focusable, FontWeight,
-    HighlightStyle, Hsla, MouseButton, SharedString, StyledText, div, font, img, prelude::*,
-    pulsating_between, px, svg,
+    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, CursorStyle, Focusable,
+    FontWeight, HighlightStyle, Hsla, MouseButton, SharedString, StyledText, div, font, img,
+    prelude::*, pulsating_between, px, svg,
 };
 
 use crate::aura::{AURA_BREATHE_DURATION_MS, render_agent_aura_with_fade};
@@ -21,6 +21,7 @@ use crate::chat_view::{
     CachedCodeBlock, CachedTableBlock, CachedTableCell, CachedTextBlock, ChatView, ClearSelection,
     ReviewDiffsRequested, StickyAvatarState,
 };
+use crate::image_viewer::OpenImageViewerRequested;
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
 use crate::quote::{
     InlineQuoteDraft, compute_text_split_plan, extract_focused_quote, slice_highlights_for_segment,
@@ -30,7 +31,12 @@ use crate::selection::{
     ResolvedSelection, SelectableText, TrackQuoteBounds, TrackRowBounds,
     parse_markdown_inline_with_links_streaming_themed,
 };
-use crate::text_input::{INLINE_IMAGE_FALLBACK_SIZE, build_inline_image_container, fit_inline_image_size};
+use crate::text_input::{
+    INLINE_IMAGE_FALLBACK_SIZE, INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE,
+    INLINE_ZOOM_STEP, build_inline_image_container, compute_inline_zoom_bounds,
+    fit_inline_image_size, inline_zoom_factor_from_pinch, inline_zoom_factor_from_scroll,
+    render_inline_image_zoom_pill, scaled_inline_image_size,
+};
 use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 
 const READ_PILL_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9 2.5 V5.5 H12 M6.2 8.2 H10.2 M6.2 10.8 H9.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -276,7 +282,7 @@ impl ChatView {
             BlockKind::ToolCall => self.render_tool_call(idx, item, cx),
             BlockKind::Thought => self.render_thought(idx, item, cx),
             BlockKind::Plan => self.render_plan_block(item),
-            BlockKind::Image => self.render_image_block(item),
+            BlockKind::Image => self.render_image_block(item, cx),
             BlockKind::EditedFiles => self.render_edited_files_card(item, cx),
             BlockKind::Loading => div()
                 .text_size(px(13.5))
@@ -2113,12 +2119,26 @@ fn tool_pill_icon_svg(kind: &str) -> &'static [u8] {
 }
 
 impl ChatView {
-    fn render_image_block(&self, item: &ChatBlockItem) -> AnyElement {
+    fn render_image_block(&self, item: &ChatBlockItem, cx: &mut Context<Self>) -> AnyElement {
         let Some(image) = &item.image else {
             return div().into_any_element();
         };
+        let item_id = item.id;
         let (w, h) = item.image_size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
-        let (disp_w, disp_h) = fit_inline_image_size(w, h);
+        let (base_w, base_h) = fit_inline_image_size(w, h);
+        let avail_w = self.inline_image_avail_width();
+        let (min_z, max_z) = compute_inline_zoom_bounds(base_w, base_h, w, h, avail_w);
+        let zoom = self.inline_image_zoom(item_id).clamp(min_z, max_z);
+        let (disp_w, disp_h) = scaled_inline_image_size(w, h, zoom, avail_w);
+        let can_zoom_out = zoom > min_z + 0.01;
+        let can_zoom_in = zoom < max_z - 0.01;
+        let group_name: SharedString = format!("chat-img-grp-{item_id}").into();
+        let click_img = image.clone();
+        let (raw_w, raw_h) = item.image_size.unwrap_or((0, 0));
+        let title = match item.author {
+            AuthorRole::User => "User image",
+            AuthorRole::Agent => "Agent image",
+        };
 
         build_inline_image_container(
             image.clone(),
@@ -2127,6 +2147,70 @@ impl ChatView {
             self.theme.border,
             self.theme.surface,
         )
+        .id(("chat-img", item_id))
+        .group(group_name.clone())
+        .on_pinch(cx.listener(move |this, ev: &gpui::PinchEvent, _, cx| {
+            if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
+                cx.stop_propagation();
+                this.zoom_inline_image_by(item_id, factor, INLINE_ZOOM_SNAP_GESTURE, cx);
+            }
+        }))
+        .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
+            if let Some(factor) = inline_zoom_factor_from_scroll(ev) {
+                cx.stop_propagation();
+                this.zoom_inline_image_by(item_id, factor, INLINE_ZOOM_SNAP_GESTURE, cx);
+            }
+        }))
+        .child(
+            div()
+                .id(("chat-img-open", item_id))
+                .absolute()
+                .inset_0()
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_image_viewer(
+                        OpenImageViewerRequested {
+                            image: click_img.clone(),
+                            width: raw_w,
+                            height: raw_h,
+                            title: Some(title.to_string()),
+                        },
+                        Some(window),
+                        cx,
+                    );
+                })),
+        )
+        .when(disp_w >= 84.0, |d| {
+            d.child(render_inline_image_zoom_pill(
+                "chat-img-zoom-pill",
+                item_id,
+                group_name,
+                zoom,
+                can_zoom_out,
+                can_zoom_in,
+                &self.theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.zoom_inline_image_by(
+                        item_id,
+                        1.0 / INLINE_ZOOM_STEP,
+                        INLINE_ZOOM_SNAP_CLICK,
+                        cx,
+                    );
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    this.reset_inline_image_zoom(item_id, cx);
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    this.zoom_inline_image_by(
+                        item_id,
+                        INLINE_ZOOM_STEP,
+                        INLINE_ZOOM_SNAP_CLICK,
+                        cx,
+                    );
+                }),
+            ))
+        })
         .into_any_element()
     }
 

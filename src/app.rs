@@ -278,6 +278,8 @@ pub struct AeraApp {
     pub(crate) editor_panels: [Option<Entity<MultiBufferView>>; 3],
     pub(crate) global_searches: [Option<GlobalSearchState>; 3],
     review_state: Option<ReviewState>,
+    image_viewer: Option<Entity<aera_agent_chat::ImageViewerModal>>,
+    image_viewer_sub: Option<gpui::Subscription>,
     commit_diff: Option<CommitDiffState>,
     commit_diff_generation: u64,
     history: HistoryState,
@@ -419,6 +421,13 @@ impl AeraApp {
             },
         )
         .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::OpenImageViewerRequested, cx| {
+                this.open_image_viewer(ev.clone(), cx);
+            },
+        )
+        .detach();
 
         let repo_root = project_path.as_deref().and_then(crate::git::find_repo_root);
         let empty_mb = MultiBuffer::new();
@@ -433,6 +442,7 @@ impl AeraApp {
         ChatTheme::set_global(chat_theme.clone(), cx);
         let layout_widths = settings.chat_layout_widths();
         agent_store.update(cx, |store, cx| {
+            store.set_external_image_viewer(true, cx);
             store.set_theme(chat_theme, cx);
             store.set_layout_widths(layout_widths, cx);
         });
@@ -630,6 +640,8 @@ impl AeraApp {
             editor_panels: [None, None, None],
             global_searches: [None, None, None],
             review_state: None,
+            image_viewer: None,
+            image_viewer_sub: None,
             commit_diff: None,
             commit_diff_generation: 0,
             history,
@@ -1616,6 +1628,10 @@ impl AeraApp {
         let chat_theme = chat_theme_from(self.theme, mb_theme);
         ChatTheme::set_global(chat_theme.clone(), cx);
         let layout_widths = self.settings.chat_layout_widths();
+        if let Some(viewer) = &self.image_viewer {
+            let theme_for_viewer = chat_theme.clone();
+            viewer.update(cx, |v, cx| v.set_theme(theme_for_viewer, cx));
+        }
         self.agent_store.update(cx, |store, cx| {
             store.set_theme(chat_theme, cx);
             store.set_layout_widths(layout_widths, cx);
@@ -2804,6 +2820,37 @@ impl AeraApp {
             }
         }
         row
+    }
+
+    fn open_image_viewer(
+        &mut self,
+        req: aera_agent_chat::OpenImageViewerRequested,
+        cx: &mut Context<Self>,
+    ) {
+        let chat_theme = self.agent_store.read(cx).theme().clone();
+        let viewer = cx.new(|cx| aera_agent_chat::ImageViewerModal::new(req, chat_theme, cx));
+        let sub = cx.subscribe(&viewer, |this, _, _: &aera_agent_chat::ImageViewerClosed, cx| {
+            this.image_viewer = None;
+            this.image_viewer_sub = None;
+            cx.notify();
+        });
+        self.image_viewer = Some(viewer);
+        self.image_viewer_sub = Some(sub);
+        cx.notify();
+    }
+
+    fn close_image_viewer(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(viewer) = self.image_viewer.take() else {
+            return;
+        };
+        self.image_viewer_sub = None;
+        if let Some(win) = window {
+            let prev = viewer.update(cx, |v, _| v.previous_focus.take());
+            if let Some(prev) = prev {
+                win.focus(&prev, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn open_review_diffs(
@@ -5665,7 +5712,10 @@ impl Render for AeraApp {
             .key_context(KEY_CONTEXT)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    if this.project_popover_open {
+                    if this.image_viewer.is_some() {
+                        this.close_image_viewer(Some(window), cx);
+                        cx.stop_propagation();
+                    } else if this.project_popover_open {
                         let had_focus = this
                             .project_path_input
                             .read(cx)
@@ -5779,6 +5829,9 @@ impl Render for AeraApp {
             })
             .when_some(popover_element, gpui::ParentElement::child)
             .when_some(context_menu_element, gpui::ParentElement::child)
+            .when_some(self.image_viewer.as_ref(), |root, viewer| {
+                root.child(viewer.clone())
+            })
     }
 }
 

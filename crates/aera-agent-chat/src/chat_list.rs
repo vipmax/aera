@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
@@ -40,7 +40,7 @@ impl std::fmt::Debug for ChatList {
 }
 
 #[derive(Clone)]
-pub struct ChatListState(Rc<RefCell<StateInner>>);
+pub struct ChatListState(Rc<RefCell<StateInner>>, Rc<Cell<Bounds<Pixels>>>);
 
 impl std::fmt::Debug for ChatListState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,19 +90,22 @@ impl std::fmt::Debug for ChatListPrepaintState {
 
 impl ChatListState {
     pub fn new(item_count: usize, alignment: ListAlignment, overdraw: Pixels) -> Self {
-        let state = Self(Rc::new(RefCell::new(StateInner {
-            items: Vec::with_capacity(item_count),
-            prefix_heights: Vec::with_capacity(item_count + 1),
-            heights_dirty: true,
-            default_height: px(0.),
-            last_bounds: None,
-            scroll_anchor: None,
-            pending_anchor_clamp: false,
-            pending_reveal: None,
-            alignment,
-            overdraw,
-            scroll_handler: None,
-        })));
+        let state = Self(
+            Rc::new(RefCell::new(StateInner {
+                items: Vec::with_capacity(item_count),
+                prefix_heights: Vec::with_capacity(item_count + 1),
+                heights_dirty: true,
+                default_height: px(0.),
+                last_bounds: None,
+                scroll_anchor: None,
+                pending_anchor_clamp: false,
+                pending_reveal: None,
+                alignment,
+                overdraw,
+                scroll_handler: None,
+            })),
+            Rc::new(Cell::new(Bounds::default())),
+        );
         state.splice(0..0, item_count);
         state
     }
@@ -255,7 +258,7 @@ impl ChatListState {
     }
 
     pub fn viewport_bounds(&self) -> Bounds<Pixels> {
-        self.0.borrow().last_bounds.unwrap_or_default()
+        self.1.get()
     }
 }
 
@@ -544,6 +547,7 @@ impl Element for ChatList {
             }
         }
         s.last_bounds = Some(bounds);
+        self.state.1.set(bounds);
 
         let reveal_ix = s.pending_reveal.take();
         if let Some(ix) = reveal_ix

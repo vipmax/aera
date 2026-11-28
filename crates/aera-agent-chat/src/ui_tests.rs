@@ -4656,3 +4656,601 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
         );
     });
 }
+
+
+#[gpui::test]
+fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
+    cx: &mut TestAppContext,
+) {
+    use crate::image_viewer::ZoomMode;
+    use std::io::Cursor;
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let img = image::RgbaImage::from_pixel(2400, 1800, image::Rgba([45, 130, 210, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+
+    // 1. Insert into PromptInput and verify clicking "x" removes without opening viewer.
+    let first_bounds = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+            });
+        });
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        crate::text_input::take_recorded_image_bounds()[0]
+    });
+
+    let rm_pt = gpui::point(first_bounds.right() - px(10.), first_bounds.top() + px(10.));
+    cx.simulate_click(rm_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        assert!(v.image_viewer.is_none(), "clicking remove must not open viewer");
+        assert!(v.input_state.read(cx).images().is_empty(), "image should be removed");
+    });
+
+    // 2. Re-insert and click the thumbnail body to open the viewer.
+    let thumb_bounds = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+            });
+        });
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        crate::text_input::take_recorded_image_bounds()[0]
+    });
+
+    cx.simulate_click(thumb_bounds.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let viewer = view.read_with(cx, |v, _| {
+        v.image_viewer.clone().expect("viewer should be open")
+    });
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.natural_size(), (1568, 1176));
+        assert_eq!(m.zoom_mode(), ZoomMode::Fit);
+        assert!(m.current_scale() < 1.0);
+    });
+
+    // 3. Keyboard zoom: +, -, 1 (1:1), 0 (Fit), and Cmd+C copy.
+    cx.simulate_keystrokes("=");
+    viewer.read_with(cx, |m, _| {
+        assert!(matches!(m.zoom_mode(), ZoomMode::Custom(_)));
+    });
+    cx.simulate_keystrokes("1");
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.zoom_mode(), ZoomMode::Custom(1.0));
+    });
+
+    // Drag to pan while at 1:1 (1200x900 > default test window stage).
+    let drag_start = gpui::point(px(300.), px(300.));
+    let drag_end = gpui::point(px(360.), px(330.));
+    cx.simulate_mouse_down(drag_start, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_move(drag_end, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_up(drag_end, gpui::MouseButton::Left, gpui::Modifiers::default());
+    viewer.read_with(cx, |m, _| {
+        assert!(m.pan().x.abs() > 1.0 || m.pan().y.abs() > 1.0, "drag should pan zoomed image");
+    });
+
+    // Scroll wheel zooms around cursor.
+    let before_scroll_scale = viewer.read_with(cx, |m, _| m.current_scale());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: gpui::point(px(380.), px(320.)),
+        delta: gpui::ScrollDelta::Lines(gpui::point(0.0, 2.0)),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    viewer.read_with(cx, |m, _| {
+        assert!(m.current_scale() > before_scroll_scale, "scroll up should zoom in");
+    });
+
+    // Copy image to clipboard.
+    cx.simulate_keystrokes("cmd-c");
+    viewer.read_with(cx, |m, _| {
+        assert!(m.is_copied());
+    });
+    let clip = cx.update(|_, cx| cx.read_from_clipboard()).expect("clipboard item");
+    assert!(matches!(
+        clip.entries().first(),
+        Some(gpui::ClipboardEntry::Image(_))
+    ));
+
+    // Reset to Fit with "0" then close with Escape.
+    cx.simulate_keystrokes("0");
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.zoom_mode(), ZoomMode::Fit);
+        assert_eq!(m.pan(), gpui::Point::default());
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.image_viewer.is_none(), "Escape should close image viewer");
+    });
+}
+
+#[gpui::test]
+fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppContext) {
+    use crate::image_viewer::OpenImageViewerRequested;
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+
+    let img = image::RgbaImage::from_pixel(800, 600, image::Rgba([210, 90, 60, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+
+    let chat_img_bounds = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+            });
+            v.submit_input(cx);
+        });
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let bounds = crate::text_input::take_recorded_image_bounds();
+        assert_eq!(bounds.len(), 1);
+        bounds[0]
+    });
+
+    // Click submitted chat image -> opens fallback modal.
+    cx.simulate_click(chat_img_bounds.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, cx| {
+        let viewer = v.image_viewer.as_ref().expect("chat image should open viewer");
+        assert_eq!(viewer.read(cx).natural_size(), (800, 600));
+    });
+
+    // Clicking backdrop outside the image frame closes the modal.
+    cx.simulate_click(gpui::point(px(16.), px(120.)), gpui::Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.image_viewer.is_none(), "clicking backdrop should close viewer");
+    });
+
+    // External mode emits OpenImageViewerRequested instead of opening local viewer.
+    let captured: Arc<Mutex<Vec<OpenImageViewerRequested>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_ref = captured.clone();
+    let _sub = cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_external_image_viewer(true, cx);
+        });
+        cx.subscribe(&view, move |_, ev: &OpenImageViewerRequested, _| {
+            captured_ref.lock().expect("lock").push(ev.clone());
+        })
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_click(chat_img_bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.image_viewer.is_none(), "external mode must not open local modal");
+    });
+    let events = captured.lock().expect("lock");
+    assert_eq!(events.len(), 1);
+    assert_eq!((events[0].width, events[0].height), (800, 600));
+}
+
+
+#[gpui::test]
+fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut TestAppContext) {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+    };
+    use std::io::Cursor;
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
+        v
+    });
+
+    let img = image::RgbaImage::from_pixel(640, 480, image::Rgba([60, 140, 220, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+
+    // Seed several earlier messages so list is scrollable, plus an image and a following reply.
+    let (img_item_id, follow_ix) = cx.update(|window, cx| {
+        let res = view.update(cx, |v, cx| {
+            let sid = SessionId::new("s-inline-zoom");
+            for i in 0..8 {
+                let (_, mut ops) = v.model.begin_user_parts_and_agent_turn(&[
+                    text_input::PromptPart::Text(format!("Earlier message #{i} with enough lines\nline 2\nline 3")),
+                ]);
+                ops.extend(v.model.apply_acp_notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(format!("Earlier reply #{i}\nmore text\nthird line")),
+                    ))),
+                )));
+                ops.extend(v.model.finish_acp_turn("end_turn"));
+                v.apply_ops(ops);
+            }
+
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+            });
+            v.submit_input(cx);
+            let ops = v.model.apply_acp_notification(SessionNotification::new(
+                sid,
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("Message below the image"),
+                ))),
+            ));
+            v.apply_ops(ops);
+            let finish_ops = v.model.finish_acp_turn("end_turn");
+            v.apply_ops(finish_ops);
+            let img_id = v
+                .model
+                .items
+                .iter()
+                .rev()
+                .find(|b| b.kind == crate::model::BlockKind::Image)
+                .expect("image item")
+                .id;
+            let follow_ix = v.model.items.len() - 1;
+            (img_id, follow_ix)
+        });
+        window.draw(cx).clear(cx);
+        res
+    });
+
+    let (base_bounds, _follow_row_before) = cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let img_b = crate::text_input::take_recorded_image_bounds()
+            .pop()
+            .expect("image bounds");
+        let row_b = view.read(cx).row_bounds(follow_ix).expect("follow row bounds");
+        (img_b, row_b)
+    });
+
+    // 1. Plain ScrollEvent over the image scrolls the chat list and does NOT zoom the image.
+    let scroll_top_before = view.read_with(cx, |v, _| v.list_state.logical_scroll_top());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: base_bounds.center(),
+        delta: gpui::ScrollDelta::Lines(gpui::point(0.0, 2.0)),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let after_plain_scroll = crate::text_input::take_recorded_image_bounds()
+            .pop()
+            .expect("image bounds after plain scroll");
+        assert!(
+            (f32::from(after_plain_scroll.size.width) - f32::from(base_bounds.size.width)).abs() <= 1.0,
+            "plain scroll must not zoom inline image"
+        );
+        let v = view.read(cx);
+        assert!(
+            (v.inline_image_zoom(img_item_id) - 1.0).abs() < 0.001,
+            "plain scroll must keep zoom at 1.0"
+        );
+        assert_ne!(
+            v.list_state.logical_scroll_top(),
+            scroll_top_before,
+            "plain scroll over image must scroll chat list"
+        );
+        // Scroll back to bottom so the image and following row are both in view.
+        view.update(cx, |v, _| v.scroll_to_end());
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+    });
+
+    let (img_before_zoom, follow_before_zoom) = cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        (
+            crate::text_input::take_recorded_image_bounds()
+                .pop()
+                .expect("img bounds"),
+            view.read(cx).row_bounds(follow_ix).expect("follow row"),
+        )
+    });
+
+    // 2. Cmd+Scroll over the image zooms it in place and pushes the following message row down.
+    cx.simulate_event(gpui::ScrollEvent {
+        position: img_before_zoom.center(),
+        delta: gpui::ScrollDelta::Lines(gpui::point(0.0, 3.0)),
+        modifiers: gpui::Modifiers {
+            platform: true,
+            ..gpui::Modifiers::default()
+        },
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    let (img_after_cmd_scroll, follow_after_cmd_scroll) = cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        (
+            crate::text_input::take_recorded_image_bounds()
+                .pop()
+                .expect("zoomed img bounds"),
+            view.read(cx).row_bounds(follow_ix).expect("follow row after zoom"),
+        )
+    });
+
+    assert!(
+        img_after_cmd_scroll.size.width > img_before_zoom.size.width + px(20.),
+        "Cmd+Scroll should widen inline image: before={:?}, after={:?}",
+        img_before_zoom.size,
+        img_after_cmd_scroll.size
+    );
+    assert!(
+        img_after_cmd_scroll.size.height > img_before_zoom.size.height + px(15.),
+        "Cmd+Scroll should heighten inline image: before={:?}, after={:?}",
+        img_before_zoom.size,
+        img_after_cmd_scroll.size
+    );
+    assert!(
+        follow_after_cmd_scroll.origin.y > follow_before_zoom.origin.y + px(10.)
+            || img_after_cmd_scroll.origin.y < img_before_zoom.origin.y - px(10.),
+        "growing inline image should remeasure chat list layout cleanly"
+    );
+
+    // 3. Trackpad PinchEvent zooms further.
+    let zoom_before_pinch = view.read_with(cx, |v, _| v.inline_image_zoom(img_item_id));
+    cx.simulate_event(gpui::PinchEvent {
+        position: img_after_cmd_scroll.center(),
+        delta: 0.25,
+        modifiers: gpui::Modifiers::default(),
+        phase: gpui::TouchPhase::Moved,
+    });
+    let img_after_pinch = cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        crate::text_input::take_recorded_image_bounds()
+            .pop()
+            .expect("pinched img bounds")
+    });
+    let zoom_after_pinch = view.read_with(cx, |v, _| v.inline_image_zoom(img_item_id));
+    assert!(zoom_after_pinch > zoom_before_pinch);
+
+    // 4. Clicking the {pct}% reset pill restores 100% size without opening ImageViewerModal.
+    let reset_pt = gpui::point(
+        img_after_pinch.right() - px(44.),
+        img_after_pinch.bottom() - px(17.),
+    );
+    cx.simulate_click(reset_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let (img_after_reset, follow_row_after_reset) = cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        (
+            crate::text_input::take_recorded_image_bounds()
+                .pop()
+                .expect("reset img bounds"),
+            view.read(cx).row_bounds(follow_ix).expect("follow row after reset"),
+        )
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.image_viewer.is_none(), "zoom pill click must not open modal");
+        assert!(
+            (v.inline_image_zoom(img_item_id) - 1.0).abs() < 0.001,
+            "reset pill should restore zoom to 1.0"
+        );
+    });
+    assert!(
+        (f32::from(img_after_reset.size.width) - f32::from(base_bounds.size.width)).abs() <= 1.0,
+        "reset should restore base image width: base={:?}, reset={:?}",
+        base_bounds.size,
+        img_after_reset.size
+    );
+    assert!(
+        (f32::from(follow_row_after_reset.origin.y) - f32::from(follow_before_zoom.origin.y)).abs() <= 2.0,
+        "reset should restore following row y: before={:?}, after={:?}",
+        follow_before_zoom.origin.y,
+        follow_row_after_reset.origin.y
+    );
+
+    // 4b. Hovering reveals pill and clicking + then - zooms in and snaps back to 1.0.
+    let plus_pt = gpui::point(
+        img_after_reset.right() - px(17.),
+        img_after_reset.bottom() - px(17.),
+    );
+    cx.simulate_mouse_move(plus_pt, None, gpui::Modifiers::default());
+    cx.simulate_click(plus_pt, gpui::Modifiers::default());
+    let img_after_plus = cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        crate::text_input::take_recorded_image_bounds()
+            .pop()
+            .expect("img bounds after +")
+    });
+    let zoom_after_plus = view.read_with(cx, |v, _| v.inline_image_zoom(img_item_id));
+    assert!(
+        (zoom_after_plus - 1.25).abs() < 0.02,
+        "+ pill click should step zoom to ~1.25, got {zoom_after_plus}"
+    );
+    assert!(img_after_plus.size.width > img_after_reset.size.width + px(20.));
+
+    let minus_pt = gpui::point(
+        img_after_plus.right() - px(74.),
+        img_after_plus.bottom() - px(17.),
+    );
+    cx.simulate_mouse_move(minus_pt, None, gpui::Modifiers::default());
+    cx.simulate_click(minus_pt, gpui::Modifiers::default());
+    let img_after_minus = cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        crate::text_input::take_recorded_image_bounds()
+            .pop()
+            .expect("img bounds after -")
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.image_viewer.is_none(), "pill buttons must not open modal");
+        assert!(
+            (v.inline_image_zoom(img_item_id) - 1.0).abs() < 0.001,
+            "- pill click from 1.25 should snap back to 1.0"
+        );
+    });
+    let _ = img_after_minus;
+
+    // 5. Clicking the image body still opens ImageViewerModal.
+    cx.simulate_click(img_after_reset.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, cx| {
+        let viewer = v.image_viewer.as_ref().expect("image body click opens modal");
+        assert_eq!(viewer.read(cx).natural_size(), (640, 480));
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
+    cx: &mut TestAppContext,
+) {
+    use std::io::Cursor;
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
+        v
+    });
+
+    let img = image::RgbaImage::from_pixel(400, 300, image::Rgba([90, 180, 120, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+
+    let (thumb_before, composer_h_before, img_id) = cx.update(|window, cx| {
+        let img_id = view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+                input.images()[0].id
+            })
+        });
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let bounds = crate::text_input::take_recorded_image_bounds()[0];
+        let comp_h = view.read(cx).row_bounds(0).expect("composer row bounds").size.height;
+        (bounds, comp_h, img_id)
+    });
+
+    // 1. Pinch-to-zoom inside PromptInput enlarges the thumbnail and composer row without opening modal.
+    cx.simulate_event(gpui::PinchEvent {
+        position: thumb_before.center(),
+        delta: 0.4,
+        modifiers: gpui::Modifiers::default(),
+        phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    let (thumb_after_pinch, composer_h_after) = cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let bounds = crate::text_input::take_recorded_image_bounds()[0];
+        let comp_h = view.read(cx).row_bounds(0).expect("composer row bounds").size.height;
+        (bounds, comp_h)
+    });
+
+    assert!(
+        thumb_after_pinch.size.width > thumb_before.size.width + px(30.),
+        "pinch should grow prompt thumbnail: before={:?}, after={:?}",
+        thumb_before.size,
+        thumb_after_pinch.size
+    );
+    assert!(
+        composer_h_after > composer_h_before + px(20.),
+        "composer row should remeasure taller: before={:?}, after={:?}",
+        composer_h_before,
+        composer_h_after
+    );
+    view.read_with(cx, |v, cx| {
+        assert!(v.image_viewer.is_none());
+        assert!(v.input_state.read(cx).image_zoom(img_id) > 1.2);
+    });
+
+    // 2. Clicking reset pill on prompt thumbnail restores 100% without opening modal.
+    let reset_pt = gpui::point(
+        thumb_after_pinch.right() - px(44.),
+        thumb_after_pinch.bottom() - px(17.),
+    );
+    cx.simulate_click(reset_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let thumb_after_reset = cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        crate::text_input::take_recorded_image_bounds()[0]
+    });
+    view.read_with(cx, |v, cx| {
+        assert!(v.image_viewer.is_none());
+        assert!((v.input_state.read(cx).image_zoom(img_id) - 1.0).abs() < 0.001);
+    });
+    assert!(
+        (f32::from(thumb_after_reset.size.width) - f32::from(thumb_before.size.width)).abs() <= 1.0
+    );
+
+    // 3. Clicking the thumbnail body still opens ImageViewerModal.
+    cx.simulate_click(thumb_after_reset.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.image_viewer.is_some());
+    });
+}
