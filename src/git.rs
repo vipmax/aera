@@ -4,9 +4,11 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use aera_multibuffer::{
-    Buffer, DiffHunk, DiffLine, DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer,
+    Buffer, DiffHunk, DiffLineKind, DiffLineMeta, Excerpt, FileDiffStatus, FileDiskState,
+    MultiBuffer,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +105,10 @@ pub fn load_repo_snapshot_for_target(
         ComparisonTarget::Branch(branch) => read_branch_diff_bytes(repo_root, branch),
     };
     let ignored = query_check_ignore(repo_root, &raw_bytes);
-    let (multi_buffer, files) = parse_diff_bytes(&raw_bytes, &ignored, false);
+    let (mut multi_buffer, files) = parse_diff_bytes(&raw_bytes, &ignored, false);
+    if matches!(target, ComparisonTarget::WorkingTree) {
+        attach_working_tree_disk_metadata(repo_root, &mut multi_buffer);
+    }
     GitRepoSnapshot {
         files,
         multi_buffer,
@@ -376,8 +381,9 @@ pub fn load_file_diff(repo_root: &Path, rel_path: &str, collapsed: bool) -> Sing
     }
 
     let (mut mb, mut files) = parse_diff_bytes(&raw_bytes, &HashSet::new(), collapsed);
-    let buffers = mb.buffers.drain().map(|(_, buf)| buf).collect();
-    let excerpts = std::mem::take(&mut mb.excerpts);
+    attach_working_tree_disk_metadata(repo_root, &mut mb);
+    let buffers = mb.take_all_buffers();
+    let excerpts = mb.excerpts.take_vec();
     let file = files.drain(..).next();
 
     SingleFileDiff {
@@ -529,44 +535,71 @@ fn query_check_ignore(repo_path: &Path, raw_bytes: &[u8]) -> HashSet<String> {
 
 struct CurrentFile {
     display_path: String,
+    path_arc: Arc<str>,
     status: FileDiffStatus,
     change_status: GitChangeStatus,
     additions: usize,
     deletions: usize,
     in_hunk: bool,
-    lines: Vec<String>,
+    total_lines: usize,
     hunks: Vec<DiffHunk>,
-    cur_hunk_lines: Vec<DiffLine>,
+    cur_hunk_text: String,
+    cur_hunk_metas: Vec<DiffLineMeta>,
     cur_old_range: std::ops::Range<usize>,
     cur_new_range: std::ops::Range<usize>,
 }
 
 impl CurrentFile {
     fn new(display_path: String) -> Self {
+        let path_arc: Arc<str> = Arc::from(display_path.as_str());
         Self {
             display_path,
+            path_arc,
             status: FileDiffStatus::Modified,
             change_status: GitChangeStatus::Modified,
             additions: 0,
             deletions: 0,
             in_hunk: false,
-            lines: Vec::new(),
+            total_lines: 0,
             hunks: Vec::new(),
-            cur_hunk_lines: Vec::new(),
+            cur_hunk_text: String::new(),
+            cur_hunk_metas: Vec::new(),
             cur_old_range: 0..0,
             cur_new_range: 0..0,
         }
     }
 
+    fn push_hunk_line(
+        &mut self,
+        kind: DiffLineKind,
+        text: &str,
+        old_lineno: Option<usize>,
+        new_lineno: Option<usize>,
+    ) {
+        let start = self.cur_hunk_text.len();
+        self.cur_hunk_text.push_str(text);
+        let end = self.cur_hunk_text.len();
+        self.cur_hunk_metas.push(DiffLineMeta::new(
+            kind,
+            start..end,
+            old_lineno,
+            new_lineno,
+            None,
+        ));
+        self.total_lines += 1;
+    }
+
     fn flush_hunk(&mut self) {
-        if !self.cur_hunk_lines.is_empty() {
-            let mut lines = std::mem::take(&mut self.cur_hunk_lines);
-            aera_multibuffer::process_word_diffs(&mut lines);
-            self.hunks.push(DiffHunk {
-                old_range: self.cur_old_range.clone(),
-                new_range: self.cur_new_range.clone(),
-                lines,
-            });
+        if !self.cur_hunk_metas.is_empty() {
+            let text = std::mem::take(&mut self.cur_hunk_text);
+            let mut metas = std::mem::take(&mut self.cur_hunk_metas);
+            aera_multibuffer::process_word_diffs_flat(&text, &mut metas);
+            self.hunks.push(DiffHunk::from_flat(
+                self.cur_old_range.clone(),
+                self.cur_new_range.clone(),
+                Arc::from(text),
+                metas,
+            ));
         }
     }
 
@@ -578,16 +611,16 @@ impl CurrentFile {
     ) {
         self.flush_hunk();
         changed_files.push(GitChangedFile {
-            path: self.display_path.clone(),
+            path: self.display_path,
             status: self.change_status,
             additions: self.additions,
             deletions: self.deletions,
         });
 
-        let buffer = Buffer::new(
-            self.display_path.clone(),
-            self.lines,
+        let buffer = Buffer::new_lazy_diff(
+            Arc::clone(&self.path_arc),
             1,
+            self.total_lines,
             self.additions,
             self.deletions,
         );
@@ -595,13 +628,13 @@ impl CurrentFile {
 
         let mut line_offset = 0usize;
         for (idx, hunk) in self.hunks.into_iter().enumerate() {
-            let hunk_line_count = hunk.lines.len();
+            let hunk_line_count = hunk.line_count();
             let mut excerpt = Excerpt::new(
                 buf_id,
-                self.display_path.clone(),
+                Arc::clone(&self.path_arc),
                 self.status,
                 line_offset..(line_offset + hunk_line_count),
-                Some(hunk),
+                Some(Arc::new(hunk)),
                 idx == 0,
             );
             line_offset += hunk_line_count;
@@ -671,41 +704,26 @@ pub fn parse_diff_bytes(
                 f.change_status = GitChangeStatus::Renamed;
             }
         } else if let Some(added) = line.strip_prefix('+') {
-            let text = added.to_string();
             f.additions += 1;
-            f.lines.push(text.clone());
-            f.cur_hunk_lines.push(DiffLine {
-                kind: DiffLineKind::Added,
-                text,
-                old_lineno: None,
-                new_lineno: Some(new_line_num),
-                word_diff_ranges: None,
-            });
+            f.push_hunk_line(DiffLineKind::Added, added, None, Some(new_line_num));
             new_line_num += 1;
+            f.cur_new_range.end = new_line_num;
         } else if let Some(deleted) = line.strip_prefix('-') {
-            let text = deleted.to_string();
             f.deletions += 1;
-            f.lines.push(text.clone());
-            f.cur_hunk_lines.push(DiffLine {
-                kind: DiffLineKind::Deleted,
-                text,
-                old_lineno: Some(old_line_num),
-                new_lineno: None,
-                word_diff_ranges: None,
-            });
+            f.push_hunk_line(DiffLineKind::Deleted, deleted, Some(old_line_num), None);
             old_line_num += 1;
+            f.cur_old_range.end = old_line_num;
         } else if let Some(ctx) = line.strip_prefix(' ') {
-            let text = ctx.to_string();
-            f.lines.push(text.clone());
-            f.cur_hunk_lines.push(DiffLine {
-                kind: DiffLineKind::Unchanged,
-                text,
-                old_lineno: Some(old_line_num),
-                new_lineno: Some(new_line_num),
-                word_diff_ranges: None,
-            });
+            f.push_hunk_line(
+                DiffLineKind::Unchanged,
+                ctx,
+                Some(old_line_num),
+                Some(new_line_num),
+            );
             old_line_num += 1;
             new_line_num += 1;
+            f.cur_old_range.end = old_line_num;
+            f.cur_new_range.end = new_line_num;
         }
     }
 
@@ -713,6 +731,17 @@ pub fn parse_diff_bytes(
         prev.flush_into(&mut mb, &mut changed_files, default_collapsed);
     }
     (mb, changed_files)
+}
+
+fn attach_working_tree_disk_metadata(repo_root: &Path, mb: &mut MultiBuffer) {
+    mb.base_directory = Some(repo_root.to_path_buf());
+    for arc_buf in mb.buffers.values_mut() {
+        let full_path = repo_root.join(&*arc_buf.file_path);
+        let disk_state = FileDiskState::query(&full_path);
+        let buf = std::sync::Arc::make_mut(arc_buf);
+        buf.full_disk_path = Some(full_path);
+        buf.saved_disk_state = disk_state;
+    }
 }
 
 fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
@@ -1146,7 +1175,7 @@ fn build_text_file_patch(
                 return (0, 0, String::new());
             }
             let (hunk, adds, dels) = aera_multibuffer::compute_diff_hunk(Some(old_str), new_str);
-            if hunk.lines.is_empty() {
+            if hunk.is_empty() {
                 return (0, 0, String::new());
             }
             let mut patch = format!(
@@ -1156,14 +1185,14 @@ fn build_text_file_patch(
                 hunk.new_range.start,
                 hunk.new_range.len(),
             );
-            for line in &hunk.lines {
+            for line in hunk.lines() {
                 match line.kind {
                     DiffLineKind::Added => patch.push('+'),
                     DiffLineKind::Deleted => patch.push('-'),
                     DiffLineKind::Unchanged => patch.push(' '),
                     DiffLineKind::Header => {}
                 }
-                patch.push_str(&line.text);
+                patch.push_str(line.text);
                 patch.push('\n');
             }
             (adds, dels, patch)
@@ -2063,6 +2092,11 @@ index 1234567..89abcdef 100644
         assert_eq!(files[0].deletions, 1);
         assert_eq!(mb.excerpts.len(), 1);
         assert_eq!(mb.total_lines(), 5);
+        let hunk = mb.excerpts[0].hunk.as_ref().expect("hunk exists");
+        assert_eq!(hunk.old_range, 1..4);
+        assert_eq!(hunk.new_range, 1..5);
+        let buf = mb.buffer(mb.excerpts[0].buffer_id).expect("buf exists");
+        assert!(!buf.is_full_file);
     }
 
     #[test]
@@ -2080,14 +2114,12 @@ index 1234567..89abcdef 100644
 ";
         let (mb, _) = parse_diff_bytes(diff, &HashSet::new(), false);
         let hunk = mb.excerpts[0].hunk.as_ref().expect("hunk exists");
-        let del = &hunk.lines[1];
-        let add = &hunk.lines[2];
-        let del_ranges = del.word_diff_ranges.as_ref().expect("del word diff ranges");
-        let add_ranges = add.word_diff_ranges.as_ref().expect("add word diff ranges");
-        assert_eq!(del_ranges.len(), 1);
-        assert_eq!(add_ranges.len(), 1);
-        assert_eq!(&del.text[del_ranges[0].clone()], "count");
-        assert_eq!(&add.text[add_ranges[0].clone()], "total");
+        let del = hunk.line(1).expect("del line");
+        let add = hunk.line(2).expect("add line");
+        assert_eq!(del.word_diff_ranges.len(), 1);
+        assert_eq!(add.word_diff_ranges.len(), 1);
+        assert_eq!(&del.text[del.word_diff_ranges[0].clone()], "count");
+        assert_eq!(&add.text[add.word_diff_ranges[0].clone()], "total");
     }
 
     #[test]
@@ -2104,7 +2136,10 @@ index 1234567..89abcdef 100644
         let (mb, files) = parse_diff_bytes(diff, &HashSet::new(), false);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "docs/my notes b/draft.txt");
-        assert_eq!(mb.excerpts[0].file_path, "docs/my notes b/draft.txt");
+        assert_eq!(
+            mb.excerpts[0].file_path.as_ref(),
+            "docs/my notes b/draft.txt"
+        );
     }
 
     #[test]
@@ -2124,11 +2159,11 @@ index 1234567..89abcdef 100644
         assert_eq!(files[0].additions, 1);
         assert_eq!(files[0].deletions, 1);
         let hunk = mb.excerpts[0].hunk.as_ref().expect("hunk exists");
-        assert_eq!(hunk.lines.len(), 3);
-        assert_eq!(hunk.lines[0].kind, DiffLineKind::Deleted);
-        assert_eq!(hunk.lines[0].text, "-- old heading");
-        assert_eq!(hunk.lines[1].kind, DiffLineKind::Added);
-        assert_eq!(hunk.lines[1].text, "++ b/nested/diff");
+        assert_eq!(hunk.line_count(), 3);
+        assert_eq!(hunk.line(0).expect("l0").kind, DiffLineKind::Deleted);
+        assert_eq!(hunk.line(0).expect("l0").text, "-- old heading");
+        assert_eq!(hunk.line(1).expect("l1").kind, DiffLineKind::Added);
+        assert_eq!(hunk.line(1).expect("l1").text, "++ b/nested/diff");
     }
 
     #[test]

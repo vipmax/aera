@@ -531,7 +531,9 @@ impl TerminalScrollState {
         } else if slot_bottom > next_scroll + vp_h {
             next_scroll = (slot_bottom - vp_h).min(max_scroll);
         }
-        if (next_scroll - self.current_scroll_y).abs() > 0.5 || slot_bottom > self.current_scroll_y + vp_h {
+        if (next_scroll - self.current_scroll_y).abs() > 0.5
+            || slot_bottom > self.current_scroll_y + vp_h
+        {
             self.current_scroll_y = next_scroll;
             self.target_scroll_y = next_scroll;
             self.last_frame_time = None;
@@ -794,9 +796,7 @@ fn slots_height_before_line(
     let max_line = block.lines.len().saturating_sub(1);
     slots
         .iter()
-        .filter(|s| {
-            s.block.block_id == block.id && s.block.after_line_idx.min(max_line) < line_idx
-        })
+        .filter(|s| s.block.block_id == block.id && s.block.after_line_idx.min(max_line) < line_idx)
         .map(|s| s.block.height_in_lines.max(1) as f64 * f64::from(LINE_HEIGHT))
         .sum()
 }
@@ -848,9 +848,7 @@ pub fn line_idx_for_body_y(
         return 0;
     }
     if !slots.iter().any(|s| s.block.block_id == block.id) {
-        return ((rel_body_y / f64::from(LINE_HEIGHT))
-            .floor()
-            .max(0.0) as usize)
+        return ((rel_body_y / f64::from(LINE_HEIGHT)).floor().max(0.0) as usize)
             .min(block.lines.len() - 1);
     }
     let mut lo = 0usize;
@@ -878,12 +876,8 @@ fn visible_line_range_in_block(
         return 0..0;
     }
     if !slots.iter().any(|s| s.block.block_id == block.id) {
-        let first = (rel_vp_top / f64::from(LINE_HEIGHT))
-            .floor()
-            .max(0.0) as usize;
-        let last = ((rel_vp_bottom / f64::from(LINE_HEIGHT))
-            .ceil()
-            .max(0.0) as usize)
+        let first = (rel_vp_top / f64::from(LINE_HEIGHT)).floor().max(0.0) as usize;
+        let last = ((rel_vp_bottom / f64::from(LINE_HEIGHT)).ceil().max(0.0) as usize)
             .min(block.lines.len());
         return first.min(last)..last;
     }
@@ -892,8 +886,7 @@ fn visible_line_range_in_block(
     let mut hi = block.lines.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let line_bottom =
-            (mid + 1) as f64 * lh + slots_height_before_line(block, mid, slots);
+        let line_bottom = (mid + 1) as f64 * lh + slots_height_before_line(block, mid, slots);
         if line_bottom <= rel_vp_top {
             lo = mid + 1;
         } else {
@@ -1129,7 +1122,15 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
         let get_scroll_state_mut = self.get_scroll_state_mut;
         let get_inline_slots = self.get_inline_slots;
 
-        let (ranges_rc, total_content_h, ranges_key, ranges_miss, current_scroll_y, slot_specs, has_session) = {
+        let (
+            ranges_rc,
+            total_content_h,
+            ranges_key,
+            ranges_miss,
+            current_scroll_y,
+            slot_specs,
+            has_session,
+        ) = {
             let v = self.view.read(cx);
             let Some(session) = get_session(v) else {
                 return TerminalBlocksPrepaintState {
@@ -1244,18 +1245,17 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             }
         });
 
-        let slot_clip_bounds = if let Some((_, sticky_offset_y)) =
-            sticky_header_range(&ranges_rc, current_scroll_y)
-        {
-            let clip_top = (sticky_offset_y + HEADER_HEIGHT + BORDER_HEIGHT).max(0.0);
-            let next_h = (f32::from(bounds.size.height) - clip_top).max(0.0);
-            Bounds::new(
-                point(bounds.origin.x, bounds.origin.y + px(clip_top)),
-                size(bounds.size.width, px(next_h)),
-            )
-        } else {
-            bounds
-        };
+        let slot_clip_bounds =
+            if let Some((_, sticky_offset_y)) = sticky_header_range(&ranges_rc, current_scroll_y) {
+                let clip_top = (sticky_offset_y + HEADER_HEIGHT + BORDER_HEIGHT).max(0.0);
+                let next_h = (f32::from(bounds.size.height) - clip_top).max(0.0);
+                Bounds::new(
+                    point(bounds.origin.x, bounds.origin.y + px(clip_top)),
+                    size(bounds.size.width, px(next_h)),
+                )
+            } else {
+                bounds
+            };
 
         let mut prepared_slots = Vec::new();
         if !slot_specs.is_empty() {
@@ -1288,17 +1288,22 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
 
                 let alloc_h = px(slot_h_f);
                 let origin = point(slot_x, bounds.origin.y + px(slot_y as f32));
-                window.with_content_mask(Some(ContentMask { bounds: slot_clip_bounds }), |window| {
-                    el.prepaint_as_root(
-                        origin,
-                        size(
-                            AvailableSpace::Definite(slot_width),
-                            AvailableSpace::Definite(alloc_h),
-                        ),
-                        window,
-                        cx,
-                    );
-                });
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: slot_clip_bounds,
+                    }),
+                    |window| {
+                        el.prepaint_as_root(
+                            origin,
+                            size(
+                                AvailableSpace::Definite(slot_width),
+                                AvailableSpace::Definite(alloc_h),
+                            ),
+                            window,
+                            cx,
+                        );
+                    },
+                );
                 prepared_slots.push(PreparedTerminalSlot {
                     bounds: Bounds::new(origin, size(slot_width, alloc_h))
                         .intersect(&slot_clip_bounds),
@@ -1454,7 +1459,8 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 }
 
                 if can_scroll_y {
-                    let next_y = clamp_finite_f64(state.target_scroll_y - delta_y, 0.0, max_scroll_y);
+                    let next_y =
+                        clamp_finite_f64(state.target_scroll_y - delta_y, 0.0, max_scroll_y);
                     state.target_scroll_y = next_y;
                     if is_pixel_delta {
                         state.current_scroll_y = next_y;
@@ -1462,7 +1468,8 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     state.stick_to_bottom = next_y >= max_scroll_y - 2.0;
                 }
                 if can_scroll_x {
-                    let next_x = clamp_finite_f64(state.target_scroll_x - delta_x, 0.0, max_scroll_x);
+                    let next_x =
+                        clamp_finite_f64(state.target_scroll_x - delta_x, 0.0, max_scroll_x);
                     state.target_scroll_x = next_x;
                     if is_pixel_delta {
                         state.current_scroll_x = next_x;
@@ -2091,14 +2098,14 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                             .position(|b| b.id == slot.highlight.end_block_id)?;
                         ((s_idx, slot.highlight.start_line_idx)
                             <= (e_idx, slot.highlight.end_line_idx))
-                        .then_some(ResolvedQuoteHighlight {
-                            start_block_idx: s_idx,
-                            start_line_idx: slot.highlight.start_line_idx,
-                            start_col: slot.highlight.start_col,
-                            end_block_idx: e_idx,
-                            end_line_idx: slot.highlight.end_line_idx,
-                            end_col: slot.highlight.end_col,
-                        })
+                            .then_some(ResolvedQuoteHighlight {
+                                start_block_idx: s_idx,
+                                start_line_idx: slot.highlight.start_line_idx,
+                                start_col: slot.highlight.start_col,
+                                end_block_idx: e_idx,
+                                end_line_idx: slot.highlight.end_line_idx,
+                                end_col: slot.highlight.end_col,
+                            })
                     })
                     .collect();
                 let mut cache_ref = shape_cache.borrow_mut();
@@ -2107,8 +2114,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     sticky_header_range(&ranges_rc, current_scroll_y)
                     && let Some(block) = session.blocks.get(sticky_range.block_idx)
                 {
-                    let text_alpha =
-                        clamp_finite_f32(1.0 + offset_y / HEADER_HEIGHT, 0.0, 1.0);
+                    let text_alpha = clamp_finite_f32(1.0 + offset_y / HEADER_HEIGHT, 0.0, 1.0);
                     let status_key = match block.status {
                         BlockStatus::Running => 0,
                         BlockStatus::Success => 1,
@@ -2269,12 +2275,12 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                     {
                                         continue;
                                     }
-                                    let from_col =
-                                        if cur == (qh.start_block_idx, qh.start_line_idx) {
-                                            clamp_char_boundary(&line.raw_text, qh.start_col)
-                                        } else {
-                                            0
-                                        };
+                                    let from_col = if cur == (qh.start_block_idx, qh.start_line_idx)
+                                    {
+                                        clamp_char_boundary(&line.raw_text, qh.start_col)
+                                    } else {
+                                        0
+                                    };
                                     let to_col = if cur == (qh.end_block_idx, qh.end_line_idx) {
                                         clamp_char_boundary(&line.raw_text, qh.end_col)
                                     } else {
@@ -2966,4 +2972,3 @@ fn hit_test_terminal_position(
         clamp_char_boundary(&line.raw_text, col),
     ))
 }
-

@@ -345,7 +345,9 @@ mod tests {
         });
         cx.simulate_keystrokes("cmd-f");
         view.update(cx, |v, cx| {
-            v.search.input.update(cx, |inp, cx| inp.set_value("таблиц", cx));
+            v.search
+                .input
+                .update(cx, |inp, cx| inp.set_value("таблиц", cx));
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -411,9 +413,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_search_scrolls_within_tall_item_and_anchors_at_bottom(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn test_search_scrolls_within_tall_item_and_anchors_at_bottom(cx: &mut gpui::TestAppContext) {
         use crate::chat_view::{ChatView, bind_chat_keys};
         use crate::model::ListOp;
         use crate::text_input::bind_keys;
@@ -452,7 +452,9 @@ mod tests {
 
         view.update(cx, |v, cx| {
             v.search.open = true;
-            v.search.input.update(cx, |inp, cx| inp.set_value("needle", cx));
+            v.search
+                .input
+                .update(cx, |inp, cx| inp.set_value("needle", cx));
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -534,7 +536,9 @@ mod tests {
         });
         view.update(cx, |v, cx| {
             v.search.open = true;
-            v.search.input.update(cx, |inp, cx| inp.set_value("alpha", cx));
+            v.search
+                .input
+                .update(cx, |inp, cx| inp.set_value("alpha", cx));
         });
         cx.run_until_parked();
         view.read_with(cx, |v, _| {
@@ -566,9 +570,9 @@ mod tests {
             let cur_ix = res.current.expect("current match");
             let m = res.matches[cur_ix];
             let vp = v.list_state.viewport_bounds();
-            let (m_top, m_bottom) = v
-                .search_match_y_range(m)
-                .unwrap_or_else(|| panic!("{label}: match {cur_ix} ({m:?}) is not rendered in viewport"));
+            let (m_top, m_bottom) = v.search_match_y_range(m).unwrap_or_else(|| {
+                panic!("{label}: match {cur_ix} ({m:?}) is not rendered in viewport")
+            });
             assert!(
                 m_top >= vp.top() && m_bottom <= vp.bottom(),
                 "{label}: match {cur_ix} y=({m_top:?}..{m_bottom:?}) outside viewport ({:?}..{:?})",
@@ -579,9 +583,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_search_jumps_down_to_already_measured_offscreen_match(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn test_search_jumps_down_to_already_measured_offscreen_match(cx: &mut gpui::TestAppContext) {
         use crate::chat_view::{ChatView, bind_chat_keys};
         use crate::model::ListOp;
         use crate::text_input::bind_keys;
@@ -625,7 +627,9 @@ mod tests {
         });
         cx.simulate_keystrokes("cmd-f");
         view.update(cx, |v, cx| {
-            v.search.input.update(cx, |inp, cx| inp.set_value("needle", cx));
+            v.search
+                .input
+                .update(cx, |inp, cx| inp.set_value("needle", cx));
         });
         settle_frames(cx, 3);
         assert_current_match_visible(&view, cx, "initial match at top");
@@ -779,7 +783,8 @@ mod tests {
                     }
                     4 => {
                         let mut b = make_block(7000 + i, BlockKind::Table);
-                        b.markdown = "| ColA | ColB |\n|---|---|\n| needle | ok |\n| x | needle |".into();
+                        b.markdown =
+                            "| ColA | ColB |\n|---|---|\n| needle | ok |\n| x | needle |".into();
                         items.push(b);
                     }
                     9 => {
@@ -830,7 +835,9 @@ mod tests {
         });
         cx.simulate_keystrokes("cmd-f");
         view.update(cx, |v, cx| {
-            v.search.input.update(cx, |inp, cx| inp.set_value("needle", cx));
+            v.search
+                .input
+                .update(cx, |inp, cx| inp.set_value("needle", cx));
         });
         settle_frames(cx, 5);
 
@@ -898,7 +905,9 @@ mod tests {
         cx.simulate_keystrokes("cmd-f");
         view.update(cx, |v, cx| {
             assert!(v.search.open, "Cmd+F from composer must open search");
-            v.search.input.update(cx, |inp, cx| inp.set_value("alpha", cx));
+            v.search
+                .input
+                .update(cx, |inp, cx| inp.set_value("alpha", cx));
         });
         settle_frames(cx, 4);
 
@@ -1150,7 +1159,11 @@ mod tests {
         view.read_with(cx, |v, _| {
             let res = v.search.results.as_ref().expect("results");
             assert_eq!(res.matches.len(), 3);
-            assert_eq!(res.current, Some(1), "streaming must preserve current match anchor");
+            assert_eq!(
+                res.current,
+                Some(1),
+                "streaming must preserve current match anchor"
+            );
         });
 
         // Step forward to the newly streamed match 2 at the tail -> must reveal it cleanly.
@@ -1180,9 +1193,7 @@ mod tests {
                 if i == 2 {
                     let mut q = make_block(11_000 + i, BlockKind::Quote);
                     q.author = AuthorRole::User;
-                    q.raw_text =
-                        "Контекст для цитаты с кириллицей (Focused on: \"цитаты\")".into();
-                    q.markdown = "> Контекст для цитаты с кириллицей".into();
+                    q.raw_text = "Контекст для цитаты с кириллицей (Focused on: \"цитаты\")".into();
                     items.push(q);
                 } else if i == 15 {
                     let mut li = make_block(11_000 + i, BlockKind::ListItem);
@@ -1261,8 +1272,16 @@ mod tests {
             .debug_bounds("chat-search-close")
             .expect("chat-search-close bounds")
             .center();
-        cx.simulate_mouse_down(close_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
-        cx.simulate_mouse_up(close_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_down(
+            close_pt,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            close_pt,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
         settle_frames(cx, 2);
         cx.update(|window, cx| {
             let v = view.read(cx);

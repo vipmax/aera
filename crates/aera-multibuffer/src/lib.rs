@@ -19,24 +19,31 @@ pub mod word_diff;
 use gpui::App;
 
 pub use display::{
-    CodeLineInfo, DisplayLine, DisplayLineItem, DisplayMap, ExcerptHeaderInfo, ExcerptSliceRange,
-    FoldGapInfo, InlineQuoteBlock, InlineQuoteInfo, ResolvedDisplayLine,
+    BufferLocation, CodeLineInfo, DisplayLine, DisplayLineItem, DisplayMap, ExcerptHeaderInfo,
+    ExcerptSliceRange, FoldGapInfo, InlineQuoteBlock, InlineQuoteInfo, ResolvedDisplayLine,
 };
 pub use multibuffer::{
-    Buffer, BufferId, BufferPoint, BufferStorage, DiffHunk, DiffLine, DiffLineKind, Excerpt,
-    ExcerptId, ExcerptLocation, FileDiffStatus, MultiBuffer, MultiBufferPoint, MultiBufferRow,
+    BaselineLines, Buffer, BufferId, BufferLineIter, BufferMap, BufferPoint, BufferStorage,
+    ChunkedLineIter, ChunkedLines, DiffHunk, DiffHunkLines, DiffLine, DiffLineKind, DiffLineMeta,
+    DiffLineView, EditTransaction, Excerpt, ExcerptId, ExcerptIter, ExcerptList, ExcerptLocation,
+    FileDiffStatus, FileDiskState, FlatLineIter, FlatLines, LineChunk, MultiBuffer,
+    MultiBufferPoint, MultiBufferRow, MultiBufferUndoManager, TextEdit,
+    split_lines_preserving_trailing_newline,
 };
 pub use project_search::{
     ProjectSearchOutput, ProjectSearchQuery, search_project, update_project_search_files,
 };
 pub use syntax::{HighlightSpan, SyntaxHighlighter, TokenType};
-pub use text_diff::{compute_diff_hunk, diff_line_counts};
+pub use text_diff::{
+    compute_diff_hunk, compute_hunk_from_line_iters, compute_hunk_lines_from_slices,
+    diff_line_counts,
+};
 pub use theme::MultiBufferTheme;
 pub use view::{
     DisplayPoint, InlineQuoteSlot, MultiBufferEvent, MultiBufferView, PaintFileIconFn,
     QuoteHighlightRange, RemappedInlineQuoteSlot, RenderInlineQuoteFn, Selection,
 };
-pub use word_diff::{diff_words, process_word_diffs};
+pub use word_diff::{diff_words, process_word_diffs, process_word_diffs_flat};
 
 /// Registers key bindings and global resources required by [`MultiBufferView`].
 pub fn init(cx: &mut App) {

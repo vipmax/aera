@@ -475,7 +475,11 @@ impl TerminalPanel {
             .map(|s| s.block.height_in_lines.max(1))
     }
 
-    pub fn insert_inline_quote_slot(&mut self, slot: TerminalInlineQuoteSlot, cx: &mut Context<Self>) {
+    pub fn insert_inline_quote_slot(
+        &mut self,
+        slot: TerminalInlineQuoteSlot,
+        cx: &mut Context<Self>,
+    ) {
         let slot_id = slot.block.id;
         let tab_id = slot.block.tab_id;
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {

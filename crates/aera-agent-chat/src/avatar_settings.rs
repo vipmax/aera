@@ -670,12 +670,7 @@ impl ChatView {
                                         .truncate()
                                         .child(selected_label),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(theme.muted)
-                                        .child("▾"),
-                                ),
+                                .child(div().text_size(px(10.)).text_color(theme.muted).child("▾")),
                         )
                         .when(pop.show_profile_menu, |d| {
                             let items: Vec<_> = self
@@ -699,11 +694,7 @@ impl ChatView {
                                         .hover(|s| s.bg(theme.hover))
                                         .cursor(CursorStyle::PointingHand)
                                         .text_size(px(11.5))
-                                        .text_color(if is_sel {
-                                            theme.accent
-                                        } else {
-                                            theme.fg
-                                        })
+                                        .text_color(if is_sel { theme.accent } else { theme.fg })
                                         .truncate()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let path = this

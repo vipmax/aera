@@ -1339,9 +1339,9 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
         let mut v = ChatView::new(window, cx);
         v.acp_cmd_tx = Some(cmd_tx);
         v.is_acp_session = true;
-        let _ = v.model.begin_user_and_agent_turn(
-            "Alpha line one.\nBeta line two.\nGamma line three.",
-        );
+        let _ = v
+            .model
+            .begin_user_and_agent_turn("Alpha line one.\nBeta line two.\nGamma line three.");
         let _ = v.model.finish_acp_turn("end_turn");
         {
             use agent_client_protocol::v1::schema::{
@@ -1471,7 +1471,11 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
             .filter(|b| b.item_id == text_id)
             .cloned()
             .collect();
-        assert_eq!(segs.len(), 3, "two quotes should split text into 3 segments");
+        assert_eq!(
+            segs.len(),
+            3,
+            "two quotes should split text into 3 segments"
+        );
         assert!(segs[0].plain.contains("Alpha"));
         assert!(segs[1].plain.contains("Beta"));
         assert!(segs[2].plain.contains("Gamma"));
@@ -1644,7 +1648,6 @@ fn test_inline_quote_mirrors_in_bottom_composer_bidirectionally(cx: &mut TestApp
         other => panic!("unexpected ACP command: {other:?}"),
     }
 }
-
 
 #[gpui::test]
 fn test_inline_quote_newline_anchors_top_when_bottom_pinned(cx: &mut TestAppContext) {
@@ -1833,14 +1836,13 @@ fn test_inline_quote_newline_anchors_top_when_bottom_pinned(cx: &mut TestAppCont
     });
 }
 
-
 #[gpui::test]
 fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     cx: &mut TestAppContext,
 ) {
-    use agent_client_protocol::v1::schema::ContentBlock;
     use crate::acp_client::AcpCommand;
     use crate::selection::{ChatSelection, TextAnchor, plain_text_for_item};
+    use agent_client_protocol::v1::schema::ContentBlock;
 
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
@@ -2059,7 +2061,10 @@ fn test_short_streaming_chat_inline_quote_overflow_does_not_yank_scroll(cx: &mut
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.is_top_aligned, "chat must start top-aligned without overflow");
+        assert!(
+            v.is_top_aligned,
+            "chat must start top-aligned without overflow"
+        );
         assert!(v.model.is_streaming, "chat must be actively streaming");
     });
 
@@ -2153,7 +2158,7 @@ fn test_inline_quote_escape_restores_tail_follow_when_started_at_bottom(cx: &mut
         assert!(!v.is_top_aligned);
         assert!(v.is_at_bottom());
         assert!(v.model.is_streaming);
-        assert!(v.list_state.logical_scroll_top().item_ix >= v.model.items.len() + 1);
+        assert!(v.list_state.logical_scroll_top().item_ix > v.model.items.len());
     });
 
     let (target_id, sel_start, sel_end) = cx.update(|_, cx| {
@@ -2194,7 +2199,7 @@ fn test_inline_quote_escape_restores_tail_follow_when_started_at_bottom(cx: &mut
         let v = view.read(cx);
         assert!(v.inline_quote_drafts.is_empty());
         assert!(
-            v.list_state.logical_scroll_top().item_ix >= v.model.items.len() + 1,
+            v.list_state.logical_scroll_top().item_ix > v.model.items.len(),
             "dismissing inline quote opened from bottom must restore tail-following"
         );
     });
@@ -2341,7 +2346,10 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
         let draft = &v.inline_quote_drafts[0];
         assert_eq!(draft.input.read(cx).value(), "why\nline2\nline3");
         assert_eq!(draft.composer_input.read(cx).value(), "why\nline2\nline3");
-        assert_eq!(mb_view.read(cx).inline_quote_slots[0].block.height_in_lines, 3);
+        assert_eq!(
+            mb_view.read(cx).inline_quote_slots[0].block.height_in_lines,
+            3
+        );
     });
 
     // Editing in the bottom composer mirrors back into the multibuffer inline quote & shrinks height.
@@ -2358,7 +2366,10 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
         let v = view.read(cx);
         let draft = &v.inline_quote_drafts[0];
         assert_eq!(draft.input.read(cx).value(), "single");
-        assert_eq!(mb_view.read(cx).inline_quote_slots[0].block.height_in_lines, 1);
+        assert_eq!(
+            mb_view.read(cx).inline_quote_slots[0].block.height_in_lines,
+            1
+        );
     });
 
     // Enter submits the code quote with file:lines context and clears the multibuffer slot.
@@ -2569,7 +2580,6 @@ fn test_standalone_multibuffer_inline_quote_routes_to_active_chat(cx: &mut TestA
     }
 }
 
-
 #[gpui::test]
 fn test_multibuffer_multiple_inline_quotes_preserve_top_to_bottom_order(cx: &mut TestAppContext) {
     use crate::acp_client::AcpCommand;
@@ -2689,7 +2699,6 @@ fn test_multibuffer_multiple_inline_quotes_preserve_top_to_bottom_order(cx: &mut
         other => panic!("unexpected ACP command: {other:?}"),
     }
 }
-
 
 #[gpui::test]
 fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut TestAppContext) {
@@ -2847,21 +2856,25 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
     });
     let chat_weak = chat_view.downgrade();
     cx2.update(|window, cx| {
-        cx.subscribe(&standalone_view, move |mb_ent, ev: &MultiBufferEvent, cx| match ev {
-            MultiBufferEvent::InlineQuoteRequested { .. } => {
-                let _ = chat_weak.update(cx, |chat, cx| {
-                    let _ = chat.open_inline_quote_from_multibuffer_event(&mb_ent, None, ev, cx);
-                });
-            }
-            MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
-                let _ = chat_weak.update(cx, |chat, cx| {
-                    for &id in ids {
-                        chat.detach_or_dismiss_inline_quote(id, cx);
-                    }
-                });
-            }
-            _ => {}
-        })
+        cx.subscribe(
+            &standalone_view,
+            move |mb_ent, ev: &MultiBufferEvent, cx| match ev {
+                MultiBufferEvent::InlineQuoteRequested { .. } => {
+                    let _ = chat_weak.update(cx, |chat, cx| {
+                        let _ =
+                            chat.open_inline_quote_from_multibuffer_event(&mb_ent, None, ev, cx);
+                    });
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                    let _ = chat_weak.update(cx, |chat, cx| {
+                        for &id in ids {
+                            chat.detach_or_dismiss_inline_quote(id, cx);
+                        }
+                    });
+                }
+                _ => {}
+            },
+        )
         .detach();
         standalone_view.update(cx, |mb, cx| {
             mb.selection = Some(Selection {
@@ -2874,7 +2887,13 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
         window.draw(cx).clear(cx);
     });
     cx2.simulate_keystrokes("e d i t o r");
-    cx.update(|_, cx| assert_eq!(chat_view.read(cx).inline_quote_drafts.len(), 1, "step 1 standalone"));
+    cx.update(|_, cx| {
+        assert_eq!(
+            chat_view.read(cx).inline_quote_drafts.len(),
+            1,
+            "step 1 standalone"
+        )
+    });
 
     // Tool MultiBufferView quote on item 5002.
     let old_tool_mb = cx.update(|_, cx| {
@@ -2899,7 +2918,13 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
         window.draw(cx).clear(cx);
     });
     cx.simulate_keystrokes("t o o l");
-    cx.update(|_, cx| assert_eq!(chat_view.read(cx).inline_quote_drafts.len(), 2, "step 2 tool"));
+    cx.update(|_, cx| {
+        assert_eq!(
+            chat_view.read(cx).inline_quote_drafts.len(),
+            2,
+            "step 2 tool"
+        )
+    });
 
     // Chat text block quote on item 5003 + main composer input text.
     cx.update(|window, cx| {
@@ -2998,7 +3023,11 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
         let tool_draft = chat
             .inline_quote_drafts
             .iter()
-            .find(|d| d.multibuffer.as_ref().is_some_and(|mb| mb.item_id == Some(tool_item_id)))
+            .find(|d| {
+                d.multibuffer
+                    .as_ref()
+                    .is_some_and(|mb| mb.item_id == Some(tool_item_id))
+            })
             .expect("tool draft remapped to new item id");
         assert_eq!(tool_draft.input.read(cx).value(), "tool");
 
@@ -3078,7 +3107,12 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             .expect("new tool mb")
             .1
             .clone();
-        assert_eq!(new_tool_mb.read(cx).inline_quote_slots[0].block.height_in_lines, 2);
+        assert_eq!(
+            new_tool_mb.read(cx).inline_quote_slots[0]
+                .block
+                .height_in_lines,
+            2
+        );
     });
 }
 
@@ -3114,26 +3148,30 @@ fn test_multibuffer_set_display_map_preserves_and_prunes_chat_drafts(cx: &mut Te
     });
     let chat_weak = chat_view.downgrade();
     cx2.update(|window, cx| {
-        cx.subscribe(&mb_view, move |mb_ent, ev: &MultiBufferEvent, cx| match ev {
-            MultiBufferEvent::InlineQuoteRequested { .. } => {
-                let _ = chat_weak.update(cx, |chat, cx| {
-                    let _ = chat.open_inline_quote_from_multibuffer_event(&mb_ent, None, ev, cx);
-                });
-            }
-            MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
-                let _ = chat_weak.update(cx, |chat, cx| {
-                    for &id in ids {
-                        chat.detach_or_dismiss_inline_quote(id, cx);
-                    }
-                });
-            }
-            MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
-                let _ = chat_weak.update(cx, |chat, cx| {
-                    chat.remap_inline_quotes(remapped, cx);
-                });
-            }
-            _ => {}
-        })
+        cx.subscribe(
+            &mb_view,
+            move |mb_ent, ev: &MultiBufferEvent, cx| match ev {
+                MultiBufferEvent::InlineQuoteRequested { .. } => {
+                    let _ = chat_weak.update(cx, |chat, cx| {
+                        let _ =
+                            chat.open_inline_quote_from_multibuffer_event(&mb_ent, None, ev, cx);
+                    });
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                    let _ = chat_weak.update(cx, |chat, cx| {
+                        for &id in ids {
+                            chat.detach_or_dismiss_inline_quote(id, cx);
+                        }
+                    });
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
+                    let _ = chat_weak.update(cx, |chat, cx| {
+                        chat.remap_inline_quotes(remapped, cx);
+                    });
+                }
+                _ => {}
+            },
+        )
         .detach();
         mb_view.update(cx, |mb, cx| {
             mb.selection = Some(Selection {
@@ -3209,8 +3247,16 @@ fn test_multibuffer_set_display_map_preserves_and_prunes_chat_drafts(cx: &mut Te
         assert!(mb_view.read(cx).inline_quote_slots.is_empty());
         let chat = chat_view.read(cx);
         assert_eq!(chat.inline_quote_drafts.len(), 1);
-        assert_eq!(chat.inline_quote_drafts[0].composer_input.read(cx).value(), "keep");
-        assert!(chat.inline_quote_drafts[0].multibuffer.as_ref().is_some_and(|m| m.detached));
+        assert_eq!(
+            chat.inline_quote_drafts[0].composer_input.read(cx).value(),
+            "keep"
+        );
+        assert!(
+            chat.inline_quote_drafts[0]
+                .multibuffer
+                .as_ref()
+                .is_some_and(|m| m.detached)
+        );
     });
 
     // Dismiss the detached draft, then create an empty draft on src/other.rs and remove src/other.rs -> empty draft is dismissed.
@@ -3419,7 +3465,6 @@ fn test_multibuffer_cross_file_inline_quote_formats_both_files(cx: &mut TestAppC
     }
 }
 
-
 #[gpui::test]
 fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppContext) {
     use crate::acp_client::AcpCommand;
@@ -3497,7 +3542,10 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
     cx.update(|_, cx| {
         let d = &chat_view.read(cx).inline_quote_drafts[0];
         assert_eq!(d.composer_input.read(cx).value(), "w\nline2");
-        assert_eq!(*height_updates.lock().expect("lock"), vec![(opened1.slot_id, 2)]);
+        assert_eq!(
+            *height_updates.lock().expect("lock"),
+            vec![(opened1.slot_id, 2)]
+        );
 
         d.composer_input
             .clone()
@@ -3509,19 +3557,35 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
         assert_eq!(d.input.read(cx).value(), "w\nline2!");
 
         // Detach (simulating Cmd+K / closing terminal tab) keeps non-empty comment in composer.
-        chat_view.update(cx, |c, cx| c.detach_or_dismiss_inline_quote(opened1.slot_id, cx));
+        chat_view.update(cx, |c, cx| {
+            c.detach_or_dismiss_inline_quote(opened1.slot_id, cx)
+        });
         let chat = chat_view.read(cx);
         assert_eq!(chat.inline_quote_drafts.len(), 1);
-        assert!(chat.inline_quote_drafts[0].terminal.as_ref().is_some_and(|t| t.detached));
-        assert_eq!(chat.inline_quote_drafts[0].composer_input.read(cx).value(), "w\nline2!");
+        assert!(
+            chat.inline_quote_drafts[0]
+                .terminal
+                .as_ref()
+                .is_some_and(|t| t.detached)
+        );
+        assert_eq!(
+            chat.inline_quote_drafts[0].composer_input.read(cx).value(),
+            "w\nline2!"
+        );
 
         // Detached slot is ignored by focus_inline_quote_slot and does not invoke callbacks on dismiss.
         assert!(
             chat_view
-                .update(cx, |c, cx| c.focus_inline_quote_slot(opened1.slot_id, "x", cx))
+                .update(cx, |c, cx| c.focus_inline_quote_slot(
+                    opened1.slot_id,
+                    "x",
+                    cx
+                ))
                 .is_none()
         );
-        chat_view.update(cx, |c, cx| c.dismiss_inline_quote(opened1.slot_id, Some(window), cx));
+        chat_view.update(cx, |c, cx| {
+            c.dismiss_inline_quote(opened1.slot_id, Some(window), cx)
+        });
         assert!(chat_view.read(cx).inline_quote_drafts.is_empty());
     });
     assert!(removed_slots.lock().expect("lock").is_empty());
@@ -3535,7 +3599,9 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
         })
     });
     cx.update(|window, cx| {
-        chat_view.update(cx, |c, cx| c.dismiss_inline_quote(opened2.slot_id, Some(window), cx));
+        chat_view.update(cx, |c, cx| {
+            c.dismiss_inline_quote(opened2.slot_id, Some(window), cx)
+        });
         assert!(chat_view.read(cx).inline_quote_drafts.is_empty());
     });
     assert_eq!(*removed_slots.lock().expect("lock"), vec![opened2.slot_id]);
@@ -3557,12 +3623,18 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
     cx.run_until_parked();
     cx.update(|_, cx| {
         assert_eq!(
-            chat_view.read(cx).inline_quote_drafts[0].composer_input.read(cx).value(),
+            chat_view.read(cx).inline_quote_drafts[0]
+                .composer_input
+                .read(cx)
+                .value(),
             "why?"
         );
         chat_view.update(cx, |c, cx| c.submit_inline_quotes(cx));
     });
-    assert_eq!(*removed_slots.lock().expect("lock"), vec![opened2.slot_id, opened3.slot_id]);
+    assert_eq!(
+        *removed_slots.lock().expect("lock"),
+        vec![opened2.slot_id, opened3.slot_id]
+    );
     match cmd_rx.try_recv().expect("ACP SendPrompt sent") {
         AcpCommand::SendPrompt(blocks) => {
             let Some(ContentBlock::Text(t)) = blocks.first() else {
@@ -3577,7 +3649,6 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
         other => panic!("unexpected ACP command: {other:?}"),
     }
 }
-
 
 #[gpui::test]
 fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAppContext) {
@@ -3629,13 +3700,21 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
             })
         }
 
-        fn revert_turn(&self, _working_dir: Option<&Path>, summary: &mut EditedFilesSummary) -> bool {
+        fn revert_turn(
+            &self,
+            _working_dir: Option<&Path>,
+            summary: &mut EditedFilesSummary,
+        ) -> bool {
             *self.reverted_calls.lock().expect("lock") += 1;
             summary.is_reverted = true;
             true
         }
 
-        fn restore_turn(&self, _working_dir: Option<&Path>, summary: &mut EditedFilesSummary) -> bool {
+        fn restore_turn(
+            &self,
+            _working_dir: Option<&Path>,
+            summary: &mut EditedFilesSummary,
+        ) -> bool {
             *self.restored_calls.lock().expect("lock") += 1;
             summary.is_reverted = false;
             true
@@ -3649,8 +3728,9 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
     let (plain_view, cx) = cx.add_window_view(ChatView::new);
     cx.update(|window, cx| {
         plain_view.update(cx, |v, cx| {
-            let (_, mut ops) =
-                v.model.begin_user_parts_and_agent_turn(&[PromptPart::Text("edit".to_string())]);
+            let (_, mut ops) = v
+                .model
+                .begin_user_parts_and_agent_turn(&[PromptPart::Text("edit".to_string())]);
             let prev_turn = v.model.active_streaming_turn_id();
             let sid = SessionId::new("s-no-backend");
             ops.extend(v.model.apply_acp_notification(SessionNotification::new(
@@ -3668,7 +3748,10 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
             v.apply_ops(ops);
             v.finalize_turn_diff(prev_turn, false, cx);
             assert!(
-                !v.model.items.iter().any(|b| b.kind == BlockKind::EditedFiles),
+                !v.model
+                    .items
+                    .iter()
+                    .any(|b| b.kind == BlockKind::EditedFiles),
                 "EditedFiles card must not be created when turn_diff_backend is None"
             );
         });
@@ -3705,8 +3788,9 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
         .detach();
 
         let id = view.update(cx, |v, cx| {
-            let (_, mut ops) =
-                v.model.begin_user_parts_and_agent_turn(&[PromptPart::Text("edit".to_string())]);
+            let (_, mut ops) = v
+                .model
+                .begin_user_parts_and_agent_turn(&[PromptPart::Text("edit".to_string())]);
             let turn_id = v.model.active_streaming_turn_id().expect("turn");
             let sid = SessionId::new("s-ui-ef");
             ops.extend(v.model.apply_acp_notification(SessionNotification::new(
@@ -3741,7 +3825,12 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
     assert_eq!(events[0].turn_label.as_deref(), Some("edit"));
     assert!(events[0].turn_key.is_some());
     assert!(!events[0].is_live_update);
-    assert!(events[0].raw_patch.as_deref().is_some_and(|p| p.contains("src/helper.rs")));
+    assert!(
+        events[0]
+            .raw_patch
+            .as_deref()
+            .is_some_and(|p| p.contains("src/helper.rs"))
+    );
     drop(events);
 
     let rev_before = cx.update(|_, cx| view.read(cx).model.metadata_revision);
@@ -3753,7 +3842,12 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        let card = v.model.items.iter().find(|b| b.id == card_id).expect("card");
+        let card = v
+            .model
+            .items
+            .iter()
+            .find(|b| b.id == card_id)
+            .expect("card");
         assert!(card.edited_files.as_ref().expect("summary").is_reverted);
         assert!(v.model.metadata_revision > rev_before);
     });
@@ -3768,7 +3862,12 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        let card = v.model.items.iter().find(|b| b.id == card_id).expect("card");
+        let card = v
+            .model
+            .items
+            .iter()
+            .find(|b| b.id == card_id)
+            .expect("card");
         assert!(!card.edited_files.as_ref().expect("summary").is_reverted);
     });
     assert_eq!(*wt_changes.lock().expect("lock"), 2);
@@ -3828,11 +3927,19 @@ fn test_live_turn_diff_emits_review_update_and_turn_label(cx: &mut TestAppContex
             })
         }
 
-        fn revert_turn(&self, _working_dir: Option<&Path>, _summary: &mut EditedFilesSummary) -> bool {
+        fn revert_turn(
+            &self,
+            _working_dir: Option<&Path>,
+            _summary: &mut EditedFilesSummary,
+        ) -> bool {
             false
         }
 
-        fn restore_turn(&self, _working_dir: Option<&Path>, _summary: &mut EditedFilesSummary) -> bool {
+        fn restore_turn(
+            &self,
+            _working_dir: Option<&Path>,
+            _summary: &mut EditedFilesSummary,
+        ) -> bool {
             false
         }
     }
@@ -3840,7 +3947,8 @@ fn test_live_turn_diff_emits_review_update_and_turn_label(cx: &mut TestAppContex
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let temp_dir = std::env::temp_dir().join(format!("aera-live-review-test-{}", std::process::id()));
+    let temp_dir =
+        std::env::temp_dir().join(format!("aera-live-review-test-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&temp_dir);
     let backend = Arc::new(LiveBackend {
         step: Mutex::new(0),
@@ -3877,7 +3985,10 @@ fn test_live_turn_diff_emits_review_update_and_turn_label(cx: &mut TestAppContex
         window.draw(cx).clear(cx);
     });
     cx.run_until_parked();
-    assert!(matches!(cmd_rx.try_recv().ok(), Some(AcpCommand::SendPrompt(_))));
+    assert!(matches!(
+        cmd_rx.try_recv().ok(),
+        Some(AcpCommand::SendPrompt(_))
+    ));
 
     // Simulate a tool call during streaming -> triggers live diff & ReviewDiffsRequested { is_live_update: true }
     cx.update(|window, cx| {
@@ -3914,10 +4025,20 @@ fn test_live_turn_diff_emits_review_update_and_turn_label(cx: &mut TestAppContex
     assert_eq!(events.len(), 2);
     assert!(events[0].is_live_update);
     assert_eq!(events[0].turn_label.as_deref(), Some("fix bug please"));
-    assert!(events[0].raw_patch.as_deref().is_some_and(|p| p.contains("src/a.rs")));
+    assert!(
+        events[0]
+            .raw_patch
+            .as_deref()
+            .is_some_and(|p| p.contains("src/a.rs"))
+    );
     assert!(events[1].is_live_update);
     assert_eq!(events[1].turn_key, events[0].turn_key);
-    assert!(events[1].raw_patch.as_deref().is_some_and(|p| p.contains("src/b.rs")));
+    assert!(
+        events[1]
+            .raw_patch
+            .as_deref()
+            .is_some_and(|p| p.contains("src/b.rs"))
+    );
     drop(events);
 
     // Finish turn without new edits -> summary unchanged, no duplicate live update emitted
@@ -4047,11 +4168,19 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
             None
         }
 
-        fn revert_turn(&self, _working_dir: Option<&Path>, _summary: &mut EditedFilesSummary) -> bool {
+        fn revert_turn(
+            &self,
+            _working_dir: Option<&Path>,
+            _summary: &mut EditedFilesSummary,
+        ) -> bool {
             false
         }
 
-        fn restore_turn(&self, _working_dir: Option<&Path>, _summary: &mut EditedFilesSummary) -> bool {
+        fn restore_turn(
+            &self,
+            _working_dir: Option<&Path>,
+            _summary: &mut EditedFilesSummary,
+        ) -> bool {
             false
         }
 
@@ -4065,7 +4194,10 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
                 return false;
             };
             *self.current_state.lock().expect("lock") = state.to_string();
-            self.restore_calls.lock().expect("lock").push(state.to_string());
+            self.restore_calls
+                .lock()
+                .expect("lock")
+                .push(state.to_string());
             true
         }
     }
@@ -4106,14 +4238,21 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
     // Submit prompt 1 while working tree is "initial".
     let turn1_id = cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.input_state.update(cx, |inp, cx| inp.set_value("first prompt", cx));
+            v.input_state
+                .update(cx, |inp, cx| inp.set_value("first prompt", cx));
             v.submit_input(cx);
         });
         window.draw(cx).clear(cx);
-        view.read(cx).model.last_user_turn_id().expect("user turn 1")
+        view.read(cx)
+            .model
+            .last_user_turn_id()
+            .expect("user turn 1")
     });
     cx.run_until_parked();
-    assert!(matches!(cmd_rx.try_recv().ok(), Some(AcpCommand::SendPrompt(_))));
+    assert!(matches!(
+        cmd_rx.try_recv().ok(),
+        Some(AcpCommand::SendPrompt(_))
+    ));
 
     // Attach an EditedFiles summary for agent turn 1 and finish ACP turn 1.
     cx.update(|window, cx| {
@@ -4191,7 +4330,10 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
         assert_eq!(ef.display_title(), "1 file (Reverted)");
         assert!(!ef.can_undo_or_redo());
     });
-    assert_eq!(backend.current_state.lock().expect("lock").as_str(), "initial");
+    assert_eq!(
+        backend.current_state.lock().expect("lock").as_str(),
+        "initial"
+    );
     assert_eq!(*wt_changes.lock().expect("lock"), 1);
 
     // Undo Restore -> brings backend state back to "after_turn_1" and clears undo_restore_snapshot.
@@ -4216,7 +4358,10 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
         assert_eq!(ef.display_title(), "Edited 1 file");
         assert!(ef.can_undo_or_redo());
     });
-    assert_eq!(backend.current_state.lock().expect("lock").as_str(), "after_turn_1");
+    assert_eq!(
+        backend.current_state.lock().expect("lock").as_str(),
+        "after_turn_1"
+    );
     assert_eq!(*wt_changes.lock().expect("lock"), 2);
     assert_eq!(
         *backend.restore_calls.lock().expect("lock"),
@@ -4401,7 +4546,6 @@ fn test_custom_layout_widths_cap_text_and_tool_blocks_independently(cx: &mut Tes
     });
 }
 
-
 #[gpui::test]
 fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContext) {
     use crate::chat_view::ChatLayoutWidths;
@@ -4547,8 +4691,16 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
         // Wide 10-col table preserves readable single-line cell widths (> 620px total) inside scroll viewport.
         let wide_cells: Vec<_> = blocks.iter().filter(|b| b.item_id == 6002).collect();
         assert_eq!(wide_cells.len(), 20);
-        let wide_span = wide_cells.iter().map(|b| b.bounds.right()).max().expect("max")
-            - wide_cells.iter().map(|b| b.bounds.left()).min().expect("min");
+        let wide_span = wide_cells
+            .iter()
+            .map(|b| b.bounds.right())
+            .max()
+            .expect("max")
+            - wide_cells
+                .iter()
+                .map(|b| b.bounds.left())
+                .min()
+                .expect("min");
         assert!(
             wide_span > px(700.0),
             "10-col table grid should keep natural column widths and scroll, got span {:?}",
@@ -4577,7 +4729,9 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
         // Search finds matches across table cells.
         view.update(cx, |v, cx| {
             v.search.open = true;
-            v.search.input.update(cx, |inp, cx| inp.set_value("beta", cx));
+            v.search
+                .input
+                .update(cx, |inp, cx| inp.set_value("beta", cx));
         });
 
         (wide_cells[0].bounds.center(), wide_cells[9].bounds.left())
@@ -4632,7 +4786,11 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
         );
         (p0, p1)
     });
-    cx.simulate_mouse_down(start_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        start_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
     cx.simulate_mouse_move(end_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
     cx.simulate_mouse_up(end_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
 
@@ -4657,7 +4815,6 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
     });
 }
 
-
 #[gpui::test]
 fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
     cx: &mut TestAppContext,
@@ -4667,7 +4824,7 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
 
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+    let (view, cx) = cx.add_window_view(ChatView::new);
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
     });
@@ -4699,8 +4856,14 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
     cx.simulate_click(rm_pt, gpui::Modifiers::default());
     cx.run_until_parked();
     view.read_with(cx, |v, cx| {
-        assert!(v.image_viewer.is_none(), "clicking remove must not open viewer");
-        assert!(v.input_state.read(cx).images().is_empty(), "image should be removed");
+        assert!(
+            v.image_viewer.is_none(),
+            "clicking remove must not open viewer"
+        );
+        assert!(
+            v.input_state.read(cx).images().is_empty(),
+            "image should be removed"
+        );
     });
 
     // 2. Re-insert and click the thumbnail body to open the viewer.
@@ -4752,11 +4915,26 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
     // Drag to pan while at 1:1 (1200x900 > default test window stage).
     let drag_start = gpui::point(px(300.), px(300.));
     let drag_end = gpui::point(px(360.), px(330.));
-    cx.simulate_mouse_down(drag_start, gpui::MouseButton::Left, gpui::Modifiers::default());
-    cx.simulate_mouse_move(drag_end, gpui::MouseButton::Left, gpui::Modifiers::default());
-    cx.simulate_mouse_up(drag_end, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        drag_start,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        drag_end,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        drag_end,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
     viewer.read_with(cx, |m, _| {
-        assert!(m.pan().x.abs() > 1.0 || m.pan().y.abs() > 1.0, "drag should pan zoomed image");
+        assert!(
+            m.pan().x.abs() > 1.0 || m.pan().y.abs() > 1.0,
+            "drag should pan zoomed image"
+        );
     });
 
     // Scroll wheel zooms around cursor.
@@ -4769,7 +4947,10 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
         source: gpui::ScrollSource::Pointer,
     });
     viewer.read_with(cx, |m, _| {
-        assert!(m.current_scale() > before_scroll_scale, "scroll up should zoom in");
+        assert!(
+            m.current_scale() > before_scroll_scale,
+            "scroll up should zoom in"
+        );
     });
 
     // Copy image to clipboard.
@@ -4777,7 +4958,9 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
     viewer.read_with(cx, |m, _| {
         assert!(m.is_copied());
     });
-    let clip = cx.update(|_, cx| cx.read_from_clipboard()).expect("clipboard item");
+    let clip = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("clipboard item");
     assert!(matches!(
         clip.entries().first(),
         Some(gpui::ClipboardEntry::Image(_))
@@ -4805,7 +4988,7 @@ fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppC
 
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new(window, cx));
+    let (view, cx) = cx.add_window_view(ChatView::new);
 
     let img = image::RgbaImage::from_pixel(800, 600, image::Rgba([210, 90, 60, 255]));
     let mut png_bytes = Vec::new();
@@ -4838,7 +5021,10 @@ fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppC
         window.draw(cx).clear(cx);
     });
     view.read_with(cx, |v, cx| {
-        let viewer = v.image_viewer.as_ref().expect("chat image should open viewer");
+        let viewer = v
+            .image_viewer
+            .as_ref()
+            .expect("chat image should open viewer");
         assert_eq!(viewer.read(cx).natural_size(), (800, 600));
     });
 
@@ -4846,7 +5032,10 @@ fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppC
     cx.simulate_click(gpui::point(px(16.), px(120.)), gpui::Modifiers::default());
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
-        assert!(v.image_viewer.is_none(), "clicking backdrop should close viewer");
+        assert!(
+            v.image_viewer.is_none(),
+            "clicking backdrop should close viewer"
+        );
     });
 
     // External mode emits OpenImageViewerRequested instead of opening local viewer.
@@ -4866,13 +5055,15 @@ fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppC
     cx.simulate_click(chat_img_bounds.center(), gpui::Modifiers::default());
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
-        assert!(v.image_viewer.is_none(), "external mode must not open local modal");
+        assert!(
+            v.image_viewer.is_none(),
+            "external mode must not open local modal"
+        );
     });
     let events = captured.lock().expect("lock");
     assert_eq!(events.len(), 1);
     assert_eq!((events[0].width, events[0].height), (800, 600));
 }
-
 
 #[gpui::test]
 fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut TestAppContext) {
@@ -4900,9 +5091,11 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         let res = view.update(cx, |v, cx| {
             let sid = SessionId::new("s-inline-zoom");
             for i in 0..8 {
-                let (_, mut ops) = v.model.begin_user_parts_and_agent_turn(&[
-                    text_input::PromptPart::Text(format!("Earlier message #{i} with enough lines\nline 2\nline 3")),
-                ]);
+                let (_, mut ops) =
+                    v.model
+                        .begin_user_parts_and_agent_turn(&[text_input::PromptPart::Text(format!(
+                            "Earlier message #{i} with enough lines\nline 2\nline 3"
+                        ))]);
                 ops.extend(v.model.apply_acp_notification(SessionNotification::new(
                     sid.clone(),
                     SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
@@ -4953,7 +5146,10 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         let img_b = crate::text_input::take_recorded_image_bounds()
             .pop()
             .expect("image bounds");
-        let row_b = view.read(cx).row_bounds(follow_ix).expect("follow row bounds");
+        let row_b = view
+            .read(cx)
+            .row_bounds(follow_ix)
+            .expect("follow row bounds");
         (img_b, row_b)
     });
 
@@ -4973,7 +5169,8 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
             .pop()
             .expect("image bounds after plain scroll");
         assert!(
-            (f32::from(after_plain_scroll.size.width) - f32::from(base_bounds.size.width)).abs() <= 1.0,
+            (f32::from(after_plain_scroll.size.width) - f32::from(base_bounds.size.width)).abs()
+                <= 1.0,
             "plain scroll must not zoom inline image"
         );
         let v = view.read(cx);
@@ -5021,7 +5218,9 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
             crate::text_input::take_recorded_image_bounds()
                 .pop()
                 .expect("zoomed img bounds"),
-            view.read(cx).row_bounds(follow_ix).expect("follow row after zoom"),
+            view.read(cx)
+                .row_bounds(follow_ix)
+                .expect("follow row after zoom"),
         )
     });
 
@@ -5075,11 +5274,16 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
             crate::text_input::take_recorded_image_bounds()
                 .pop()
                 .expect("reset img bounds"),
-            view.read(cx).row_bounds(follow_ix).expect("follow row after reset"),
+            view.read(cx)
+                .row_bounds(follow_ix)
+                .expect("follow row after reset"),
         )
     });
     view.read_with(cx, |v, _| {
-        assert!(v.image_viewer.is_none(), "zoom pill click must not open modal");
+        assert!(
+            v.image_viewer.is_none(),
+            "zoom pill click must not open modal"
+        );
         assert!(
             (v.inline_image_zoom(img_item_id) - 1.0).abs() < 0.001,
             "reset pill should restore zoom to 1.0"
@@ -5092,7 +5296,8 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         img_after_reset.size
     );
     assert!(
-        (f32::from(follow_row_after_reset.origin.y) - f32::from(follow_before_zoom.origin.y)).abs() <= 2.0,
+        (f32::from(follow_row_after_reset.origin.y) - f32::from(follow_before_zoom.origin.y)).abs()
+            <= 2.0,
         "reset should restore following row y: before={:?}, after={:?}",
         follow_before_zoom.origin.y,
         follow_row_after_reset.origin.y
@@ -5147,7 +5352,10 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         window.draw(cx).clear(cx);
     });
     view.read_with(cx, |v, cx| {
-        let viewer = v.image_viewer.as_ref().expect("image body click opens modal");
+        let viewer = v
+            .image_viewer
+            .as_ref()
+            .expect("image body click opens modal");
         assert_eq!(viewer.read(cx).natural_size(), (640, 480));
     });
 }
@@ -5188,7 +5396,12 @@ fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
         crate::text_input::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
         let bounds = crate::text_input::take_recorded_image_bounds()[0];
-        let comp_h = view.read(cx).row_bounds(0).expect("composer row bounds").size.height;
+        let comp_h = view
+            .read(cx)
+            .row_bounds(0)
+            .expect("composer row bounds")
+            .size
+            .height;
         (bounds, comp_h, img_id)
     });
 
@@ -5204,7 +5417,12 @@ fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
         crate::text_input::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
         let bounds = crate::text_input::take_recorded_image_bounds()[0];
-        let comp_h = view.read(cx).row_bounds(0).expect("composer row bounds").size.height;
+        let comp_h = view
+            .read(cx)
+            .row_bounds(0)
+            .expect("composer row bounds")
+            .size
+            .height;
         (bounds, comp_h)
     });
 

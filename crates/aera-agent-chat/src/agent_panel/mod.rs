@@ -1424,9 +1424,7 @@ impl AgentPanel {
                                         .px(px(6.))
                                         .py(px(2.5))
                                         .rounded(px(6.))
-                                        .when(is_new_worktree, |d| {
-                                            d.bg(theme.accent.opacity(0.12))
-                                        })
+                                        .when(is_new_worktree, |d| d.bg(theme.accent.opacity(0.12)))
                                         .hover(move |s| s.bg(hover_strong).text_color(fg_color))
                                         .cursor(CursorStyle::PointingHand)
                                         .flex()
@@ -1940,11 +1938,7 @@ impl AgentPanel {
                                     .hover(move |s| s.bg(hover_bg))
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if show_all {
-                                        theme.accent
-                                    } else {
-                                        theme.dim
-                                    })
+                                    .text_color(if show_all { theme.accent } else { theme.dim })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.armed_session_action = None;
                                         this.store.update(cx, |store, cx| {
@@ -2888,8 +2882,15 @@ mod tests {
         };
 
         window.update(|window, cx| {
-            let sid = store.update(cx, |store, cx| store.restore_saved_session(&saved, window, cx));
-            let chat = store.read(cx).get(sid).expect("restored session").chat.clone();
+            let sid = store.update(cx, |store, cx| {
+                store.restore_saved_session(&saved, window, cx)
+            });
+            let chat = store
+                .read(cx)
+                .get(sid)
+                .expect("restored session")
+                .chat
+                .clone();
             assert!(chat.read(cx).turn_diff_backend.is_some());
         });
     }
@@ -2992,12 +2993,7 @@ mod tests {
         });
 
         window.update(|window, cx| {
-            let chat = store
-                .read(cx)
-                .get(first_id)
-                .expect("session")
-                .chat
-                .clone();
+            let chat = store.read(cx).get(first_id).expect("session").chat.clone();
             let img = Arc::new(gpui::Image::from_bytes(
                 gpui::ImageFormat::Png,
                 vec![1, 2, 3, 4],
@@ -3021,5 +3017,4 @@ mod tests {
         assert_eq!(captured.len(), 1);
         assert_eq!((captured[0].width, captured[0].height), (640, 480));
     }
-
 }

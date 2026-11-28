@@ -1136,6 +1136,21 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         keywords: &["cmd-e", "markdown", "preview", "source", "md"],
     },
     ShortcutEntry {
+        keys: "⌘S",
+        label: "Save modified files",
+        keywords: &["cmd-s", "save", "write", "disk", "file"],
+    },
+    ShortcutEntry {
+        keys: "⌘Z / ⇧⌘Z",
+        label: "Undo / Redo in editor",
+        keywords: &["cmd-z", "undo", "redo", "edit", "history"],
+    },
+    ShortcutEntry {
+        keys: "⇧⌘L",
+        label: "Toggle editor read-only lock",
+        keywords: &["cmd-shift-l", "lock", "readonly", "edit"],
+    },
+    ShortcutEntry {
         keys: "⌘⇧F",
         label: "Global search across project",
         keywords: &["cmd-shift-f", "search", "find", "global"],

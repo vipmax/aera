@@ -10,22 +10,21 @@ use std::sync::Arc;
 
 use aera_terminal::block_element::{
     BODY_PAD_BOTTOM, BODY_PAD_TOP, BORDER_HEIGHT, HEADER_HEIGHT, LINE_HEIGHT,
-    TerminalInlineQuoteBlock, TerminalInlineQuoteSlot, TerminalPoint,
-    TerminalQuoteHighlightRange, TerminalScrollState, TerminalSelection,
-    compute_block_ranges_with_slots, line_idx_for_body_y, line_y_offset_in_block,
-    slot_y_offset_in_block, word_range_at,
+    TerminalInlineQuoteBlock, TerminalInlineQuoteSlot, TerminalPoint, TerminalQuoteHighlightRange,
+    TerminalScrollState, TerminalSelection, compute_block_ranges_with_slots, line_idx_for_body_y,
+    line_y_offset_in_block, slot_y_offset_in_block, word_range_at,
 };
-use aera_terminal::color::TerminalTheme;
-use aera_terminal::panel::{TerminalPanel, TerminalPanelEvent};
 use aera_terminal::block_session::{
     BlockStatus, BlockTerminalSession, TerminalBlock, Utf8ChunkDecoder,
 };
 use aera_terminal::block_view::BlockViewState;
 use aera_terminal::color::TerminalColor;
+use aera_terminal::color::TerminalTheme;
 use aera_terminal::completion::{CompletionKind, complete};
 use aera_terminal::interactive_view::{
     TermMouseButton, TermMouseEventType, encode_key_event, encode_mouse_event,
 };
+use aera_terminal::panel::{TerminalPanel, TerminalPanelEvent};
 use aera_terminal::pty::PtyEvent;
 use aera_terminal::screen::{MouseFormat, TerminalScreen};
 use gpui::{
@@ -790,7 +789,6 @@ fn block_session_flushes_trailing_output_without_marker_delay_and_handles_split_
     assert_eq!(session.blocks[0].plain_output(), "Password: ok");
 }
 
-
 fn make_test_slot(
     id: u64,
     tab_id: u64,
@@ -873,20 +871,14 @@ fn inline_quote_geometry_with_multiple_slots_and_collapsed_blocks() {
         (slot_y_offset_in_block(&blocks[0], 0, &slots).expect("slot 0") - (body_top + lh)).abs()
             < 1e-6
     );
-    assert!(
-        (line_y_offset_in_block(&blocks[0], 1, &slots) - (body_top + 3.0 * lh)).abs() < 1e-6
-    );
-    assert!(
-        (line_y_offset_in_block(&blocks[0], 2, &slots) - (body_top + 4.0 * lh)).abs() < 1e-6
-    );
+    assert!((line_y_offset_in_block(&blocks[0], 1, &slots) - (body_top + 3.0 * lh)).abs() < 1e-6);
+    assert!((line_y_offset_in_block(&blocks[0], 2, &slots) - (body_top + 4.0 * lh)).abs() < 1e-6);
     assert!(
         (slot_y_offset_in_block(&blocks[0], 1, &slots).expect("slot 1") - (body_top + 5.0 * lh))
             .abs()
             < 1e-6
     );
-    assert!(
-        (line_y_offset_in_block(&blocks[0], 3, &slots) - (body_top + 6.0 * lh)).abs() < 1e-6
-    );
+    assert!((line_y_offset_in_block(&blocks[0], 3, &slots) - (body_top + 6.0 * lh)).abs() < 1e-6);
 
     // Reverse hit-test: rel_body_y in lines & inside slots
     assert_eq!(line_idx_for_body_y(&blocks[0], 0.5 * lh, &slots), 0);
@@ -1037,9 +1029,8 @@ fn terminal_panel_inline_quote_lifecycle_and_removal_events(cx: &mut TestAppCont
     let removed_ids: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
 
     let panel = cx.new(|cx| {
-        let mut p =
-            TerminalPanel::new(PathBuf::from("/repo"), TerminalTheme::default(), cx)
-                .with_inline_quote_enabled(true);
+        let mut p = TerminalPanel::new(PathBuf::from("/repo"), TerminalTheme::default(), cx)
+            .with_inline_quote_enabled(true);
         let tab = p.active_tab_mut().expect("active tab");
         tab.block_session.blocks.push(TerminalBlock {
             id: 500,

@@ -1,16 +1,17 @@
 use crate::display::{DisplayMap, InlineQuoteBlock, ResolvedDisplayLine};
 use crate::element::{HEADER_HEIGHT, MultiBufferElement, ShapeCache};
+use crate::multibuffer::{BufferPoint, EditTransaction, MultiBuffer};
 use crate::search::{
     SearchCommand, SearchMatch, SearchMoveUnit, SearchResults, SearchState,
     find_case_insensitive_ascii_or_utf8, parse_search_command,
 };
 use crate::theme::MultiBufferTheme;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, TextAlign, TextRun, Window, actions, canvas, div, fill, font, point, prelude::*, px,
-    size,
+    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, TextAlign, TextRun, Window, actions, canvas, div, fill,
+    font, point, prelude::*, px, size,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -23,6 +24,18 @@ actions!(
     multi_buffer,
     [
         Copy,
+        Cut,
+        Paste,
+        Undo,
+        Redo,
+        Save,
+        Backspace,
+        Delete,
+        DeleteWordBackward,
+        DeleteWordForward,
+        DeleteToLineStart,
+        InsertNewline,
+        InsertTab,
         SelectAll,
         ClearSelection,
         MoveLeft,
@@ -55,6 +68,18 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-g", FindNext, Some("MultiBufferSearch")),
         KeyBinding::new("cmd-shift-g", FindPrev, Some("MultiBufferSearch")),
         KeyBinding::new("cmd-c", Copy, Some("MultiBuffer")),
+        KeyBinding::new("cmd-x", Cut, Some("MultiBuffer")),
+        KeyBinding::new("cmd-v", Paste, Some("MultiBuffer")),
+        KeyBinding::new("cmd-z", Undo, Some("MultiBuffer")),
+        KeyBinding::new("cmd-shift-z", Redo, Some("MultiBuffer")),
+        KeyBinding::new("cmd-s", Save, Some("MultiBuffer")),
+        KeyBinding::new("backspace", Backspace, Some("MultiBuffer")),
+        KeyBinding::new("delete", Delete, Some("MultiBuffer")),
+        KeyBinding::new("alt-backspace", DeleteWordBackward, Some("MultiBuffer")),
+        KeyBinding::new("alt-delete", DeleteWordForward, Some("MultiBuffer")),
+        KeyBinding::new("cmd-backspace", DeleteToLineStart, Some("MultiBuffer")),
+        KeyBinding::new("enter", InsertNewline, Some("MultiBuffer")),
+        KeyBinding::new("tab", InsertTab, Some("MultiBuffer")),
         KeyBinding::new("cmd-a", SelectAll, Some("MultiBuffer")),
         KeyBinding::new("escape", ClearSelection, Some("MultiBuffer")),
         KeyBinding::new("left", MoveLeft, Some("MultiBuffer")),
@@ -167,8 +192,11 @@ pub type RenderInlineQuoteFn = Arc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 /// Custom painter for rendering a file icon inside a multi-buffer header.
 ///
 /// Arguments: `(file_path, bounds, alpha, default_color, fade_bg, window, cx)`.
-pub type PaintFileIconFn =
-    Arc<dyn Fn(&str, Bounds<gpui::Pixels>, f32, gpui::Rgba, Option<gpui::Rgba>, &mut Window, &mut App) + Send + Sync>;
+pub type PaintFileIconFn = Arc<
+    dyn Fn(&str, Bounds<gpui::Pixels>, f32, gpui::Rgba, Option<gpui::Rgba>, &mut Window, &mut App)
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 pub struct InlineQuoteSlot {
@@ -221,6 +249,11 @@ pub enum MultiBufferEvent {
     },
     InlineQuoteSlotsRemoved(Vec<u64>),
     InlineQuoteSlotsRemapped(Vec<RemappedInlineQuoteSlot>),
+    Edited {
+        dirty_files: Vec<String>,
+        edited_paths: Vec<String>,
+    },
+    SaveRequested,
 }
 
 impl EventEmitter<MultiBufferEvent> for MultiBufferView {}
@@ -258,6 +291,7 @@ pub struct MultiBufferView {
 
     pub search: SearchState,
 
+    pub is_editable: bool,
     pub inline_quote_enabled: bool,
     pub inline_quote_slots: Vec<InlineQuoteSlot>,
     pub pending_inline_focus: Option<FocusHandle>,
@@ -345,6 +379,7 @@ impl MultiBufferView {
             last_cursor_activity: Instant::now(),
             _blink_task,
             search: SearchState::default(),
+            is_editable: false,
             inline_quote_enabled: false,
             inline_quote_slots: Vec::new(),
             pending_inline_focus: None,
@@ -355,6 +390,22 @@ impl MultiBufferView {
     pub fn reset_cursor_blink(&mut self) {
         self.cursor_visible = true;
         self.last_cursor_activity = Instant::now();
+    }
+
+    pub fn with_editable(mut self, editable: bool) -> Self {
+        self.is_editable = editable;
+        self
+    }
+
+    pub fn set_editable(&mut self, editable: bool, cx: &mut Context<Self>) {
+        if self.is_editable != editable {
+            self.is_editable = editable;
+            cx.notify();
+        }
+    }
+
+    pub fn is_editing_enabled(&self) -> bool {
+        self.is_editable
     }
 
     pub fn with_inline_quote_enabled(mut self, enabled: bool) -> Self {
@@ -630,7 +681,7 @@ impl MultiBufferView {
         old_off: usize,
     ) -> Option<(usize, usize, usize)> {
         let old_excerpt = old_dm.multi_buffer.excerpts.get(old_ex_idx)?;
-        let old_file = old_excerpt.file_path.as_str();
+        let old_file = old_excerpt.file_path.clone();
         let old_text = old_dm.code_text_for_anchor(old_ex_idx, old_off);
 
         let candidates: Vec<usize> = new_dm
@@ -639,8 +690,7 @@ impl MultiBufferView {
             .iter()
             .enumerate()
             .filter_map(|(idx, ex)| {
-                (ex.file_path == old_file && new_dm.excerpt_code_line_count(idx) > 0)
-                    .then_some(idx)
+                (ex.file_path == old_file && new_dm.excerpt_code_line_count(idx) > 0).then_some(idx)
             })
             .collect();
         if candidates.is_empty() {
@@ -688,6 +738,71 @@ impl MultiBufferView {
             .code_text_for_anchor(fallback_ex, clamped_off)
             .map_or(0, str::len);
         Some((fallback_ex, clamped_off, line_len))
+    }
+
+    /// Replaces `display_map` while preserving cursor/selection, scroll position, and inline quote slots.
+    pub fn update_display_map_preserving_state(
+        &mut self,
+        display_map: Arc<DisplayMap>,
+        cx: &mut Context<Self>,
+    ) {
+        let old_anchor_buf = self.selection.and_then(|sel| {
+            self.display_map
+                .display_point_to_buffer(sel.anchor.row, sel.anchor.col)
+                .filter(|loc| !loc.is_deleted)
+                .map(|loc| (loc.buffer_id, loc.point))
+        });
+        let old_head_buf = self.selection.and_then(|sel| {
+            self.display_map
+                .display_point_to_buffer(sel.head.row, sel.head.col)
+                .filter(|loc| !loc.is_deleted)
+                .map(|loc| (loc.buffer_id, loc.point))
+        });
+
+        let blocks: Vec<InlineQuoteBlock> = self
+            .inline_quote_slots
+            .iter()
+            .map(|s| s.block.clone())
+            .collect();
+        self.display_map = if blocks.is_empty() {
+            display_map
+        } else {
+            Arc::new(display_map.with_inline_blocks(blocks))
+        };
+        self.cache.borrow_mut().clear();
+        if let Some(sel) = self.selection {
+            let remapped_anchor = old_anchor_buf
+                .and_then(|(bid, pt)| self.display_map.buffer_point_to_display(bid, pt))
+                .map(|(r, c)| DisplayPoint::new(r, c));
+            let remapped_head = old_head_buf
+                .and_then(|(bid, pt)| self.display_map.buffer_point_to_display(bid, pt))
+                .map(|(r, c)| DisplayPoint::new(r, c));
+
+            self.selection = if let (Some(a), Some(h)) = (remapped_anchor, remapped_head) {
+                Some(Selection { anchor: a, head: h })
+            } else {
+                let anchor_row = self.nearest_code_line(sel.anchor.row, true);
+                let head_row = self.nearest_code_line(sel.head.row, true);
+                match (anchor_row, head_row) {
+                    (Some(ar), Some(hr)) => {
+                        let a_text = self.code_line_text(ar).unwrap_or("");
+                        let h_text = self.code_line_text(hr).unwrap_or("");
+                        Some(Selection {
+                            anchor: DisplayPoint::new(
+                                ar,
+                                clamp_char_boundary(a_text, sel.anchor.col),
+                            ),
+                            head: DisplayPoint::new(hr, clamp_char_boundary(h_text, sel.head.col)),
+                        })
+                    }
+                    _ => None,
+                }
+            };
+        }
+        if self.search.open && self.search.show_bar {
+            self.recompute_search_matches(false);
+        }
+        cx.notify();
     }
 
     fn set_display_map_preserving_quotes(
@@ -767,7 +882,7 @@ impl MultiBufferView {
 
     pub fn scroll_to_file_line(&mut self, file_path: &str, line: usize, cx: &mut Context<Self>) {
         for (excerpt_idx, ex) in self.display_map.multi_buffer.excerpts.iter().enumerate() {
-            if ex.file_path != file_path {
+            if ex.file_path.as_ref() != file_path {
                 continue;
             }
             if let Some(loc) = self.display_map.excerpt_locations.get(excerpt_idx) {
@@ -791,7 +906,7 @@ impl MultiBufferView {
             .multi_buffer
             .excerpts
             .iter()
-            .position(|ex| ex.file_path == file_path)
+            .position(|ex| ex.file_path.as_ref() == file_path)
         {
             self.scroll_to_excerpt(excerpt_idx, cx);
         }
@@ -962,6 +1077,603 @@ impl MultiBufferView {
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+    }
+
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.selection else {
+            return;
+        };
+        if sel.is_empty() {
+            return;
+        }
+        let text = self.selected_text();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        if self.is_editing_enabled() {
+            let (s, e) = sel.range();
+            self.replace_display_range(s, e, "", false, cx);
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_editing_enabled() {
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        if !text.is_empty() {
+            self.insert_text_at_selection(&text, false, cx);
+        }
+    }
+
+    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_editing_enabled() {
+            return;
+        }
+        self.delete_backward_char(cx);
+    }
+
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_editing_enabled() {
+            return;
+        }
+        self.delete_forward_char(cx);
+    }
+
+    fn delete_word_backward(
+        &mut self,
+        _: &DeleteWordBackward,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_editing_enabled() {
+            return;
+        }
+        let Some(sel) = self.selection else {
+            return;
+        };
+        if !sel.is_empty() {
+            let (s, e) = sel.range();
+            self.replace_display_range(s, e, "", false, cx);
+            return;
+        }
+        let head = sel.head;
+        let Some(text) = self.code_line_text(head.row) else {
+            return;
+        };
+        let col = clamp_char_boundary(text, head.col);
+        if col > 0 {
+            let prev = prev_word_boundary(text, col);
+            self.replace_display_range(
+                DisplayPoint::new(head.row, prev),
+                DisplayPoint::new(head.row, col),
+                "",
+                false,
+                cx,
+            );
+        } else {
+            self.delete_backward_char(cx);
+        }
+    }
+
+    fn delete_word_forward(
+        &mut self,
+        _: &DeleteWordForward,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_editing_enabled() {
+            return;
+        }
+        let Some(sel) = self.selection else {
+            return;
+        };
+        if !sel.is_empty() {
+            let (s, e) = sel.range();
+            self.replace_display_range(s, e, "", false, cx);
+            return;
+        }
+        let head = sel.head;
+        let Some(text) = self.code_line_text(head.row) else {
+            return;
+        };
+        let col = clamp_char_boundary(text, head.col);
+        if col < text.len() {
+            let next = next_word_boundary(text, col);
+            self.replace_display_range(
+                DisplayPoint::new(head.row, col),
+                DisplayPoint::new(head.row, next),
+                "",
+                false,
+                cx,
+            );
+        } else {
+            self.delete_forward_char(cx);
+        }
+    }
+
+    fn delete_to_line_start(
+        &mut self,
+        _: &DeleteToLineStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_editing_enabled() {
+            return;
+        }
+        let Some(sel) = self.selection else {
+            return;
+        };
+        if !sel.is_empty() {
+            let (s, e) = sel.range();
+            self.replace_display_range(s, e, "", false, cx);
+            return;
+        }
+        let head = sel.head;
+        let Some(text) = self.code_line_text(head.row) else {
+            return;
+        };
+        let col = clamp_char_boundary(text, head.col);
+        if col > 0 {
+            self.replace_display_range(
+                DisplayPoint::new(head.row, 0),
+                DisplayPoint::new(head.row, col),
+                "",
+                false,
+                cx,
+            );
+        } else {
+            self.delete_backward_char(cx);
+        }
+    }
+
+    fn insert_newline(&mut self, _: &InsertNewline, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_editing_enabled() {
+            return;
+        }
+        self.insert_text_at_selection(
+            "
+", false, cx,
+        );
+    }
+
+    fn insert_tab(&mut self, _: &InsertTab, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_editing_enabled() {
+            return;
+        }
+        self.insert_text_at_selection("    ", false, cx);
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_undo_redo(false, cx);
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_undo_redo(true, cx);
+    }
+
+    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_editing_enabled() {
+            cx.propagate();
+            return;
+        }
+        cx.emit(MultiBufferEvent::SaveRequested);
+    }
+
+    pub fn insert_text_at_selection(
+        &mut self,
+        text: &str,
+        is_typing: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_editing_enabled() {
+            return false;
+        }
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        let (s, e) = sel.range();
+        self.replace_display_range(s, e, text, is_typing, cx)
+    }
+
+    pub fn delete_backward_char(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        if !sel.is_empty() {
+            let (s, e) = sel.range();
+            return self.replace_display_range(s, e, "", false, cx);
+        }
+        let head = sel.head;
+        let Some(text) = self.code_line_text(head.row) else {
+            return false;
+        };
+        let col = clamp_char_boundary(text, head.col);
+        if col > 0 {
+            let prev = prev_char_boundary(text, col);
+            return self.replace_display_range(
+                DisplayPoint::new(head.row, prev),
+                DisplayPoint::new(head.row, col),
+                "",
+                false,
+                cx,
+            );
+        }
+        let Some(loc) = self.display_map.display_point_to_buffer(head.row, 0) else {
+            return false;
+        };
+        if loc.is_deleted {
+            return false;
+        }
+        let Some(buf) = self.display_map.multi_buffer.buffer(loc.buffer_id) else {
+            return false;
+        };
+        let mut mb = (*self.display_map.multi_buffer).clone();
+        let (target_buf_row, target_col) = if !buf.is_full_file {
+            if !mb.promote_buffer_to_full_file(loc.buffer_id) {
+                return false;
+            }
+            let promoted_dm = self.display_map.rebuild_for_edited_buffer(
+                Arc::new(mb),
+                loc.buffer_id,
+                self.display_map.inline_blocks.as_ref().clone(),
+            );
+            let Some(promoted_loc) = promoted_dm.display_point_to_buffer(head.row, 0) else {
+                return false;
+            };
+            mb = Arc::unwrap_or_clone(promoted_dm.multi_buffer);
+            if promoted_loc.is_deleted || promoted_loc.point.row == 0 {
+                return false;
+            }
+            (promoted_loc.point.row, promoted_loc.point.col)
+        } else {
+            if loc.point.row == 0 {
+                return false;
+            }
+            (loc.point.row, loc.point.col)
+        };
+        let Some(prev_len) = mb
+            .buffer(loc.buffer_id)
+            .and_then(|b| b.line(target_buf_row - 1))
+            .map(str::len)
+        else {
+            return false;
+        };
+        self.apply_buffer_edit_on_mb(
+            mb,
+            loc.buffer_id,
+            BufferPoint::new(target_buf_row - 1, prev_len),
+            BufferPoint::new(target_buf_row, target_col),
+            "",
+            false,
+            cx,
+        )
+    }
+
+    pub fn delete_forward_char(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        if !sel.is_empty() {
+            let (s, e) = sel.range();
+            return self.replace_display_range(s, e, "", false, cx);
+        }
+        let head = sel.head;
+        let Some(text) = self.code_line_text(head.row) else {
+            return false;
+        };
+        let col = clamp_char_boundary(text, head.col);
+        if col < text.len() {
+            let next = next_char_boundary(text, col);
+            return self.replace_display_range(
+                DisplayPoint::new(head.row, col),
+                DisplayPoint::new(head.row, next),
+                "",
+                false,
+                cx,
+            );
+        }
+        let Some(loc) = self.display_map.display_point_to_buffer(head.row, col) else {
+            return false;
+        };
+        if loc.is_deleted {
+            return false;
+        }
+        let Some(buf) = self.display_map.multi_buffer.buffer(loc.buffer_id) else {
+            return false;
+        };
+        let mut mb = (*self.display_map.multi_buffer).clone();
+        let (target_buf_row, target_col) = if !buf.is_full_file {
+            if !mb.promote_buffer_to_full_file(loc.buffer_id) {
+                return false;
+            }
+            let promoted_dm = self.display_map.rebuild_for_edited_buffer(
+                Arc::new(mb),
+                loc.buffer_id,
+                self.display_map.inline_blocks.as_ref().clone(),
+            );
+            let Some(promoted_loc) = promoted_dm.display_point_to_buffer(head.row, col) else {
+                return false;
+            };
+            mb = Arc::unwrap_or_clone(promoted_dm.multi_buffer);
+            if promoted_loc.is_deleted {
+                return false;
+            }
+            (promoted_loc.point.row, promoted_loc.point.col)
+        } else {
+            (loc.point.row, loc.point.col)
+        };
+        let total_rows = mb.buffer(loc.buffer_id).map_or(0, |b| b.line_count());
+        if target_buf_row + 1 >= total_rows {
+            return false;
+        }
+        self.apply_buffer_edit_on_mb(
+            mb,
+            loc.buffer_id,
+            BufferPoint::new(target_buf_row, target_col),
+            BufferPoint::new(target_buf_row + 1, 0),
+            "",
+            false,
+            cx,
+        )
+    }
+
+    fn replace_display_range(
+        &mut self,
+        start: DisplayPoint,
+        end: DisplayPoint,
+        replacement: &str,
+        is_typing: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_editing_enabled() || self.display_map.multi_buffer.excerpts.is_empty() {
+            return false;
+        }
+        let (s, e) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if self.display_map.range_has_deleted_lines(s.row, e.row) {
+            return false;
+        }
+
+        let Some(loc_s) = self.display_map.display_point_to_buffer(s.row, s.col) else {
+            return false;
+        };
+        let Some(loc_e) = self.display_map.display_point_to_buffer(e.row, e.col) else {
+            return false;
+        };
+        if loc_s.is_deleted || loc_e.is_deleted || loc_s.buffer_id != loc_e.buffer_id {
+            return false;
+        }
+
+        let mut mb = (*self.display_map.multi_buffer).clone();
+        let buffer_id = loc_s.buffer_id;
+        let is_full = mb.buffer(buffer_id).is_some_and(|b| b.is_full_file);
+        let (buf_start, buf_end) = if !is_full {
+            if !mb.promote_buffer_to_full_file(buffer_id) {
+                return false;
+            }
+            let promoted_dm = self.display_map.rebuild_for_edited_buffer(
+                Arc::new(mb),
+                buffer_id,
+                self.display_map.inline_blocks.as_ref().clone(),
+            );
+            let Some(ps) = promoted_dm.display_point_to_buffer(s.row, s.col) else {
+                return false;
+            };
+            let Some(pe) = promoted_dm.display_point_to_buffer(e.row, e.col) else {
+                return false;
+            };
+            mb = Arc::unwrap_or_clone(promoted_dm.multi_buffer);
+            if ps.is_deleted || pe.is_deleted || ps.buffer_id != pe.buffer_id {
+                return false;
+            }
+            (ps.point, pe.point)
+        } else {
+            (loc_s.point, loc_e.point)
+        };
+
+        self.apply_buffer_edit_on_mb(
+            mb,
+            buffer_id,
+            buf_start,
+            buf_end,
+            replacement,
+            is_typing,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_buffer_edit_on_mb(
+        &mut self,
+        mut mb: MultiBuffer,
+        buffer_id: crate::multibuffer::BufferId,
+        buf_start: BufferPoint,
+        buf_end: BufferPoint,
+        replacement: &str,
+        is_typing: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let sel_before = self.selection;
+        let cursor_before_mb = sel_before.and_then(|s| {
+            self.display_map
+                .display_point_to_mb_point(s.head.row, s.head.col)
+        });
+        let anchor_before_mb = sel_before.and_then(|s| {
+            (!s.is_empty())
+                .then(|| {
+                    self.display_map
+                        .display_point_to_mb_point(s.anchor.row, s.anchor.col)
+                })
+                .flatten()
+        });
+
+        let Some(edit) = mb.replace_buffer_range(buffer_id, buf_start, buf_end, replacement) else {
+            return false;
+        };
+        let next_buf_cursor = edit.range.end;
+        let edited_paths = mb
+            .buffer(edit.buffer_id)
+            .map(|b| vec![b.file_path.to_string()])
+            .unwrap_or_default();
+
+        let blocks: Vec<InlineQuoteBlock> = self
+            .inline_quote_slots
+            .iter()
+            .map(|s| s.block.clone())
+            .collect();
+        let mut dm =
+            self.display_map
+                .rebuild_for_edited_buffer(Arc::new(mb), edit.buffer_id, blocks);
+
+        let next_disp_pt = dm
+            .buffer_point_to_display(edit.buffer_id, next_buf_cursor)
+            .map(|(r, c)| DisplayPoint::new(r, c))
+            .or_else(|| self.first_code_line().map(|r| DisplayPoint::new(r, 0)));
+        let cursor_after_mb =
+            next_disp_pt.and_then(|pt| dm.display_point_to_mb_point(pt.row, pt.col));
+
+        let mut tx = EditTransaction::new(vec![edit]);
+        tx.cursor_before = cursor_before_mb;
+        tx.anchor_before = anchor_before_mb;
+        tx.cursor_after = cursor_after_mb;
+        tx.anchor_after = None;
+        tx.is_typing = is_typing;
+        Arc::make_mut(&mut dm.multi_buffer).undo_manager.push(tx);
+
+        let dirty_files = dm.multi_buffer.dirty_file_paths();
+        self.display_map = Arc::new(dm);
+        self.cache.borrow_mut().clear();
+        if let Some(pt) = next_disp_pt {
+            self.selection = Some(Selection::caret(pt));
+            self.goal_char_col = None;
+            self.ensure_cursor_visible();
+            self.reset_cursor_blink();
+        }
+        if self.search.open && self.search.show_bar {
+            self.recompute_search_matches(false);
+        }
+        cx.emit(MultiBufferEvent::Edited {
+            dirty_files,
+            edited_paths,
+        });
+        cx.notify();
+        true
+    }
+
+    pub fn apply_undo_redo(&mut self, is_redo: bool, cx: &mut Context<Self>) -> bool {
+        if !self.is_editing_enabled() {
+            return false;
+        }
+        let mut mb = (*self.display_map.multi_buffer).clone();
+        let tx = if is_redo { mb.redo() } else { mb.undo() };
+        let Some(tx) = tx else {
+            return false;
+        };
+
+        let mut edited_paths = Vec::new();
+        let mut single_buffer_id: Option<crate::multibuffer::BufferId> = None;
+        let mut multi_buffer_touched = false;
+        for edit in &tx.edits {
+            match single_buffer_id {
+                None => single_buffer_id = Some(edit.buffer_id),
+                Some(prev) if prev != edit.buffer_id => multi_buffer_touched = true,
+                _ => {}
+            }
+            if let Some(buf) = mb.buffer(edit.buffer_id)
+                && !edited_paths.iter().any(|p| p == buf.file_path.as_ref())
+            {
+                edited_paths.push(buf.file_path.to_string());
+            }
+        }
+
+        let blocks: Vec<InlineQuoteBlock> = self
+            .inline_quote_slots
+            .iter()
+            .map(|s| s.block.clone())
+            .collect();
+        let dm = Arc::new(match (single_buffer_id, multi_buffer_touched) {
+            (Some(buf_id), false) => {
+                self.display_map
+                    .rebuild_for_edited_buffer(Arc::new(mb), buf_id, blocks)
+            }
+            _ => DisplayMap::from_shared_with_options(
+                Arc::new(mb),
+                blocks,
+                self.display_map.show_headers,
+            ),
+        });
+
+        let restored_sel = if is_redo {
+            let head = tx
+                .cursor_after
+                .and_then(|pt| dm.mb_point_to_display_point(pt))
+                .or_else(|| {
+                    tx.edits
+                        .last()
+                        .and_then(|e| dm.buffer_point_to_display(e.buffer_id, e.range.end))
+                });
+            let anchor = tx
+                .anchor_after
+                .and_then(|pt| dm.mb_point_to_display_point(pt));
+            head.map(|(hr, hc)| {
+                let hp = DisplayPoint::new(hr, hc);
+                match anchor {
+                    Some((ar, ac)) => Selection {
+                        anchor: DisplayPoint::new(ar, ac),
+                        head: hp,
+                    },
+                    None => Selection::caret(hp),
+                }
+            })
+        } else {
+            let head = tx
+                .cursor_before
+                .and_then(|pt| dm.mb_point_to_display_point(pt))
+                .or_else(|| {
+                    tx.edits.first().and_then(|e| {
+                        let pt = e.old_range.as_ref().map_or(e.range.start, |r| r.start);
+                        dm.buffer_point_to_display(e.buffer_id, pt)
+                    })
+                });
+            let anchor = tx
+                .anchor_before
+                .and_then(|pt| dm.mb_point_to_display_point(pt));
+            head.map(|(hr, hc)| {
+                let hp = DisplayPoint::new(hr, hc);
+                match anchor {
+                    Some((ar, ac)) => Selection {
+                        anchor: DisplayPoint::new(ar, ac),
+                        head: hp,
+                    },
+                    None => Selection::caret(hp),
+                }
+            })
+        };
+
+        let dirty_files = dm.multi_buffer.dirty_file_paths();
+        self.display_map = dm;
+        self.cache.borrow_mut().clear();
+        if let Some(sel) = restored_sel {
+            self.selection = Some(sel);
+            self.goal_char_col = None;
+            self.ensure_cursor_visible();
+            self.reset_cursor_blink();
+        }
+        if self.search.open && self.search.show_bar {
+            self.recompute_search_matches(false);
+        }
+        cx.emit(MultiBufferEvent::Edited {
+            dirty_files,
+            edited_paths,
+        });
+        cx.notify();
+        true
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -1690,17 +2402,8 @@ impl MultiBufferView {
                     .child("×"),
             )
     }
-    fn on_key_down(
-        &mut self,
-        ev: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.inline_quote_enabled
-            || !self.focus_handle.is_focused(window)
-            || self.is_selecting
-            || self.search.open
-        {
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) || self.is_selecting || self.search.open {
             return;
         }
         let mods = &ev.keystroke.modifiers;
@@ -1710,7 +2413,23 @@ impl MultiBufferView {
         let Some(ch) = ev.keystroke.key_char.as_deref() else {
             return;
         };
-        if ch.is_empty() || ch.chars().any(char::is_control) || ch.trim().is_empty() {
+        if ch.is_empty() || ch.chars().any(char::is_control) {
+            return;
+        }
+        if self.is_editing_enabled() {
+            if self.selection.is_none() {
+                if let Some(first_row) = self.first_code_line() {
+                    self.selection = Some(Selection::caret(DisplayPoint::new(first_row, 0)));
+                } else {
+                    return;
+                }
+            }
+            if self.insert_text_at_selection(ch, true, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if !self.inline_quote_enabled || ch.trim().is_empty() {
             return;
         }
         let Some(sel) = self.selection else {
@@ -1741,13 +2460,15 @@ impl MultiBufferView {
         if selected_text.trim().is_empty() {
             return;
         }
-        let Some((start_excerpt_index, start_code_offset)) =
-            self.display_map.code_anchor_for_display_line(*first_code_row)
+        let Some((start_excerpt_index, start_code_offset)) = self
+            .display_map
+            .code_anchor_for_display_line(*first_code_row)
         else {
             return;
         };
-        let Some((end_excerpt_index, end_code_offset)) =
-            self.display_map.code_anchor_for_display_line(*last_code_row)
+        let Some((end_excerpt_index, end_code_offset)) = self
+            .display_map
+            .code_anchor_for_display_line(*last_code_row)
         else {
             return;
         };
@@ -1773,9 +2494,9 @@ impl MultiBufferView {
             .join("\n");
         let start_excerpt = &self.display_map.multi_buffer.excerpts[start_excerpt_index];
         let end_excerpt = &self.display_map.multi_buffer.excerpts[end_excerpt_index];
-        let file_path = start_excerpt.file_path.clone();
-        let end_file_path =
-            (end_excerpt.file_path != file_path).then(|| end_excerpt.file_path.clone());
+        let file_path = start_excerpt.file_path.to_string();
+        let end_file_path = (end_excerpt.file_path.as_ref() != file_path)
+            .then(|| end_excerpt.file_path.to_string());
         let language = self
             .display_map
             .multi_buffer
@@ -1823,8 +2544,7 @@ impl Render for MultiBufferView {
                     .track_focus(&self.focus_handle)
                     .key_context("MultiBuffer")
                     .cursor(
-                        if self.hovered_close_file.is_some()
-                            || self.hovered_preview_file.is_some()
+                        if self.hovered_close_file.is_some() || self.hovered_preview_file.is_some()
                         {
                             CursorStyle::PointingHand
                         } else {
@@ -1835,6 +2555,18 @@ impl Render for MultiBufferView {
                     .on_action(cx.listener(Self::find_next))
                     .on_action(cx.listener(Self::find_prev))
                     .on_action(cx.listener(Self::copy))
+                    .on_action(cx.listener(Self::cut))
+                    .on_action(cx.listener(Self::paste))
+                    .on_action(cx.listener(Self::undo))
+                    .on_action(cx.listener(Self::redo))
+                    .on_action(cx.listener(Self::save))
+                    .on_action(cx.listener(Self::backspace))
+                    .on_action(cx.listener(Self::delete))
+                    .on_action(cx.listener(Self::delete_word_backward))
+                    .on_action(cx.listener(Self::delete_word_forward))
+                    .on_action(cx.listener(Self::delete_to_line_start))
+                    .on_action(cx.listener(Self::insert_newline))
+                    .on_action(cx.listener(Self::insert_tab))
                     .on_action(cx.listener(Self::select_all))
                     .on_action(cx.listener(Self::clear_selection))
                     .on_action(cx.listener(Self::move_left))
@@ -2535,5 +3267,750 @@ mod tests {
                 )]
             );
         });
+    }
+
+    #[gpui::test]
+    fn test_editable_typing_undo_redo_and_deleted_line_guard(cx: &mut gpui::TestAppContext) {
+        use crate::multibuffer::{
+            Buffer, DiffHunk, DiffLine, DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer,
+        };
+        use std::cell::RefCell;
+
+        cx.update(crate::init);
+
+        let mut mb = MultiBuffer::new();
+        let hunk = DiffHunk::new(
+            1..3,
+            1..3,
+            vec![
+                DiffLine {
+                    kind: DiffLineKind::Unchanged,
+                    text: "fn main() {".into(),
+                    old_lineno: Some(1),
+                    new_lineno: Some(1),
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    text: "    old();".into(),
+                    old_lineno: Some(2),
+                    new_lineno: None,
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "    new();".into(),
+                    old_lineno: None,
+                    new_lineno: Some(2),
+                    word_diff_ranges: None,
+                },
+            ],
+        );
+        let buf = Buffer::new(
+            "src/main.rs",
+            vec!["fn main() {".into(), "    new();".into()],
+            1,
+            1,
+            1,
+        );
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "src/main.rs",
+            FileDiffStatus::Modified,
+            0..2,
+            Some(Arc::new(hunk)),
+            true,
+        ));
+        let dm = Arc::new(DisplayMap::new(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) =
+            cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+
+        let edited_events: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let edited_sub = edited_events.clone();
+        cx.update(|window, cx| {
+            cx.subscribe(&view, move |_, ev: &MultiBufferEvent, _| {
+                if let MultiBufferEvent::Edited { dirty_files, .. } = ev {
+                    edited_sub.borrow_mut().push(dirty_files.clone());
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                // Row 2 is the Deleted line ("    old();") - typing on it must be rejected.
+                v.selection = Some(Selection::caret(DisplayPoint::new(2, 4)));
+                window.focus(&v.focus_handle, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        cx.simulate_keystrokes("x");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                edited_events.borrow().is_empty(),
+                "must not edit Deleted diff line"
+            );
+            view.update(cx, |v, cx| {
+                // Row 3 is the Added line ("    new();"), place caret at end.
+                v.selection = Some(Selection::caret(DisplayPoint::new(3, 10)));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        // Typing burst " abc" (includes space!) coalesces into 1 undo step.
+        cx.simulate_keystrokes("space a");
+        cx.simulate_keystrokes("b");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert_eq!(v.code_line_text(3), Some("    new(); ab"));
+            assert!(v.display_map.multi_buffer.has_dirty_buffers());
+        });
+
+        // Undo coalesced burst
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.apply_undo_redo(false, cx));
+            });
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert_eq!(v.code_line_text(3), Some("    new();"));
+        });
+
+        // Redo restores coalesced burst
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.apply_undo_redo(true, cx));
+            });
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert_eq!(v.code_line_text(3), Some("    new(); ab"));
+        });
+
+        // Insert newline & backspace back
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.insert_text_at_selection("\n    tail();", false, cx));
+            });
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert_eq!(v.code_line_text(3), Some("    new(); ab"));
+            assert_eq!(v.code_line_text(4), Some("    tail();"));
+        });
+    }
+
+    #[gpui::test]
+    fn test_editing_clean_file_shows_live_diff_lines_and_undo_restores_clean(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::display::ResolvedDisplayLine;
+        use crate::multibuffer::{Buffer, DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer};
+
+        cx.update(crate::init);
+
+        let mut mb = MultiBuffer::new();
+        let buf = Buffer::from_disk_lines(
+            "src/clean.rs",
+            vec![
+                "fn greet() {".into(),
+                "    println!(\"hi\");".into(),
+                "}".into(),
+            ],
+            true,
+            None,
+            None,
+        );
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "src/clean.rs",
+            FileDiffStatus::Unmodified,
+            0..3,
+            None,
+            true,
+        ));
+        let dm = Arc::new(DisplayMap::new(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) =
+            cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                // Row 0 = Header, Row 1 = "fn greet() {", Row 2 = "    println!("hi");"
+                v.selection = Some(Selection::caret(DisplayPoint::new(2, 16)));
+                window.focus(&v.focus_handle, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        // Typing '!' turns clean line 2 into Deleted (row 2) + Added (row 3) and places cursor on row 3.
+        cx.simulate_keystrokes("!");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert!(matches!(
+                v.display_map.resolve_display_line(2),
+                Some(ResolvedDisplayLine::Code {
+                    diff_kind: DiffLineKind::Deleted,
+                    text: "    println!(\"hi\");",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                v.display_map.resolve_display_line(3),
+                Some(ResolvedDisplayLine::Code {
+                    diff_kind: DiffLineKind::Added,
+                    text: "    println!(\"hi!\");",
+                    word_diff_ranges,
+                    ..
+                }) if !word_diff_ranges.is_empty()
+            ));
+            assert_eq!(v.selection.map(|s| s.head.row), Some(3));
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.total_additions, 1);
+            assert_eq!(b.total_deletions, 1);
+        });
+
+        // Subsequent keystroke keeps editing the Added line (row 3), not the Deleted line.
+        cx.simulate_keystrokes("?");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert_eq!(v.code_line_text(3), Some("    println!(\"hi!?\");"));
+        });
+
+        // Undo reverts the coalesced typing burst back to clean state without +/- lines.
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.apply_undo_redo(false, cx));
+            });
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert!(v.display_map.multi_buffer.excerpts[0].hunk.is_none());
+            assert!(matches!(
+                v.display_map.resolve_display_line(2),
+                Some(ResolvedDisplayLine::Code {
+                    diff_kind: DiffLineKind::Unchanged,
+                    text: "    println!(\"hi\");",
+                    ..
+                })
+            ));
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.total_additions, 0);
+            assert_eq!(b.total_deletions, 0);
+        });
+    }
+
+    #[gpui::test]
+    fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+
+        cx.update(crate::init);
+
+        let mut mb = MultiBuffer::new();
+        let buf = Buffer::from_disk_lines(
+            "src/clip.rs",
+            vec!["alpha beta".into(), "gamma delta".into()],
+            true,
+            None,
+            None,
+        );
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "src/clip.rs",
+            FileDiffStatus::Unmodified,
+            0..2,
+            None,
+            true,
+        ));
+        let dm = Arc::new(DisplayMap::new(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) =
+            cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+
+        // Select "alpha" on row 1 via shift-right, copy, paste at end of row 2.
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.selection = Some(Selection::caret(DisplayPoint::new(1, 0)));
+                window.focus(&v.focus_handle, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("shift-right shift-right shift-right shift-right shift-right");
+        cx.simulate_keystrokes("cmd-c");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(view.read(cx).selected_text(), "alpha");
+            view.update(cx, |v, cx| {
+                v.selection = Some(Selection::caret(DisplayPoint::new(2, 11)));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("space cmd-v");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            // Row 1 = "alpha beta" (unchanged), Row 2 = Deleted("gamma delta"), Row 3 = Added("gamma delta alpha").
+            assert_eq!(v.code_line_text(1), Some("alpha beta"));
+            assert_eq!(v.code_line_text(3), Some("gamma delta alpha"));
+        });
+
+        // Selection spanning a Deleted row (row 2) is guarded by range_has_deleted_lines.
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.selection = Some(Selection {
+                    anchor: DisplayPoint::new(1, 6),
+                    head: DisplayPoint::new(3, 6),
+                });
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("cmd-x");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert_eq!(
+                v.display_map
+                    .multi_buffer
+                    .buffer(id)
+                    .expect("buf")
+                    .lines_vec(),
+                vec!["alpha beta".to_string(), "gamma delta alpha".to_string()]
+            );
+            // Split line 1 with Enter so two consecutive Added rows exist without a Deleted row between them.
+            view.update(cx, |v, cx| {
+                v.selection = Some(Selection::caret(DisplayPoint::new(1, 6)));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            view.update(cx, |v, cx| {
+                let row0 = (0..v.display_map.total_display_lines())
+                    .find(|&r| v.code_line_text(r) == Some("alpha "))
+                    .expect("row0");
+                let row1 = (0..v.display_map.total_display_lines())
+                    .find(|&r| v.code_line_text(r) == Some("beta"))
+                    .expect("row1");
+                v.selection = Some(Selection {
+                    anchor: DisplayPoint::new(row0, 6),
+                    head: DisplayPoint::new(row1, 4),
+                });
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("cmd-x");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert_eq!(
+                v.display_map
+                    .multi_buffer
+                    .buffer(id)
+                    .expect("buf")
+                    .lines_vec(),
+                vec!["alpha ".to_string(), "gamma delta alpha".to_string()]
+            );
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()),
+                Some("\nbeta".to_string())
+            );
+        });
+        // Undo Cut -> Undo Enter -> Undo Paste -> restores clean 2 lines without Deleted rows.
+        cx.simulate_keystrokes("cmd-z");
+        cx.simulate_keystrokes("cmd-z");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(
+                b.lines_vec(),
+                vec!["alpha beta".to_string(), "gamma delta alpha".to_string()]
+            );
+        });
+
+        // Undo Paste ("alpha"), then Undo typing (" ") -> restores clean 2 lines without Deleted rows.
+        cx.simulate_keystrokes("cmd-z");
+        cx.simulate_keystrokes("cmd-z");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert!(v.display_map.multi_buffer.excerpts[0].hunk.is_none());
+        });
+
+        // Select All + type replacement overwrites entire buffer in one edit, then Redo/Undo works.
+        cx.simulate_keystrokes("cmd-a o k");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.lines_vec(), vec!["ok".to_string()]);
+        });
+        cx.simulate_keystrokes("cmd-z cmd-z");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(
+                b.lines_vec(),
+                vec!["alpha beta".to_string(), "gamma delta".to_string()]
+            );
+        });
+        cx.simulate_keystrokes("cmd-shift-z cmd-shift-z");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.lines_vec(), vec!["ok".to_string()]);
+        });
+    }
+
+    #[gpui::test]
+    fn test_editable_backspace_delete_word_tab_enter_and_line_joining(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+
+        cx.update(crate::init);
+
+        let mut mb = MultiBuffer::new();
+        let buf = Buffer::from_disk_lines(
+            "src/keys.rs",
+            vec!["foo bar baz".into(), "second".into()],
+            true,
+            None,
+            None,
+        );
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "src/keys.rs",
+            FileDiffStatus::Unmodified,
+            0..2,
+            None,
+            true,
+        ));
+        let dm = Arc::new(DisplayMap::new(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) =
+            cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+
+        // Tab at start of row 1 inserts 4 spaces; alt-delete deletes "foo"; alt-backspace deletes word backward.
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.selection = Some(Selection::caret(DisplayPoint::new(1, 0)));
+                window.focus(&v.focus_handle, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("tab alt-delete");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.line(0), Some("     bar baz"));
+            // Move caret to end of buffer line 0 and alt-backspace ("baz").
+            let added_row = (0..v.display_map.total_display_lines())
+                .find(|&r| v.code_line_text(r) == Some("     bar baz"))
+                .expect("added row");
+            view.update(cx, |v, cx| {
+                v.selection = Some(Selection::caret(DisplayPoint::new(added_row, 12)));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("alt-backspace");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.line(0), Some("     bar "));
+        });
+
+        // Enter splits line at caret, then backspace at col 0 joins them back.
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.line_count(), 3);
+            assert_eq!(b.line(0), Some("     bar "));
+            assert_eq!(b.line(1), Some(""));
+            assert_eq!(b.line(2), Some("second"));
+            assert_eq!(v.selection.map(|s| s.head.col), Some(0));
+        });
+        cx.simulate_keystrokes("backspace");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.line_count(), 2);
+            assert_eq!(b.line(0), Some("     bar "));
+            assert_eq!(b.line(1), Some("second"));
+        });
+
+        // Delete at end of line 0 joins line 1 onto line 0, then cmd-backspace deletes to line start.
+        cx.simulate_keystrokes("delete");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.line_count(), 1);
+            assert_eq!(b.line(0), Some("     bar second"));
+        });
+        cx.simulate_keystrokes("end cmd-backspace");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.line(0), Some(""));
+        });
+    }
+
+    #[gpui::test]
+    fn test_editable_unicode_and_read_only_guard(cx: &mut gpui::TestAppContext) {
+        use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+
+        cx.update(crate::init);
+
+        let mut mb = MultiBuffer::new();
+        let buf = Buffer::from_disk_lines(
+            "src/i18n.rs",
+            vec!["Привет 🌍 мир".into()],
+            true,
+            None,
+            None,
+        );
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "src/i18n.rs",
+            FileDiffStatus::Unmodified,
+            0..1,
+            None,
+            true,
+        ));
+        let dm = Arc::new(DisplayMap::new(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) =
+            cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+
+        // Put caret at end of UTF-8 line and backspace multi-byte Cyrillic chars cleanly.
+        let end_col = "Привет 🌍 мир".len();
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.selection = Some(Selection::caret(DisplayPoint::new(1, end_col)));
+                window.focus(&v.focus_handle, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("backspace backspace backspace backspace !");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.line(0), Some("Привет 🌍!"));
+        });
+
+        // Select "Привет" and copy while editable, then disable editing via set_editable(false).
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let added_row = (0..v.display_map.total_display_lines())
+                    .find(|&r| v.code_line_text(r) == Some("Привет 🌍!"))
+                    .expect("added row");
+                v.selection = Some(Selection {
+                    anchor: DisplayPoint::new(added_row, 0),
+                    head: DisplayPoint::new(added_row, "Привет".len()),
+                });
+                v.set_editable(false, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        // Copy still works in read-only mode, while typing/cut/paste/backspace/enter/undo are blocked.
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()),
+            Some("Привет".to_string())
+        );
+        cx.simulate_keystrokes("x backspace enter tab cmd-x cmd-v cmd-z");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.line(0), Some("Привет 🌍!"));
+        });
+    }
+
+    #[gpui::test]
+    fn test_editable_cross_excerpt_guard_and_live_search_matches(cx: &mut gpui::TestAppContext) {
+        use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+        use std::cell::RefCell;
+
+        cx.update(crate::init);
+
+        let mut mb = MultiBuffer::new();
+        let b1 = Buffer::from_disk_lines("a.rs", vec!["let needle = 1;".into()], true, None, None);
+        let b2 = Buffer::from_disk_lines("b.rs", vec!["let needle = 2;".into()], true, None, None);
+        let id1 = mb.add_buffer(b1);
+        let id2 = mb.add_buffer(b2);
+        mb.add_excerpt(Excerpt::new(
+            id1,
+            "a.rs",
+            FileDiffStatus::Unmodified,
+            0..1,
+            None,
+            true,
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id2,
+            "b.rs",
+            FileDiffStatus::Unmodified,
+            0..1,
+            None,
+            false,
+        ));
+
+        let dm = Arc::new(DisplayMap::new(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) =
+            cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+
+        let edited_events: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        let edited_count = edited_events.clone();
+        cx.update(|window, cx| {
+            cx.subscribe(&view, move |_, ev: &MultiBufferEvent, _| {
+                if matches!(ev, MultiBufferEvent::Edited { .. }) {
+                    *edited_count.borrow_mut() += 1;
+                }
+            })
+            .detach();
+            // Select across excerpt 1 and excerpt 2 (spanning file header) -> edit must be ignored.
+            view.update(cx, |v, cx| {
+                let first = v.first_code_line().expect("first");
+                let last = v.last_code_line().expect("last");
+                v.selection = Some(Selection {
+                    anchor: DisplayPoint::new(first, 0),
+                    head: DisplayPoint::new(last, 3),
+                });
+                window.focus(&v.focus_handle, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("x backspace cmd-x");
+        assert_eq!(*edited_events.borrow(), 0);
+
+        // Open search for "needle" (2 matches), keep search bar visible while editing buffer,
+        // and verify search match count updates live on edit and reverts on undo.
+        cx.simulate_keystrokes("cmd-f n e e d l e");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                view.read(cx)
+                    .search
+                    .results
+                    .as_ref()
+                    .map_or(0, |r| r.matches.len()),
+                2
+            );
+            view.update(cx, |v, cx| {
+                let row1 = v.first_code_line().expect("row 1");
+                v.selection = Some(Selection::caret(DisplayPoint::new(row1, 10)));
+                assert!(v.insert_text_at_selection("_needle", false, cx));
+            });
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            // 1 match in Deleted("let needle = 1;") + 2 matches in Added("let needle_needle = 1;") + 1 in b.rs = 4
+            assert_eq!(v.search.results.as_ref().map_or(0, |r| r.matches.len()), 4);
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.apply_undo_redo(false, cx));
+            });
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert_eq!(v.search.results.as_ref().map_or(0, |r| r.matches.len()), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn test_1m_line_multibuffer_editing_latency_and_correctness(cx: &mut gpui::TestAppContext) {
+        use crate::{Buffer, Excerpt, FileDiffStatus, init};
+        use std::time::{Duration, Instant};
+
+        cx.update(init);
+
+        let mut mb = MultiBuffer::new();
+        let file_count = 1_000usize;
+        let lines_per_file = 1_000usize;
+        let shared_lines: Vec<String> = (0..lines_per_file)
+            .map(|row| format!("let line_{row} = {row};"))
+            .collect();
+
+        for i in 0..file_count {
+            let path = format!("src/mod_{i:04}.rs");
+            let buf = Buffer::new(path.as_str(), shared_lines.clone(), 1, 0, 0);
+            let id = mb.add_buffer(buf);
+            mb.add_excerpt(Excerpt::new(
+                id,
+                path.as_str(),
+                FileDiffStatus::Modified,
+                0..lines_per_file,
+                None,
+                true,
+            ));
+        }
+
+        let dm = Arc::new(DisplayMap::new(mb));
+        assert!(dm.total_display_lines() >= 1_000_000);
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) =
+            cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.selection = Some(Selection::caret(DisplayPoint::new(1, 0)));
+                window.focus(&v.focus_handle, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        let mut max_key = Duration::ZERO;
+        for ch in ["x", "y", "z", "backspace", "enter", "w", "cmd-z"] {
+            let t = Instant::now();
+            cx.simulate_keystrokes(ch);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            max_key = max_key.max(t.elapsed());
+        }
+
+        // After "xyz" -> backspace -> enter -> "w" -> cmd-z (undoes "w"),
+        // buffer starts with Added("xy") followed by Unchanged("let line_0 = 0;").
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.code_line_text(1), Some("xy"));
+            assert_eq!(v.code_line_text(2), Some("let line_0 = 0;"));
+            assert!(v.display_map.multi_buffer.has_dirty_buffers());
+        });
+
+        let budget = if cfg!(debug_assertions) {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(10)
+        };
+        assert!(
+            max_key < budget,
+            "1M-line MultiBuffer keystroke latency {max_key:?} exceeded budget {budget:?}"
+        );
     }
 }

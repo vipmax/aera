@@ -125,6 +125,7 @@ pub enum CachedLine {
         bg: gpui::Hsla,
         border: gpui::Hsla,
         is_collapsed: bool,
+        is_dirty: bool,
         can_close: bool,
         can_preview: bool,
         chevron_color: gpui::Hsla,
@@ -161,9 +162,11 @@ impl std::fmt::Debug for CachedLine {
 pub const SHAPE_CACHE_SLOTS: usize = 8192;
 
 struct StickyHeaderCache {
+    version: u64,
     excerpt_idx: usize,
-    file_path: String,
+    file_path: std::sync::Arc<str>,
     is_collapsed: bool,
+    is_dirty: bool,
     can_close: bool,
     can_preview: bool,
     title: HeaderTitle,
@@ -366,30 +369,40 @@ impl Element for MultiBufferElement {
 
                 let mut el = render_fn(window, cx);
                 let measured = el.layout_as_root(
-                    size(AvailableSpace::Definite(slot_width), AvailableSpace::MinContent),
+                    size(
+                        AvailableSpace::Definite(slot_width),
+                        AvailableSpace::MinContent,
+                    ),
                     window,
                     cx,
                 );
-                let needed_lines = ((f32::from(measured.height) / line_height).ceil() as usize).max(1);
+                let needed_lines =
+                    ((f32::from(measured.height) / line_height).ceil() as usize).max(1);
                 if needed_lines != height_in_lines {
                     resized.push((block_id, needed_lines));
                 }
 
                 let alloc_h = px(height_in_lines.max(1) as f32 * line_height);
                 let origin = point(slot_x, bounds.origin.y + px(slot_y as f32));
-                window.with_content_mask(Some(ContentMask { bounds: slot_clip_bounds }), |window| {
-                    el.prepaint_as_root(
-                        origin,
-                        size(
-                            AvailableSpace::Definite(slot_width),
-                            AvailableSpace::Definite(alloc_h),
-                        ),
-                        window,
-                        cx,
-                    );
-                });
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: slot_clip_bounds,
+                    }),
+                    |window| {
+                        el.prepaint_as_root(
+                            origin,
+                            size(
+                                AvailableSpace::Definite(slot_width),
+                                AvailableSpace::Definite(alloc_h),
+                            ),
+                            window,
+                            cx,
+                        );
+                    },
+                );
                 slots.push(PreparedInlineSlot {
-                    bounds: Bounds::new(origin, size(slot_width, alloc_h)).intersect(&slot_clip_bounds),
+                    bounds: Bounds::new(origin, size(slot_width, alloc_h))
+                        .intersect(&slot_clip_bounds),
                     element: el,
                 });
             }
@@ -507,8 +520,10 @@ impl Element for MultiBufferElement {
                 let action = hit_test_header_action_x(rel_right, can_close, can_preview);
                 let file_path = excerpt.file_path.clone();
                 view_click.update(cx, |this, cx| match action {
-                    Some(HeaderAction::Close) => this.request_close_file(file_path, cx),
-                    Some(HeaderAction::Preview) => this.request_preview_markdown(file_path, cx),
+                    Some(HeaderAction::Close) => this.request_close_file(file_path.to_string(), cx),
+                    Some(HeaderAction::Preview) => {
+                        this.request_preview_markdown(file_path.to_string(), cx)
+                    }
                     None => this.toggle_collapse(target_excerpt, cx),
                 });
                 cx.stop_propagation();
@@ -534,8 +549,12 @@ impl Element for MultiBufferElement {
                     let action = hit_test_header_action_x(rel_right, can_close, can_preview);
                     let file_path = excerpt.file_path.clone();
                     view_click.update(cx, |this, cx| match action {
-                        Some(HeaderAction::Close) => this.request_close_file(file_path, cx),
-                        Some(HeaderAction::Preview) => this.request_preview_markdown(file_path, cx),
+                        Some(HeaderAction::Close) => {
+                            this.request_close_file(file_path.to_string(), cx)
+                        }
+                        Some(HeaderAction::Preview) => {
+                            this.request_preview_markdown(file_path.to_string(), cx)
+                        }
                         None => this.toggle_collapse(target_excerpt, cx),
                     });
                     cx.stop_propagation();
@@ -1143,6 +1162,7 @@ impl Element for MultiBufferElement {
                         additions,
                         deletions,
                         is_collapsed,
+                        is_dirty,
                     } => {
                         let (title, stats) = shape_header_lines(
                             file_path,
@@ -1159,6 +1179,7 @@ impl Element for MultiBufferElement {
                             bg: theme.bg_file_header.into(),
                             border: theme.border.into(),
                             is_collapsed,
+                            is_dirty,
                             can_close: file_status == FileDiffStatus::Unmodified,
                             can_preview: can_preview_excerpt(file_path, file_status),
                             chevron_color: theme.fg_secondary.into(),
@@ -1310,6 +1331,7 @@ impl Element for MultiBufferElement {
                         bg,
                         border: _,
                         is_collapsed,
+                        is_dirty,
                         can_close,
                         can_preview,
                         chevron_color,
@@ -1328,6 +1350,7 @@ impl Element for MultiBufferElement {
                             row_h,
                             file_path,
                             *is_collapsed,
+                            *is_dirty,
                             *can_close,
                             is_close_hovered,
                             *can_preview,
@@ -1487,10 +1510,8 @@ impl Element for MultiBufferElement {
                                 let cs = sx.max(gutter_edge_x).min(max_x);
                                 let ce = ex.max(gutter_edge_x).min(max_x);
                                 if ce > cs {
-                                    let q_bounds = Bounds::new(
-                                        point(cs, exact_top),
-                                        size(ce - cs, line_h),
-                                    );
+                                    let q_bounds =
+                                        Bounds::new(point(cs, exact_top), size(ce - cs, line_h));
                                     window.paint_quad(fill(q_bounds, gpui::rgba(0xffc79936)));
                                     let ul_bounds = Bounds::new(
                                         point(cs, exact_top + line_h - px(1.5)),
@@ -1606,11 +1627,16 @@ impl Element for MultiBufferElement {
             } else {
                 bounds
             };
-            window.with_content_mask(Some(ContentMask { bounds: slot_clip_bounds }), |window| {
-                for slot in &mut prepaint_state.slots {
-                    slot.element.paint(window, cx);
-                }
-            });
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: slot_clip_bounds,
+                }),
+                |window| {
+                    for slot in &mut prepaint_state.slots {
+                        slot.element.paint(window, cx);
+                    }
+                },
+            );
         }
 
         // 6. Sticky File Header
@@ -1638,7 +1664,8 @@ impl Element for MultiBufferElement {
 
             let need_reshape = match &cache_ref.sticky_cache {
                 Some(sticky) => {
-                    sticky.excerpt_idx != file_idx
+                    sticky.version != version
+                        || sticky.excerpt_idx != file_idx
                         || sticky.is_collapsed != excerpt.is_collapsed
                         || sticky.file_path != excerpt.file_path
                 }
@@ -1649,6 +1676,7 @@ impl Element for MultiBufferElement {
                 let buf = self.display_map.multi_buffer.buffer(excerpt.buffer_id);
                 let adds = buf.map_or(0, |b| b.total_additions);
                 let dels = buf.map_or(0, |b| b.total_deletions);
+                let is_dirty = buf.is_some_and(|b| b.is_dirty);
                 let (title, stats) = shape_header_lines(
                     &excerpt.file_path,
                     excerpt.file_status,
@@ -1659,9 +1687,11 @@ impl Element for MultiBufferElement {
                     window,
                 );
                 cache_ref.sticky_cache = Some(StickyHeaderCache {
+                    version,
                     excerpt_idx: file_idx,
                     file_path: excerpt.file_path.clone(),
                     is_collapsed: excerpt.is_collapsed,
+                    is_dirty,
                     can_close: excerpt.file_status == FileDiffStatus::Unmodified,
                     can_preview: can_preview_excerpt(&excerpt.file_path, excerpt.file_status),
                     title,
@@ -1673,9 +1703,9 @@ impl Element for MultiBufferElement {
                 let text_alpha =
                     clamp_finite_f32(1.0 + sticky_offset_y / (HEADER_HEIGHT * 0.45), 0.0, 1.0);
                 let is_close_hovered = sticky.can_close
-                    && hovered_close_file.as_deref() == Some(sticky.file_path.as_str());
+                    && hovered_close_file.as_deref() == Some(sticky.file_path.as_ref());
                 let is_preview_hovered = sticky.can_preview
-                    && hovered_preview_file.as_deref() == Some(sticky.file_path.as_str());
+                    && hovered_preview_file.as_deref() == Some(sticky.file_path.as_ref());
                 paint_header_contents(
                     bounds.origin.x,
                     header_origin_y,
@@ -1683,6 +1713,7 @@ impl Element for MultiBufferElement {
                     header_h,
                     &sticky.file_path,
                     sticky.is_collapsed,
+                    sticky.is_dirty,
                     sticky.can_close,
                     is_close_hovered,
                     sticky.can_preview,
@@ -1750,7 +1781,10 @@ impl Element for MultiBufferElement {
             } else {
                 0.0
             };
-            if scrollbar_x_opacity > 0.001 && max_x > 0.0 && f32::from(bounds.size.width).is_finite() {
+            if scrollbar_x_opacity > 0.001
+                && max_x > 0.0
+                && f32::from(bounds.size.width).is_finite()
+            {
                 let track_left = f64::from(f32::from(bounds.origin.x)) + f64::from(GUTTER_WIDTH);
                 let track_w = (f64::from(f32::from(bounds.size.width))
                     - f64::from(GUTTER_WIDTH)
@@ -1758,11 +1792,8 @@ impl Element for MultiBufferElement {
                 .max(1.0);
                 let total_w = max_code_w.max(code_viewport_w + 1.0);
                 let min_thumb_w = f64::from(MIN_THUMB_HEIGHT).min(track_w);
-                let thumb_w = clamp_finite_f64(
-                    (code_viewport_w / total_w) * track_w,
-                    min_thumb_w,
-                    track_w,
-                );
+                let thumb_w =
+                    clamp_finite_f64((code_viewport_w / total_w) * track_w, min_thumb_w, track_w);
                 let travel_x = (track_w - thumb_w).max(1.0);
                 let progress_x = clamp_finite_f64(current_scroll_x / max_x, 0.0, 1.0);
                 let thumb_left = track_left + progress_x * travel_x;
@@ -1923,6 +1954,7 @@ fn paint_header_contents(
     line_h: Pixels,
     file_path: &str,
     is_collapsed: bool,
+    is_dirty: bool,
     can_close: bool,
     is_close_hovered: bool,
     can_preview: bool,
@@ -1989,7 +2021,7 @@ fn paint_header_contents(
     let mut faded_muted_color: gpui::Hsla = theme.fg_muted.into();
     faded_muted_color.a *= text_alpha;
 
-    if text_alpha >= 0.999 && title.shaped.width <= max_title_w {
+    let painted_title_w = if text_alpha >= 0.999 && title.shaped.width <= max_title_w {
         let _ = title.shaped.paint(
             point(title_x, origin_y),
             line_h,
@@ -1998,6 +2030,7 @@ fn paint_header_contents(
             window,
             cx,
         );
+        title.shaped.width
     } else if title.shaped.width <= max_title_w {
         let runs = if title.name_len < title.text.len() {
             vec![
@@ -2042,6 +2075,7 @@ fn paint_header_contents(
             window,
             cx,
         );
+        faded_shaped.width
     } else if title.name_len < title.text.len() && max_title_w > name_width + px(14.0) {
         let target_w = (max_title_w - px(9.0)).max(name_width);
         let mut cut = clamp_char_boundary(&title.text, title.shaped.closest_index_for_x(target_w));
@@ -2081,6 +2115,7 @@ fn paint_header_contents(
             window,
             cx,
         );
+        truncated_shaped.width
     } else {
         let name_only = &title.text[..title.name_len];
         let run = TextRun {
@@ -2105,6 +2140,22 @@ fn paint_header_contents(
             window,
             cx,
         );
+        name_shaped.width
+    };
+
+    if is_dirty {
+        let mut dot_color: gpui::Hsla = theme.cursor.into();
+        dot_color.a *= text_alpha;
+        let dot_size = px(6.0);
+        let max_dot_x = (origin_x + width - right_reserved - px(8.0)).max(title_x);
+        let dot_x = (title_x + painted_title_w + px(8.0)).min(max_dot_x);
+        let dot_bounds = Bounds::new(
+            point(dot_x, origin_y + (line_h - dot_size) * 0.5),
+            size(dot_size, dot_size),
+        );
+        let mut dot_quad = fill(dot_bounds, dot_color);
+        dot_quad.corner_radii = (3.0).into();
+        window.paint_quad(dot_quad);
     }
 
     if let Some(stats_entry) = stats {
@@ -2300,7 +2351,7 @@ fn hit_test_header_action_button(
         let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
         let can_preview = can_preview_excerpt(&excerpt.file_path, excerpt.file_status);
         return hit_test_header_action_x(rel_right, can_close, can_preview)
-            .map(|act| (act, excerpt.file_path.clone()));
+            .map(|act| (act, excerpt.file_path.to_string()));
     }
 
     if rel_y >= 0.0 {
@@ -2318,7 +2369,7 @@ fn hit_test_header_action_button(
             let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
             let can_preview = can_preview_excerpt(&excerpt.file_path, excerpt.file_status);
             return hit_test_header_action_x(rel_right, can_close, can_preview)
-                .map(|act| (act, excerpt.file_path.clone()));
+                .map(|act| (act, excerpt.file_path.to_string()));
         }
     }
 
@@ -2520,9 +2571,18 @@ mod scroll_clamp_tests {
     #[test]
     fn header_action_hit_testing_handles_markdown_and_regular_files() {
         assert!(can_preview_excerpt("README.md", FileDiffStatus::Unmodified));
-        assert!(can_preview_excerpt("docs/Guide.MDX", FileDiffStatus::Modified));
-        assert!(!can_preview_excerpt("docs/Removed.md", FileDiffStatus::Deleted));
-        assert!(!can_preview_excerpt("src/main.rs", FileDiffStatus::Unmodified));
+        assert!(can_preview_excerpt(
+            "docs/Guide.MDX",
+            FileDiffStatus::Modified
+        ));
+        assert!(!can_preview_excerpt(
+            "docs/Removed.md",
+            FileDiffStatus::Deleted
+        ));
+        assert!(!can_preview_excerpt(
+            "src/main.rs",
+            FileDiffStatus::Unmodified
+        ));
 
         assert_eq!(header_button_reserved(true, true), 56.0);
         assert_eq!(header_button_reserved(true, false), 30.0);

@@ -18,10 +18,9 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, ImageContent, SessionId, SessionUpdate, TextContent,
 };
 use gpui::{
-    ClipboardItem,
-    Anchor, AnyElement, App, Bounds, Context, CursorStyle, Entity, EntityInputHandler as _,
-    EventEmitter, FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, Image,
-    ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
+    Anchor, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Entity,
+    EntityInputHandler as _, EventEmitter, FocusHandle, Focusable as _, FontWeight, HighlightStyle,
+    Hsla, Image, ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
     MouseButton, Pixels, Point, SharedString, Subscription, WeakEntity, Window, WindowControlArea,
     actions, anchored, deferred, div, prelude::*, px, svg,
 };
@@ -35,6 +34,7 @@ use crate::blocks_ui::AuraState;
 use crate::chat_list::{ChatListState, chat_list};
 use crate::chat_search::{ChatSearchMatch, ChatSearchResults, ChatSearchState, recompute_matches};
 use crate::chat_selection::SelectionMode;
+use crate::image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested};
 use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp};
 use crate::quote::{
     InlineQuoteDraft, MultibufferQuoteTarget, OpenedTerminalInlineQuote,
@@ -47,11 +47,10 @@ use crate::selection::{
     ChatSelection, MarkdownLink, PostListSync, PrepaintReset, QuoteBoundsRegistry,
     RenderedTextBlock, clamp_char_boundary, plain_text_for_item,
 };
-use crate::image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested};
 use crate::text_input::{
     Down, INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER, InlineImage, Newline,
-    OpenImageRequested, PromptInput, PromptPart, Submit, SubmitPrompt, Up,
-    fit_inline_image_size, step_inline_zoom,
+    OpenImageRequested, PromptInput, PromptPart, Submit, SubmitPrompt, Up, fit_inline_image_size,
+    step_inline_zoom,
 };
 use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 use crate::turn_diff::{EditedFilesSummary, TurnCheckpoint, TurnDiffBackend, TurnDiffSnapshot};
@@ -168,9 +167,10 @@ pub const DEFAULT_CUSTOM_CHAT_TOOL_WIDTH: f32 = 920.0;
 pub const CHAT_CONTENT_WIDTH_STEP: f32 = 20.0;
 
 pub fn clamp_optional_chat_width(width: Option<f32>) -> Option<f32> {
-    width
-        .filter(|w| w.is_finite())
-        .map(|w| w.round().clamp(MIN_CHAT_CONTENT_WIDTH, MAX_CHAT_CONTENT_WIDTH))
+    width.filter(|w| w.is_finite()).map(|w| {
+        w.round()
+            .clamp(MIN_CHAT_CONTENT_WIDTH, MAX_CHAT_CONTENT_WIDTH)
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -590,7 +590,10 @@ impl ChatView {
     }
 
     pub fn inline_image_zoom(&self, item_id: u64) -> f32 {
-        self.inline_image_zooms.get(&item_id).copied().unwrap_or(1.0)
+        self.inline_image_zooms
+            .get(&item_id)
+            .copied()
+            .unwrap_or(1.0)
     }
 
     pub fn inline_image_zoom_pill_visible(&self, item_id: u64) -> bool {
@@ -694,8 +697,12 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.tool_mb_theme = theme.clone();
-        let views: Vec<Entity<aera_multibuffer::MultiBufferView>> =
-            self.tool_multibuffers.borrow().values().map(|(_, view)| view.clone()).collect();
+        let views: Vec<Entity<aera_multibuffer::MultiBufferView>> = self
+            .tool_multibuffers
+            .borrow()
+            .values()
+            .map(|(_, view)| view.clone())
+            .collect();
         for view in views {
             view.update(cx, |v, cx| v.set_theme(theme.clone(), cx));
         }
@@ -1096,7 +1103,8 @@ impl ChatView {
                             .iter()
                             .filter(|d| d.item_id != u64::MAX)
                             .filter_map(|d| {
-                                let idx = self.model.items.iter().position(|b| b.id == d.item_id)?;
+                                let idx =
+                                    self.model.items.iter().position(|b| b.id == d.item_id)?;
                                 let item = &self.model.items[idx];
                                 let occ = self.model.items[..idx]
                                     .iter()
@@ -1133,7 +1141,10 @@ impl ChatView {
                         self.model.restore_edited_files(&saved_edited_files);
                         let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
                         if !saved_draft_keys.is_empty()
-                            || self.inline_quote_drafts.iter().any(|d| d.item_id != u64::MAX)
+                            || self
+                                .inline_quote_drafts
+                                .iter()
+                                .any(|d| d.item_id != u64::MAX)
                         {
                             let mut remapped_ids: HashMap<u64, u64> = HashMap::new();
                             for (draft_id, kind, author, raw_text, tool_id, tool_title, occ) in
@@ -1192,7 +1203,8 @@ impl ChatView {
                                 }
                                 true
                             });
-                            if let Some((old_item_id, draft_id)) = self.pending_reveal_inline_quote {
+                            if let Some((old_item_id, draft_id)) = self.pending_reveal_inline_quote
+                            {
                                 if let Some(&new_id) = remapped_ids.get(&draft_id) {
                                     self.pending_reveal_inline_quote = Some((new_id, draft_id));
                                 } else if old_item_id != u64::MAX {
@@ -1654,12 +1666,11 @@ impl ChatView {
             let prev_top = self.list_state.logical_scroll_top();
             let inline_quote_active = self.pending_reveal_inline_quote.is_some()
                 || (!self.inline_quote_drafts.is_empty() && !self.pending_reveal_composer);
-            let follow_tail = !inline_quote_active
-                && (self.model.is_streaming || self.follow_tail_on_overflow);
+            let follow_tail =
+                !inline_quote_active && (self.model.is_streaming || self.follow_tail_on_overflow);
             self.follow_tail_on_overflow = false;
-            let bottom_state =
-                ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
-                    .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
+            let bottom_state = ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
+                .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
             self.list_state = bottom_state;
             self.is_top_aligned = false;
             self.attach_scroll_handler(cx);
@@ -2270,8 +2281,7 @@ impl ChatView {
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
                 (val, imgs, len, img_count, inp.zoom_revision())
             };
-            let synced =
-                composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
+            let synced = composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
             let mut size_changed = zoom_rev != last_zoom_rev;
             last_zoom_rev = zoom_rev;
             if let Some(d) = this
@@ -2306,8 +2316,7 @@ impl ChatView {
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
                 (val, imgs, len, img_count, inp.zoom_revision())
             };
-            let synced =
-                inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
+            let synced = inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
             let mut size_changed = zoom_rev != last_composer_zoom_rev;
             last_composer_zoom_rev = zoom_rev;
             if let Some(d) = this
@@ -2373,7 +2382,10 @@ impl ChatView {
         draft_id: u64,
         mb_view: WeakEntity<aera_multibuffer::MultiBufferView>,
     ) {
-        if let Some(d) = self.inline_quote_drafts.iter_mut().find(|d| d.id == draft_id)
+        if let Some(d) = self
+            .inline_quote_drafts
+            .iter_mut()
+            .find(|d| d.id == draft_id)
             && let Some(ref mut mb) = d.multibuffer
         {
             mb.mb_view = mb_view;
@@ -2590,7 +2602,9 @@ impl ChatView {
         let composer_input = cx.new(|cx| PromptInput::new("Write a comment…", cx));
 
         if !req.initial_char.is_empty() {
-            input.update(cx, |inp, cx| inp.insert_text_at_cursor(&req.initial_char, cx));
+            input.update(cx, |inp, cx| {
+                inp.insert_text_at_cursor(&req.initial_char, cx)
+            });
             composer_input.update(cx, |peer, cx| {
                 peer.sync_from_peer(&req.initial_char, &[], cx);
             });
@@ -2641,10 +2655,16 @@ impl ChatView {
                 let len = val.len();
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
                 let explicit_lines = val.matches('\n').count() + 1;
-                (val, imgs, len, img_count, explicit_lines, inp.zoom_revision())
+                (
+                    val,
+                    imgs,
+                    len,
+                    img_count,
+                    explicit_lines,
+                    inp.zoom_revision(),
+                )
             };
-            let synced =
-                composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
+            let synced = composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
             let mut size_changed = zoom_rev != last_zoom_rev;
             last_zoom_rev = zoom_rev;
             let mut explicit_lines_changed = false;
@@ -2694,7 +2714,14 @@ impl ChatView {
                 let len = val.len();
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
                 let explicit_lines = val.matches('\n').count() + 1;
-                (val, imgs, len, img_count, explicit_lines, inp.zoom_revision())
+                (
+                    val,
+                    imgs,
+                    len,
+                    img_count,
+                    explicit_lines,
+                    inp.zoom_revision(),
+                )
             };
             let synced = inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
             let mut size_changed = zoom_rev != last_composer_zoom_rev;
@@ -2867,7 +2894,8 @@ impl ChatView {
         self.next_inline_quote_id += 1;
 
         let line_h = mb_view.read(cx).theme.line_height;
-        let input = cx.new(|cx| PromptInput::new("Write a comment…", cx).with_inline_line_height(line_h));
+        let input =
+            cx.new(|cx| PromptInput::new("Write a comment…", cx).with_inline_line_height(line_h));
         let composer_input = cx.new(|cx| PromptInput::new("Write a comment…", cx));
 
         if !initial_char.is_empty() {
@@ -2922,10 +2950,16 @@ impl ChatView {
                 let len = val.len();
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
                 let explicit_lines = val.matches('\n').count() + 1;
-                (val, imgs, len, img_count, explicit_lines, inp.zoom_revision())
+                (
+                    val,
+                    imgs,
+                    len,
+                    img_count,
+                    explicit_lines,
+                    inp.zoom_revision(),
+                )
             };
-            let synced =
-                composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
+            let synced = composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
             let mut size_changed = zoom_rev != last_zoom_rev;
             last_zoom_rev = zoom_rev;
             let mut explicit_lines_changed = false;
@@ -2936,7 +2970,11 @@ impl ChatView {
                 .iter_mut()
                 .find(|d| d.id == draft_id)
             {
-                mb_ent = d.multibuffer.as_ref().filter(|mb| !mb.detached).and_then(|mb| mb.mb_view.upgrade());
+                mb_ent = d
+                    .multibuffer
+                    .as_ref()
+                    .filter(|mb| !mb.detached)
+                    .and_then(|mb| mb.mb_view.upgrade());
                 cur_item_id = (d.item_id != u64::MAX).then_some(d.item_id);
                 if d.last_explicit_lines != explicit_lines {
                     d.last_explicit_lines = explicit_lines;
@@ -2949,9 +2987,7 @@ impl ChatView {
                 }
             }
             if size_changed {
-                if explicit_lines_changed
-                    && let Some(mb_ent) = mb_ent
-                {
+                if explicit_lines_changed && let Some(mb_ent) = mb_ent {
                     mb_ent.update(cx, |v, cx| {
                         let cur_h = v.inline_quote_slot_height(draft_id).unwrap_or(1);
                         if explicit_lines > cur_h || img_count == 0 {
@@ -2981,7 +3017,14 @@ impl ChatView {
                 let len = val.len();
                 let img_count = val.matches(INLINE_IMAGE_MARKER).count();
                 let explicit_lines = val.matches('\n').count() + 1;
-                (val, imgs, len, img_count, explicit_lines, inp.zoom_revision())
+                (
+                    val,
+                    imgs,
+                    len,
+                    img_count,
+                    explicit_lines,
+                    inp.zoom_revision(),
+                )
             };
             let synced = inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
             let mut size_changed = zoom_rev != last_composer_zoom_rev;
@@ -2994,7 +3037,11 @@ impl ChatView {
                 .iter_mut()
                 .find(|d| d.id == draft_id)
             {
-                mb_ent = d.multibuffer.as_ref().filter(|mb| !mb.detached).and_then(|mb| mb.mb_view.upgrade());
+                mb_ent = d
+                    .multibuffer
+                    .as_ref()
+                    .filter(|mb| !mb.detached)
+                    .and_then(|mb| mb.mb_view.upgrade());
                 cur_item_id = (d.item_id != u64::MAX).then_some(d.item_id);
                 if d.last_explicit_lines != explicit_lines {
                     d.last_explicit_lines = explicit_lines;
@@ -3007,9 +3054,7 @@ impl ChatView {
                 }
             }
             if size_changed {
-                if explicit_lines_changed
-                    && let Some(mb_ent) = mb_ent
-                {
+                if explicit_lines_changed && let Some(mb_ent) = mb_ent {
                     mb_ent.update(cx, |v, cx| {
                         let cur_h = v.inline_quote_slot_height(draft_id).unwrap_or(1);
                         if explicit_lines > cur_h || img_count == 0 {
@@ -3191,8 +3236,7 @@ impl ChatView {
         };
         let has_content = {
             let d = &self.inline_quote_drafts[pos];
-            !d.input.read(cx).parts().is_empty()
-                || !d.composer_input.read(cx).parts().is_empty()
+            !d.input.read(cx).parts().is_empty() || !d.composer_input.read(cx).parts().is_empty()
         };
         if !has_content {
             self.dismiss_inline_quote(draft_id, None, cx);
@@ -3240,14 +3284,10 @@ impl ChatView {
         {
             mb_ent.update(cx, |v, cx| v.remove_inline_quote_slot(mb.block_id, cx));
         }
-        let removed_term_focus = removed
-            .terminal
-            .as_ref()
-            .filter(|t| !t.detached)
-            .map(|t| {
-                (t.callbacks.remove_slot)(t.slot_id, cx);
-                t.callbacks.focus_source.clone()
-            });
+        let removed_term_focus = removed.terminal.as_ref().filter(|t| !t.detached).map(|t| {
+            (t.callbacks.remove_slot)(t.slot_id, cx);
+            t.callbacks.focus_source.clone()
+        });
         if removed.item_id != u64::MAX {
             self.remeasure_item_by_id(removed.item_id);
         }
@@ -3873,9 +3913,7 @@ impl ChatView {
             }
         }
 
-        if drain_queue
-            && !self.dispatch_next_queued_if_ready(cx)
-            && !self.queued_prompts.is_empty()
+        if drain_queue && !self.dispatch_next_queued_if_ready(cx) && !self.queued_prompts.is_empty()
         {
             self.remeasure_composer_row();
         }
@@ -4013,7 +4051,9 @@ impl ChatView {
             let _ = this.update(cx, |view, cx| {
                 view.reverting_item_ids.remove(&item_id);
                 if ok {
-                    let ops = view.model.set_edited_files_for_item(item_id, updated_summary);
+                    let ops = view
+                        .model
+                        .set_edited_files_for_item(item_id, updated_summary);
                     view.apply_ops(ops);
                     cx.emit(WorkingTreeChanged);
                 } else {
@@ -4141,7 +4181,10 @@ impl ChatView {
                 if ok {
                     checkpoint.undo_restore_snapshot = None;
                     let mut ops = view.model.set_checkpoint_for_turn(turn_id, checkpoint);
-                    ops.extend(view.model.set_checkpoint_reverted_after_turn(turn_id, false));
+                    ops.extend(
+                        view.model
+                            .set_checkpoint_reverted_after_turn(turn_id, false),
+                    );
                     view.apply_ops(ops);
                     cx.emit(WorkingTreeChanged);
                     view.show_toast("Checkpoint restore undone", cx);
@@ -5423,10 +5466,12 @@ impl ChatView {
             }
         };
         results.current = Some(next);
-        self.search.last_current_anchor = results
-            .matches
-            .get(next)
-            .and_then(|m| self.model.items.get(m.item_idx).map(|b| (b.id, m.start_col)));
+        self.search.last_current_anchor = results.matches.get(next).and_then(|m| {
+            self.model
+                .items
+                .get(m.item_idx)
+                .map(|b| (b.id, m.start_col))
+        });
         self.scroll_to_current_match();
         cx.notify();
     }
@@ -5462,9 +5507,10 @@ impl ChatView {
             let vp = self.list_state.viewport_bounds();
             if vp.size.height > px(1.) {
                 let visible_idx = results.matches.iter().position(|m| {
-                    self.search_match_y_range(*m).is_some_and(|(m_top, m_bottom)| {
-                        m_bottom > vp.top() + px(2.) && m_top < vp.bottom() - px(2.)
-                    })
+                    self.search_match_y_range(*m)
+                        .is_some_and(|(m_top, m_bottom)| {
+                            m_bottom > vp.top() + px(2.) && m_top < vp.bottom() - px(2.)
+                        })
                 });
                 if let Some(visible_idx) = visible_idx
                     && let Some(ref mut res_mut) = self.search.results
@@ -5567,10 +5613,11 @@ impl ChatView {
         self.search.pending_reveal_match = Some(m);
         self.search.pending_reveal_retries = 6;
         let vp = self.list_state.viewport_bounds();
-        let in_viewport = vp.size.height > px(1.)
-            && self.rendered_row_bounds.borrow().iter().any(|&(ix, b)| {
-                ix == m.item_idx && b.bottom() > vp.top() && b.top() < vp.bottom()
-            });
+        let in_viewport =
+            vp.size.height > px(1.)
+                && self.rendered_row_bounds.borrow().iter().any(|&(ix, b)| {
+                    ix == m.item_idx && b.bottom() > vp.top() && b.top() < vp.bottom()
+                });
         if !in_viewport {
             self.list_state.scroll_to_reveal_item(m.item_idx);
         }

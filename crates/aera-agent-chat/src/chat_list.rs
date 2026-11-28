@@ -575,7 +575,8 @@ impl Element for ChatList {
                 let mut cur = ix;
                 while acc < bounds.size.height && cur > 0 {
                     cur -= 1;
-                    acc += s.measure_height(cur, bounds.size.width, &mut self.render_item, window, cx);
+                    acc +=
+                        s.measure_height(cur, bounds.size.width, &mut self.render_item, window, cx);
                 }
                 s.heights_dirty = true;
             }

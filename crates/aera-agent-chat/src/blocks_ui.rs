@@ -32,10 +32,10 @@ use crate::selection::{
     parse_markdown_inline_with_links_streaming_themed,
 };
 use crate::text_input::{
-    INLINE_IMAGE_FALLBACK_SIZE, INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE,
-    INLINE_ZOOM_STEP, build_inline_image_container, compute_inline_zoom_bounds,
-    fit_inline_image_size, inline_zoom_factor_from_pinch, inline_zoom_factor_from_scroll,
-    render_inline_image_zoom_pill, scaled_inline_image_size,
+    INLINE_IMAGE_FALLBACK_SIZE, INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP,
+    build_inline_image_container, compute_inline_zoom_bounds, fit_inline_image_size,
+    inline_zoom_factor_from_pinch, inline_zoom_factor_from_scroll, render_inline_image_zoom_pill,
+    scaled_inline_image_size,
 };
 use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 
@@ -236,7 +236,9 @@ impl ChatView {
                     px((text_top - 2.0).max(0.0))
                 }
                 BlockKind::EditedFiles => px((text_top - 4.0).max(0.0)),
-                BlockKind::Code | BlockKind::Table | BlockKind::Plan => px((text_top - 9.0).max(0.0)),
+                BlockKind::Code | BlockKind::Table | BlockKind::Plan => {
+                    px((text_top - 9.0).max(0.0))
+                }
                 _ => px(text_top.round()),
             }
         } else if item.kind == BlockKind::EditedFiles {
@@ -1058,83 +1060,82 @@ impl ChatView {
         let zebra_bg = t.bg.blend(t.fg.alpha(0.025));
         let border_color = t.border;
 
-        let make_cell = |row_ix: usize,
-                         col_ix: usize,
-                         is_header: bool,
-                         cell: &CachedTableCell|
-         -> AnyElement {
-            let align = table
-                .alignments
-                .get(col_ix)
-                .copied()
-                .unwrap_or(crate::markdown::TableAlign::None);
-            let cell_end = cell.base_offset + cell.plain.len();
-            let cell_range = cell.base_offset..cell_end;
-            let cell_sel = slice_range_for_segment(sel_range.clone(), &cell_range);
-            let cell_quotes: Vec<std::ops::Range<usize>> = drafts
-                .iter()
-                .filter_map(|d| slice_range_for_segment(Some(d.selected_range.clone()), &cell_range))
-                .collect();
+        let make_cell =
+            |row_ix: usize, col_ix: usize, is_header: bool, cell: &CachedTableCell| -> AnyElement {
+                let align = table
+                    .alignments
+                    .get(col_ix)
+                    .copied()
+                    .unwrap_or(crate::markdown::TableAlign::None);
+                let cell_end = cell.base_offset + cell.plain.len();
+                let cell_range = cell.base_offset..cell_end;
+                let cell_sel = slice_range_for_segment(sel_range.clone(), &cell_range);
+                let cell_quotes: Vec<std::ops::Range<usize>> = drafts
+                    .iter()
+                    .filter_map(|d| {
+                        slice_range_for_segment(Some(d.selected_range.clone()), &cell_range)
+                    })
+                    .collect();
 
-            let styled =
-                StyledText::new(cell.plain.clone()).with_highlights(cell.highlights.clone());
-            let selectable = SelectableText::new(
-                styled,
-                item.id,
-                idx,
-                cell.plain.clone(),
-                cell.links.clone(),
-                cell_sel,
-                self.rendered_texts.clone(),
-            )
-            .with_base_offset(cell.base_offset)
-            .with_quote_ranges(cell_quotes)
-            .with_search_results(search_results.clone());
+                let styled =
+                    StyledText::new(cell.plain.clone()).with_highlights(cell.highlights.clone());
+                let selectable = SelectableText::new(
+                    styled,
+                    item.id,
+                    idx,
+                    cell.plain.clone(),
+                    cell.links.clone(),
+                    cell_sel,
+                    self.rendered_texts.clone(),
+                )
+                .with_base_offset(cell.base_offset)
+                .with_quote_ranges(cell_quotes)
+                .with_search_results(search_results.clone());
 
-            let inner = div()
-                .w_full()
-                .min_w_0()
-                .max_w(px(420.))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .when(align == crate::markdown::TableAlign::Center, |d| {
-                    d.text_center()
-                })
-                .when(align == crate::markdown::TableAlign::Right, |d| {
-                    d.text_right()
-                })
-                .child(selectable);
+                let inner = div()
+                    .w_full()
+                    .min_w_0()
+                    .max_w(px(420.))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .when(align == crate::markdown::TableAlign::Center, |d| {
+                        d.text_center()
+                    })
+                    .when(align == crate::markdown::TableAlign::Right, |d| {
+                        d.text_right()
+                    })
+                    .child(selectable);
 
-            div()
-                .flex()
-                .flex_col()
-                .h_full()
-                .min_w_0()
-                .px(px(10.))
-                .py(px(6.))
-                .when(col_ix > 0, |d| d.border_l_1())
-                .when(row_ix > 0, |d| d.border_t_1())
-                .border_color(border_color)
-                .when(is_header, |d| d.bg(header_bg))
-                .when(!is_header && row_ix.is_multiple_of(2), |d| d.bg(zebra_bg))
-                .when(align == crate::markdown::TableAlign::Center, |d| {
-                    d.items_center()
-                })
-                .when(align == crate::markdown::TableAlign::Right, |d| {
-                    d.items_end()
-                })
-                .text_size(px(13.))
-                .line_height(px(18.5))
-                .font_weight(if is_header {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if is_header { t.fg } else { t.text })
-                .child(inner)
-                .into_any_element()
-        };
+                div()
+                    .flex()
+                    .flex_col()
+                    .h_full()
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .when(col_ix > 0, |d| d.border_l_1())
+                    .when(row_ix > 0, |d| d.border_t_1())
+                    .border_color(border_color)
+                    .when(is_header, |d| d.bg(header_bg))
+                    .when(!is_header && row_ix.is_multiple_of(2), |d| d.bg(zebra_bg))
+                    .when(align == crate::markdown::TableAlign::Center, |d| {
+                        d.items_center()
+                    })
+                    .when(align == crate::markdown::TableAlign::Right, |d| {
+                        d.items_end()
+                    })
+                    .text_size(px(13.))
+                    .line_height(px(18.5))
+                    .font_weight(if is_header {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_header { t.fg } else { t.text })
+                    .child(inner)
+                    .into_any_element()
+            };
 
         let mut grid = div()
             .flex_none()
@@ -1151,31 +1152,27 @@ impl ChatView {
             }
         }
 
-        let table_card = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .child(
-                div()
-                    .id(("tbl-frame", item.id))
-                    .max_w_full()
-                    .min_w_0()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(border_color)
-                    .bg(t.bg)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id(("tbl-scroll", item.id))
-                            .flex()
-                            .max_w_full()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .restrict_scroll_to_axis()
-                            .child(grid),
-                    ),
-            );
+        let table_card = div().w_full().min_w_0().flex().child(
+            div()
+                .id(("tbl-frame", item.id))
+                .max_w_full()
+                .min_w_0()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border_color)
+                .bg(t.bg)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(("tbl-scroll", item.id))
+                        .flex()
+                        .max_w_full()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .child(grid),
+                ),
+        );
 
         if drafts.is_empty() {
             return table_card.into_any_element();
@@ -1499,11 +1496,7 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_edited_files_card(
-        &self,
-        item: &ChatBlockItem,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_edited_files_card(&self, item: &ChatBlockItem, cx: &mut Context<Self>) -> AnyElement {
         let Some(summary) = item.edited_files.as_ref() else {
             return div().into_any_element();
         };
@@ -1512,7 +1505,8 @@ impl ChatView {
         let is_live_streaming = self.model.active_streaming_turn_id() == Some(item.turn_id);
         let is_reverting = self.reverting_item_ids.contains(&item_id);
         let is_reverted = summary.is_reverted || summary.checkpoint_reverted;
-        let show_revert_btn = self.turn_diff_backend.is_some() && !is_live_streaming && summary.can_undo_or_redo();
+        let show_revert_btn =
+            self.turn_diff_backend.is_some() && !is_live_streaming && summary.can_undo_or_redo();
         let show_review_btn = !summary.files.is_empty();
         let total_additions = summary.total_additions();
         let total_deletions = summary.total_deletions();
@@ -1529,7 +1523,11 @@ impl ChatView {
         let fg_added: Hsla = self.tool_mb_theme.fg_added.into();
         let fg_deleted: Hsla = self.tool_mb_theme.fg_deleted.into();
         let revert_label = if is_reverting {
-            if is_reverted { "Redoing..." } else { "Undoing..." }
+            if is_reverted {
+                "Redoing..."
+            } else {
+                "Undoing..."
+            }
         } else if is_reverted {
             "Redo"
         } else {
@@ -1673,7 +1671,13 @@ impl ChatView {
 
         if !summary.files.is_empty() {
             card = card.child(div().h(px(1.)).mx(px(10.)).bg(divider_bg));
-            let mut rows = div().w_full().px(px(4.)).py(px(4.)).flex().flex_col().gap(px(2.));
+            let mut rows = div()
+                .w_full()
+                .px(px(4.))
+                .py(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(2.));
             for (file_ix, file) in summary.files.iter().enumerate() {
                 let filename = file.filename().to_string();
                 let dir = file.directory();
@@ -1814,14 +1818,14 @@ impl ChatView {
                         this.dismiss_inline_quote(draft_id, Some(window), cx);
                         cx.stop_propagation();
                     }))
-                    .capture_key_down(
-                        cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                    .capture_key_down(cx.listener(
+                        move |this, ev: &gpui::KeyDownEvent, window, cx| {
                             if ev.keystroke.key == "escape" {
                                 this.dismiss_inline_quote(draft_id, Some(window), cx);
                                 cx.stop_propagation();
                             }
-                        }),
-                    )
+                        },
+                    ))
                     .child(composer_input)
                     .into_any_element(),
             );
@@ -2415,7 +2419,10 @@ impl ChatView {
                 }
                 let (lines, iq_lines) = {
                     let r = entity.read(cx);
-                    (r.display_map.total_display_lines(), r.inline_quote_total_lines())
+                    (
+                        r.display_map.total_display_lines(),
+                        r.inline_quote_total_lines(),
+                    )
                 };
                 let item_id = item.id;
                 let sub_ev = cx.subscribe(&entity, move |this, mb_ent, ev, cx| match ev {
@@ -2435,7 +2442,9 @@ impl ChatView {
                     aera_multibuffer::MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
                         this.remap_inline_quotes(remapped, cx);
                     }
-                    aera_multibuffer::MultiBufferEvent::CloseFileRequested(_) => {}
+                    aera_multibuffer::MultiBufferEvent::CloseFileRequested(_)
+                    | aera_multibuffer::MultiBufferEvent::Edited { .. }
+                    | aera_multibuffer::MultiBufferEvent::SaveRequested => {}
                     aera_multibuffer::MultiBufferEvent::PreviewMarkdownRequested(path) => {
                         cx.emit(crate::chat_view::PreviewMarkdownRequested { path: path.clone() });
                     }
@@ -2499,26 +2508,27 @@ fn build_diff_multibuffer(diffs: &[ToolDiff]) -> (aera_multibuffer::MultiBuffer,
             aera_multibuffer::compute_diff_hunk(diff.old_text.as_deref(), &diff.new_text);
         total_added += added;
         total_deleted += deleted;
-        let line_count = hunk.lines.len();
+        let line_count = hunk.line_count();
         if line_count == 0 {
             continue;
         }
-        let text: String = hunk
-            .lines
-            .iter()
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut buf = aera_multibuffer::Buffer::from_text(&diff.path, &text);
+        let mut text = String::with_capacity(hunk.text().len() + line_count);
+        for (idx, l) in hunk.lines().enumerate() {
+            if idx > 0 {
+                text.push('\n');
+            }
+            text.push_str(l.text);
+        }
+        let mut buf = aera_multibuffer::Buffer::from_text(diff.path.as_str(), &text);
         buf.total_additions = added;
         buf.total_deletions = deleted;
         let buf_id = mb.add_buffer(buf);
         mb.add_excerpt(aera_multibuffer::Excerpt::new(
             buf_id,
-            &diff.path,
+            diff.path.as_str(),
             aera_multibuffer::FileDiffStatus::Modified,
             0..line_count,
-            Some(hunk),
+            Some(Arc::new(hunk)),
             true,
         ));
     }

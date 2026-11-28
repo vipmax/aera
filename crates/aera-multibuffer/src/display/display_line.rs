@@ -23,11 +23,12 @@ pub struct InlineQuoteInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcerptHeaderInfo {
     pub excerpt_index: usize,
-    pub file_path: String,
+    pub file_path: Arc<str>,
     pub file_status: FileDiffStatus,
     pub additions: usize,
     pub deletions: usize,
     pub is_collapsed: bool,
+    pub is_dirty: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

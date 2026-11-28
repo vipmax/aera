@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, FontWeight,
-    Image, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, Task, Window, canvas, div, img,
-    prelude::*, px, rgb, rgba,
+    Image, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, PinchEvent,
+    Pixels, Point, ScrollDelta, ScrollEvent, Task, Window, canvas, div, img, prelude::*, px, rgb,
+    rgba,
 };
 
 use crate::text_input::INLINE_IMAGE_FALLBACK_SIZE;
@@ -466,11 +466,7 @@ impl ImageViewerModal {
             } else {
                 FontWeight::MEDIUM
             })
-            .bg(if active {
-                t.accent_tint_bg
-            } else {
-                t.control
-            })
+            .bg(if active { t.accent_tint_bg } else { t.control })
             .border_1()
             .border_color(if active {
                 t.accent_tint_border
@@ -568,7 +564,11 @@ impl Render for ImageViewerModal {
                 } else {
                     CursorStyle::Arrow
                 })
-                .child(img(self.image.clone()).size_full().object_fit(ObjectFit::Fill))
+                .child(
+                    img(self.image.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Fill),
+                )
                 .into_any_element()
         } else {
             div()
@@ -694,11 +694,7 @@ impl Render for ImageViewerModal {
                             .justify_center()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .bg(if self.copied {
-                                t.success_bg
-                            } else {
-                                t.control
-                            })
+                            .bg(if self.copied { t.success_bg } else { t.control })
                             .border_1()
                             .border_color(if self.copied {
                                 t.success_border

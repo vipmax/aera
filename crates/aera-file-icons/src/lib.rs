@@ -272,10 +272,7 @@ impl MonoIcon {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FileIconKind {
     Brand(BrandIcon),
-    Mono {
-        icon: MonoIcon,
-        color: Option<Rgba>,
-    },
+    Mono { icon: MonoIcon, color: Option<Rgba> },
 }
 
 /// Resolved icon metadata for a file path or filename.
@@ -330,7 +327,10 @@ pub fn resolve_file_icon(file_path: &str) -> FileIconSpec {
 
     // 1. Exact filename matches
     match file_name.as_str() {
-        "dockerfile" | "docker-compose.yml" | "docker-compose.yaml" | ".dockerignore"
+        "dockerfile"
+        | "docker-compose.yml"
+        | "docker-compose.yaml"
+        | ".dockerignore"
         | "containerfile" => return FileIconSpec::brand(BrandIcon::Docker, "Docker"),
         "package.swift" => {
             return FileIconSpec::mono(MonoIcon::Swift, rgb(0xFA7343), "Swift Package");
@@ -348,17 +348,11 @@ pub fn resolve_file_icon(file_path: &str) -> FileIconSpec {
         "bun.lockb" | "bun.lock" | "bunfig.toml" => {
             return FileIconSpec::brand(BrandIcon::Bun, "Bun");
         }
-        ".eslintrc"
-        | ".eslintrc.js"
-        | ".eslintrc.cjs"
-        | ".eslintrc.json"
-        | ".eslintrc.yaml"
-        | ".eslintrc.yml"
-        | "eslint.config.js"
-        | "eslint.config.mjs"
-        | "eslint.config.cjs"
-        | "eslint.config.ts"
-        | ".eslintignore" => return FileIconSpec::brand(BrandIcon::Eslint, "ESLint"),
+        ".eslintrc" | ".eslintrc.js" | ".eslintrc.cjs" | ".eslintrc.json" | ".eslintrc.yaml"
+        | ".eslintrc.yml" | "eslint.config.js" | "eslint.config.mjs" | "eslint.config.cjs"
+        | "eslint.config.ts" | ".eslintignore" => {
+            return FileIconSpec::brand(BrandIcon::Eslint, "ESLint");
+        }
         ".prettierrc"
         | ".prettierrc.json"
         | ".prettierrc.yaml"
@@ -373,7 +367,9 @@ pub fn resolve_file_icon(file_path: &str) -> FileIconSpec {
         "vite.config.js" | "vite.config.ts" | "vite.config.mjs" | "vite.config.cjs" => {
             return FileIconSpec::brand(BrandIcon::Vite, "Vite");
         }
-        "tailwind.config.js" | "tailwind.config.ts" | "tailwind.config.cjs"
+        "tailwind.config.js"
+        | "tailwind.config.ts"
+        | "tailwind.config.cjs"
         | "tailwind.config.mjs" => return FileIconSpec::brand(BrandIcon::Tailwind, "Tailwind CSS"),
         "next.config.js" | "next.config.mjs" | "next.config.ts" => {
             return FileIconSpec::brand(BrandIcon::Nextjs, "Next.js");
@@ -506,9 +502,7 @@ static RENDER_CACHE: LazyLock<RenderCache> = LazyLock::new(|| Mutex::new(HashMap
 
 #[allow(clippy::cast_possible_truncation)]
 fn target_device_px(logical_size: f32, scale_factor: f32) -> i32 {
-    (logical_size * scale_factor)
-        .ceil()
-        .clamp(1.0, 512.0) as i32
+    (logical_size * scale_factor).ceil().clamp(1.0, 512.0) as i32
 }
 
 fn cached_render_image(
@@ -589,14 +583,7 @@ pub fn paint_file_icon(
             let max_dim = f32::from(bounds.size.width).max(f32::from(bounds.size.height));
             let target_px = target_device_px(max_dim, window.scale_factor());
             if let Ok(image) = cached_render_image(brand, target_px, cx) {
-                let _ = window.paint_image(
-                    bounds,
-                    bounds,
-                    Corners::default(),
-                    image,
-                    0,
-                    false,
-                );
+                let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
                 if alpha < 0.99
                     && let Some(bg) = fade_bg
                 {
@@ -795,7 +782,10 @@ mod tests {
                     SvgSize::ExactSize(Size::new(DevicePixels(28), DevicePixels(28))),
                 )
                 .unwrap_or_else(|e| panic!("failed to rasterize {icon:?}: {e}"));
-            assert_eq!(raster.size(0), Size::new(DevicePixels(28), DevicePixels(28)));
+            assert_eq!(
+                raster.size(0),
+                Size::new(DevicePixels(28), DevicePixels(28))
+            );
         }
         for icon in MonoIcon::ALL {
             let parsed = renderer
@@ -807,7 +797,10 @@ mod tests {
                     SvgSize::ExactSize(Size::new(DevicePixels(28), DevicePixels(28))),
                 )
                 .unwrap_or_else(|e| panic!("failed to rasterize {icon:?}: {e}"));
-            assert_eq!(raster.size(0), Size::new(DevicePixels(28), DevicePixels(28)));
+            assert_eq!(
+                raster.size(0),
+                Size::new(DevicePixels(28), DevicePixels(28))
+            );
         }
     }
 

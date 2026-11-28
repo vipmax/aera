@@ -25,6 +25,8 @@ pub enum Icon {
     GitBranch,
     GitGraph,
     Info,
+    Lock,
+    LockOpen,
     Pencil,
     Plus,
     Refresh,
@@ -64,6 +66,8 @@ impl Icon {
             Self::GitBranch => include_bytes!("../assets/icons/git_branch.svg"),
             Self::GitGraph => include_bytes!("../assets/icons/git_graph.svg"),
             Self::Info => include_bytes!("../assets/icons/info.svg"),
+            Self::Lock => include_bytes!("../assets/icons/lock.svg"),
+            Self::LockOpen => include_bytes!("../assets/icons/lock_open.svg"),
             Self::Pencil => include_bytes!("../assets/icons/pencil.svg"),
             Self::Plus => include_bytes!("../assets/icons/plus.svg"),
             Self::Refresh => include_bytes!("../assets/icons/refresh.svg"),
@@ -93,7 +97,7 @@ pub fn render_icon(icon: Icon, size: f32, color: Rgba) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 33] = [
+    const ALL: [Icon; 35] = [
         Icon::Changes,
         Icon::Files,
         Icon::History,
@@ -115,6 +119,8 @@ mod tests {
         Icon::GitBranch,
         Icon::GitGraph,
         Icon::Info,
+        Icon::Lock,
+        Icon::LockOpen,
         Icon::Pencil,
         Icon::Plus,
         Icon::Refresh,

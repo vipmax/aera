@@ -40,16 +40,12 @@ pub use chat_view::{
     PreviewMarkdownRequested, RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged,
     clamp_optional_chat_width,
 };
-pub use image_viewer::{
-    ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested, ZoomMode,
-};
+pub use image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested, ZoomMode};
 pub use model::{
     BlockKind, ChatBlockItem, PersistedImage, SavedEditedFilesTurn, SavedUserCheckpoint, ToolDiff,
     decode_base64, encode_base64, extract_search_snippet,
 };
-pub use quote::{
-    OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
-};
+pub use quote::{OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks};
 pub use text_input::OpenImageRequested;
 pub use theme::ChatTheme;
 pub use turn_diff::{

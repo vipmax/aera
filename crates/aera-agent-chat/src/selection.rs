@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId, FontStyle,
-    FontWeight, GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId,
-    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout,
+    FontWeight, GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout,
     UnderlineStyle, Window, fill, point, px, quad, size,
 };
 
@@ -688,13 +688,7 @@ impl Element for SelectableText {
             }
         }
         if let Some(sel) = self.sel_range.as_ref().filter(|r| !r.is_empty()) {
-            paint_text_range(
-                self.inner.layout(),
-                bounds,
-                sel,
-                theme.selection_bg,
-                window,
-            );
+            paint_text_range(self.inner.layout(), bounds, sel, theme.selection_bg, window);
         }
     }
 }
@@ -727,13 +721,7 @@ pub fn parse_markdown_inline_with_links_themed(
     code_bg: Hsla,
 ) -> (String, HighlightRuns, Vec<MarkdownLink>) {
     parse_markdown_inline_with_links_streaming_themed(
-        src,
-        base_color,
-        bold_color,
-        link_color,
-        code_color,
-        code_bg,
-        false,
+        src, base_color, bold_color, link_color, code_color, code_bg, false,
     )
 }
 
@@ -1187,8 +1175,7 @@ fn parse_markdown_link(input: &str, allow_incomplete: bool) -> Option<(&str, Opt
 pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
     match item.kind {
         BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
-            let (plain, _) =
-                parse_markdown_inline(&item.markdown, gpui::black(), gpui::black());
+            let (plain, _) = parse_markdown_inline(&item.markdown, gpui::black(), gpui::black());
             Some(plain)
         }
         BlockKind::Quote => {
@@ -1677,7 +1664,8 @@ mod tests {
     #[test]
     fn parses_markdown_links_cleanly() {
         let src = "- ([chat_selection.rs](file:///tmp/chat_selection.rs), [chat_view.rs](file:///tmp/chat_view.rs)):";
-        let (plain, _hl, links) = parse_markdown_inline_with_links(src, gpui::black(), gpui::black());
+        let (plain, _hl, links) =
+            parse_markdown_inline_with_links(src, gpui::black(), gpui::black());
         assert_eq!(plain, "- (chat_selection.rs, chat_view.rs):");
         assert_eq!(links.len(), 2);
         assert_eq!(&plain[links[0].range.clone()], "chat_selection.rs");
@@ -1689,7 +1677,8 @@ mod tests {
     #[test]
     fn parses_nested_bold_italic_code_and_links() {
         let src = "- **`agent_panel.rs`**: **[src/git.rs](file:///tmp/git.rs):** *hi `x`*";
-        let (plain, _hl, links) = parse_markdown_inline_with_links(src, gpui::black(), gpui::black());
+        let (plain, _hl, links) =
+            parse_markdown_inline_with_links(src, gpui::black(), gpui::black());
         assert_eq!(plain, "- agent_panel.rs: src/git.rs: hi x");
         assert_eq!(links.len(), 1);
         assert_eq!(&plain[links[0].range.clone()], "src/git.rs");
@@ -1708,8 +1697,12 @@ mod tests {
         assert_eq!(hl_stream[0].0, 2..plain_stream.len());
 
         // Finished messages never hide unclosed links, and spaces invalidate partial link URLs.
-        let (plain_done, _, _) =
-            parse_markdown_inline_with_links_streaming(partial, gpui::black(), gpui::black(), false);
+        let (plain_done, _, _) = parse_markdown_inline_with_links_streaming(
+            partial,
+            gpui::black(),
+            gpui::black(),
+            false,
+        );
         assert_eq!(plain_done, partial);
 
         let with_space = "- [foo](not a url";

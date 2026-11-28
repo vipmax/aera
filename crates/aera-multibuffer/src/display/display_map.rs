@@ -1,9 +1,30 @@
 use super::display_line::{
     CodeLineInfo, DisplayLine, ExcerptHeaderInfo, FoldGapInfo, InlineQuoteBlock, InlineQuoteInfo,
 };
-use crate::multibuffer::{DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer, MultiBufferRow};
+use crate::multibuffer::{
+    BufferId, BufferPoint, DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer, MultiBufferPoint,
+    MultiBufferRow,
+};
 use std::ops::Range;
 use std::sync::Arc;
+
+fn clamp_utf8(s: &str, col: usize) -> usize {
+    let mut i = col.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Resolved buffer coordinate corresponding to a visual display point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferLocation {
+    pub buffer_id: BufferId,
+    pub excerpt_index: usize,
+    pub file_path: Arc<str>,
+    pub point: BufferPoint,
+    pub is_deleted: bool,
+}
 
 /// Range index representing an excerpt inside the virtual display space.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +58,7 @@ pub enum ResolvedDisplayLine<'a> {
         additions: usize,
         deletions: usize,
         is_collapsed: bool,
+        is_dirty: bool,
     },
     FoldGap {
         hidden_count: usize,
@@ -111,6 +133,213 @@ impl DisplayMap {
 
     pub fn with_inline_blocks(&self, inline_blocks: Vec<InlineQuoteBlock>) -> Self {
         Self::from_shared_with_options(self.multi_buffer.clone(), inline_blocks, self.show_headers)
+    }
+
+    /// Incrementally updates `excerpt_locations` for edits confined to `edited_buffer_id`,
+    /// avoiding a full `build_locations_inner` pass when the excerpt topology and inline blocks are unchanged.
+    pub fn rebuild_for_edited_buffer(
+        &self,
+        multi_buffer: Arc<MultiBuffer>,
+        edited_buffer_id: BufferId,
+        mut inline_blocks: Vec<InlineQuoteBlock>,
+    ) -> Self {
+        for b in &mut inline_blocks {
+            b.height_in_lines = b.height_in_lines.max(1);
+        }
+        inline_blocks.sort_by_key(|b| (b.excerpt_index, b.after_code_offset, b.id));
+
+        if self.excerpt_locations.len() != multi_buffer.excerpts.len()
+            || self.inline_blocks.as_slice() != inline_blocks.as_slice()
+        {
+            return Self::from_shared_with_options(multi_buffer, inline_blocks, self.show_headers);
+        }
+
+        let mut any_geometry_change = false;
+        for pos in 0..self.excerpt_locations.len() {
+            let loc = &self.excerpt_locations[pos];
+            let Some(excerpt) = multi_buffer.excerpts.get(loc.excerpt_index) else {
+                return Self::from_shared_with_options(
+                    multi_buffer,
+                    inline_blocks,
+                    self.show_headers,
+                );
+            };
+            let prev_bottom_affected = pos + 1 < self.excerpt_locations.len()
+                && !self.excerpt_locations[pos + 1].is_file_start
+                && multi_buffer
+                    .excerpts
+                    .get(self.excerpt_locations[pos + 1].excerpt_index)
+                    .is_some_and(|next_ex| next_ex.buffer_id == edited_buffer_id);
+            if excerpt.buffer_id != edited_buffer_id && !prev_bottom_affected {
+                continue;
+            }
+            let is_last_excerpt_of_file = pos + 1 >= self.excerpt_locations.len()
+                || self.excerpt_locations[pos + 1].is_file_start;
+            let bottom_hidden = if is_last_excerpt_of_file {
+                0
+            } else {
+                let next_ex = &multi_buffer.excerpts[self.excerpt_locations[pos + 1].excerpt_index];
+                next_ex
+                    .buffer_range
+                    .start
+                    .saturating_sub(excerpt.buffer_range.end)
+            };
+            let has_bottom_gap = !excerpt.is_collapsed
+                && !is_last_excerpt_of_file
+                && (excerpt.hunk.is_some() || bottom_hidden > 0);
+            let code_count = if excerpt.is_collapsed {
+                0
+            } else if let Some(ref hunk) = excerpt.hunk {
+                hunk.line_count()
+            } else {
+                excerpt.buffer_range.len()
+            };
+            let inline_line_count: usize = if excerpt.is_collapsed || code_count == 0 {
+                0
+            } else {
+                Self::blocks_for_excerpt_slice(&inline_blocks, loc.excerpt_index)
+                    .iter()
+                    .filter(|b| b.after_code_offset < code_count)
+                    .map(|b| b.height_in_lines.max(1))
+                    .sum()
+            };
+            if bottom_hidden != loc.bottom_hidden
+                || has_bottom_gap != loc.has_bottom_gap
+                || excerpt.is_collapsed != loc.is_collapsed
+                || code_count != loc.code_line_count
+                || inline_line_count != loc.inline_line_count
+            {
+                any_geometry_change = true;
+                break;
+            }
+        }
+        if !any_geometry_change {
+            return Self {
+                multi_buffer,
+                excerpt_locations: self.excerpt_locations.clone(),
+                header_display_lines: self.header_display_lines.clone(),
+                inline_blocks: self.inline_blocks.clone(),
+                show_headers: self.show_headers,
+            };
+        }
+
+        let mut locations = (*self.excerpt_locations).clone();
+        let mut display_delta: isize = 0;
+        let mut code_delta: isize = 0;
+        let mut any_display_delta = false;
+
+        for pos in 0..locations.len() {
+            let excerpt_idx = locations[pos].excerpt_index;
+            let Some(excerpt) = multi_buffer.excerpts.get(excerpt_idx) else {
+                return Self::from_shared_with_options(
+                    multi_buffer,
+                    inline_blocks,
+                    self.show_headers,
+                );
+            };
+            if display_delta != 0 {
+                locations[pos].display_range.start =
+                    (locations[pos].display_range.start as isize + display_delta).max(0) as usize;
+                locations[pos].display_range.end =
+                    (locations[pos].display_range.end as isize + display_delta).max(0) as usize;
+            }
+            if code_delta != 0 {
+                locations[pos].code_range.start =
+                    (locations[pos].code_range.start as isize + code_delta).max(0) as usize;
+                locations[pos].code_range.end =
+                    (locations[pos].code_range.end as isize + code_delta).max(0) as usize;
+            }
+
+            let prev_bottom_affected = pos + 1 < locations.len()
+                && !locations[pos + 1].is_file_start
+                && multi_buffer
+                    .excerpts
+                    .get(locations[pos + 1].excerpt_index)
+                    .is_some_and(|next_ex| next_ex.buffer_id == edited_buffer_id);
+
+            if excerpt.buffer_id != edited_buffer_id && !prev_bottom_affected {
+                continue;
+            }
+
+            let old_display_len = locations[pos].display_range.len();
+            let old_code_len = locations[pos].code_line_count;
+
+            let is_last_excerpt_of_file =
+                pos + 1 >= locations.len() || locations[pos + 1].is_file_start;
+            let bottom_hidden = if is_last_excerpt_of_file {
+                0
+            } else {
+                let next_ex = &multi_buffer.excerpts[locations[pos + 1].excerpt_index];
+                next_ex
+                    .buffer_range
+                    .start
+                    .saturating_sub(excerpt.buffer_range.end)
+            };
+            let has_bottom_gap = !excerpt.is_collapsed
+                && !is_last_excerpt_of_file
+                && (excerpt.hunk.is_some() || bottom_hidden > 0);
+            let code_count = if excerpt.is_collapsed {
+                0
+            } else if let Some(ref hunk) = excerpt.hunk {
+                hunk.line_count()
+            } else {
+                excerpt.buffer_range.len()
+            };
+            let inline_line_count: usize = if excerpt.is_collapsed || code_count == 0 {
+                0
+            } else {
+                Self::blocks_for_excerpt_slice(&inline_blocks, excerpt_idx)
+                    .iter()
+                    .filter(|b| b.after_code_offset < code_count)
+                    .map(|b| b.height_in_lines.max(1))
+                    .sum()
+            };
+            let total_display_count = usize::from(locations[pos].has_header)
+                + usize::from(locations[pos].has_top_gap)
+                + code_count
+                + inline_line_count
+                + usize::from(has_bottom_gap);
+
+            let d_delta = total_display_count as isize - old_display_len as isize;
+            let c_delta = code_count as isize - old_code_len as isize;
+            if d_delta != 0 {
+                any_display_delta = true;
+            }
+
+            locations[pos].bottom_hidden = bottom_hidden;
+            locations[pos].has_bottom_gap = has_bottom_gap;
+            locations[pos].is_collapsed = excerpt.is_collapsed;
+            locations[pos].code_line_count = code_count;
+            locations[pos].inline_line_count = inline_line_count;
+            locations[pos].display_range.end =
+                locations[pos].display_range.start + total_display_count;
+            locations[pos].code_range.end = locations[pos].code_range.start + code_count;
+
+            display_delta += d_delta;
+            code_delta += c_delta;
+        }
+
+        let header_display_lines = if !any_display_delta {
+            self.header_display_lines.clone()
+        } else {
+            Arc::new(Self::collect_header_lines(&locations))
+        };
+
+        Self {
+            multi_buffer,
+            excerpt_locations: Arc::new(locations),
+            header_display_lines,
+            inline_blocks: Arc::new(inline_blocks),
+            show_headers: self.show_headers,
+        }
+    }
+
+    fn excerpt_location_by_index(&self, excerpt_index: usize) -> Option<&ExcerptSliceRange> {
+        let pos = self
+            .excerpt_locations
+            .binary_search_by_key(&excerpt_index, |l| l.excerpt_index)
+            .ok()?;
+        self.excerpt_locations.get(pos)
     }
 
     fn blocks_for_excerpt_slice(
@@ -213,7 +442,7 @@ impl DisplayMap {
             return 0;
         };
         if let Some(ref hunk) = excerpt.hunk {
-            hunk.lines.len()
+            hunk.line_count()
         } else {
             excerpt.buffer_range.len()
         }
@@ -222,7 +451,7 @@ impl DisplayMap {
     pub fn code_text_for_anchor(&self, excerpt_index: usize, code_offset: usize) -> Option<&str> {
         let excerpt = self.multi_buffer.excerpts.get(excerpt_index)?;
         if let Some(ref hunk) = excerpt.hunk {
-            hunk.lines.get(code_offset).map(|hl| hl.text.as_str())
+            hunk.line_text(code_offset)
         } else {
             let buffer = self.multi_buffer.buffer(excerpt.buffer_id)?;
             let buf_row = excerpt.buffer_range.start + code_offset;
@@ -236,6 +465,182 @@ impl DisplayMap {
         self.excerpt_locations
             .last()
             .map_or(0, |loc| loc.code_range.end)
+    }
+
+    /// Maps a visual code display coordinate to its underlying [`BufferLocation`].
+    pub fn display_point_to_buffer(
+        &self,
+        display_row: usize,
+        display_col: usize,
+    ) -> Option<BufferLocation> {
+        let (excerpt_index, code_offset) = self.code_anchor_for_display_line(display_row)?;
+        let excerpt = self.multi_buffer.excerpts.get(excerpt_index)?;
+        let buffer = self.multi_buffer.buffer(excerpt.buffer_id)?;
+
+        if let Some(ref hunk) = excerpt.hunk {
+            let dl = hunk.line(code_offset)?;
+            if dl.kind == DiffLineKind::Deleted {
+                let editable_before = hunk.editable_lines_before(code_offset);
+                let max_row = buffer.line_count().saturating_sub(1);
+                let buffer_row = (excerpt.buffer_range.start + editable_before).min(max_row);
+                let col = clamp_utf8(dl.text, display_col);
+                return Some(BufferLocation {
+                    buffer_id: excerpt.buffer_id,
+                    excerpt_index,
+                    file_path: Arc::clone(&excerpt.file_path),
+                    point: BufferPoint::new(buffer_row, col),
+                    is_deleted: true,
+                });
+            }
+
+            let buffer_row = if buffer.is_full_file {
+                excerpt.buffer_range.start + hunk.editable_lines_before(code_offset)
+            } else {
+                excerpt.buffer_range.start + code_offset
+            };
+            let line_text = if buffer.is_full_file {
+                buffer.line(buffer_row).unwrap_or(dl.text)
+            } else {
+                dl.text
+            };
+            let col = clamp_utf8(line_text, display_col);
+            Some(BufferLocation {
+                buffer_id: excerpt.buffer_id,
+                excerpt_index,
+                file_path: Arc::clone(&excerpt.file_path),
+                point: BufferPoint::new(buffer_row, col),
+                is_deleted: false,
+            })
+        } else {
+            let buffer_row = excerpt.buffer_range.start + code_offset;
+            if buffer_row >= excerpt.buffer_range.end {
+                return None;
+            }
+            let line_text = buffer.line(buffer_row).unwrap_or("");
+            let col = clamp_utf8(line_text, display_col);
+            Some(BufferLocation {
+                buffer_id: excerpt.buffer_id,
+                excerpt_index,
+                file_path: Arc::clone(&excerpt.file_path),
+                point: BufferPoint::new(buffer_row, col),
+                is_deleted: false,
+            })
+        }
+    }
+
+    /// Maps a [`BufferPoint`] back to `(display_row, display_col)`.
+    pub fn buffer_point_to_display(
+        &self,
+        buffer_id: BufferId,
+        point: BufferPoint,
+    ) -> Option<(usize, usize)> {
+        let buffer = self.multi_buffer.buffer(buffer_id)?;
+        let exact_excerpt = self
+            .multi_buffer
+            .excerpts
+            .iter()
+            .enumerate()
+            .find(|(_, ex)| {
+                ex.buffer_id == buffer_id
+                    && !ex.is_collapsed
+                    && ex.buffer_range.contains(&point.row)
+            });
+        let (excerpt_index, excerpt) = if let Some(hit) = exact_excerpt {
+            hit
+        } else {
+            self.multi_buffer
+                .excerpts
+                .iter()
+                .enumerate()
+                .filter(|(_, ex)| ex.buffer_id == buffer_id && !ex.is_collapsed)
+                .min_by_key(|(_, ex)| {
+                    if point.row < ex.buffer_range.start {
+                        ex.buffer_range.start - point.row
+                    } else {
+                        point.row.saturating_sub(ex.buffer_range.end)
+                    }
+                })?
+        };
+
+        let clamped_row = if excerpt.buffer_range.is_empty() {
+            excerpt.buffer_range.start
+        } else {
+            point
+                .row
+                .clamp(excerpt.buffer_range.start, excerpt.buffer_range.end - 1)
+        };
+        let target_editable_offset = clamped_row - excerpt.buffer_range.start;
+
+        let code_offset = if let Some(ref hunk) = excerpt.hunk {
+            if buffer.is_full_file {
+                hunk.nth_editable_code_offset(target_editable_offset)
+                    .unwrap_or_else(|| hunk.line_count().saturating_sub(1))
+            } else {
+                target_editable_offset.min(hunk.line_count().saturating_sub(1))
+            }
+        } else {
+            target_editable_offset
+        };
+
+        let display_row = self.display_line_for_code_anchor(excerpt_index, code_offset)?;
+        let line_text = self
+            .code_text_for_anchor(excerpt_index, code_offset)
+            .unwrap_or("");
+        let display_col = clamp_utf8(line_text, point.col);
+        Some((display_row, display_col))
+    }
+
+    pub fn display_point_to_mb_point(
+        &self,
+        display_row: usize,
+        display_col: usize,
+    ) -> Option<MultiBufferPoint> {
+        let (excerpt_index, code_offset) = self.code_anchor_for_display_line(display_row)?;
+        let loc = self.excerpt_location_by_index(excerpt_index)?;
+        let line_text = self
+            .code_text_for_anchor(excerpt_index, code_offset)
+            .unwrap_or("");
+        let mb_row = loc.code_range.start + code_offset;
+        Some(MultiBufferPoint::new(
+            mb_row,
+            clamp_utf8(line_text, display_col),
+        ))
+    }
+
+    pub fn mb_point_to_display_point(&self, mb_point: MultiBufferPoint) -> Option<(usize, usize)> {
+        let idx = self
+            .excerpt_locations
+            .partition_point(|l| l.code_range.end <= mb_point.row);
+        let loc = self
+            .excerpt_locations
+            .get(idx)
+            .filter(|l| !l.is_collapsed && l.code_range.contains(&mb_point.row))?;
+        let code_offset = mb_point.row - loc.code_range.start;
+        let display_row = self.display_line_for_code_anchor(loc.excerpt_index, code_offset)?;
+        let line_text = self
+            .code_text_for_anchor(loc.excerpt_index, code_offset)
+            .unwrap_or("");
+        Some((display_row, clamp_utf8(line_text, mb_point.col)))
+    }
+
+    pub fn range_has_deleted_lines(&self, start_row: usize, end_row: usize) -> bool {
+        let (s, e) = if start_row <= end_row {
+            (start_row, end_row)
+        } else {
+            (end_row, start_row)
+        };
+        for row in s..=e {
+            if matches!(
+                self.resolve_display_line(row),
+                Some(ResolvedDisplayLine::Code {
+                    diff_kind: DiffLineKind::Deleted,
+                    ..
+                })
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Rebuilds the prefix-sum virtual range index across excerpts in `O(Excerpts)`.
@@ -288,7 +693,7 @@ impl DisplayMap {
             let code_count = if excerpt.is_collapsed {
                 0
             } else if let Some(ref hunk) = excerpt.hunk {
-                hunk.lines.len()
+                hunk.line_count()
             } else {
                 excerpt.buffer_range.len()
             };
@@ -382,10 +787,7 @@ impl DisplayMap {
         excerpt_index: usize,
         code_offset: usize,
     ) -> Option<usize> {
-        let loc = self
-            .excerpt_locations
-            .iter()
-            .find(|l| l.excerpt_index == excerpt_index)?;
+        let loc = self.excerpt_location_by_index(excerpt_index)?;
         if loc.is_collapsed || code_offset >= loc.code_line_count {
             return None;
         }
@@ -401,10 +803,7 @@ impl DisplayMap {
 
     pub fn inline_block_display_range(&self, block_id: u64) -> Option<Range<usize>> {
         let target = self.inline_blocks.iter().find(|b| b.id == block_id)?;
-        let loc = self
-            .excerpt_locations
-            .iter()
-            .find(|l| l.excerpt_index == target.excerpt_index)?;
+        let loc = self.excerpt_location_by_index(target.excerpt_index)?;
         if loc.is_collapsed || target.after_code_offset >= loc.code_line_count {
             return None;
         }
@@ -433,7 +832,7 @@ impl DisplayMap {
     ) -> Option<usize> {
         let excerpt = self.multi_buffer.excerpts.get(excerpt_index)?;
         if let Some(ref hunk) = excerpt.hunk {
-            let hl = hunk.lines.get(code_offset)?;
+            let hl = hunk.line(code_offset)?;
             hl.new_lineno.or(hl.old_lineno)
         } else if code_offset < excerpt.buffer_range.len() {
             Some(excerpt.buffer_range.start + code_offset + 1)
@@ -458,6 +857,7 @@ impl DisplayMap {
                     additions: buffer.total_additions,
                     deletions: buffer.total_deletions,
                     is_collapsed: excerpt.is_collapsed,
+                    is_dirty: buffer.is_dirty,
                 });
             }
             cur += 1;
@@ -476,8 +876,7 @@ impl DisplayMap {
             let body_len = loc.code_line_count + loc.inline_line_count;
             if body_len > 0 && line_idx >= cur && line_idx < (cur + body_len) {
                 let rel_idx = line_idx - cur;
-                let blocks =
-                    Self::blocks_for_excerpt_slice(&self.inline_blocks, loc.excerpt_index);
+                let blocks = Self::blocks_for_excerpt_slice(&self.inline_blocks, loc.excerpt_index);
                 match Self::resolve_body_rel(blocks, loc.code_line_count, rel_idx)? {
                     BodySlot::InlineQuote {
                         block_id,
@@ -494,14 +893,13 @@ impl DisplayMap {
                     BodySlot::Code(offset) => {
                         let (diff_kind, text, old_lineno, new_lineno, word_diff_ranges) =
                             if let Some(ref hunk) = excerpt.hunk {
-                                if offset < hunk.lines.len() {
-                                    let hl = &hunk.lines[offset];
+                                if let Some(hl) = hunk.line(offset) {
                                     (
                                         hl.kind,
-                                        hl.text.as_str(),
+                                        hl.text,
                                         hl.old_lineno,
                                         hl.new_lineno,
-                                        hl.word_diff_ranges.as_deref().unwrap_or(&[]),
+                                        hl.word_diff_ranges,
                                     )
                                 } else {
                                     (DiffLineKind::Unchanged, "", None, None, &[][..])
@@ -580,7 +978,7 @@ impl DisplayMap {
                     continue;
                 };
                 let text = if let Some(ref hunk) = excerpt.hunk {
-                    hunk.lines.get(offset).map_or("", |hl| hl.text.as_str())
+                    hunk.line_text(offset).unwrap_or("")
                 } else {
                     buffer
                         .line(excerpt.buffer_range.start + offset)
@@ -636,11 +1034,12 @@ impl DisplayMap {
             if requested_range.contains(&cur_display_idx) {
                 let header = ExcerptHeaderInfo {
                     excerpt_index: loc.excerpt_index,
-                    file_path: excerpt.file_path.clone(),
+                    file_path: Arc::clone(&excerpt.file_path),
                     file_status: excerpt.file_status,
                     additions: buffer.total_additions,
                     deletions: buffer.total_deletions,
                     is_collapsed: excerpt.is_collapsed,
+                    is_dirty: buffer.is_dirty,
                 };
                 items.push(DisplayLineItem {
                     display_line_index: cur_display_idx,
@@ -673,13 +1072,11 @@ impl DisplayMap {
                 let body_start_idx = cur_display_idx;
                 let start_rel = requested_range.start.saturating_sub(body_start_idx);
                 let end_rel = (requested_range.end.saturating_sub(body_start_idx)).min(body_len);
-                let blocks =
-                    Self::blocks_for_excerpt_slice(&self.inline_blocks, loc.excerpt_index);
+                let blocks = Self::blocks_for_excerpt_slice(&self.inline_blocks, loc.excerpt_index);
 
                 for rel in start_rel..end_rel {
                     let line_display_idx = body_start_idx + rel;
-                    let Some(slot) =
-                        Self::resolve_body_rel(blocks, loc.code_line_count, rel)
+                    let Some(slot) = Self::resolve_body_rel(blocks, loc.code_line_count, rel)
                     else {
                         continue;
                     };
@@ -704,14 +1101,13 @@ impl DisplayMap {
                             let line_mb_row = loc.code_range.start + offset;
                             let (diff_kind, text, old_lineno, new_lineno, word_diff_ranges) =
                                 if let Some(ref hunk) = excerpt.hunk {
-                                    if offset < hunk.lines.len() {
-                                        let hl = &hunk.lines[offset];
+                                    if let Some(hl) = hunk.line(offset) {
                                         (
                                             hl.kind,
-                                            hl.text.clone(),
+                                            hl.text.to_string(),
                                             hl.old_lineno,
                                             hl.new_lineno,
-                                            hl.word_diff_ranges.clone(),
+                                            hunk.word_diff_arc(offset),
                                         )
                                     } else {
                                         (DiffLineKind::Unchanged, String::new(), None, None, None)
@@ -771,7 +1167,7 @@ impl DisplayMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus};
+    use crate::multibuffer::{Buffer, DiffHunk, DiffLine, Excerpt, FileDiffStatus};
 
     #[test]
     fn test_display_map_virtual_indexing() {
@@ -842,7 +1238,17 @@ mod tests {
         let visible = dm.visible_lines(1..4);
         assert_eq!(visible.len(), 3);
 
-        // Contiguous non-hunk excerpts (bottom_hidden == 0) must not emit a FoldGap.
+        // Bidirectional coordinate mapping across gap
+        let loc = dm
+            .display_point_to_buffer(5, 3)
+            .expect("display 5 maps to line 6");
+        assert_eq!(loc.point, BufferPoint::new(6, 3));
+        assert!(!loc.is_deleted);
+        assert_eq!(
+            dm.buffer_point_to_display(b1_id, BufferPoint::new(6, 3)),
+            Some((5, 3))
+        );
+
         let mut mb_adj = MultiBuffer::new();
         let b_adj = Buffer::new(
             "adj.rs",
@@ -874,6 +1280,105 @@ mod tests {
     }
 
     #[test]
+    fn test_display_map_deleted_line_mapping() {
+        let mut mb = MultiBuffer::new();
+        let hunk = Arc::new(DiffHunk::new(
+            1..3,
+            1..3,
+            vec![
+                DiffLine {
+                    kind: DiffLineKind::Unchanged,
+                    text: "a".into(),
+                    old_lineno: Some(1),
+                    new_lineno: Some(1),
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    text: "old".into(),
+                    old_lineno: Some(2),
+                    new_lineno: None,
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "new".into(),
+                    old_lineno: None,
+                    new_lineno: Some(2),
+                    word_diff_ranges: None,
+                },
+            ],
+        ));
+        let buf = Buffer::new("h.rs", vec!["a".into(), "new".into()], 1, 1, 1);
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "h.rs",
+            FileDiffStatus::Modified,
+            0..2,
+            Some(hunk),
+            true,
+        ));
+
+        let dm = DisplayMap::new(mb);
+        // Row 0 = Header, 1 = Unchanged("a"), 2 = Deleted("old"), 3 = Added("new")
+        let loc_del = dm.display_point_to_buffer(2, 1).expect("deleted row");
+        assert!(loc_del.is_deleted);
+        assert!(dm.range_has_deleted_lines(1, 2));
+        assert!(!dm.range_has_deleted_lines(3, 3));
+
+        let loc_add = dm.display_point_to_buffer(3, 2).expect("added row");
+        assert!(!loc_add.is_deleted);
+        assert_eq!(loc_add.point, BufferPoint::new(1, 2));
+        assert_eq!(
+            dm.buffer_point_to_display(id, BufferPoint::new(1, 2)),
+            Some((3, 2))
+        );
+    }
+
+    #[test]
+    fn test_display_map_lazy_diff_column_clamping() {
+        let mut mb = MultiBuffer::new();
+        let hunk = Arc::new(DiffHunk::new(
+            1..2,
+            1..2,
+            vec![
+                DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    text: "let x = 1;".into(),
+                    old_lineno: Some(1),
+                    new_lineno: None,
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "let x = 200;".into(),
+                    old_lineno: None,
+                    new_lineno: Some(1),
+                    word_diff_ranges: None,
+                },
+            ],
+        ));
+        let buf = Buffer::new_lazy_diff("lazy.rs", 1, hunk.line_count(), 1, 1);
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "lazy.rs",
+            FileDiffStatus::Modified,
+            0..2,
+            Some(hunk),
+            true,
+        ));
+        let dm = DisplayMap::new(mb);
+        // Row 0 = header, row 1 = deleted, row 2 = added ("let x = 200;")
+        let loc = dm
+            .display_point_to_buffer(2, 12)
+            .expect("lazy click maps col");
+        assert_eq!(loc.point, BufferPoint::new(1, 12));
+        assert!(!loc.is_deleted);
+    }
+
+    #[test]
     fn test_display_map_inline_quote_blocks_and_multiline_growth() {
         let mut mb = MultiBuffer::new();
         let b = Buffer::new(
@@ -901,7 +1406,6 @@ mod tests {
         let base = DisplayMap::new(mb);
         assert_eq!(base.total_display_lines(), 5);
 
-        // Insert 1-line inline quote after code offset 1 ("    let x = 1;").
         let dm1 = base.with_inline_blocks(vec![InlineQuoteBlock {
             id: 42,
             excerpt_index: 0,
@@ -937,7 +1441,6 @@ mod tests {
         assert_eq!(dm1.code_anchor_for_display_line(4), Some((0, 2)));
         assert_eq!(dm1.code_anchor_for_display_line(3), None);
 
-        // Grow to 3 lines (e.g. Shift+Enter twice).
         let dm3 = dm1.with_inline_blocks(vec![InlineQuoteBlock {
             id: 42,
             excerpt_index: 0,

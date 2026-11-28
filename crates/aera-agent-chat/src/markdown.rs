@@ -491,10 +491,7 @@ mod tests {
         assert_eq!(table.headers, vec!["Name", "Role", "Score"]);
         assert_eq!(
             table.rows,
-            vec![
-                vec!["Alice", "**Admin**", "10"],
-                vec!["Bob", "`User`", "7"],
-            ]
+            vec![vec!["Alice", "**Admin**", "10"], vec!["Bob", "`User`", "7"],]
         );
     }
 

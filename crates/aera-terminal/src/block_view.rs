@@ -28,8 +28,8 @@ use crate::block_element::{
     clamp_char_boundary, word_range_at,
 };
 use crate::block_session::{BlockTerminalSession, folder_display_name};
-use crate::color::TerminalTheme;
 use crate::clamp_finite_f32;
+use crate::color::TerminalTheme;
 use crate::completion::{CompletionItem, complete};
 
 /// Which nested submenu is currently open in the folder menu.
@@ -1594,8 +1594,11 @@ fn hit_test_input_pos(
         return 0;
     }
     let rel_y = f32::from(pos.y - bounds.origin.y) + scroll_y;
-    let line_idx = clamp_finite_f32((rel_y / INPUT_LINE_H).floor(), 0.0, (offsets.len() - 1) as f32)
-        as usize;
+    let line_idx = clamp_finite_f32(
+        (rel_y / INPUT_LINE_H).floor(),
+        0.0,
+        (offsets.len() - 1) as f32,
+    ) as usize;
     let (start, end) = offsets[line_idx];
     let rel_x = (pos.x - bounds.origin.x + px(scroll_x)).max(px(0.0));
     let col = shaped_lines
@@ -1711,7 +1714,11 @@ impl<V: 'static> Element for TerminalInputElement<V> {
             .iter()
             .map(|s| f32::from(s.width))
             .fold(0.0_f32, f32::max);
-        let max_scroll = if max_scroll.is_finite() { max_scroll.max(0.0) } else { 0.0 };
+        let max_scroll = if max_scroll.is_finite() {
+            max_scroll.max(0.0)
+        } else {
+            0.0
+        };
         let max_scroll_x = if max_line_w.is_finite() && vp_w.is_finite() {
             (max_line_w + 6.0 - vp_w).max(0.0)
         } else {
@@ -2074,4 +2081,3 @@ impl<V: 'static> Element for TerminalInputElement<V> {
         });
     }
 }
-

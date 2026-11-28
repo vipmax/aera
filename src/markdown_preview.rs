@@ -326,14 +326,14 @@ pub(crate) fn markdown_candidate_in_multibuffer(
         && ex.file_status != FileDiffStatus::Deleted
         && is_markdown_path(&ex.file_path)
     {
-        return Some(ex.file_path.clone());
+        return Some(ex.file_path.to_string());
     }
 
     if let Some(selected) = selected_tree_file
         && is_markdown_path(selected)
-        && excerpts
-            .iter()
-            .any(|ex| ex.file_path == selected && ex.file_status != FileDiffStatus::Deleted)
+        && excerpts.iter().any(|ex| {
+            ex.file_path.as_ref() == selected && ex.file_status != FileDiffStatus::Deleted
+        })
     {
         return Some(selected.to_string());
     }
@@ -349,35 +349,52 @@ pub(crate) fn markdown_candidate_in_multibuffer(
             && ex.file_status != FileDiffStatus::Deleted
             && is_markdown_path(&ex.file_path)
         {
-            return Some(ex.file_path.clone());
+            return Some(ex.file_path.to_string());
         }
     }
 
     excerpts
         .iter()
         .find(|ex| ex.file_status != FileDiffStatus::Deleted && is_markdown_path(&ex.file_path))
-        .map(|ex| ex.file_path.clone())
+        .map(|ex| ex.file_path.to_string())
 }
 
 pub(crate) fn extract_file_text_from_multibuffer(
     mb: &MultiBuffer,
     rel_path: &str,
 ) -> Option<String> {
-    let mut lines: Vec<&str> = Vec::new();
+    let mut out = String::new();
+    let mut has_any = false;
     let mut seen_bufs = std::collections::HashSet::new();
     for ex in &mb.excerpts {
-        if ex.file_path != rel_path || !seen_bufs.insert(ex.buffer_id) {
+        if ex.file_path.as_ref() != rel_path {
             continue;
         }
         if let Some(buf) = mb.buffer(ex.buffer_id) {
-            for line_idx in 0..buf.line_count() {
-                if let Some(line) = buf.line(line_idx) {
-                    lines.push(line);
+            if buf.is_lazy_diff() {
+                if let Some(ref hunk) = ex.hunk {
+                    for dl in hunk.lines() {
+                        if dl.kind != aera_multibuffer::DiffLineKind::Deleted {
+                            if has_any {
+                                out.push('\n');
+                            }
+                            out.push_str(dl.text);
+                            has_any = true;
+                        }
+                    }
+                }
+            } else if seen_bufs.insert(ex.buffer_id) {
+                for line in buf.lines_iter() {
+                    if has_any {
+                        out.push('\n');
+                    }
+                    out.push_str(line);
+                    has_any = true;
                 }
             }
         }
     }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    has_any.then_some(out)
 }
 
 fn normalize_path_lexical(path: &Path) -> PathBuf {

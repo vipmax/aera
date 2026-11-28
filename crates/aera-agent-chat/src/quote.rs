@@ -442,8 +442,7 @@ pub fn format_terminal_quote_prompt(
         }
         let single_line_ctx = !quoted_context.contains('\n');
         if single_line_ctx && !selected.is_empty() && selected != quoted_context.trim() {
-            let single_line_selected =
-                selected.split_whitespace().collect::<Vec<_>>().join(" ");
+            let single_line_selected = selected.split_whitespace().collect::<Vec<_>>().join(" ");
             quote_lines.push(format!("> (Focused on: \"{single_line_selected}\")"));
         }
     } else if !selected.is_empty() {

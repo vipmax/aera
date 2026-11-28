@@ -44,7 +44,9 @@ pub(crate) struct ZoomPillTimer {
 
 impl ZoomPillTimer {
     pub(crate) fn is_visible(&self, id: u64) -> bool {
-        self.active.as_ref().is_some_and(|(active_id, _)| *active_id == id)
+        self.active
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == id)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -245,9 +247,7 @@ pub(crate) fn render_inline_image_zoom_pill(
     let pill = if show_pill {
         pill.flex().opacity(1.0)
     } else {
-        pill.flex()
-            .opacity(0.0)
-            .hover(|s| s.opacity(1.0))
+        pill.flex().opacity(0.0).hover(|s| s.opacity(1.0))
     };
 
     pill.child(
@@ -351,11 +351,7 @@ pub(crate) fn build_inline_image_container(
         .rounded(px(8.))
         .overflow_hidden()
         .bg(surface)
-        .child(
-            img(image)
-                .size_full()
-                .object_fit(gpui::ObjectFit::Contain),
-        )
+        .child(img(image).size_full().object_fit(gpui::ObjectFit::Contain))
         .child(
             div()
                 .absolute()
@@ -2389,13 +2385,15 @@ impl Render for PromptInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .min_w_0()
-            .pt(px(self.top_padding.unwrap_or(if self.inline_line_height.is_some() {
-                0.
-            } else if self.compact {
-                1.
-            } else {
-                6.
-            })))
+            .pt(px(self.top_padding.unwrap_or(
+                if self.inline_line_height.is_some() {
+                    0.
+                } else if self.compact {
+                    1.
+                } else {
+                    6.
+                },
+            )))
             .pb(px(if self.inline_line_height.is_some() {
                 0.
             } else if self.compact {
@@ -2455,7 +2453,10 @@ mod tests {
         normalize_inline_image, normalize_inline_image_with_limit, scaled_inline_image_size,
         step_inline_zoom,
     };
-    use gpui::{ImageFormat, Modifiers, PinchEvent, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px};
+    use gpui::{
+        ImageFormat, Modifiers, PinchEvent, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
+        point, px,
+    };
 
     fn encode_test_png(w: u32, h: u32, noisy: bool) -> Vec<u8> {
         let img = image::RgbaImage::from_fn(w, h, |x, y| {
@@ -2504,15 +2505,42 @@ mod tests {
         assert!((max_z - 720.0 / base_w).abs() < 0.01);
 
         // Continuous gesture from 1.0 escapes cleanly without snapping back to 1.0.
-        let z1 = step_inline_zoom(1.0, 1.03, base_w, base_h, 800, 600, Some(720.0), INLINE_ZOOM_SNAP_GESTURE);
+        let z1 = step_inline_zoom(
+            1.0,
+            1.03,
+            base_w,
+            base_h,
+            800,
+            600,
+            Some(720.0),
+            INLINE_ZOOM_SNAP_GESTURE,
+        );
         assert!(z1 > 1.02);
 
         // Returning close to 1.0 snaps cleanly to 1.0.
-        let snapped = step_inline_zoom(1.06, 0.95, base_w, base_h, 800, 600, Some(720.0), INLINE_ZOOM_SNAP_GESTURE);
+        let snapped = step_inline_zoom(
+            1.06,
+            0.95,
+            base_w,
+            base_h,
+            800,
+            600,
+            Some(720.0),
+            INLINE_ZOOM_SNAP_GESTURE,
+        );
         assert_eq!(snapped, 1.0);
 
         // Discrete step crossing 1.0 snaps to 1.0.
-        let click_snapped = step_inline_zoom(1.12, 1.0 / INLINE_ZOOM_STEP, base_w, base_h, 800, 600, Some(720.0), INLINE_ZOOM_SNAP_CLICK);
+        let click_snapped = step_inline_zoom(
+            1.12,
+            1.0 / INLINE_ZOOM_STEP,
+            base_w,
+            base_h,
+            800,
+            600,
+            Some(720.0),
+            INLINE_ZOOM_SNAP_CLICK,
+        );
         assert_eq!(click_snapped, 1.0);
 
         // Scaled size clamps to avail_w and preserves aspect ratio.

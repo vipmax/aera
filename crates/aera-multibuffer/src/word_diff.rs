@@ -1,4 +1,4 @@
-use crate::multibuffer::{DiffLine, DiffLineKind};
+use crate::multibuffer::{DiffLine, DiffLineKind, DiffLineMeta};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -168,6 +168,43 @@ fn diff_words_with_scratch(
             Some(Arc::from(new_diffs))
         },
     )
+}
+
+/// Computes intra-line word diffs for adjacent deleted/added lines in a flat hunk
+/// backed by `text`, storing byte ranges directly on each [`DiffLineMeta`].
+pub fn process_word_diffs_flat(text: &str, lines: &mut [DiffLineMeta]) {
+    if lines.len() > MAX_HUNK_LINES {
+        return;
+    }
+
+    let mut scratch = Scratch::default();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind == DiffLineKind::Deleted {
+            let del_start = i;
+            while i < lines.len() && lines[i].kind == DiffLineKind::Deleted {
+                i += 1;
+            }
+            let del_count = i - del_start;
+
+            let add_start = i;
+            while i < lines.len() && lines[i].kind == DiffLineKind::Added {
+                i += 1;
+            }
+            let add_count = i - add_start;
+
+            if del_count == 1 && add_count == 1 {
+                let del_text = text.get(lines[del_start].text_range()).unwrap_or("");
+                let add_text = text.get(lines[add_start].text_range()).unwrap_or("");
+                let (old_ranges, new_ranges) =
+                    diff_words_with_scratch(del_text, add_text, &mut scratch);
+                lines[del_start].word_diff_ranges = old_ranges;
+                lines[add_start].word_diff_ranges = new_ranges;
+            }
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// Computes intra-line word diffs for adjacent deleted/added lines in a hunk

@@ -784,8 +784,7 @@ impl ChatSessionModel {
 
     pub fn turn_has_tool_calls(&self, turn_id: i32) -> bool {
         self.items.iter().any(|b| {
-            b.turn_id == turn_id
-                && matches!(b.kind, BlockKind::ToolCall | BlockKind::ToolGroup)
+            b.turn_id == turn_id && matches!(b.kind, BlockKind::ToolCall | BlockKind::ToolGroup)
         })
     }
 
@@ -874,7 +873,10 @@ impl ChatSessionModel {
         self.items.insert(insert_idx, item);
         self.recompute_turn_boundaries();
         self.rebuild_tool_and_group_indices();
-        self.loading_placeholder_idx = self.items.iter().rposition(|b| b.kind == BlockKind::Loading);
+        self.loading_placeholder_idx = self
+            .items
+            .iter()
+            .rposition(|b| b.kind == BlockKind::Loading);
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
 
         let mut ops = Vec::new();
@@ -906,17 +908,17 @@ impl ChatSessionModel {
         self.items.remove(idx);
         self.recompute_turn_boundaries();
         self.rebuild_tool_and_group_indices();
-        self.loading_placeholder_idx = self.items.iter().rposition(|b| b.kind == BlockKind::Loading);
+        self.loading_placeholder_idx = self
+            .items
+            .iter()
+            .rposition(|b| b.kind == BlockKind::Loading);
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
 
         let mut ops = vec![ListOp::Splice {
             range: idx..idx + 1,
             count: 0,
         }];
-        if idx > 0
-            && idx <= self.items.len()
-            && self.items[idx - 1].turn_id == turn_id
-        {
+        if idx > 0 && idx <= self.items.len() && self.items[idx - 1].turn_id == turn_id {
             ops.push(ListOp::Remeasure((idx - 1)..idx));
         }
         ops
@@ -1016,12 +1018,15 @@ impl ChatSessionModel {
 
         // Pass 1: exact (assistant_index, text_signature)
         for (s_ix, entry) in saved.iter().enumerate() {
-            if let Some((r_ix, (turn_id, _, _, has_card))) = replayed
-                .iter()
-                .enumerate()
-                .find(|(r_ix, (_, a_ix, sig, _))| {
-                    !used[*r_ix] && *a_ix == entry.assistant_index && *sig == entry.text_signature
-                })
+            if let Some((r_ix, (turn_id, _, _, has_card))) =
+                replayed
+                    .iter()
+                    .enumerate()
+                    .find(|(r_ix, (_, a_ix, sig, _))| {
+                        !used[*r_ix]
+                            && *a_ix == entry.assistant_index
+                            && *sig == entry.text_signature
+                    })
             {
                 used[r_ix] = true;
                 matched_saved[s_ix] = true;
@@ -1037,16 +1042,18 @@ impl ChatSessionModel {
                 continue;
             }
             let found = if !entry.text_signature.is_empty() {
-                replayed.iter().enumerate().find(|(r_ix, (_, _, sig, _))| {
-                    !used[*r_ix] && *sig == entry.text_signature
-                })
+                replayed
+                    .iter()
+                    .enumerate()
+                    .find(|(r_ix, (_, _, sig, _))| !used[*r_ix] && *sig == entry.text_signature)
             } else {
                 None
             }
             .or_else(|| {
-                replayed.iter().enumerate().find(|(r_ix, (_, a_ix, _, _))| {
-                    !used[*r_ix] && *a_ix == entry.assistant_index
-                })
+                replayed
+                    .iter()
+                    .enumerate()
+                    .find(|(r_ix, (_, a_ix, _, _))| !used[*r_ix] && *a_ix == entry.assistant_index)
             });
             if let Some((r_ix, (turn_id, _, _, has_card))) = found {
                 used[r_ix] = true;
@@ -1072,7 +1079,9 @@ impl ChatSessionModel {
     pub fn checkpoint_for_turn(&self, turn_id: i32) -> Option<&crate::turn_diff::TurnCheckpoint> {
         self.items
             .iter()
-            .find(|b| b.turn_id == turn_id && b.author == AuthorRole::User && b.checkpoint.is_some())
+            .find(|b| {
+                b.turn_id == turn_id && b.author == AuthorRole::User && b.checkpoint.is_some()
+            })
             .and_then(|b| b.checkpoint.as_ref())
     }
 
@@ -1126,7 +1135,9 @@ impl ChatSessionModel {
     pub fn user_turn_text(&self, turn_id: i32) -> String {
         self.items
             .iter()
-            .filter(|b| b.turn_id == turn_id && b.author == AuthorRole::User && b.kind != BlockKind::Image)
+            .filter(|b| {
+                b.turn_id == turn_id && b.author == AuthorRole::User && b.kind != BlockKind::Image
+            })
             .map(|b| b.raw_text.trim())
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
@@ -1223,9 +1234,12 @@ impl ChatSessionModel {
         // Pass 1: exact (user_index, text_signature)
         for (s_ix, entry) in saved.iter().enumerate() {
             if let Some((r_ix, (turn_id, _, _, has_cp))) =
-                replayed.iter().enumerate().find(|(r_ix, (_, u_ix, sig, _))| {
-                    !used[*r_ix] && *u_ix == entry.user_index && *sig == entry.text_signature
-                })
+                replayed
+                    .iter()
+                    .enumerate()
+                    .find(|(r_ix, (_, u_ix, sig, _))| {
+                        !used[*r_ix] && *u_ix == entry.user_index && *sig == entry.text_signature
+                    })
             {
                 used[r_ix] = true;
                 matched_saved[s_ix] = true;
@@ -1241,16 +1255,18 @@ impl ChatSessionModel {
                 continue;
             }
             let found = if !entry.text_signature.is_empty() {
-                replayed.iter().enumerate().find(|(r_ix, (_, _, sig, _))| {
-                    !used[*r_ix] && *sig == entry.text_signature
-                })
+                replayed
+                    .iter()
+                    .enumerate()
+                    .find(|(r_ix, (_, _, sig, _))| !used[*r_ix] && *sig == entry.text_signature)
             } else {
                 None
             }
             .or_else(|| {
-                replayed.iter().enumerate().find(|(r_ix, (_, u_ix, _, _))| {
-                    !used[*r_ix] && *u_ix == entry.user_index
-                })
+                replayed
+                    .iter()
+                    .enumerate()
+                    .find(|(r_ix, (_, u_ix, _, _))| !used[*r_ix] && *u_ix == entry.user_index)
             });
             if let Some((r_ix, (turn_id, _, _, has_cp))) = found {
                 used[r_ix] = true;
@@ -3518,7 +3534,9 @@ mod tests {
     #[test]
     fn edited_files_stays_pinned_at_end_of_turn_and_roundtrips_json_and_replay() {
         use crate::turn_diff::{EditedFileItem, EditedFilesSummary};
-        use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+        use agent_client_protocol::v1::schema::{
+            ContentBlock, ContentChunk, SessionId, TextContent,
+        };
 
         let sid = SessionId::new("s-ef");
         let mut model = ChatSessionModel::default();
@@ -3597,7 +3615,9 @@ mod tests {
     #[test]
     fn user_checkpoints_roundtrip_json_and_acp_replay() {
         use crate::turn_diff::TurnCheckpoint;
-        use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+        use agent_client_protocol::v1::schema::{
+            ContentBlock, ContentChunk, SessionId, TextContent,
+        };
 
         let sid = SessionId::new("s-cp");
         let mut model = ChatSessionModel::default();
@@ -3605,7 +3625,9 @@ mod tests {
         let user_turn = model.last_user_turn_id().expect("user turn");
         let cp = TurnCheckpoint {
             snapshot: serde_json::json!({ "base_commit_hash": "abc123", "is_git_repository": true }),
-            undo_restore_snapshot: Some(serde_json::json!({ "base_commit_hash": "def456", "is_git_repository": true })),
+            undo_restore_snapshot: Some(
+                serde_json::json!({ "base_commit_hash": "def456", "is_git_repository": true }),
+            ),
         };
         let rev_before = model.metadata_revision;
         let ops = model.set_checkpoint_for_turn(user_turn, cp.clone());
@@ -3641,7 +3663,9 @@ mod tests {
 
     #[test]
     fn streaming_agent_chunks_transition_cleanly_to_table_block() {
-        use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+        use agent_client_protocol::v1::schema::{
+            ContentBlock, ContentChunk, SessionId, TextContent,
+        };
 
         let sid = SessionId::new("s-table");
         let mut model = ChatSessionModel::default();

@@ -1,4 +1,5 @@
 use super::buffer::BufferId;
+use std::sync::Arc;
 
 /// Continuous logical row across all excerpts in a [`super::MultiBuffer`].
 pub type MultiBufferRow = usize;
@@ -23,7 +24,7 @@ impl MultiBufferPoint {
 pub struct ExcerptLocation {
     pub excerpt_index: usize,
     pub buffer_id: BufferId,
-    pub file_path: String,
+    pub file_path: Arc<str>,
     /// 0-based row in the underlying buffer.
     pub buffer_row: usize,
     pub buffer_column: usize,
@@ -33,7 +34,7 @@ impl ExcerptLocation {
     pub fn new(
         excerpt_index: usize,
         buffer_id: BufferId,
-        file_path: impl Into<String>,
+        file_path: impl Into<Arc<str>>,
         buffer_row: usize,
         buffer_column: usize,
     ) -> Self {

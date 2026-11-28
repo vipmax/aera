@@ -534,16 +534,18 @@ pub fn load_clean_file_buffer(full_path: &Path, relative_path: &str) -> Option<(
     }
 
     let text = String::from_utf8(bytes).ok()?;
-    let lines: Vec<String> = if text.is_empty() {
-        Vec::new()
-    } else {
-        text.lines().map(String::from).collect()
-    };
-    let line_count = lines.len();
-    let buffer = Buffer::new(relative_path, lines, 1, 0, 0);
+    let disk_state = aera_multibuffer::FileDiskState::query(full_path);
+    let path_arc: std::sync::Arc<str> = std::sync::Arc::from(relative_path);
+    let buffer = Buffer::from_disk_text(
+        std::sync::Arc::clone(&path_arc),
+        text,
+        Some(full_path.to_path_buf()),
+        disk_state,
+    );
+    let line_count = buffer.line_count();
     let excerpt = Excerpt::new(
         buffer.id,
-        relative_path,
+        path_arc,
         FileDiffStatus::Unmodified,
         0..line_count,
         None,
@@ -680,6 +682,13 @@ mod tests {
             .expect("loads text file");
         assert_eq!(buf.line_count(), 1);
         assert_eq!(buf.line(0), Some("fn main() {}"));
+        assert!(buf.has_trailing_newline);
+        assert!(buf.is_full_file);
+        assert_eq!(
+            buf.full_disk_path.as_deref(),
+            Some(root.join("src/main.rs").as_path())
+        );
+        assert!(buf.saved_disk_state.is_some());
         assert_eq!(ex.file_status, FileDiffStatus::Unmodified);
         assert_eq!(ex.buffer_range, 0..1);
         assert!(ex.hunk.is_none());
