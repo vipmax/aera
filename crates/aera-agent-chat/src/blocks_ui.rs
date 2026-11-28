@@ -2132,7 +2132,7 @@ impl ChatView {
         let (disp_w, disp_h) = scaled_inline_image_size(w, h, zoom, avail_w);
         let can_zoom_out = zoom > min_z + 0.01;
         let can_zoom_in = zoom < max_z - 0.01;
-        let group_name: SharedString = format!("chat-img-grp-{item_id}").into();
+        let show_pill = self.inline_image_zoom_pill_visible(item_id);
         let click_img = image.clone();
         let (raw_w, raw_h) = item.image_size.unwrap_or((0, 0));
         let title = match item.author {
@@ -2148,7 +2148,6 @@ impl ChatView {
             self.theme.surface,
         )
         .id(("chat-img", item_id))
-        .group(group_name.clone())
         .on_pinch(cx.listener(move |this, ev: &gpui::PinchEvent, _, cx| {
             if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
                 cx.stop_propagation();
@@ -2185,7 +2184,7 @@ impl ChatView {
             d.child(render_inline_image_zoom_pill(
                 "chat-img-zoom-pill",
                 item_id,
-                group_name,
+                show_pill,
                 zoom,
                 can_zoom_out,
                 can_zoom_in,
@@ -2437,6 +2436,9 @@ impl ChatView {
                         this.remap_inline_quotes(remapped, cx);
                     }
                     aera_multibuffer::MultiBufferEvent::CloseFileRequested(_) => {}
+                    aera_multibuffer::MultiBufferEvent::PreviewMarkdownRequested(path) => {
+                        cx.emit(crate::chat_view::PreviewMarkdownRequested { path: path.clone() });
+                    }
                 });
                 let prev_lines = std::cell::Cell::new(lines);
                 let sub_obs = cx.observe(&entity, move |this, mb_ent, cx| {

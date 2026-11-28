@@ -141,6 +141,13 @@ pub struct WorkingTreeChanged;
 
 impl EventEmitter<WorkingTreeChanged> for ChatView {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewMarkdownRequested {
+    pub path: String,
+}
+
+impl EventEmitter<PreviewMarkdownRequested> for ChatView {}
+
 impl EventEmitter<OpenImageViewerRequested> for ChatView {}
 
 #[derive(Clone, Debug)]
@@ -248,6 +255,7 @@ pub struct ChatView {
     pub saved_agent_avatar_paths: BTreeMap<String, PathBuf>,
     pub(crate) avatar_popover: Option<AvatarPopoverState>,
     pub(crate) inline_image_zooms: HashMap<u64, f32>,
+    pub(crate) zoom_pill: crate::text_input::ZoomPillTimer,
     pub image_viewer: Option<Entity<ImageViewerModal>>,
     pub(crate) external_image_viewer: bool,
     image_viewer_sub: Option<Subscription>,
@@ -585,6 +593,10 @@ impl ChatView {
         self.inline_image_zooms.get(&item_id).copied().unwrap_or(1.0)
     }
 
+    pub fn inline_image_zoom_pill_visible(&self, item_id: u64) -> bool {
+        self.zoom_pill.is_visible(item_id)
+    }
+
     pub(crate) fn inline_image_avail_width(&self) -> Option<f32> {
         let vp_w: f32 = self.list_state.viewport_bounds().size.width.into();
         let row_avail = (vp_w > 1.0).then(|| (vp_w - (self.avatar_size + 62.0)).max(120.0));
@@ -634,12 +646,17 @@ impl ChatView {
             self.inline_image_zooms.insert(item_id, next);
         }
         self.remeasure_item_by_id(item_id);
+        self.zoom_pill.flash(item_id, cx, |v| &mut v.zoom_pill);
         cx.notify();
     }
 
     pub fn reset_inline_image_zoom(&mut self, item_id: u64, cx: &mut Context<Self>) {
-        if self.inline_image_zooms.remove(&item_id).is_some() {
-            self.remeasure_item_by_id(item_id);
+        let removed_zoom = self.inline_image_zooms.remove(&item_id).is_some();
+        let removed_timer = self.zoom_pill.clear_for(item_id);
+        if removed_zoom || removed_timer {
+            if removed_zoom {
+                self.remeasure_item_by_id(item_id);
+            }
             cx.notify();
         }
     }
@@ -770,6 +787,7 @@ impl ChatView {
             saved_agent_avatar_paths: BTreeMap::new(),
             avatar_popover: None,
             inline_image_zooms: HashMap::new(),
+            zoom_pill: crate::text_input::ZoomPillTimer::default(),
             image_viewer: None,
             external_image_viewer: false,
             image_viewer_sub: None,
@@ -945,6 +963,7 @@ impl ChatView {
             saved_agent_avatar_paths: BTreeMap::new(),
             avatar_popover: None,
             inline_image_zooms: HashMap::new(),
+            zoom_pill: crate::text_input::ZoomPillTimer::default(),
             image_viewer: None,
             external_image_viewer: false,
             image_viewer_sub: None,
@@ -1103,6 +1122,7 @@ impl ChatView {
                         self.tool_multibuffers.borrow_mut().clear();
                         self.tool_multibuffer_subs.borrow_mut().clear();
                         self.inline_image_zooms.clear();
+                        self.zoom_pill.clear();
                         let _ = self.model.clear_for_replay();
                         for notif in std::mem::take(&mut self.replay_buffer) {
                             let _ = self.model.apply_acp_notification(notif);
@@ -2037,6 +2057,7 @@ impl ChatView {
         self.queued_prompts.clear();
         self.stashed_input_draft = None;
         self.inline_image_zooms.clear();
+        self.zoom_pill.clear();
         self.clear_all_inline_quote_drafts(cx);
         self.tool_multibuffers.borrow_mut().clear();
         self.tool_multibuffer_subs.borrow_mut().clear();

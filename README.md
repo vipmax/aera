@@ -5,6 +5,8 @@ A GPU-accelerated, panel-based workspace and AI coding shell built on [GPUI](htt
 Three resizable panels (`Left`, `Center`, `Right`) can each host any workspace module —
 `Changes`, `Editor`, `Agent`, `Files`, `History`, `Terminal`, or `Settings` — with 30 built-in colour themes.
 
+![aera workspace](https://i.imgur.com/QwqYUcr.png)
+
 ## Features
 
 * **Resizable 3-panel workspace**: Toggle left, center, and right panels independently, drag dividers to resize, and preserve preferred panel widths across window resizes and restarts.

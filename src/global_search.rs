@@ -133,7 +133,7 @@ impl AeraApp {
         self.repo_root.clone().or_else(|| self.project_path.clone())
     }
 
-    fn focused_or_first_editor_panel(
+    pub(crate) fn focused_or_first_editor_panel(
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
@@ -148,6 +148,13 @@ impl AeraApp {
             {
                 return id;
             }
+            if let Some(preview) = &self.markdown_previews[id.index()]
+                && self.workspace.panel(id).visible
+                && self.workspace.panel(id).content == Some(PanelContent::Editor)
+                && preview.view.read(cx).is_focused(window)
+            {
+                return id;
+            }
             if let Some(editor) = &self.editor_panels[id.index()]
                 && self.workspace.panel(id).visible
                 && self.workspace.panel(id).content == Some(PanelContent::Editor)
@@ -156,7 +163,7 @@ impl AeraApp {
                 return id;
             }
         }
-        self.ensure_editor_panel_visible(cx)
+        self.target_editor_panel(cx)
     }
 
     pub(crate) fn toggle_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {

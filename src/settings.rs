@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use aera_agent_chat::{ChatLayoutWidths, ChatTheme, clamp_optional_chat_width};
+use aera_markdown_preview::MarkdownPreviewTheme;
 use aera_multibuffer::MultiBufferTheme;
 use aera_terminal::TerminalDisplayMode;
 use serde::{Deserialize, Serialize};
@@ -255,7 +256,7 @@ fn format_yaml_scalar(value: &str) -> String {
     let needs_quotes = value.is_empty()
         || value.starts_with(char::is_whitespace)
         || value.ends_with(char::is_whitespace)
-        || value.contains(['#', ':', '\"', '\'', '\n', '\r', '\t'])
+        || value.contains(['#', ':', '"', '\'', '\n', '\r', '\t'])
         || value.starts_with([
             '-', '?', '[', ']', '{', '}', '&', '*', '!', '|', '>', '%', '@', '`',
         ])
@@ -658,6 +659,95 @@ pub fn multibuffer_theme_from(theme: &Theme, font_size: f32, line_height: f32) -
     }
 }
 
+/// Builds a [`MarkdownPreviewTheme`] synchronized with the active workspace [`Theme`] and editor font size.
+pub fn markdown_preview_theme_from(theme: &Theme, editor_font_size: f32) -> MarkdownPreviewTheme {
+    let code_font_size = clamp_finite(
+        editor_font_size,
+        MIN_FONT_SIZE,
+        MAX_FONT_SIZE,
+        DEFAULT_FONT_SIZE,
+    );
+    let body_font_size = (code_font_size + 2.0).clamp(12.0, 22.0);
+    let bg = theme.panel_bg();
+    let surface = theme.card_bg();
+    let surface_elevated =
+        surface.blend(
+            theme
+                .foreground
+                .alpha(if theme.is_dark { 0.04 } else { 0.03 }),
+        );
+    let code_bg =
+        theme.background.blend(
+            theme
+                .foreground
+                .alpha(if theme.is_dark { 0.025 } else { 0.03 }),
+        );
+    let code_header_bg = theme.panel_header_bg();
+
+    MarkdownPreviewTheme {
+        is_dark: theme.is_dark,
+        bg: bg.into(),
+        surface: surface.into(),
+        surface_elevated: surface_elevated.into(),
+        border: theme.header_border.into(),
+        border_subtle: bg.blend(theme.foreground.alpha(0.08)).into(),
+        fg: theme.foreground.into(),
+        fg_muted: bg.blend(theme.foreground.alpha(0.68)).into(),
+        fg_dim: bg.blend(theme.foreground.alpha(0.45)).into(),
+        accent: theme.accent.into(),
+        selection_bg: theme.selection_background.into(),
+        search_match_bg: theme
+            .accent
+            .alpha(if theme.is_dark { 0.24 } else { 0.22 })
+            .into(),
+        search_match_active_bg: theme
+            .accent
+            .alpha(if theme.is_dark { 0.48 } else { 0.42 })
+            .into(),
+        code_bg: code_bg.into(),
+        code_header_bg: code_header_bg.into(),
+        inline_code_bg: theme
+            .foreground
+            .alpha(if theme.is_dark { 0.075 } else { 0.065 })
+            .into(),
+        inline_code_fg: theme.accent.into(),
+        blockquote_border: theme
+            .foreground
+            .alpha(if theme.is_dark { 0.24 } else { 0.22 })
+            .into(),
+        blockquote_bg: theme
+            .foreground
+            .alpha(if theme.is_dark { 0.03 } else { 0.035 })
+            .into(),
+        table_header_bg: code_header_bg.into(),
+        table_stripe_bg: theme
+            .foreground
+            .alpha(if theme.is_dark { 0.025 } else { 0.03 })
+            .into(),
+        scrollbar: theme.foreground.alpha(0.30).into(),
+
+        alert_note: theme.diff_modified_gutter.into(),
+        alert_tip: theme.diff_added_gutter.into(),
+        alert_important: theme.keyword.into(),
+        alert_warning: theme.accent.into(),
+        alert_caution: theme.diff_deleted_gutter.into(),
+
+        syn_keyword: theme.keyword,
+        syn_type: theme.type_color,
+        syn_function: theme.function,
+        syn_string: theme.string,
+        syn_number: theme.number,
+        syn_comment: theme.comment,
+        syn_property: theme.property,
+        syn_operator: theme.operator_color,
+        syn_punctuation: theme.punctuation,
+
+        font_size: body_font_size,
+        code_font_size,
+        max_width: 860.0,
+    }
+}
+
 /// Builds a [`ChatTheme`] synchronized with the active workspace [`Theme`] and [`MultiBufferTheme`].
 pub fn chat_theme_from(theme: &Theme, mb_theme: Arc<MultiBufferTheme>) -> ChatTheme {
     let accent_lum = 0.2126 * theme.accent.r + 0.7152 * theme.accent.g + 0.0722 * theme.accent.b;
@@ -681,7 +771,10 @@ pub fn chat_theme_from(theme: &Theme, mb_theme: Arc<MultiBufferTheme>) -> ChatTh
         hover: theme.button_hover_bg().into(),
         hover_strong: theme.background.blend(theme.foreground.alpha(0.18)).into(),
         border: theme.header_border.into(),
-        border_strong: theme.header_border.blend(theme.foreground.alpha(0.14)).into(),
+        border_strong: theme
+            .header_border
+            .blend(theme.foreground.alpha(0.14))
+            .into(),
         border_subtle: theme.background.blend(theme.foreground.alpha(0.07)).into(),
         fg: theme.foreground.into(),
         text: theme.foreground.alpha(0.92).into(),
@@ -706,42 +799,81 @@ pub fn chat_theme_from(theme: &Theme, mb_theme: Arc<MultiBufferTheme>) -> ChatTh
         success: theme.diff_added_gutter.into(),
         success_bg: theme
             .background
-            .blend(theme.diff_added_gutter.alpha(if theme.is_dark { 0.16 } else { 0.13 }))
+            .blend(
+                theme
+                    .diff_added_gutter
+                    .alpha(if theme.is_dark { 0.16 } else { 0.13 }),
+            )
             .into(),
         success_border: theme
             .background
-            .blend(theme.diff_added_gutter.alpha(if theme.is_dark { 0.32 } else { 0.26 }))
+            .blend(
+                theme
+                    .diff_added_gutter
+                    .alpha(if theme.is_dark { 0.32 } else { 0.26 }),
+            )
             .into(),
         danger: theme.diff_deleted_gutter.into(),
         danger_bg: theme
             .background
-            .blend(theme.diff_deleted_gutter.alpha(if theme.is_dark { 0.16 } else { 0.12 }))
+            .blend(
+                theme
+                    .diff_deleted_gutter
+                    .alpha(if theme.is_dark { 0.16 } else { 0.12 }),
+            )
             .into(),
         danger_hover_bg: theme
             .background
-            .blend(theme.diff_deleted_gutter.alpha(if theme.is_dark { 0.26 } else { 0.20 }))
+            .blend(
+                theme
+                    .diff_deleted_gutter
+                    .alpha(if theme.is_dark { 0.26 } else { 0.20 }),
+            )
             .into(),
         danger_border: theme
             .background
-            .blend(theme.diff_deleted_gutter.alpha(if theme.is_dark { 0.36 } else { 0.30 }))
+            .blend(
+                theme
+                    .diff_deleted_gutter
+                    .alpha(if theme.is_dark { 0.36 } else { 0.30 }),
+            )
             .into(),
         info: theme.diff_modified_gutter.into(),
         info_bg: theme
             .background
-            .blend(theme.diff_modified_gutter.alpha(if theme.is_dark { 0.16 } else { 0.12 }))
+            .blend(
+                theme
+                    .diff_modified_gutter
+                    .alpha(if theme.is_dark { 0.16 } else { 0.12 }),
+            )
             .into(),
         purple: theme.keyword.into(),
         purple_bg: theme
             .background
             .blend(theme.keyword.alpha(if theme.is_dark { 0.16 } else { 0.12 }))
             .into(),
-        search_match_bg: theme.accent.alpha(if theme.is_dark { 0.25 } else { 0.22 }).into(),
-        search_match_active_bg: theme.accent.alpha(if theme.is_dark { 0.45 } else { 0.40 }).into(),
-        user_bubble_bg: theme.foreground.alpha(if theme.is_dark { 0.035 } else { 0.045 }).into(),
-        user_bubble_hover_bg: theme.foreground.alpha(if theme.is_dark { 0.06 } else { 0.075 }).into(),
+        search_match_bg: theme
+            .accent
+            .alpha(if theme.is_dark { 0.25 } else { 0.22 })
+            .into(),
+        search_match_active_bg: theme
+            .accent
+            .alpha(if theme.is_dark { 0.45 } else { 0.40 })
+            .into(),
+        user_bubble_bg: theme
+            .foreground
+            .alpha(if theme.is_dark { 0.035 } else { 0.045 })
+            .into(),
+        user_bubble_hover_bg: theme
+            .foreground
+            .alpha(if theme.is_dark { 0.06 } else { 0.075 })
+            .into(),
         active_row_bg: theme.row_selected_bg().into(),
         scrollbar: theme.foreground.alpha(0.30).into(),
-        overlay_scrim: theme.background.alpha(if theme.is_dark { 0.80 } else { 0.72 }).into(),
+        overlay_scrim: theme
+            .background
+            .alpha(if theme.is_dark { 0.80 } else { 0.72 })
+            .into(),
         syntax: mb_theme,
     }
 }
@@ -926,8 +1058,7 @@ pub const SETTINGS_CATALOG: &[SettingDescriptor] = &[
         title: "Tool Call Width",
         description: "Maximum width in pixels for tool calls, code blocks, thoughts, and edited files (or Full)",
         keywords: &[
-            "agent", "chat", "tool", "call", "code", "diff", "edited", "width", "max", "full",
-            "px",
+            "agent", "chat", "tool", "call", "code", "diff", "edited", "width", "max", "full", "px",
         ],
     },
     SettingDescriptor {
@@ -998,6 +1129,11 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
         keys: "⌘O",
         label: "Open project switcher",
         keywords: &["cmd-o", "open", "project", "folder"],
+    },
+    ShortcutEntry {
+        keys: "⌘E",
+        label: "Toggle Markdown Preview",
+        keywords: &["cmd-e", "markdown", "preview", "source", "md"],
     },
     ShortcutEntry {
         keys: "⌘⇧F",
@@ -1324,30 +1460,62 @@ agent_chat_tool_width: 880
         assert_eq!(parsed_null.settings.agent_chat_text_width, None);
         assert_eq!(parsed_null.settings.agent_chat_tool_width, Some(880.0));
 
-        assert!(AppSettings::from_yaml("agent_chat_text_width: wide
-").is_err());
+        assert!(
+            AppSettings::from_yaml(
+                "agent_chat_text_width: wide
+"
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn search_finds_chat_width_settings() {
         let by_width = filter_settings("width");
-        assert!(by_width.iter().any(|s| s.id == SettingId::AgentChatTextWidth));
-        assert!(by_width.iter().any(|s| s.id == SettingId::AgentChatToolWidth));
+        assert!(
+            by_width
+                .iter()
+                .any(|s| s.id == SettingId::AgentChatTextWidth)
+        );
+        assert!(
+            by_width
+                .iter()
+                .any(|s| s.id == SettingId::AgentChatToolWidth)
+        );
 
         let by_tool = filter_settings("tool call width");
-        assert!(by_tool.iter().any(|s| s.id == SettingId::AgentChatToolWidth));
+        assert!(
+            by_tool
+                .iter()
+                .any(|s| s.id == SettingId::AgentChatToolWidth)
+        );
     }
 
     #[test]
     fn chat_theme_from_builds_valid_themes_for_all_palettes() {
         for theme in Theme::ALL {
-            let mb = Arc::new(multibuffer_theme_from(theme, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT));
+            let mb = Arc::new(multibuffer_theme_from(
+                theme,
+                DEFAULT_FONT_SIZE,
+                DEFAULT_LINE_HEIGHT,
+            ));
             let chat = chat_theme_from(theme, mb.clone());
             assert_eq!(chat.is_dark, theme.is_dark, "{}", theme.id);
             assert_ne!(chat.bg, chat.fg, "{}", theme.id);
             assert_ne!(chat.accent, chat.accent_fg, "{}", theme.id);
             assert!(chat.scrollbar.a > 0.1, "{}", theme.id);
             assert_eq!(chat.syntax.bg_editor, mb.bg_editor, "{}", theme.id);
+        }
+    }
+
+    #[test]
+    fn markdown_preview_theme_from_builds_valid_themes_for_all_palettes() {
+        for theme in Theme::ALL {
+            let md = markdown_preview_theme_from(theme, DEFAULT_FONT_SIZE);
+            assert_eq!(md.is_dark, theme.is_dark, "{}", theme.id);
+            assert_ne!(md.bg, md.fg, "{}", theme.id);
+            assert!(md.font_size >= md.code_font_size, "{}", theme.id);
+            assert!(md.scrollbar.a > 0.1, "{}", theme.id);
         }
     }
 }

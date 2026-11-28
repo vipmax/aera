@@ -440,10 +440,16 @@ impl AeraApp {
                     ("agent-chat-text-width", panel_id.index()),
                     self.settings.agent_chat_text_width,
                     cx.listener(|this, _, _, cx| {
-                        this.step_agent_chat_text_width(-aera_agent_chat::CHAT_CONTENT_WIDTH_STEP, cx);
+                        this.step_agent_chat_text_width(
+                            -aera_agent_chat::CHAT_CONTENT_WIDTH_STEP,
+                            cx,
+                        );
                     }),
                     cx.listener(|this, _, _, cx| {
-                        this.step_agent_chat_text_width(aera_agent_chat::CHAT_CONTENT_WIDTH_STEP, cx);
+                        this.step_agent_chat_text_width(
+                            aera_agent_chat::CHAT_CONTENT_WIDTH_STEP,
+                            cx,
+                        );
                     }),
                     cx.listener(|this, _, _, cx| this.toggle_agent_chat_text_width_full(cx)),
                 )
@@ -456,10 +462,16 @@ impl AeraApp {
                     ("agent-chat-tool-width", panel_id.index()),
                     self.settings.agent_chat_tool_width,
                     cx.listener(|this, _, _, cx| {
-                        this.step_agent_chat_tool_width(-aera_agent_chat::CHAT_CONTENT_WIDTH_STEP, cx);
+                        this.step_agent_chat_tool_width(
+                            -aera_agent_chat::CHAT_CONTENT_WIDTH_STEP,
+                            cx,
+                        );
                     }),
                     cx.listener(|this, _, _, cx| {
-                        this.step_agent_chat_tool_width(aera_agent_chat::CHAT_CONTENT_WIDTH_STEP, cx);
+                        this.step_agent_chat_tool_width(
+                            aera_agent_chat::CHAT_CONTENT_WIDTH_STEP,
+                            cx,
+                        );
                     }),
                     cx.listener(|this, _, _, cx| this.toggle_agent_chat_tool_width_full(cx)),
                 )

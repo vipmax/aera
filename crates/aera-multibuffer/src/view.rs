@@ -14,6 +14,7 @@ use gpui::{
 };
 use std::cell::RefCell;
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,6 +78,15 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-end", SelectToLineEnd, Some("MultiBuffer")),
         KeyBinding::new("cmd-shift-right", SelectToLineEnd, Some("MultiBuffer")),
     ]);
+}
+
+/// Returns `true` if `path` has a recognized Markdown file extension.
+pub fn is_markdown_file(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("markdown")
+            || ext.eq_ignore_ascii_case("mdx")
+    })
 }
 
 /// A 2D cursor/anchor position in display-line coordinates.
@@ -192,6 +202,7 @@ pub struct RemappedInlineQuoteSlot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MultiBufferEvent {
     CloseFileRequested(String),
+    PreviewMarkdownRequested(String),
     InlineQuoteRequested {
         start_excerpt_index: usize,
         start_code_offset: usize,
@@ -235,6 +246,7 @@ pub struct MultiBufferView {
     pub last_scroll_activity: Option<Instant>,
     pub last_scroll_x_activity: Option<Instant>,
     pub hovered_close_file: Option<String>,
+    pub hovered_preview_file: Option<String>,
 
     pub selection: Option<Selection>,
     pub is_selecting: bool,
@@ -324,6 +336,7 @@ impl MultiBufferView {
             last_scroll_activity: None,
             last_scroll_x_activity: None,
             hovered_close_file: None,
+            hovered_preview_file: None,
             selection: None,
             is_selecting: false,
             selection_mode: SelectionMode::Char,
@@ -594,6 +607,7 @@ impl MultiBufferView {
         self.target_scroll_x = 0.0;
         self.max_code_width = 0.0;
         self.hovered_close_file = None;
+        self.hovered_preview_file = None;
         self.selection = None;
         self.is_selecting = false;
         self.goal_char_col = None;
@@ -696,6 +710,7 @@ impl MultiBufferView {
         self.target_scroll_x = 0.0;
         self.max_code_width = 0.0;
         self.hovered_close_file = None;
+        self.hovered_preview_file = None;
         self.selection = None;
         self.is_selecting = false;
         self.goal_char_col = None;
@@ -713,6 +728,10 @@ impl MultiBufferView {
 
     pub fn request_close_file(&mut self, file_path: String, cx: &mut Context<Self>) {
         cx.emit(MultiBufferEvent::CloseFileRequested(file_path));
+    }
+
+    pub fn request_preview_markdown(&mut self, file_path: String, cx: &mut Context<Self>) {
+        cx.emit(MultiBufferEvent::PreviewMarkdownRequested(file_path));
     }
 
     pub fn toggle_collapse(&mut self, excerpt_idx: usize, cx: &mut Context<Self>) {
@@ -744,6 +763,38 @@ impl MultiBufferView {
             self.display_map.show_headers,
         ));
         self.set_display_map_preserving_quotes(dm, cx);
+    }
+
+    pub fn scroll_to_file_line(&mut self, file_path: &str, line: usize, cx: &mut Context<Self>) {
+        for (excerpt_idx, ex) in self.display_map.multi_buffer.excerpts.iter().enumerate() {
+            if ex.file_path != file_path {
+                continue;
+            }
+            if let Some(loc) = self.display_map.excerpt_locations.get(excerpt_idx) {
+                for row in loc.display_range.clone() {
+                    if let Some(ResolvedDisplayLine::Code {
+                        new_lineno,
+                        old_lineno,
+                        ..
+                    }) = self.display_map.resolve_display_line(row)
+                        && (new_lineno == Some(line) || old_lineno == Some(line))
+                    {
+                        self.ensure_display_line_visible(row);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(excerpt_idx) = self
+            .display_map
+            .multi_buffer
+            .excerpts
+            .iter()
+            .position(|ex| ex.file_path == file_path)
+        {
+            self.scroll_to_excerpt(excerpt_idx, cx);
+        }
     }
 
     pub fn scroll_to_excerpt(&mut self, excerpt_idx: usize, cx: &mut Context<Self>) {
@@ -1771,11 +1822,15 @@ impl Render for MultiBufferView {
                     .size_full()
                     .track_focus(&self.focus_handle)
                     .key_context("MultiBuffer")
-                    .cursor(if self.hovered_close_file.is_some() {
-                        CursorStyle::PointingHand
-                    } else {
-                        CursorStyle::IBeam
-                    })
+                    .cursor(
+                        if self.hovered_close_file.is_some()
+                            || self.hovered_preview_file.is_some()
+                        {
+                            CursorStyle::PointingHand
+                        } else {
+                            CursorStyle::IBeam
+                        },
+                    )
                     .on_action(cx.listener(Self::find))
                     .on_action(cx.listener(Self::find_next))
                     .on_action(cx.listener(Self::find_prev))
@@ -2424,5 +2479,61 @@ mod tests {
             recorded.iter().any(|p| p == "src/main.rs"),
             "expected header icon painter to receive src/main.rs, got {recorded:?}"
         );
+    }
+
+    #[gpui::test]
+    fn test_markdown_header_preview_button_emits_event(cx: &mut gpui::TestAppContext) {
+        use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+        use std::cell::RefCell;
+
+        cx.update(crate::init);
+
+        let mut mb = MultiBuffer::new();
+        let buf = Buffer::new("docs/README.md", vec!["# Hello".into()], 1, 0, 0);
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "docs/README.md",
+            FileDiffStatus::Unmodified,
+            0..1,
+            None,
+            true,
+        ));
+        let dm = Arc::new(DisplayMap::new(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+
+        let events: Rc<RefCell<Vec<MultiBufferEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_sub = events.clone();
+        let preview_pt = cx.update(|window, cx| {
+            cx.subscribe(&view, move |_, ev: &MultiBufferEvent, _| {
+                events_sub.borrow_mut().push(ev.clone());
+            })
+            .detach();
+            window.draw(cx).clear(cx);
+            let vp = window.viewport_size();
+            point(vp.width - px(44.0), px(17.0))
+        });
+
+        cx.simulate_mouse_move(preview_pt, None, gpui::Modifiers::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                view.read(cx).hovered_preview_file.as_deref(),
+                Some("docs/README.md")
+            );
+        });
+
+        cx.simulate_mouse_down(preview_pt, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(preview_pt, MouseButton::Left, gpui::Modifiers::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                *events.borrow(),
+                vec![MultiBufferEvent::PreviewMarkdownRequested(
+                    "docs/README.md".to_string()
+                )]
+            );
+        });
     }
 }

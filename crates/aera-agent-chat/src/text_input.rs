@@ -35,6 +35,50 @@ pub const INLINE_ZOOM_MAX: f32 = 4.0;
 pub const INLINE_ZOOM_SNAP_CLICK: f32 = 0.08;
 pub const INLINE_ZOOM_SNAP_GESTURE: f32 = 0.035;
 const INLINE_ZOOM_MIN_PX: f32 = 48.0;
+pub const INLINE_ZOOM_PILL_HIDE_DELAY: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub(crate) struct ZoomPillTimer {
+    active: Option<(u64, gpui::Task<()>)>,
+}
+
+impl ZoomPillTimer {
+    pub(crate) fn is_visible(&self, id: u64) -> bool {
+        self.active.as_ref().is_some_and(|(active_id, _)| *active_id == id)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active = None;
+    }
+
+    pub(crate) fn clear_for(&mut self, id: u64) -> bool {
+        if self.is_visible(id) {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn flash<T: 'static>(
+        &mut self,
+        id: u64,
+        cx: &mut Context<T>,
+        get_timer: fn(&mut T) -> &mut Self,
+    ) {
+        let task = cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(INLINE_ZOOM_PILL_HIDE_DELAY)
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if get_timer(this).clear_for(id) {
+                    cx.notify();
+                }
+            });
+        });
+        self.active = Some((id, task));
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct NormalizedInlineImage {
@@ -154,7 +198,7 @@ pub fn inline_zoom_factor_from_pinch(ev: &PinchEvent) -> Option<f32> {
 pub(crate) fn render_inline_image_zoom_pill(
     id_prefix: &'static str,
     target_id: u64,
-    group_name: SharedString,
+    show_pill: bool,
     zoom: f32,
     can_zoom_out: bool,
     can_zoom_in: bool,
@@ -163,7 +207,6 @@ pub(crate) fn render_inline_image_zoom_pill(
     on_reset: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     on_zoom_in: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let is_zoomed = (zoom - 1.0).abs() > 0.01;
     let pct = (zoom * 100.0).round() as u32;
     let hover_btn = rgba(0xFFFFFF26);
     let disabled_fg = rgba(0xFFFFFF59);
@@ -199,12 +242,12 @@ pub(crate) fn render_inline_image_zoom_pill(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation());
 
-    let pill = if is_zoomed {
+    let pill = if show_pill {
         pill.flex().opacity(1.0)
     } else {
         pill.flex()
             .opacity(0.0)
-            .group_hover(group_name, |s| s.opacity(1.0))
+            .hover(|s| s.opacity(1.0))
     };
 
     pill.child(
@@ -450,6 +493,7 @@ pub struct PromptInput {
     placeholder: SharedString,
     images: Vec<InlineImage>,
     image_zooms: HashMap<u64, f32>,
+    zoom_pill: ZoomPillTimer,
     next_image_id: u64,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -519,6 +563,7 @@ impl PromptInput {
             placeholder: placeholder.into(),
             images: Vec::new(),
             image_zooms: HashMap::new(),
+            zoom_pill: ZoomPillTimer::default(),
             next_image_id: 1,
             selected_range: 0..0,
             selection_reversed: false,
@@ -570,6 +615,10 @@ impl PromptInput {
 
     pub fn image_zoom(&self, image_id: u64) -> f32 {
         self.image_zooms.get(&image_id).copied().unwrap_or(1.0)
+    }
+
+    pub fn image_zoom_pill_visible(&self, image_id: u64) -> bool {
+        self.zoom_pill.is_visible(image_id)
     }
 
     fn avail_image_width(&self) -> Option<f32> {
@@ -624,13 +673,18 @@ impl PromptInput {
         }
         self.zoom_revision = self.zoom_revision.wrapping_add(1);
         self.layout_revision = self.layout_revision.wrapping_add(1);
+        self.zoom_pill.flash(image_id, cx, |i| &mut i.zoom_pill);
         cx.notify();
     }
 
     pub fn reset_image_zoom(&mut self, image_id: u64, cx: &mut Context<Self>) {
-        if self.image_zooms.remove(&image_id).is_some() {
-            self.zoom_revision = self.zoom_revision.wrapping_add(1);
-            self.layout_revision = self.layout_revision.wrapping_add(1);
+        let removed_zoom = self.image_zooms.remove(&image_id).is_some();
+        let removed_timer = self.zoom_pill.clear_for(image_id);
+        if removed_zoom || removed_timer {
+            if removed_zoom {
+                self.zoom_revision = self.zoom_revision.wrapping_add(1);
+                self.layout_revision = self.layout_revision.wrapping_add(1);
+            }
             cx.notify();
         }
     }
@@ -762,6 +816,7 @@ impl PromptInput {
         self.content = next;
         self.images.clear();
         self.image_zooms.clear();
+        self.zoom_pill.clear();
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -800,6 +855,7 @@ impl PromptInput {
         self.content = content.into();
         self.images = images;
         self.image_zooms.clear();
+        self.zoom_pill.clear();
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -953,6 +1009,7 @@ impl PromptInput {
             if image_ix < self.images.len() {
                 let removed = self.images.remove(image_ix);
                 self.image_zooms.remove(&removed.id);
+                self.zoom_pill.clear_for(removed.id);
             }
             let clamp_end = self.content.len();
             let start = self.selected_range.start.min(clamp_end);
@@ -2177,7 +2234,7 @@ impl Render for PromptInput {
                             scaled_inline_image_size(nat_w, nat_h, zoom, avail_w);
                         let can_zoom_out = zoom > min_z + 0.01;
                         let can_zoom_in = zoom < max_z - 0.01;
-                        let group_name: SharedString = format!("prompt-img-grp-{img_id}").into();
+                        let show_pill = self.image_zoom_pill_visible(img_id);
                         let click_img = inline_img.gpui_image.clone();
                         children.push(
                             build_inline_image_container(
@@ -2188,7 +2245,6 @@ impl Render for PromptInput {
                                 theme.surface,
                             )
                             .id(("prompt-img", img_id))
-                            .group(group_name.clone())
                             .on_pinch(cx.listener(move |this, ev: &PinchEvent, _, cx| {
                                 if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
                                     cx.stop_propagation();
@@ -2233,7 +2289,7 @@ impl Render for PromptInput {
                                 d.child(render_inline_image_zoom_pill(
                                     "prompt-img-zoom-pill",
                                     img_id,
-                                    group_name,
+                                    show_pill,
                                     zoom,
                                     can_zoom_out,
                                     can_zoom_in,

@@ -13,7 +13,10 @@ use crate::acp_registry::{
     default_bin_dir, default_registry_icons_dir, download_registry_icons, fetch_registry,
     install_agent, is_cache_fresh, remove_agent_bin, run_on_tokio,
 };
-use crate::chat_view::{ChatLayoutWidths, ChatView, ConfigMenuOpened, ConfigOptionSelected, RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged};
+use crate::chat_view::{
+    ChatLayoutWidths, ChatView, ConfigMenuOpened, ConfigOptionSelected, PreviewMarkdownRequested,
+    RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged,
+};
 use crate::image_viewer::OpenImageViewerRequested;
 use crate::turn_diff::TurnDiffBackend;
 use crate::model::AuthorRole;
@@ -228,6 +231,7 @@ impl std::fmt::Debug for AgentSessionStore {
 impl EventEmitter<ConfigMenuOpened> for AgentSessionStore {}
 impl EventEmitter<ReviewDiffsRequested> for AgentSessionStore {}
 impl EventEmitter<WorkingTreeChanged> for AgentSessionStore {}
+impl EventEmitter<PreviewMarkdownRequested> for AgentSessionStore {}
 impl EventEmitter<OpenImageViewerRequested> for AgentSessionStore {}
 
 impl AgentSessionStore {
@@ -1101,6 +1105,9 @@ impl AgentSessionStore {
         let sub_img = cx.subscribe(&chat, |_, _, ev: &OpenImageViewerRequested, cx| {
             cx.emit(ev.clone());
         });
+        let sub_md = cx.subscribe(&chat, |_, _, ev: &PreviewMarkdownRequested, cx| {
+            cx.emit(ev.clone());
+        });
 
         let now = unix_now_secs();
         let activity_seq = self.bump_activity_seq();
@@ -1126,6 +1133,7 @@ impl AgentSessionStore {
         self._chat_subscriptions.push((id, sub_review));
         self._chat_subscriptions.push((id, sub_wt));
         self._chat_subscriptions.push((id, sub_img));
+        self._chat_subscriptions.push((id, sub_md));
         cx.notify();
         id
     }
@@ -1192,6 +1200,9 @@ impl AgentSessionStore {
         let sub_img = cx.subscribe(&chat, |_, _, ev: &OpenImageViewerRequested, cx| {
             cx.emit(ev.clone());
         });
+        let sub_md = cx.subscribe(&chat, |_, _, ev: &PreviewMarkdownRequested, cx| {
+            cx.emit(ev.clone());
+        });
 
         let now = unix_now_secs();
         let activity_seq = self.bump_activity_seq();
@@ -1217,6 +1228,7 @@ impl AgentSessionStore {
         self._chat_subscriptions.push((id, sub_review));
         self._chat_subscriptions.push((id, sub_wt));
         self._chat_subscriptions.push((id, sub_img));
+        self._chat_subscriptions.push((id, sub_md));
         cx.notify();
         id
     }
@@ -1356,6 +1368,9 @@ impl AgentSessionStore {
         let sub_img = cx.subscribe(&chat, |_, _, ev: &OpenImageViewerRequested, cx| {
             cx.emit(ev.clone());
         });
+        let sub_md = cx.subscribe(&chat, |_, _, ev: &PreviewMarkdownRequested, cx| {
+            cx.emit(ev.clone());
+        });
 
         let activity_seq = self.bump_activity_seq();
         self.sessions.push(AgentSession {
@@ -1380,6 +1395,7 @@ impl AgentSessionStore {
         self._chat_subscriptions.push((id, sub_review));
         self._chat_subscriptions.push((id, sub_wt));
         self._chat_subscriptions.push((id, sub_img));
+        self._chat_subscriptions.push((id, sub_md));
         cx.notify();
         id
     }

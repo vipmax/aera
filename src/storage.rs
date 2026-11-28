@@ -25,7 +25,12 @@ use crate::layout::{DEFAULT_SIDE_WIDTH, MIN_SIDE_WIDTH};
 const DATA_TYPE_GZIP: &str = "gzip";
 
 /// Default location of the SQLite database (`~/aera/aera.db`).
+///
+/// Returns `None` under `cfg(test)` so unit and GPUI tests never read or mutate user data.
 pub fn default_db_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join("aera").join("aera.db"))
 }

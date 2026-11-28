@@ -8,8 +8,10 @@ mod git;
 mod global_search;
 mod history;
 mod history_view;
+mod http_client;
 mod icons;
 mod layout;
+mod markdown_preview;
 mod panel;
 mod settings;
 mod settings_view;
@@ -18,6 +20,8 @@ mod theme;
 mod watcher;
 mod widgets;
 mod workspace;
+
+use std::sync::Arc;
 
 use gpui::{
     App, Bounds, Focusable as _, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*,
@@ -59,6 +63,7 @@ fn main() {
         set_macos_dock_icon();
 
         app::init(cx);
+        cx.set_http_client(Arc::new(http_client::AeraHttpClient::new()));
 
         let app_settings = AppSettings::load_or_default();
         let saved_bounds = if app_settings.remember_window_bounds {

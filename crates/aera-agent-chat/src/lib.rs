@@ -37,7 +37,8 @@ pub use blocks_ui::build_review_display_map;
 pub use chat_view::{
     CHAT_CONTENT_WIDTH_STEP, ChatLayoutWidths, ChatView, DEFAULT_CUSTOM_CHAT_TEXT_WIDTH,
     DEFAULT_CUSTOM_CHAT_TOOL_WIDTH, MAX_CHAT_CONTENT_WIDTH, MIN_CHAT_CONTENT_WIDTH,
-    RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged, clamp_optional_chat_width,
+    PreviewMarkdownRequested, RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged,
+    clamp_optional_chat_width,
 };
 pub use image_viewer::{
     ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested, ZoomMode,
@@ -59,4 +60,50 @@ pub use turn_diff::{
 pub fn init(cx: &mut App) {
     text_input::bind_keys(cx);
     chat_view::bind_chat_keys(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{MouseButton, TestAppContext, px};
+
+    #[gpui::test]
+    fn init_binds_chat_view_copy_and_find_keys(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+
+        let (view, cx) = cx.add_window_view(crate::ChatView::new);
+        let target = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let vp = view.read(cx).list_state.viewport_bounds();
+            let blocks = view.read(cx).rendered_texts.borrow();
+            let first = blocks
+                .iter()
+                .find(|b| {
+                    let y = b.bounds.center().y;
+                    y > vp.top() + px(2.0)
+                        && y < vp.bottom() - px(2.0)
+                        && b.bounds.size.width > px(60.0)
+                })
+                .expect("visible text block");
+            (
+                gpui::point(first.bounds.left() + px(4.0), first.bounds.center().y),
+                gpui::point(first.bounds.left() + px(48.0), first.bounds.center().y),
+            )
+        });
+
+        cx.simulate_mouse_down(target.0, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(target.1, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(target.1, MouseButton::Left, gpui::Modifiers::default());
+
+        cx.simulate_keystrokes("cmd-c");
+        cx.update(|_, cx| {
+            let clip = cx
+                .read_from_clipboard()
+                .and_then(|c| c.text())
+                .expect("clipboard should contain text copied via crate::init bindings");
+            assert!(!clip.is_empty());
+        });
+
+        cx.simulate_keystrokes("cmd-f");
+        assert!(view.read_with(cx, |v, _| v.search.open));
+    }
 }

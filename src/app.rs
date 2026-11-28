@@ -11,13 +11,15 @@ use aera_agent_chat::{
     agent_panel::WorktreeOption,
     text_input::{PromptInput, SubmitPrompt},
 };
+use aera_markdown_preview::{
+    MarkdownPreviewEvent, MarkdownPreviewTheme, MarkdownPreviewView, is_markdown_path,
+};
 use aera_multibuffer::{
     DisplayMap, MultiBuffer, MultiBufferEvent, MultiBufferTheme, MultiBufferView,
 };
 use aera_terminal::{
     LINE_HEIGHT as TERMINAL_LINE_HEIGHT, TerminalInlineQuoteBlock, TerminalInlineQuoteSlot,
-    TerminalOptions, TerminalPanel, TerminalPanelEvent, TerminalQuoteHighlightRange,
-    TerminalTheme,
+    TerminalOptions, TerminalPanel, TerminalPanelEvent, TerminalQuoteHighlightRange, TerminalTheme,
 };
 use gpui::{
     App, AppContext as _, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges,
@@ -45,14 +47,21 @@ use crate::history_view::{
 };
 use crate::icons::Icon;
 use crate::layout::{DIVIDER_WIDTH, Layout, PanelId};
+use crate::markdown_preview::{
+    ActiveMarkdownPreview, FileContextMenuCallbacks, FileContextMenuState,
+    changed_paths_match_preview, extract_file_text_from_multibuffer,
+    markdown_candidate_in_multibuffer, relative_display_path, render_file_context_menu,
+    render_markdown_preview_header_extra, resolve_project_file_path,
+};
 use crate::panel::{EventHandler, PanelEvent, PanelView};
 use crate::settings::{
     AppSettings, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT,
-    TerminalModeSetting, YamlSettingsBundle, chat_theme_from, multibuffer_theme_from,
+    TerminalModeSetting, YamlSettingsBundle, chat_theme_from, markdown_preview_theme_from,
+    multibuffer_theme_from,
 };
 use crate::storage::{AgentSessionDb, Database, default_db_path};
 use crate::theme::Theme;
-use crate::watcher::{RepoWatchEvent, RepoWatcher};
+use crate::watcher::{RepoWatchEvent, RepoWatcher, SingleFileWatcher};
 use crate::widgets::{ActionChip, IconButton};
 use crate::workspace::{Divider, Workspace};
 
@@ -66,7 +75,8 @@ actions!(
         ToggleRightPanel,
         ResetPanels,
         GlobalSearch,
-        OpenSettings
+        OpenSettings,
+        ToggleMarkdownPreview
     ]
 );
 
@@ -80,6 +90,7 @@ const TRAFFIC_LIGHTS_INSET: f32 = 88.0;
 pub fn init(cx: &mut App) {
     aera_agent_chat::init(cx);
     aera_multibuffer::init(cx);
+    aera_markdown_preview::init(cx);
     bind_keys(cx);
     set_menus(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -101,6 +112,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-0", ResetPanels, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-shift-f", GlobalSearch, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-e", ToggleMarkdownPreview, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -275,8 +287,14 @@ pub struct AeraApp {
     multi_buffer: MultiBuffer,
     display_map: Arc<DisplayMap>,
     pub(crate) multibuffer_theme: Arc<MultiBufferTheme>,
+    pub(crate) markdown_preview_theme: Arc<MarkdownPreviewTheme>,
     pub(crate) editor_panels: [Option<Entity<MultiBufferView>>; 3],
     pub(crate) global_searches: [Option<GlobalSearchState>; 3],
+    pub(crate) markdown_previews: [Option<ActiveMarkdownPreview>; 3],
+    markdown_preview_generations: [u64; 3],
+    last_focused_editor_panel: Option<PanelId>,
+    file_context_menu: Option<FileContextMenuState>,
+    pending_focus: Option<FocusHandle>,
     review_state: Option<ReviewState>,
     image_viewer: Option<Entity<aera_agent_chat::ImageViewerModal>>,
     image_viewer_sub: Option<gpui::Subscription>,
@@ -302,6 +320,8 @@ pub struct AeraApp {
     recent_projects_scrollbar_seq: usize,
     repo_watcher: Option<RepoWatcher>,
     watcher_task: Option<gpui::Task<()>>,
+    #[cfg(test)]
+    disable_live_file_watcher: bool,
     #[expect(dead_code, reason = "kept alive to hold window bounds subscription")]
     window_bounds_sub: gpui::Subscription,
     window_bounds_task: Option<gpui::Task<()>>,
@@ -352,7 +372,10 @@ impl AeraApp {
                 },
                 cx,
             );
-            store.set_turn_diff_backend(Some(std::sync::Arc::new(crate::git::GitTurnDiffBackend)), cx);
+            store.set_turn_diff_backend(
+                Some(std::sync::Arc::new(crate::git::GitTurnDiffBackend)),
+                cx,
+            );
             store.set_file_icon_providers(
                 Some(Arc::new(aera_file_icons::render_file_icon)),
                 Some(Arc::new(aera_file_icons::paint_file_icon)),
@@ -428,6 +451,13 @@ impl AeraApp {
             },
         )
         .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::PreviewMarkdownRequested, cx| {
+                this.open_markdown_preview_by_rel_path(&ev.path, cx);
+            },
+        )
+        .detach();
 
         let repo_root = project_path.as_deref().and_then(crate::git::find_repo_root);
         let empty_mb = MultiBuffer::new();
@@ -437,6 +467,10 @@ impl AeraApp {
             theme,
             settings.editor_font_size,
             settings.editor_line_height,
+        ));
+        let markdown_preview_theme = Arc::new(markdown_preview_theme_from(
+            theme,
+            settings.editor_font_size,
         ));
         let chat_theme = chat_theme_from(theme, multibuffer_theme.clone());
         ChatTheme::set_global(chat_theme.clone(), cx);
@@ -471,17 +505,18 @@ impl AeraApp {
                 });
             })
             .detach();
-
-            if let Some((watcher, rx)) = RepoWatcher::start(root.clone()) {
-                repo_watcher = Some(watcher);
-                watcher_task = Some(cx.spawn(async move |this, cx| {
-                    while let Ok(event) = rx.recv().await {
-                        let _ = this.update(cx, |app, cx| {
-                            app.handle_repo_watch_event(event, cx);
-                        });
-                    }
-                }));
-            }
+        }
+        if let Some(watch_root) = repo_root.clone().or_else(|| project_path.clone())
+            && let Some((watcher, rx)) = RepoWatcher::start(watch_root)
+        {
+            repo_watcher = Some(watcher);
+            watcher_task = Some(cx.spawn(async move |this, cx| {
+                while let Ok(event) = rx.recv().await {
+                    let _ = this.update(cx, |app, cx| {
+                        app.handle_repo_watch_event(event, cx);
+                    });
+                }
+            }));
         }
 
         let changes_search_input = cx.new(|cx| PromptInput::new("Filter changes...", cx));
@@ -555,11 +590,13 @@ impl AeraApp {
         })
         .detach();
 
-        let settings_search_input = cx.new(|cx| PromptInput::new("Search settings...", cx).with_compact(true));
+        let settings_search_input =
+            cx.new(|cx| PromptInput::new("Search settings...", cx).with_compact(true));
         cx.observe(&settings_search_input, |_, _, cx| cx.notify())
             .detach();
 
-        let settings_shell_input = cx.new(|cx| PromptInput::new("System default ($SHELL)", cx).with_compact(true));
+        let settings_shell_input =
+            cx.new(|cx| PromptInput::new("System default ($SHELL)", cx).with_compact(true));
         if !settings.terminal_shell.is_empty() {
             let initial_shell = settings.terminal_shell.clone();
             settings_shell_input.update(cx, |input, cx| input.set_value(initial_shell, cx));
@@ -637,8 +674,14 @@ impl AeraApp {
             multi_buffer: empty_mb,
             display_map,
             multibuffer_theme,
+            markdown_preview_theme,
             editor_panels: [None, None, None],
             global_searches: [None, None, None],
+            markdown_previews: [None, None, None],
+            markdown_preview_generations: [0; 3],
+            last_focused_editor_panel: None,
+            file_context_menu: None,
+            pending_focus: None,
             review_state: None,
             image_viewer: None,
             image_viewer_sub: None,
@@ -664,6 +707,8 @@ impl AeraApp {
             recent_projects_scrollbar_seq: 0,
             repo_watcher,
             watcher_task,
+            #[cfg(test)]
+            disable_live_file_watcher: false,
             window_bounds_sub,
             window_bounds_task: None,
             quit_sub: cx.on_app_quit(move |this, cx| {
@@ -682,6 +727,142 @@ impl AeraApp {
             app.load_history_commits(true, cx);
         }
         app
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        project_dir: PathBuf,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings = AppSettings::default();
+        let agent_store = cx.new(AgentSessionStore::new);
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::ReviewDiffsRequested, cx| {
+                this.open_review_diffs(ev, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, _: &aera_agent_chat::WorkingTreeChanged, cx| {
+                this.reload_repo(cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::OpenImageViewerRequested, cx| {
+                this.open_image_viewer(ev.clone(), cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::PreviewMarkdownRequested, cx| {
+                this.open_markdown_preview_by_rel_path(&ev.path, cx);
+            },
+        )
+        .detach();
+
+        let empty_mb = MultiBuffer::new();
+        let display_map = Arc::new(DisplayMap::new(empty_mb.clone()));
+        let theme = settings.resolved_theme();
+        let multibuffer_theme = Arc::new(multibuffer_theme_from(
+            theme,
+            settings.editor_font_size,
+            settings.editor_line_height,
+        ));
+        let markdown_preview_theme = Arc::new(markdown_preview_theme_from(
+            theme,
+            settings.editor_font_size,
+        ));
+        let mut files_tree = FileTreeState::default();
+        let _ = files_tree.set_root(Some(project_dir.clone()));
+
+        let history_search_input = cx.new(|cx| PromptInput::new("Filter commits...", cx));
+        let mut history = HistoryState::new(history_search_input);
+        history.graph_visible = settings.history_show_graph;
+
+        Self {
+            focus_handle: cx.focus_handle(),
+            workspace: Workspace::default(),
+            theme,
+            settings,
+            settings_search_open: false,
+            settings_search_input: cx.new(|cx| PromptInput::new("Search settings...", cx)),
+            settings_shell_input: cx.new(|cx| PromptInput::new("Shell...", cx)),
+            settings_theme_picker_open: false,
+            settings_theme_scroll_handle: gpui::ScrollHandle::new(),
+            settings_theme_scrollbar_visible: false,
+            settings_theme_scrollbar_seq: 0,
+            settings_scroll_handle: gpui::ScrollHandle::new(),
+            settings_scrollbar_visible: false,
+            settings_scrollbar_seq: 0,
+            settings_return_state: None,
+            settings_status: None,
+            agent_store,
+            agent_panels: [None, None, None],
+            terminal_panels: [None, None, None],
+            project_path: Some(project_dir.clone()),
+            recent_projects: Vec::new(),
+            project_popover_open: false,
+            project_path_input: cx.new(|cx| PromptInput::new("Path...", cx)),
+            project_error: None,
+            branch_metadata: GitBranchMetadata::default(),
+            comparison_target: ComparisonTarget::WorkingTree,
+            branch_popover_open: false,
+            branch_filter_input: cx.new(|cx| PromptInput::new("Branch...", cx)),
+            new_worktree_open: false,
+            new_worktree_branch_input: cx.new(|cx| PromptInput::new("New branch...", cx)),
+            new_worktree_base_input: cx.new(|cx| PromptInput::new("Base...", cx)),
+            worktree_creating: false,
+            worktree_error: None,
+            repo_root: Some(project_dir),
+            repo_generation: 0,
+            git_files: Vec::new(),
+            multi_buffer: empty_mb,
+            display_map,
+            multibuffer_theme,
+            markdown_preview_theme,
+            editor_panels: [None, None, None],
+            global_searches: [None, None, None],
+            markdown_previews: [None, None, None],
+            markdown_preview_generations: [0; 3],
+            last_focused_editor_panel: None,
+            file_context_menu: None,
+            pending_focus: None,
+            review_state: None,
+            image_viewer: None,
+            image_viewer_sub: None,
+            commit_diff: None,
+            commit_diff_generation: 0,
+            history,
+            changes_search_open: false,
+            changes_search_input: cx.new(|cx| PromptInput::new("Filter changes...", cx)),
+            changes_scrollbar_visible: false,
+            changes_scrollbar_seq: 0,
+            files_tree,
+            files_search_open: false,
+            files_search_input: cx.new(|cx| PromptInput::new("Filter files...", cx)),
+            files_search_task: None,
+            files_scrollbar_visible: false,
+            files_scrollbar_seq: 0,
+            manually_opened_files: HashSet::new(),
+            branch_scroll_handle: gpui::ScrollHandle::new(),
+            branch_scrollbar_visible: false,
+            branch_scrollbar_seq: 0,
+            recent_projects_scroll_handle: gpui::ScrollHandle::new(),
+            recent_projects_scrollbar_visible: false,
+            recent_projects_scrollbar_seq: 0,
+            repo_watcher: None,
+            watcher_task: None,
+            disable_live_file_watcher: true,
+            window_bounds_sub: cx.observe_window_bounds(window, |_, _, _| {}),
+            window_bounds_task: None,
+            quit_sub: cx.on_app_quit(|_, _| async {}),
+        }
     }
 
     pub(crate) fn flash_scrollbar(&mut self, kind: ScrollbarKind, cx: &mut Context<Self>) {
@@ -763,6 +944,7 @@ impl AeraApp {
     }
 
     fn reload_repo(&mut self, cx: &mut Context<Self>) {
+        self.refresh_all_active_markdown_previews(cx);
         let Some(root) = self.repo_root.clone() else {
             return;
         };
@@ -994,13 +1176,11 @@ impl AeraApp {
     }
 
     fn handle_repo_watch_event(&mut self, event: RepoWatchEvent, cx: &mut Context<Self>) {
-        let Some(root) = self.repo_root.clone() else {
-            return;
-        };
         self.reload_files_tree(false, cx);
 
         match event {
             RepoWatchEvent::GitStateChanged => {
+                self.refresh_all_active_markdown_previews(cx);
                 for id in PanelId::ALL {
                     if self.global_searches[id.index()]
                         .as_ref()
@@ -1009,6 +1189,9 @@ impl AeraApp {
                         self.refresh_global_search_full(id, cx);
                     }
                 }
+                let Some(root) = self.repo_root.clone() else {
+                    return;
+                };
                 self.load_history_commits(false, cx);
                 self.repo_generation = self.repo_generation.wrapping_add(1);
                 let generation = self.repo_generation;
@@ -1034,6 +1217,7 @@ impl AeraApp {
                 .detach();
             }
             RepoWatchEvent::FilesChanged(paths) => {
+                self.refresh_markdown_preview_if_changed(&paths, cx);
                 for id in PanelId::ALL {
                     if self.global_searches[id.index()]
                         .as_ref()
@@ -1042,6 +1226,16 @@ impl AeraApp {
                         self.refresh_global_search_files(id, paths.clone(), cx);
                     }
                 }
+                let Some(root) = self.repo_root.clone() else {
+                    let clean_paths: Vec<String> = paths
+                        .into_iter()
+                        .filter(|p| self.manually_opened_files.contains(p))
+                        .collect();
+                    if !clean_paths.is_empty() {
+                        self.reload_clean_files_async(clean_paths, cx);
+                    }
+                    return;
+                };
                 if !matches!(self.comparison_target, ComparisonTarget::WorkingTree) {
                     self.reload_repo(cx);
                     return;
@@ -1117,6 +1311,23 @@ impl AeraApp {
     }
 
     fn scroll_editors_to_file(&self, file_path: &str, cx: &mut Context<Self>) {
+        self.scroll_editors_to_file_at(file_path, None, cx);
+    }
+
+    fn scroll_editors_to_file_at(
+        &self,
+        file_path: &str,
+        target_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(line) = target_line {
+            for editor in self.editor_panels.iter().flatten() {
+                editor.update(cx, |view, cx| {
+                    view.scroll_to_file_line(file_path, line, cx);
+                });
+            }
+            return;
+        }
         let Some(excerpt_idx) = self
             .multi_buffer
             .excerpts
@@ -1130,6 +1341,35 @@ impl AeraApp {
                 view.scroll_to_excerpt(excerpt_idx, cx);
             });
         }
+    }
+
+    fn scroll_panel_editor_to_file_at(
+        &self,
+        panel_id: PanelId,
+        file_path: &str,
+        target_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = &self.editor_panels[panel_id.index()] else {
+            return;
+        };
+        if let Some(line) = target_line {
+            editor.update(cx, |view, cx| {
+                view.scroll_to_file_line(file_path, line, cx);
+            });
+            return;
+        }
+        let Some(excerpt_idx) = self
+            .multi_buffer
+            .excerpts
+            .iter()
+            .position(|ex| ex.file_path == file_path)
+        else {
+            return;
+        };
+        editor.update(cx, |view, cx| {
+            view.scroll_to_excerpt(excerpt_idx, cx);
+        });
     }
 
     fn active_chat_view(&self, cx: &App) -> Option<Entity<aera_agent_chat::ChatView>> {
@@ -1191,20 +1431,30 @@ impl AeraApp {
                 .with_file_icon_painter(Some(Arc::new(aera_file_icons::paint_file_icon)))
         });
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&entity, |this, mb_ent, ev: &MultiBufferEvent, cx| match ev {
-            MultiBufferEvent::CloseFileRequested(path) => {
-                this.close_file_in_multibuffer(path, cx);
-            }
-            MultiBufferEvent::InlineQuoteRequested { .. } => {
-                this.handle_multibuffer_inline_quote(&mb_ent, ev, cx);
-            }
-            MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
-                this.handle_multibuffer_slots_removed(ids, cx);
-            }
-            MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
-                this.handle_multibuffer_slots_remapped(remapped, cx);
-            }
-        })
+        cx.subscribe(
+            &entity,
+            |this, mb_ent, ev: &MultiBufferEvent, cx| match ev {
+                MultiBufferEvent::CloseFileRequested(path) => {
+                    this.close_file_in_multibuffer(path, cx);
+                }
+                MultiBufferEvent::PreviewMarkdownRequested(path) => {
+                    if let Some(panel_id) = this.panel_id_for_editor(&mb_ent) {
+                        this.open_markdown_preview_by_rel_path_in_panel(panel_id, path, cx);
+                    } else {
+                        this.open_markdown_preview_by_rel_path(path, cx);
+                    }
+                }
+                MultiBufferEvent::InlineQuoteRequested { .. } => {
+                    this.handle_multibuffer_inline_quote(&mb_ent, ev, cx);
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                    this.handle_multibuffer_slots_removed(ids, cx);
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
+                    this.handle_multibuffer_slots_remapped(remapped, cx);
+                }
+            },
+        )
         .detach();
         entity
     }
@@ -1244,9 +1494,9 @@ impl AeraApp {
             *end_block_id,
             *end_line_idx,
             *end_col,
-        ) && let Some(focus) =
-            chat.update(cx, |c, cx| c.focus_inline_quote_slot(existing_slot_id, initial_char, cx))
-        {
+        ) && let Some(focus) = chat.update(cx, |c, cx| {
+            c.focus_inline_quote_slot(existing_slot_id, initial_char, cx)
+        }) {
             term_ent.update(cx, |p, cx| p.set_pending_inline_focus(focus, cx));
             return;
         }
@@ -1291,8 +1541,9 @@ impl AeraApp {
             line_height: TERMINAL_LINE_HEIGHT,
         };
 
-        let opened: OpenedTerminalInlineQuote =
-            chat.update(cx, |c, cx| c.open_inline_quote_from_terminal(req, callbacks, cx));
+        let opened: OpenedTerminalInlineQuote = chat.update(cx, |c, cx| {
+            c.open_inline_quote_from_terminal(req, callbacks, cx)
+        });
 
         let slot = TerminalInlineQuoteSlot {
             block: TerminalInlineQuoteBlock {
@@ -1324,7 +1575,9 @@ impl AeraApp {
         let mut seen = Vec::new();
         for panel in self.agent_panels.iter().flatten() {
             if let Some(chat) = panel.read(cx).active_chat_view(cx)
-                && !seen.iter().any(|c: &Entity<aera_agent_chat::ChatView>| c == &chat)
+                && !seen
+                    .iter()
+                    .any(|c: &Entity<aera_agent_chat::ChatView>| c == &chat)
             {
                 seen.push(chat);
             }
@@ -1355,14 +1608,17 @@ impl AeraApp {
                 .with_inline_quote_enabled(true)
         });
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&entity, |this, term_ent, ev: &TerminalPanelEvent, cx| match ev {
-            TerminalPanelEvent::InlineQuoteRequested { .. } => {
-                this.handle_terminal_inline_quote(&term_ent, ev, cx);
-            }
-            TerminalPanelEvent::InlineQuoteSlotsRemoved(ids) => {
-                this.handle_terminal_slots_removed(ids, cx);
-            }
-        })
+        cx.subscribe(
+            &entity,
+            |this, term_ent, ev: &TerminalPanelEvent, cx| match ev {
+                TerminalPanelEvent::InlineQuoteRequested { .. } => {
+                    this.handle_terminal_inline_quote(&term_ent, ev, cx);
+                }
+                TerminalPanelEvent::InlineQuoteSlotsRemoved(ids) => {
+                    this.handle_terminal_slots_removed(ids, cx);
+                }
+            },
+        )
         .detach();
         entity
     }
@@ -1404,15 +1660,85 @@ impl AeraApp {
         target
     }
 
+    fn panel_id_for_editor(&self, editor: &Entity<MultiBufferView>) -> Option<PanelId> {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| self.editor_panels[id.index()].as_ref() == Some(editor))
+    }
+
+    pub(crate) fn target_editor_panel(&mut self, cx: &mut Context<Self>) -> PanelId {
+        if let Some(id) = self.last_focused_editor_panel
+            && self.workspace.panel(id).visible
+            && self.workspace.panel(id).content == Some(PanelContent::Editor)
+        {
+            if self.editor_panels[id.index()].is_none() {
+                let entity = self.create_editor_entity(cx);
+                self.editor_panels[id.index()] = Some(entity);
+            }
+            return id;
+        }
+        let visible_editor = PanelId::ALL.into_iter().find(|&id| {
+            self.workspace.panel(id).visible
+                && self.workspace.panel(id).content == Some(PanelContent::Editor)
+        });
+        if let Some(id) = visible_editor {
+            if self.editor_panels[id.index()].is_none() {
+                let entity = self.create_editor_entity(cx);
+                self.editor_panels[id.index()] = Some(entity);
+            }
+            return id;
+        }
+        self.ensure_editor_panel_visible(cx)
+    }
+
     fn open_file_in_multibuffer(
         &mut self,
         full_path: &Path,
         rel_path: &str,
         cx: &mut Context<Self>,
     ) {
+        self.open_file_in_multibuffer_at(full_path, rel_path, None, cx);
+    }
+
+    fn open_file_in_multibuffer_at(
+        &mut self,
+        full_path: &Path,
+        rel_path: &str,
+        target_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let panel_id = self.target_editor_panel(cx);
+        self.open_file_in_multibuffer_in_panel(panel_id, full_path, rel_path, target_line, cx);
+    }
+
+    fn open_file_in_multibuffer_in_panel(
+        &mut self,
+        panel_id: PanelId,
+        full_path: &Path,
+        rel_path: &str,
+        target_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_context_menu = None;
+        let idx = panel_id.index();
+        self.markdown_previews[idx] = None;
+        self.markdown_preview_generations[idx] =
+            self.markdown_preview_generations[idx].wrapping_add(1);
         self.files_tree.selected_file_path = Some(rel_path.to_string());
         self.review_state = None;
-        self.ensure_editor_panel_visible(cx);
+        self.last_focused_editor_panel = Some(panel_id);
+        if self.workspace.panel(panel_id).content != Some(PanelContent::Editor) {
+            self.workspace
+                .select_content(panel_id, PanelContent::Editor);
+        }
+        if !self.workspace.panel(panel_id).visible {
+            self.workspace.toggle(panel_id);
+            self.workspace.save();
+        }
+        if self.editor_panels[idx].is_none() {
+            let entity = self.create_editor_entity(cx);
+            self.editor_panels[idx] = Some(entity);
+        }
 
         let already_in_mb = self
             .multi_buffer
@@ -1421,7 +1747,7 @@ impl AeraApp {
             .any(|ex| ex.file_path == rel_path);
 
         if already_in_mb {
-            self.scroll_editors_to_file(rel_path, cx);
+            self.scroll_panel_editor_to_file_at(panel_id, rel_path, target_line, cx);
             cx.notify();
             return;
         }
@@ -1458,8 +1784,491 @@ impl AeraApp {
                     app.manually_opened_files.insert(rel_path.clone());
                     app.refresh_display_map(cx);
                 }
-                app.scroll_editors_to_file(&rel_path, cx);
+                app.scroll_panel_editor_to_file_at(panel_id, &rel_path, target_line, cx);
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_file_context_menu(
+        &mut self,
+        full_path: PathBuf,
+        rel_path: String,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.history.context_menu = None;
+        self.file_context_menu = Some(FileContextMenuState {
+            full_path,
+            rel_path,
+            position,
+        });
+        cx.notify();
+    }
+
+    fn close_file_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.file_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn clear_all_markdown_previews(&mut self) {
+        for idx in 0..3 {
+            self.markdown_previews[idx] = None;
+            self.markdown_preview_generations[idx] =
+                self.markdown_preview_generations[idx].wrapping_add(1);
+        }
+    }
+
+    fn resolve_file_for_preview(&self, rel_path: &str) -> Option<PathBuf> {
+        resolve_project_file_path(
+            rel_path,
+            self.repo_root.as_deref(),
+            self.project_path.as_deref(),
+            self.files_tree.root_dir(),
+        )
+    }
+
+    fn open_markdown_preview_by_rel_path(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let panel_id = self.target_editor_panel(cx);
+        self.open_markdown_preview_by_rel_path_in_panel(panel_id, rel_path, cx);
+    }
+
+    fn open_markdown_preview_by_rel_path_in_panel(
+        &mut self,
+        panel_id: PanelId,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(full_path) = self.resolve_file_for_preview(rel_path) else {
+            return;
+        };
+        self.open_markdown_preview_in_panel(panel_id, full_path, rel_path.to_string(), cx);
+    }
+
+    fn open_markdown_preview(
+        &mut self,
+        full_path: PathBuf,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let panel_id = self.target_editor_panel(cx);
+        self.open_markdown_preview_in_panel(panel_id, full_path, rel_path, cx);
+    }
+
+    fn open_markdown_preview_in_panel(
+        &mut self,
+        panel_id: PanelId,
+        full_path: PathBuf,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_context_menu = None;
+        self.files_tree.selected_file_path = Some(rel_path.clone());
+        let idx = panel_id.index();
+        self.last_focused_editor_panel = Some(panel_id);
+        if self.workspace.panel(panel_id).content != Some(PanelContent::Editor) {
+            self.workspace
+                .select_content(panel_id, PanelContent::Editor);
+        }
+        if !self.workspace.panel(panel_id).visible {
+            self.workspace.toggle(panel_id);
+            self.workspace.save();
+        }
+        if self.editor_panels[idx].is_none() {
+            let entity = self.create_editor_entity(cx);
+            self.editor_panels[idx] = Some(entity);
+        }
+        if let Some(gs) = self.global_searches[idx].as_mut() {
+            gs.active = false;
+        }
+
+        if let Some(existing) = &self.markdown_previews[idx]
+            && existing.full_path == full_path
+        {
+            self.pending_focus = Some(existing.view.read(cx).focus_handle(cx));
+            self.refresh_active_markdown_preview_in_panel(panel_id, cx);
+            cx.notify();
+            return;
+        }
+
+        self.markdown_preview_generations[idx] =
+            self.markdown_preview_generations[idx].wrapping_add(1);
+        let preview_gen = self.markdown_preview_generations[idx];
+        let root_gen = self.files_tree.root_generation();
+        let fallback_text = extract_file_text_from_multibuffer(&self.multi_buffer, &rel_path)
+            .or_else(|| {
+                self.commit_diff
+                    .as_ref()
+                    .and_then(|cd| extract_file_text_from_multibuffer(&cd.multi_buffer, &rel_path))
+            })
+            .or_else(|| {
+                self.review_state.as_ref().and_then(|rv| {
+                    extract_file_text_from_multibuffer(
+                        &rv.view.read(cx).display_map.multi_buffer,
+                        &rel_path,
+                    )
+                })
+            });
+
+        let read_path = full_path.clone();
+        cx.spawn(async move |this, cx| {
+            let disk_content = cx
+                .background_executor()
+                .spawn(async move { std::fs::read_to_string(&read_path).ok() })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.markdown_preview_generations[idx] != preview_gen
+                    || app.files_tree.root_generation() != root_gen
+                {
+                    return;
+                }
+                let Some(content) = disk_content.or(fallback_text) else {
+                    return;
+                };
+                app.install_markdown_preview(panel_id, full_path, rel_path, content, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn install_markdown_preview(
+        &mut self,
+        panel_id: PanelId,
+        full_path: PathBuf,
+        rel_path: String,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace_root = self
+            .repo_root
+            .clone()
+            .or_else(|| self.project_path.clone())
+            .or_else(|| self.files_tree.root_dir().map(Path::to_path_buf));
+        let theme = self.markdown_preview_theme.clone();
+        let view = cx.new(|cx| {
+            MarkdownPreviewView::new(
+                full_path.clone(),
+                rel_path.clone(),
+                workspace_root,
+                content,
+                theme,
+                cx,
+            )
+        });
+        let sub = cx.subscribe(
+            &view,
+            move |this, _, ev: &MarkdownPreviewEvent, cx| match ev {
+                MarkdownPreviewEvent::CloseRequested => {
+                    this.close_markdown_preview_in_panel(panel_id, None, cx);
+                }
+                MarkdownPreviewEvent::OpenFileRequested { path, line } => {
+                    this.handle_markdown_open_file_in_panel(panel_id, path, *line, cx);
+                }
+                MarkdownPreviewEvent::OpenExternalUrl(url) => {
+                    cx.open_url(url);
+                }
+            },
+        );
+        let enable_file_watcher = {
+            #[cfg(test)]
+            {
+                !self.disable_live_file_watcher
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
+        let (file_watcher, file_watch_task) = if enable_file_watcher
+            && let Some((watcher, rx)) = SingleFileWatcher::start(&full_path)
+        {
+            let task = cx.spawn(async move |this, cx| {
+                while rx.recv().await.is_ok() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.refresh_active_markdown_preview_in_panel(panel_id, cx);
+                    });
+                }
+            });
+            (Some(watcher), Some(task))
+        } else {
+            (None, None)
+        };
+        self.last_focused_editor_panel = Some(panel_id);
+        self.pending_focus = Some(view.read(cx).focus_handle(cx));
+        self.markdown_previews[panel_id.index()] = Some(ActiveMarkdownPreview {
+            rel_path,
+            full_path,
+            view,
+            _sub: sub,
+            _file_watcher: file_watcher,
+            _file_watch_task: file_watch_task,
+        });
+        cx.notify();
+    }
+
+    fn handle_markdown_open_file_in_panel(
+        &mut self,
+        panel_id: PanelId,
+        path: &Path,
+        line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let rel_path = relative_display_path(
+            path,
+            self.repo_root.as_deref(),
+            self.project_path.as_deref(),
+            self.files_tree.root_dir(),
+        );
+        if is_markdown_path(&rel_path) || is_markdown_path(&path.to_string_lossy()) {
+            self.open_markdown_preview_in_panel(panel_id, path.to_path_buf(), rel_path, cx);
+        } else {
+            self.open_file_in_multibuffer_in_panel(panel_id, path, &rel_path, line, cx);
+        }
+    }
+
+    fn close_markdown_preview_in_panel(
+        &mut self,
+        panel_id: PanelId,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let idx = panel_id.index();
+        self.markdown_preview_generations[idx] =
+            self.markdown_preview_generations[idx].wrapping_add(1);
+        if self.markdown_previews[idx].take().is_some() {
+            self.last_focused_editor_panel = Some(panel_id);
+            let target = self
+                .active_editor_focus_handle_in_panel(panel_id, cx)
+                .unwrap_or_else(|| self.focus_handle.clone());
+            if let Some(win) = window {
+                win.focus(&target, cx);
+            } else {
+                self.pending_focus = Some(target);
+            }
+            cx.notify();
+        }
+    }
+
+    fn view_markdown_source_in_panel(
+        &mut self,
+        panel_id: PanelId,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preview) = self.markdown_previews[panel_id.index()].as_ref() else {
+            return;
+        };
+        let rel_path = preview.rel_path.clone();
+        let full_path = preview.full_path.clone();
+        let in_special_diff = self.review_state.is_some() || self.commit_diff.is_some();
+        let already_in_mb = self
+            .multi_buffer
+            .excerpts
+            .iter()
+            .any(|ex| ex.file_path == rel_path);
+
+        if in_special_diff || already_in_mb {
+            self.close_markdown_preview_in_panel(panel_id, window, cx);
+            if !in_special_diff {
+                self.scroll_panel_editor_to_file_at(panel_id, &rel_path, None, cx);
+            }
+        } else {
+            self.open_file_in_multibuffer_in_panel(panel_id, &full_path, &rel_path, None, cx);
+            if let Some(target) = self.active_editor_focus_handle_in_panel(panel_id, cx) {
+                if let Some(win) = window {
+                    win.focus(&target, cx);
+                } else {
+                    self.pending_focus = Some(target);
+                }
+            }
+        }
+    }
+
+    fn active_editor_focus_handle_in_panel(
+        &self,
+        panel_id: PanelId,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        if let Some(review) = &self.review_state {
+            return Some(review.view.read(cx).focus_handle(cx));
+        }
+        if let Some(commit_diff) = &self.commit_diff {
+            return Some(commit_diff.view.read(cx).focus_handle(cx));
+        }
+        self.editor_panels[panel_id.index()]
+            .as_ref()
+            .map(|view| view.read(cx).focus_handle(cx))
+            .or_else(|| {
+                PanelId::ALL
+                    .into_iter()
+                    .filter(|&id| {
+                        self.workspace.panel(id).visible
+                            && self.workspace.panel(id).content == Some(PanelContent::Editor)
+                    })
+                    .chain(PanelId::ALL)
+                    .find_map(|id| {
+                        self.editor_panels[id.index()]
+                            .as_ref()
+                            .map(|view| view.read(cx).focus_handle(cx))
+                    })
+            })
+    }
+
+    fn active_markdown_candidate_in_panel(
+        &self,
+        panel_id: PanelId,
+        cx: &App,
+    ) -> Option<(String, PathBuf)> {
+        let selected_tree = self.files_tree.selected_file_path.as_deref();
+        if let Some(review) = &self.review_state
+            && let Some(rel) =
+                markdown_candidate_in_multibuffer(review.view.read(cx), selected_tree)
+            && let Some(full) = self.resolve_file_for_preview(&rel)
+        {
+            return Some((rel, full));
+        }
+        if let Some(commit_diff) = &self.commit_diff
+            && let Some(rel) =
+                markdown_candidate_in_multibuffer(commit_diff.view.read(cx), selected_tree)
+            && let Some(full) = self.resolve_file_for_preview(&rel)
+        {
+            return Some((rel, full));
+        }
+        if self.workspace.panel(panel_id).content == Some(PanelContent::Editor)
+            && let Some(editor) = &self.editor_panels[panel_id.index()]
+            && let Some(rel) = markdown_candidate_in_multibuffer(editor.read(cx), selected_tree)
+            && let Some(full) = self.resolve_file_for_preview(&rel)
+        {
+            return Some((rel, full));
+        }
+        if let Some(rel) = selected_tree
+            && is_markdown_path(rel)
+            && let Some(full) = self.resolve_file_for_preview(rel)
+        {
+            return Some((rel.to_string(), full));
+        }
+        None
+    }
+
+    fn focused_markdown_preview_panel(&self, window: &Window, cx: &App) -> Option<PanelId> {
+        for id in PanelId::ALL {
+            if self.workspace.panel(id).visible
+                && self.workspace.panel(id).content == Some(PanelContent::Editor)
+                && let Some(preview) = &self.markdown_previews[id.index()]
+                && preview.view.read(cx).is_focused(window)
+            {
+                return Some(id);
+            }
+        }
+        if let Some(id) = self.last_focused_editor_panel
+            && self.workspace.panel(id).visible
+            && self.workspace.panel(id).content == Some(PanelContent::Editor)
+            && self.markdown_previews[id.index()].is_some()
+        {
+            return Some(id);
+        }
+        PanelId::ALL.into_iter().find(|&id| {
+            self.workspace.panel(id).visible
+                && self.workspace.panel(id).content == Some(PanelContent::Editor)
+                && self.markdown_previews[id.index()].is_some()
+        })
+    }
+
+    fn toggle_markdown_preview(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let panel_id = if let Some(win) = window.as_ref() {
+            self.focused_or_first_editor_panel(win, cx)
+        } else {
+            self.target_editor_panel(cx)
+        };
+        if self.markdown_previews[panel_id.index()].is_some() {
+            self.view_markdown_source_in_panel(panel_id, window, cx);
+        } else if let Some((rel_path, full_path)) =
+            self.active_markdown_candidate_in_panel(panel_id, cx)
+        {
+            self.open_markdown_preview_in_panel(panel_id, full_path, rel_path, cx);
+        }
+    }
+
+    fn refresh_markdown_preview_if_changed(
+        &mut self,
+        changed_paths: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let roots = [
+            self.repo_root.as_deref(),
+            self.project_path.as_deref(),
+            self.files_tree.root_dir(),
+        ];
+        let mut to_refresh = [false; 3];
+        for id in PanelId::ALL {
+            let Some(preview) = &self.markdown_previews[id.index()] else {
+                continue;
+            };
+            if changed_paths_match_preview(
+                changed_paths,
+                &preview.rel_path,
+                &preview.full_path,
+                &roots,
+            ) {
+                to_refresh[id.index()] = true;
+            }
+        }
+        for id in PanelId::ALL {
+            if to_refresh[id.index()] {
+                self.refresh_active_markdown_preview_in_panel(id, cx);
+            }
+        }
+    }
+
+    fn refresh_all_active_markdown_previews(&mut self, cx: &mut Context<Self>) {
+        for id in PanelId::ALL {
+            if self.markdown_previews[id.index()].is_some() {
+                self.refresh_active_markdown_preview_in_panel(id, cx);
+            }
+        }
+    }
+
+    fn refresh_active_markdown_preview_in_panel(
+        &mut self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) {
+        let idx = panel_id.index();
+        let Some(preview) = &self.markdown_previews[idx] else {
+            return;
+        };
+        let path = preview.full_path.clone();
+        let preview_gen = self.markdown_preview_generations[idx];
+        cx.spawn(async move |this, cx| {
+            let retry_path = path.clone();
+            let mut content = cx
+                .background_executor()
+                .spawn(async move { std::fs::read_to_string(&path).ok() })
+                .await;
+            if content.is_none() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(30))
+                    .await;
+                content = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::read_to_string(&retry_path).ok() })
+                    .await;
+            }
+            let Some(content) = content else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.markdown_preview_generations[idx] != preview_gen {
+                    return;
+                }
+                if let Some(active) = &app.markdown_previews[idx] {
+                    active
+                        .view
+                        .update(cx, |view, cx| view.set_content(content, cx));
+                }
             });
         })
         .detach();
@@ -1529,7 +2338,8 @@ impl AeraApp {
     fn toggle_settings_panel(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if let Some(id) = self.settings_panel_slot() {
             if self.workspace.panel(id).visible {
-                if let Some((ret_id, prev_content, prev_visible)) = self.settings_return_state.take()
+                if let Some((ret_id, prev_content, prev_visible)) =
+                    self.settings_return_state.take()
                     && ret_id == id
                 {
                     match prev_content {
@@ -1555,11 +2365,7 @@ impl AeraApp {
         self.open_settings_in_best_slot(window, cx);
     }
 
-    fn open_settings_in_best_slot(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_settings_in_best_slot(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let slot = PanelId::ALL
             .into_iter()
             .filter(|&id| {
@@ -1607,6 +2413,16 @@ impl AeraApp {
             self.settings.editor_line_height,
         ));
         self.multibuffer_theme = mb_theme.clone();
+        let preview_theme = Arc::new(markdown_preview_theme_from(
+            self.theme,
+            self.settings.editor_font_size,
+        ));
+        self.markdown_preview_theme = preview_theme.clone();
+        for preview in self.markdown_previews.iter().flatten() {
+            preview
+                .view
+                .update(cx, |view, cx| view.set_theme(preview_theme.clone(), cx));
+        }
 
         for editor in self.editor_panels.iter().flatten() {
             editor.update(cx, |view, cx| view.set_theme(mb_theme.clone(), cx));
@@ -1859,7 +2675,12 @@ impl AeraApp {
     }
 
     pub(crate) fn apply_terminal_shell_from_input(&mut self, cx: &mut Context<Self>) {
-        let raw = self.settings_shell_input.read(cx).value().trim().to_string();
+        let raw = self
+            .settings_shell_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         self.settings_shell_input
             .update(cx, |input, cx| input.set_value(raw.clone(), cx));
         self.update_settings(cx, |s| s.terminal_shell = raw);
@@ -1941,6 +2762,15 @@ impl AeraApp {
                 {
                     self.settings_return_state = None;
                 }
+                if content != PanelContent::Editor {
+                    let idx = panel.index();
+                    self.markdown_previews[idx] = None;
+                    self.markdown_preview_generations[idx] =
+                        self.markdown_preview_generations[idx].wrapping_add(1);
+                    if self.last_focused_editor_panel == Some(panel) {
+                        self.last_focused_editor_panel = None;
+                    }
+                }
                 self.workspace.select_content(panel, content);
                 self.workspace.save();
             }
@@ -1950,6 +2780,13 @@ impl AeraApp {
                     .is_some_and(|(id, _, _)| id == panel)
                 {
                     self.settings_return_state = None;
+                }
+                let idx = panel.index();
+                self.markdown_previews[idx] = None;
+                self.markdown_preview_generations[idx] =
+                    self.markdown_preview_generations[idx].wrapping_add(1);
+                if self.last_focused_editor_panel == Some(panel) {
+                    self.last_focused_editor_panel = None;
                 }
                 self.workspace.clear_content(panel);
                 self.workspace.save();
@@ -2163,6 +3000,8 @@ impl AeraApp {
         self.files_search_open = false;
         self.files_search_input
             .update(cx, |input, cx| input.set_value("", cx));
+        self.file_context_menu = None;
+        self.clear_all_markdown_previews();
         self.commit_diff = None;
         self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
         self.history.reset();
@@ -2186,7 +3025,7 @@ impl AeraApp {
             terminal_panel.update(cx, |tp, _| tp.set_working_dir(cwd));
         }
 
-        if let Some(root) = new_repo_root {
+        if let Some(root) = new_repo_root.clone() {
             let root_clone = root.clone();
             cx.spawn(async move |this, cx| {
                 let (snapshot, meta) = cx
@@ -2210,23 +3049,24 @@ impl AeraApp {
             .detach();
 
             self.load_history_commits(true, cx);
-
-            if let Some((watcher, rx)) = RepoWatcher::start(root) {
-                self.repo_watcher = Some(watcher);
-                self.watcher_task = Some(cx.spawn(async move |this, cx| {
-                    while let Ok(event) = rx.recv().await {
-                        let _ = this.update(cx, |app, cx| {
-                            app.handle_repo_watch_event(event, cx);
-                        });
-                    }
-                }));
-            }
         } else {
             self.branch_metadata = GitBranchMetadata::default();
             self.sync_agent_store_worktrees(cx);
             self.git_files.clear();
             self.multi_buffer = MultiBuffer::new();
             self.refresh_display_map(cx);
+        }
+
+        let watch_root = new_repo_root.unwrap_or(resolved);
+        if let Some((watcher, rx)) = RepoWatcher::start(watch_root) {
+            self.repo_watcher = Some(watcher);
+            self.watcher_task = Some(cx.spawn(async move |this, cx| {
+                while let Ok(event) = rx.recv().await {
+                    let _ = this.update(cx, |app, cx| {
+                        app.handle_repo_watch_event(event, cx);
+                    });
+                }
+            }));
         }
 
         self.persist_projects();
@@ -2296,6 +3136,8 @@ impl AeraApp {
         self.files_search_open = false;
         self.files_search_input
             .update(cx, |input, cx| input.set_value("", cx));
+        self.file_context_menu = None;
+        self.clear_all_markdown_previews();
         self.commit_diff = None;
         self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
         self.history.reset();
@@ -2750,6 +3592,32 @@ impl AeraApp {
                         .hide_icon(true)
                         .header_extra(self.render_global_search_header_extra(id, cx))
                         .body(self.render_global_search_body(id, cx));
+                } else if let Some(preview) = &self.markdown_previews[id.index()] {
+                    let preview_rel = preview.rel_path.clone();
+                    let preview_view = preview.view.clone();
+                    let app_close = cx.entity().clone();
+                    let app_source = cx.entity().clone();
+                    panel = panel
+                        .title("Preview")
+                        .hide_icon(true)
+                        .header_extra(render_markdown_preview_header_extra(
+                            id,
+                            &preview_rel,
+                            &preview_view,
+                            self.theme,
+                            move |window, cx| {
+                                app_close.update(cx, |this, cx| {
+                                    this.close_markdown_preview_in_panel(id, Some(window), cx);
+                                });
+                            },
+                            move |window, cx| {
+                                app_source.update(cx, |this, cx| {
+                                    this.view_markdown_source_in_panel(id, Some(window), cx);
+                                });
+                            },
+                            cx,
+                        ))
+                        .body(preview.view.clone());
                 } else if let Some(review) = &self.review_state {
                     panel = panel
                         .title("Review")
@@ -2829,11 +3697,14 @@ impl AeraApp {
     ) {
         let chat_theme = self.agent_store.read(cx).theme().clone();
         let viewer = cx.new(|cx| aera_agent_chat::ImageViewerModal::new(req, chat_theme, cx));
-        let sub = cx.subscribe(&viewer, |this, _, _: &aera_agent_chat::ImageViewerClosed, cx| {
-            this.image_viewer = None;
-            this.image_viewer_sub = None;
-            cx.notify();
-        });
+        let sub = cx.subscribe(
+            &viewer,
+            |this, _, _: &aera_agent_chat::ImageViewerClosed, cx| {
+                this.image_viewer = None;
+                this.image_viewer_sub = None;
+                cx.notify();
+            },
+        );
         self.image_viewer = Some(viewer);
         self.image_viewer_sub = Some(sub);
         cx.notify();
@@ -2873,6 +3744,9 @@ impl AeraApp {
             }
         }
 
+        if !ev.is_live_update {
+            self.clear_all_markdown_previews();
+        }
         let diffs = &ev.diffs;
         let raw_patch = ev.raw_patch.as_deref();
         let focus_path = ev.focus_path.as_deref();
@@ -2959,6 +3833,9 @@ impl AeraApp {
                     this.handle_multibuffer_slots_remapped(remapped, cx);
                 }
                 MultiBufferEvent::CloseFileRequested(_) => {}
+                MultiBufferEvent::PreviewMarkdownRequested(path) => {
+                    this.open_markdown_preview_by_rel_path(path, cx);
+                }
             })
             .detach();
             self.review_state = Some(ReviewState {
@@ -3703,7 +4580,9 @@ impl AeraApp {
                                                     .when(deletions > 0, |el| {
                                                         el.child(
                                                             div()
-                                                                .text_color(theme.diff_deleted_gutter)
+                                                                .text_color(
+                                                                    theme.diff_deleted_gutter,
+                                                                )
                                                                 .child(format!("-{deletions}")),
                                                         )
                                                     }),
@@ -3936,6 +4815,15 @@ impl AeraApp {
                 .iter()
                 .map(|e| e.file_path.clone())
                 .collect();
+            let previewed_file_paths: HashSet<String> = PanelId::ALL
+                .into_iter()
+                .filter(|&id| {
+                    self.workspace.panel(id).visible
+                        && self.workspace.panel(id).content == Some(PanelContent::Editor)
+                })
+                .filter_map(|id| self.markdown_previews[id.index()].as_ref())
+                .map(|p| p.rel_path.clone())
+                .collect();
             let selected_file_path = self.files_tree.selected_file_path.clone();
             let repo_root = self.repo_root.clone();
 
@@ -3967,15 +4855,19 @@ impl AeraApp {
                                     };
                                     let is_open = !row.entry.is_directory
                                         && open_file_paths.contains(&rel_path);
+                                    let is_previewed = !row.entry.is_directory
+                                        && previewed_file_paths.contains(&rel_path);
                                     let is_selected = !row.entry.is_directory
                                         && selected_file_path.as_deref() == Some(rel_path.as_str());
                                     render_file_tree_row(
+                                        panel_id,
                                         row_idx,
                                         row,
                                         rel_path,
                                         FileRowVisuals {
                                             git_status,
                                             is_open,
+                                            is_previewed,
                                             is_selected,
                                             is_searching,
                                         },
@@ -4156,6 +5048,7 @@ impl AeraApp {
     }
 
     fn select_working_changes(&mut self, cx: &mut Context<Self>) {
+        self.clear_all_markdown_previews();
         self.commit_diff = None;
         self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
         self.review_state = None;
@@ -4168,6 +5061,7 @@ impl AeraApp {
         target_file: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        self.clear_all_markdown_previews();
         self.review_state = None;
         self.ensure_editor_panel_visible(cx);
 
@@ -4234,6 +5128,9 @@ impl AeraApp {
                         this.handle_multibuffer_slots_remapped(remapped, cx);
                     }
                     MultiBufferEvent::CloseFileRequested(_) => {}
+                    MultiBufferEvent::PreviewMarkdownRequested(path) => {
+                        this.open_markdown_preview_by_rel_path(path, cx);
+                    }
                 })
                 .detach();
 
@@ -5617,6 +6514,9 @@ impl Focusable for AeraApp {
 
 impl Render for AeraApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(focus) = self.pending_focus.take() {
+            window.focus(&focus, cx);
+        }
         for id in PanelId::ALL {
             let content = self.workspace.panel(id).content;
             if content == Some(PanelContent::Agent) && self.agent_panels[id.index()].is_none() {
@@ -5634,6 +6534,29 @@ impl Render for AeraApp {
             {
                 let entity = self.create_terminal_entity(cx);
                 self.terminal_panels[id.index()] = Some(entity);
+            }
+        }
+        for id in PanelId::ALL {
+            if self.workspace.panel(id).visible
+                && self.workspace.panel(id).content == Some(PanelContent::Editor)
+            {
+                let preview_focused = self.markdown_previews[id.index()]
+                    .as_ref()
+                    .is_some_and(|p| p.view.read(cx).is_focused(window));
+                let gs_focused = self.global_searches[id.index()].as_ref().is_some_and(|gs| {
+                    gs.active
+                        && (gs.query_input.focus_handle(cx).is_focused(window)
+                            || gs.include_input.focus_handle(cx).is_focused(window)
+                            || gs.exclude_input.focus_handle(cx).is_focused(window)
+                            || gs.view.focus_handle(cx).is_focused(window))
+                });
+                let editor_focused = self.editor_panels[id.index()]
+                    .as_ref()
+                    .is_some_and(|e| e.focus_handle(cx).is_focused(window));
+                if preview_focused || gs_focused || editor_focused {
+                    self.last_focused_editor_panel = Some(id);
+                    break;
+                }
             }
         }
 
@@ -5705,6 +6628,32 @@ impl Render for AeraApp {
             render_commit_context_menu(menu, self.theme, &callbacks)
         });
 
+        let file_context_menu_element = self.file_context_menu.as_ref().map(|menu| {
+            let app_dismiss = cx.entity().clone();
+            let app_editor = cx.entity().clone();
+            let app_preview = cx.entity().clone();
+            let callbacks = Rc::new(FileContextMenuCallbacks {
+                on_dismiss: Box::new(move |cx| {
+                    app_dismiss.update(cx, AeraApp::close_file_context_menu);
+                }),
+                on_open_editor: Box::new(move |full_path, rel_path, cx| {
+                    let full = full_path.to_path_buf();
+                    let rel = rel_path.to_string();
+                    app_editor.update(cx, |this, cx| {
+                        this.open_file_in_multibuffer(&full, &rel, cx);
+                    });
+                }),
+                on_preview_markdown: Box::new(move |full_path, rel_path, cx| {
+                    let full = full_path.to_path_buf();
+                    let rel = rel_path.to_string();
+                    app_preview.update(cx, |this, cx| {
+                        this.open_markdown_preview(full, rel, cx);
+                    });
+                }),
+            });
+            render_file_context_menu(menu, self.theme, &callbacks)
+        });
+
         div()
             .id("aera-root")
             .relative()
@@ -5747,6 +6696,9 @@ impl Render for AeraApp {
                             window.focus(&this.focus_handle, cx);
                         }
                         cx.stop_propagation();
+                    } else if this.file_context_menu.is_some() {
+                        this.close_file_context_menu(cx);
+                        cx.stop_propagation();
                     } else if this.history.context_menu.is_some() {
                         this.close_commit_context_menu(cx);
                         cx.stop_propagation();
@@ -5777,6 +6729,16 @@ impl Render for AeraApp {
                             this.toggle_settings_search(window, cx);
                         } else {
                             this.clear_settings_search(Some(window), cx);
+                        }
+                    } else if let Some(panel_id) = this.focused_markdown_preview_panel(window, cx)
+                        && let Some(preview) = &this.markdown_previews[panel_id.index()]
+                    {
+                        if preview.view.read(cx).is_search_open() {
+                            preview
+                                .view
+                                .update(cx, |v, cx| v.close_search(Some(window), cx));
+                        } else {
+                            this.close_markdown_preview_in_panel(panel_id, Some(window), cx);
                         }
                     }
                 }
@@ -5809,6 +6771,9 @@ impl Render for AeraApp {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_or_focus_settings_panel(Some(window), cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleMarkdownPreview, window, cx| {
+                this.toggle_markdown_preview(Some(window), cx);
+            }))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(
                 MouseButton::Left,
@@ -5829,6 +6794,7 @@ impl Render for AeraApp {
             })
             .when_some(popover_element, gpui::ParentElement::child)
             .when_some(context_menu_element, gpui::ParentElement::child)
+            .when_some(file_context_menu_element, gpui::ParentElement::child)
             .when_some(self.image_viewer.as_ref(), |root, viewer| {
                 root.child(viewer.clone())
             })
@@ -5839,6 +6805,7 @@ impl Render for AeraApp {
 struct FileRowVisuals {
     git_status: Option<GitChangeStatus>,
     is_open: bool,
+    is_previewed: bool,
     is_selected: bool,
     is_searching: bool,
 }
@@ -5936,11 +6903,12 @@ fn render_file_row_label(
 }
 
 fn render_file_tree_row(
+    panel_id: PanelId,
     row_idx: usize,
     row: &VisibleFileRow,
     rel_path: String,
     visuals: FileRowVisuals,
-    theme: &Theme,
+    theme: &'static Theme,
     app_handle: Entity<AeraApp>,
 ) -> gpui::Div {
     let hover_bg = theme.row_hover_bg();
@@ -5983,10 +6951,24 @@ fn render_file_tree_row(
         .flatten();
     let full_path = row.entry.full_path.clone();
     let name = row.entry.name.clone();
+    let can_preview_md = !is_dir && is_markdown_path(&name);
+    let ctx_app = app_handle.clone();
+    let ctx_full_path = full_path.clone();
+    let ctx_rel_path = rel_path.clone();
+    let preview_app = app_handle.clone();
+    let preview_full_path = full_path.clone();
+    let preview_rel_path = rel_path.clone();
+    let preview_selector = format!("file-tree-preview-{rel_path}");
+    let eye_color = if visuals.is_previewed {
+        theme.accent
+    } else {
+        theme.gutter_foreground.alpha(0.75)
+    };
+    let row_item_id = panel_id.index() * 100_000 + row_idx;
 
     div().w_full().px(px(4.0)).child(
         div()
-            .id(("file-tree-row", row_idx))
+            .id(("file-tree-row", row_item_id))
             .h(px(26.0))
             .w_full()
             .px(px(6.0))
@@ -6018,11 +7000,69 @@ fn render_file_tree_row(
                     )),
             )
             .when(
-                !is_dir && (visuals.is_open || visuals.git_status.is_some()),
-                |el| el.child(render_file_row_badges(visuals, theme)),
+                can_preview_md || (!is_dir && (visuals.is_open || visuals.git_status.is_some())),
+                |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(can_preview_md, |trailing| {
+                                trailing.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .debug_selector(move || preview_selector.clone())
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            IconButton::new(
+                                                ("file-tree-preview", row_item_id),
+                                                Icon::Eye,
+                                                eye_color,
+                                                theme,
+                                                move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    preview_app.update(cx, |this, cx| {
+                                                        this.close_file_context_menu(cx);
+                                                        this.open_markdown_preview(
+                                                            preview_full_path.clone(),
+                                                            preview_rel_path.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )
+                                            .icon_size(13.0)
+                                            .frame(20.0, 20.0, 4.0)
+                                            .tooltip("Preview Markdown", theme),
+                                        ),
+                                )
+                            })
+                            .when(
+                                !is_dir && (visuals.is_open || visuals.git_status.is_some()),
+                                |trailing| trailing.child(render_file_row_badges(visuals, theme)),
+                            ),
+                    )
+                },
             )
+            .when(can_preview_md, |el| {
+                el.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                    cx.stop_propagation();
+                    ctx_app.update(cx, |this, cx| {
+                        this.open_file_context_menu(
+                            ctx_full_path.clone(),
+                            ctx_rel_path.clone(),
+                            ev.position,
+                            cx,
+                        );
+                    });
+                })
+            })
             .on_click(move |_, _, cx| {
                 app_handle.update(cx, |this, cx| {
+                    this.close_file_context_menu(cx);
                     if is_dir {
                         this.toggle_files_dir(&full_path, cx);
                     } else {
@@ -6066,7 +7106,6 @@ fn render_uniform_scrollbar_overlay(
     .inset_0()
     .into_any_element()
 }
-
 
 fn preserve_manual_files_on_snapshot(
     old_multi_buffer: &MultiBuffer,
@@ -6189,5 +7228,429 @@ mod tests {
 
         assert!(compute_vertical_thumb(f32::NAN, 100.0, 0.0).is_none());
         assert!(compute_vertical_thumb(200.0, f32::NAN, 0.0).is_none());
+    }
+
+    #[gpui::test]
+    fn markdown_preview_end_to_end_toggle_watcher_and_escape(cx: &mut gpui::TestAppContext) {
+        use super::{AeraApp, PanelContent, RepoWatchEvent, init};
+        use aera_multibuffer::{Buffer, Excerpt, FileDiffStatus};
+        use gpui::Focusable as _;
+
+        cx.update(init);
+
+        let dir = std::env::temp_dir().join(format!(
+            "aera-app-md-preview-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let md_file = dir.join("README.md");
+        std::fs::write(&md_file, "# Initial Title\n\nBody text.\n").expect("write md");
+
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+
+            let buf = Buffer::new(
+                "README.md",
+                vec!["# Initial Title".into(), String::new(), "Body text.".into()],
+                1,
+                0,
+                0,
+            );
+            let bid = app.multi_buffer.add_buffer(buf);
+            app.multi_buffer.add_excerpt(Excerpt::new(
+                bid,
+                "README.md",
+                FileDiffStatus::Modified,
+                0..3,
+                None,
+                true,
+            ));
+            app.manually_opened_files.insert("README.md".to_string());
+            app.refresh_display_map(cx);
+            app.ensure_editor_panel_visible(cx);
+            app
+        });
+
+        cx.run_until_parked();
+
+        // Trigger preview request from the active MultiBufferView (as eye icon click does).
+        let editor = app.read_with(cx, |app, _| {
+            super::PanelId::ALL
+                .into_iter()
+                .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+                .and_then(|id| app.editor_panels[id.index()].clone())
+                .expect("editor panel")
+        });
+
+        editor.update(cx, |mb, cx| {
+            mb.request_preview_markdown("README.md".to_string(), cx);
+        });
+        cx.run_until_parked();
+
+        let preview_panel = app.read_with(cx, |app, _| {
+            super::PanelId::ALL
+                .into_iter()
+                .find(|&id| {
+                    app.markdown_previews[id.index()]
+                        .as_ref()
+                        .is_some_and(|p| p.rel_path == "README.md")
+                })
+                .expect("active preview panel")
+        });
+
+        // Verify live file watcher reloads updated markdown content on disk.
+        std::fs::write(&md_file, "# Updated Title\n\nFresh content.\n").expect("update md");
+        app.update(cx, |app, cx| {
+            app.handle_repo_watch_event(
+                RepoWatchEvent::FilesChanged(vec!["README.md".to_string()]),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        app.update(cx, |app, cx| {
+            let pv = app.markdown_previews[preview_panel.index()]
+                .as_ref()
+                .expect("active preview")
+                .view
+                .clone();
+            pv.update(cx, |v, cx| {
+                v.set_search_query("Updated".to_string(), cx);
+                assert_eq!(v.search_match_count(), 1);
+                v.set_search_query(String::new(), cx);
+            });
+        });
+
+        // Toggle back to editor via Cmd+E, then toggle back to preview via Cmd+E.
+        cx.update(|window, cx| {
+            let focus = app.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("cmd-e");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| {
+            app.markdown_previews[preview_panel.index()].is_none()
+        }));
+
+        cx.simulate_keystrokes("cmd-e");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| {
+            app.markdown_previews[preview_panel.index()].is_some()
+        }));
+
+        // Escape dismisses preview when no search/selection is active.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| {
+            app.markdown_previews[preview_panel.index()].is_none()
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext) {
+        use super::{AeraApp, PanelContent, PanelId, init};
+        use aera_multibuffer::{Buffer, Excerpt, FileDiffStatus};
+        use gpui::Focusable as _;
+
+        cx.update(init);
+
+        let dir = std::env::temp_dir().join(format!(
+            "aera-app-two-md-panels-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("ONE.md"), "# First Document\n\nAlpha text.\n").expect("one");
+        std::fs::write(dir.join("TWO.md"), "# Second Document\n\nBeta text.\n").expect("two");
+
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+
+            for (name, body) in [("ONE.md", "Alpha text."), ("TWO.md", "Beta text.")] {
+                let buf = Buffer::new(name, vec![format!("# {name}"), body.into()], 1, 0, 0);
+                let bid = app.multi_buffer.add_buffer(buf);
+                app.multi_buffer.add_excerpt(Excerpt::new(
+                    bid,
+                    name,
+                    FileDiffStatus::Modified,
+                    0..2,
+                    None,
+                    true,
+                ));
+                app.manually_opened_files.insert(name.to_string());
+            }
+            app.refresh_display_map(cx);
+            app.workspace
+                .select_content(PanelId::Center, PanelContent::Editor);
+            app.workspace
+                .select_content(PanelId::Right, PanelContent::Editor);
+            if !app.workspace.panel(PanelId::Center).visible {
+                app.workspace.toggle(PanelId::Center);
+            }
+            if !app.workspace.panel(PanelId::Right).visible {
+                app.workspace.toggle(PanelId::Right);
+            }
+            let center_editor = app.create_editor_entity(cx);
+            let right_editor = app.create_editor_entity(cx);
+            app.editor_panels[PanelId::Center.index()] = Some(center_editor);
+            app.editor_panels[PanelId::Right.index()] = Some(right_editor);
+            app
+        });
+
+        cx.run_until_parked();
+
+        // Request different markdown previews from Center and Right editors independently.
+        let (center_editor, right_editor) = app.read_with(cx, |app, _| {
+            (
+                app.editor_panels[PanelId::Center.index()]
+                    .clone()
+                    .expect("center editor"),
+                app.editor_panels[PanelId::Right.index()]
+                    .clone()
+                    .expect("right editor"),
+            )
+        });
+
+        center_editor.update(cx, |mb, cx| {
+            mb.request_preview_markdown("ONE.md".to_string(), cx);
+        });
+        cx.run_until_parked();
+
+        right_editor.update(cx, |mb, cx| {
+            mb.request_preview_markdown("TWO.md".to_string(), cx);
+        });
+        cx.run_until_parked();
+
+        let (center_pv, right_pv) = app.read_with(cx, |app, _| {
+            let p1 = app.markdown_previews[PanelId::Center.index()]
+                .as_ref()
+                .expect("center preview");
+            let p2 = app.markdown_previews[PanelId::Right.index()]
+                .as_ref()
+                .expect("right preview");
+            assert_eq!(p1.rel_path, "ONE.md");
+            assert_eq!(p2.rel_path, "TWO.md");
+            assert_ne!(p1.view, p2.view);
+            (p1.view.clone(), p2.view.clone())
+        });
+
+        // Focusing Right preview and opening search (Cmd+F) must not open search in Center.
+        cx.update(|window, cx| {
+            let focus = right_pv.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("cmd-f");
+        cx.run_until_parked();
+        assert!(right_pv.read_with(cx, |v, _| v.is_search_open()));
+        assert!(!center_pv.read_with(cx, |v, _| v.is_search_open()));
+
+        // Escape closes Right's search bar without closing either preview.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!right_pv.read_with(cx, |v, _| v.is_search_open()));
+        assert!(app.read_with(cx, |app, _| {
+            app.markdown_previews[PanelId::Center.index()].is_some()
+                && app.markdown_previews[PanelId::Right.index()].is_some()
+        }));
+
+        // Cmd+E while focused on Right closes only Right preview, keeping Center open.
+        cx.simulate_keystrokes("cmd-e");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| {
+            app.markdown_previews[PanelId::Center.index()].is_some()
+                && app.markdown_previews[PanelId::Right.index()].is_none()
+        }));
+
+        // Opening a non-markdown or another file in Right via target_editor_panel does not close Center preview.
+        std::fs::write(dir.join("THREE.md"), "# Third Document\n").expect("three");
+        app.update(cx, |app, cx| {
+            app.open_file_in_multibuffer(&dir.join("THREE.md"), "THREE.md", cx);
+        });
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| {
+            app.markdown_previews[PanelId::Center.index()]
+                .as_ref()
+                .is_some_and(|p| p.rel_path == "ONE.md")
+                && app.markdown_previews[PanelId::Right.index()].is_none()
+        }));
+
+        // Focusing Center preview and pressing Escape closes only Center preview.
+        cx.update(|window, cx| {
+            let focus = center_pv.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| {
+            app.markdown_previews[PanelId::Center.index()].is_none()
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn files_tree_eye_button_opens_markdown_preview(cx: &mut gpui::TestAppContext) {
+        use super::{AeraApp, PanelContent, PanelId, init};
+        use crate::files::load_directories_batch;
+
+        cx.update(init);
+
+        let dir = std::env::temp_dir().join(format!(
+            "aera-app-files-eye-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("README.md"), "# From Files\n\nPreview body.\n").expect("md");
+        std::fs::write(dir.join("main.rs"), "fn main() {}\n").expect("rs");
+
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+            let root_gen = app.files_tree.root_generation();
+            let loaded = load_directories_batch(vec![dir.clone()], Some(&dir));
+            app.files_tree.apply_loaded_dirs(root_gen, loaded);
+            app.workspace
+                .select_content(PanelId::Left, PanelContent::Files);
+            app.workspace
+                .select_content(PanelId::Center, PanelContent::Editor);
+            if !app.workspace.panel(PanelId::Left).visible {
+                app.workspace.toggle(PanelId::Left);
+            }
+            if !app.workspace.panel(PanelId::Center).visible {
+                app.workspace.toggle(PanelId::Center);
+            }
+            app
+        });
+
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let eye_bounds = cx
+            .debug_bounds("file-tree-preview-README.md")
+            .expect("eye button bounds for README.md");
+        assert!(cx.debug_bounds("file-tree-preview-main.rs").is_none());
+
+        cx.simulate_click(eye_bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(app.read_with(cx, |app, _| {
+            app.markdown_previews[PanelId::Center.index()]
+                .as_ref()
+                .is_some_and(|p| p.rel_path == "README.md")
+                && app.multi_buffer.excerpts.is_empty()
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn markdown_preview_reloads_on_watch_and_working_tree_events(cx: &mut gpui::TestAppContext) {
+        use super::{AeraApp, PanelId, init};
+        use crate::files::load_directories_batch;
+        use crate::watcher::RepoWatchEvent;
+
+        cx.update(init);
+
+        let dir = std::env::temp_dir().join(format!(
+            "aera-app-live-md-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let md_path = dir.join("LIVE.md");
+        std::fs::write(&md_path, "# First Version\n\nAlpha body.\n").expect("write initial");
+
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+            app.repo_root = None;
+            let root_gen = app.files_tree.root_generation();
+            let batch = load_directories_batch(vec![dir.clone()], Some(&dir));
+            app.files_tree.apply_loaded_dirs(root_gen, batch);
+            app.ensure_editor_panel_visible(cx);
+            app.open_markdown_preview(md_path.clone(), "LIVE.md".to_string(), cx);
+            app
+        });
+
+        cx.run_until_parked();
+        let pv = app.read_with(cx, |app, _| {
+            app.markdown_previews[PanelId::Center.index()]
+                .as_ref()
+                .expect("preview installed")
+                .view
+                .clone()
+        });
+
+        let preview_contains = |cx: &mut gpui::VisualTestContext, needle: &str| -> bool {
+            let mut found = false;
+            pv.update(cx, |v, cx| {
+                v.set_search_query(needle.to_string(), cx);
+                found = v.search_match_count() == 1;
+                v.set_search_query(String::new(), cx);
+            });
+            found
+        };
+
+        assert!(preview_contains(cx, "Alpha"));
+
+        // 1. Non-git project: RepoWatchEvent::FilesChanged must refresh preview.
+        std::fs::write(&md_path, "# Second Version\n\nBravo body.\n").expect("write bravo");
+        app.update(cx, |app, cx| {
+            app.handle_repo_watch_event(RepoWatchEvent::FilesChanged(vec!["LIVE.md".into()]), cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            preview_contains(cx, "Bravo"),
+            "expected preview to reload on FilesChanged in non-git workspace"
+        );
+
+        // 2. Normalized relative path (`./LIVE.md`) must match too.
+        std::fs::write(&md_path, "# Third Version\n\nCharlie body.\n").expect("write charlie");
+        app.update(cx, |app, cx| {
+            app.handle_repo_watch_event(RepoWatchEvent::FilesChanged(vec!["./LIVE.md".into()]), cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            preview_contains(cx, "Charlie"),
+            "expected preview to reload on normalized ./LIVE.md FilesChanged"
+        );
+
+        // 3. Atomic write + rename followed by WorkingTreeChanged (agent edit).
+        let tmp_path = dir.join(".LIVE.md.tmp");
+        std::fs::write(&tmp_path, "# Fourth Version\n\nDelta body.\n").expect("write tmp");
+        std::fs::rename(&tmp_path, &md_path).expect("atomic rename");
+        app.update(cx, |app, cx| {
+            app.agent_store
+                .update(cx, |_, cx| cx.emit(aera_agent_chat::WorkingTreeChanged));
+        });
+        cx.run_until_parked();
+        assert!(
+            preview_contains(cx, "Delta"),
+            "expected preview to reload on WorkingTreeChanged"
+        );
+
+        // 4. Re-opening the same previewed file refreshes content from disk.
+        std::fs::write(&md_path, "# Fifth Version\n\nEcho body.\n").expect("write echo");
+        app.update(cx, |app, cx| {
+            app.open_markdown_preview(md_path.clone(), "LIVE.md".to_string(), cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            preview_contains(cx, "Echo"),
+            "expected re-opening preview to refresh disk content"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

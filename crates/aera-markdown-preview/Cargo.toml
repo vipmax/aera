@@ -1,0 +1,35 @@
+[package]
+name = "aera-markdown-preview"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Reusable GPUI Markdown preview component with GFM parsing, syntax highlighting, search, and selection"
+publish = false
+
+[dependencies]
+gpui = { workspace = true }
+aera-multibuffer = { workspace = true }
+pulldown-cmark = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+type_complexity = "allow"
+struct_field_names = "allow"
+unreadable_literal = "allow"

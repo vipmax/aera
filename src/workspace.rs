@@ -5,7 +5,7 @@
 //! rendering, so every behaviour here is covered by unit tests.
 
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{Bounds, Pixels, UniformListScrollHandle};
@@ -99,6 +99,7 @@ struct DragState {
 pub struct Workspace {
     panels: [PanelState; 3],
     drag: Option<DragState>,
+    db_path: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -219,21 +220,21 @@ impl Workspace {
         Self::load_from(&path)
     }
 
-    /// Persists the workspace state into `~/aera/aera.db`.
+    /// Persists the workspace state into its attached database (typically `~/aera/aera.db`).
+    /// No-op for an unattached [`Workspace::default`].
     pub fn save(&self) {
-        if let Some(path) = default_db_path() {
-            let _ = self.save_to(&path);
+        if let Some(path) = &self.db_path {
+            let _ = self.save_to(path);
         }
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(db) = Database::open(path) else {
-            return Self::default();
-        };
-        let Ok(Some(panels)) = db.load_panels() else {
-            return Self::default();
-        };
-        Self::from_saved(panels)
+        let mut workspace = Database::open(path)
+            .ok()
+            .and_then(|db| db.load_panels().ok().flatten())
+            .map_or_else(Self::default, Self::from_saved);
+        workspace.db_path = Some(path.to_path_buf());
+        workspace
     }
 
     pub fn save_to(&self, path: &Path) -> rusqlite::Result<()> {
@@ -477,5 +478,32 @@ mod tests {
         assert_eq!(loaded.panel(PanelId::Left).width, MIN_SIDE_WIDTH);
         assert_eq!(loaded.panel(PanelId::Center).width, DEFAULT_SIDE_WIDTH);
         assert_eq!(loaded.panel(PanelId::Right).width, 320.0);
+    }
+
+    #[test]
+    fn save_persists_only_to_attached_db_path() {
+        let dir = std::env::temp_dir().join(format!("aera-ws-attached-{}", std::process::id()));
+        let path = dir.join("aera.db");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Unattached default workspace must be a no-op on `save()`.
+        let mut unattached = Workspace::default();
+        assert!(unattached.db_path.is_none());
+        unattached.select_content(PanelId::Center, PanelContent::Editor);
+        unattached.save();
+
+        // Attached workspace persists changes made after loading (even when DB didn't exist yet).
+        let mut attached = Workspace::load_from(&path);
+        assert_eq!(attached.db_path.as_deref(), Some(path.as_path()));
+        attached.select_content(PanelId::Left, PanelContent::Agent);
+        attached.save();
+
+        let reloaded = Workspace::load_from(&path);
+        assert_eq!(
+            reloaded.panel(PanelId::Left).content,
+            Some(PanelContent::Agent)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

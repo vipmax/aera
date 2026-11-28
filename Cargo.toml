@@ -17,6 +17,7 @@ agent-client-protocol = { version = "5.5.1", features = ["process"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 aera-agent-chat = { path = "crates/aera-agent-chat" }
 aera-file-icons = { path = "crates/aera-file-icons" }
+aera-markdown-preview = { path = "crates/aera-markdown-preview" }
 aera-multibuffer = { path = "crates/aera-multibuffer" }
 aera-terminal = { path = "crates/aera-terminal" }
 
@@ -38,10 +39,18 @@ flate2 = "1"
 sha2 = "0.10"
 aera-agent-chat = { workspace = true }
 aera-file-icons = { workspace = true }
+aera-markdown-preview = { workspace = true }
 aera-multibuffer = { workspace = true }
 aera-terminal = { workspace = true }
 notify = "8"
 async-channel = "2.5"
+anyhow = "1"
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

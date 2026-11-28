@@ -5254,3 +5254,181 @@ fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
         assert!(v.image_viewer.is_some());
     });
 }
+
+#[gpui::test]
+fn test_inline_image_zoom_pill_auto_hides_after_one_second(cx: &mut TestAppContext) {
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
+        v
+    });
+
+    let img = image::RgbaImage::from_pixel(640, 480, image::Rgba([60, 140, 220, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+
+    // Seed one submitted chat image and one prompt-input image.
+    let (chat_img_id, prompt_img_id) = cx.update(|window, cx| {
+        let res = view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+            });
+            v.submit_input(cx);
+            let chat_img_id = v
+                .model
+                .items
+                .iter()
+                .rev()
+                .find(|b| b.kind == crate::model::BlockKind::Image)
+                .expect("chat image item")
+                .id;
+            let prompt_img_id = v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+                input.images()[0].id
+            });
+            (chat_img_id, prompt_img_id)
+        });
+        window.draw(cx).clear(cx);
+        res
+    });
+
+    let (chat_bounds, prompt_bounds) = cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let bounds = crate::text_input::take_recorded_image_bounds();
+        assert_eq!(
+            bounds.len(),
+            2,
+            "expected chat image and prompt image bounds"
+        );
+        (bounds[0], bounds[1])
+    });
+
+    view.read_with(cx, |v, cx| {
+        assert!(!v.inline_image_zoom_pill_visible(chat_img_id));
+        assert!(
+            !v.input_state
+                .read(cx)
+                .image_zoom_pill_visible(prompt_img_id)
+        );
+    });
+
+    // 1. Pinch-to-zoom shows the pill immediately on both images.
+    cx.simulate_event(gpui::PinchEvent {
+        position: chat_bounds.center(),
+        delta: 0.12,
+        modifiers: gpui::Modifiers::default(),
+        phase: gpui::TouchPhase::Moved,
+    });
+    cx.simulate_event(gpui::PinchEvent {
+        position: prompt_bounds.center(),
+        delta: 0.12,
+        modifiers: gpui::Modifiers::default(),
+        phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    let (chat_bounds_after, prompt_bounds_after) = cx.update(|window, cx| {
+        crate::text_input::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let bounds = crate::text_input::take_recorded_image_bounds();
+        assert_eq!(bounds.len(), 2);
+        (bounds[0], bounds[1])
+    });
+    view.read_with(cx, |v, cx| {
+        assert!(v.inline_image_zoom(chat_img_id) > 1.1);
+        assert!(v.inline_image_zoom_pill_visible(chat_img_id));
+        assert!(v.input_state.read(cx).image_zoom(prompt_img_id) > 1.1);
+        assert!(
+            v.input_state
+                .read(cx)
+                .image_zoom_pill_visible(prompt_img_id)
+        );
+    });
+
+    // 2. Before 1 second elapses (800ms), both pills remain visible.
+    cx.executor().advance_clock(Duration::from_millis(800));
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        assert!(v.inline_image_zoom_pill_visible(chat_img_id));
+        assert!(
+            v.input_state
+                .read(cx)
+                .image_zoom_pill_visible(prompt_img_id)
+        );
+    });
+
+    // 3. Another zoom resets the 1-second timer: 500ms later (1300ms after first zoom) still visible.
+    cx.simulate_event(gpui::PinchEvent {
+        position: chat_bounds_after.center(),
+        delta: 0.1,
+        modifiers: gpui::Modifiers::default(),
+        phase: gpui::TouchPhase::Moved,
+    });
+    cx.simulate_event(gpui::PinchEvent {
+        position: prompt_bounds_after.center(),
+        delta: 0.1,
+        modifiers: gpui::Modifiers::default(),
+        phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        assert!(v.inline_image_zoom_pill_visible(chat_img_id));
+        assert!(
+            v.input_state
+                .read(cx)
+                .image_zoom_pill_visible(prompt_img_id)
+        );
+    });
+
+    // 4. After 1 second without further zooming (+600ms => 1100ms since last zoom), pills hide while zoom stays applied.
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        assert!(v.inline_image_zoom(chat_img_id) > 1.18);
+        assert!(!v.inline_image_zoom_pill_visible(chat_img_id));
+        assert!(v.input_state.read(cx).image_zoom(prompt_img_id) > 1.18);
+        assert!(
+            !v.input_state
+                .read(cx)
+                .image_zoom_pill_visible(prompt_img_id)
+        );
+    });
+
+    // 5. Explicit reset clears zoom and hides pill immediately.
+    view.update(cx, |v, cx| {
+        v.zoom_inline_image_by(chat_img_id, 1.1, 0.0, cx);
+        assert!(v.inline_image_zoom_pill_visible(chat_img_id));
+        v.reset_inline_image_zoom(chat_img_id, cx);
+        assert!(!v.inline_image_zoom_pill_visible(chat_img_id));
+        assert!((v.inline_image_zoom(chat_img_id) - 1.0).abs() < 0.001);
+
+        v.input_state.update(cx, |input, cx| {
+            input.zoom_image_by(prompt_img_id, 1.1, 0.0, cx);
+            assert!(input.image_zoom_pill_visible(prompt_img_id));
+            input.reset_image_zoom(prompt_img_id, cx);
+            assert!(!input.image_zoom_pill_visible(prompt_img_id));
+            assert!((input.image_zoom(prompt_img_id) - 1.0).abs() < 0.001);
+        });
+    });
+}

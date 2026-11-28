@@ -741,7 +741,6 @@ fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
     Some((old_start, new_start))
 }
 
-
 /// Git-backed implementation of [`aera_agent_chat::TurnDiffBackend`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GitTurnDiffBackend;
@@ -904,7 +903,13 @@ fn parse_porcelain_v2_status(status_bytes: &[u8]) -> (Option<String>, bool, Vec<
 fn list_untracked_files(working_dir: &Path) -> Option<Vec<String>> {
     let bytes = run_git_bytes(
         working_dir,
-        &["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+        ],
         &[0],
     )?;
     Some(parse_porcelain_v2_status(&bytes).2)
@@ -915,7 +920,13 @@ fn capture_pre_turn_snapshot(working_dir: &Path) -> Option<PreTurnGitSnapshot> {
     let working_dir = repo_root.as_path();
     let status_bytes = run_git_bytes(
         working_dir,
-        &["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+        ],
         &[0],
     )?;
 
@@ -940,11 +951,17 @@ fn capture_pre_turn_snapshot(working_dir: &Path) -> Option<PreTurnGitSnapshot> {
                 .or_else(|| head_oid.clone());
                 (Some(stash), idx_hash)
             }
-            Some(_) => (head_oid.clone().or_else(|| Some("HEAD".to_string())), head_oid),
+            Some(_) => (
+                head_oid.clone().or_else(|| Some("HEAD".to_string())),
+                head_oid,
+            ),
             None => (None, head_oid),
         }
     } else {
-        (Some(head_oid.clone().unwrap_or_else(|| "HEAD".to_string())), head_oid)
+        (
+            Some(head_oid.clone().unwrap_or_else(|| "HEAD".to_string())),
+            head_oid,
+        )
     };
 
     let mut blob_hashes = std::collections::BTreeMap::new();
@@ -1194,11 +1211,16 @@ fn compute_turn_summary(
             if status_char == 'A' && snapshot.untracked_files.contains(&path) {
                 let full_path = working_dir.join(&path);
                 let current_ms = file_mtime_ms(&full_path).unwrap_or(0);
-                let old_ms = snapshot.untracked_mod_times_ms.get(&path).copied().unwrap_or(0);
+                let old_ms = snapshot
+                    .untracked_mod_times_ms
+                    .get(&path)
+                    .copied()
+                    .unwrap_or(0);
                 let mut was_modified = current_ms > old_ms.saturating_add(500);
                 if !was_modified
                     && let Some(old_sha) = snapshot.untracked_blob_hashes.get(&path)
-                    && let Some(new_sha) = run_git_string(working_dir, &["hash-object", "--", &path])
+                    && let Some(new_sha) =
+                        run_git_string(working_dir, &["hash-object", "--", &path])
                 {
                     was_modified = new_sha != *old_sha;
                 }
@@ -1273,7 +1295,11 @@ fn compute_turn_summary(
                 });
             } else if let Some(old_sha) = snapshot.untracked_blob_hashes.get(path) {
                 let current_ms = file_mtime_ms(&full_path).unwrap_or(0);
-                let old_ms = snapshot.untracked_mod_times_ms.get(path).copied().unwrap_or(0);
+                let old_ms = snapshot
+                    .untracked_mod_times_ms
+                    .get(path)
+                    .copied()
+                    .unwrap_or(0);
                 let mut changed = current_ms > old_ms.saturating_add(500);
                 if !changed
                     && let Some(new_sha) = run_git_string(working_dir, &["hash-object", "--", path])
@@ -1402,8 +1428,7 @@ fn remove_empty_parent_dirs(file_path: &Path, root: &Path) {
         if dir_canon == root_canon || !dir_canon.starts_with(&root_canon) {
             break;
         }
-        let is_empty = std::fs::read_dir(&dir)
-            .is_ok_and(|mut entries| entries.next().is_none());
+        let is_empty = std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none());
         if !is_empty || std::fs::remove_dir(&dir).is_err() {
             break;
         }
@@ -1576,8 +1601,12 @@ fn revert_turn_with_git(
 
     if has_tracked_to_restore {
         let base_tree_ref = format!("{base_ref}^{{tree}}");
-        if run_git_bytes(&resolved_root, &["rev-parse", "--verify", "-q", &base_tree_ref], &[0])
-            .is_none()
+        if run_git_bytes(
+            &resolved_root,
+            &["rev-parse", "--verify", "-q", &base_tree_ref],
+            &[0],
+        )
+        .is_none()
         {
             return false;
         }
@@ -1717,8 +1746,7 @@ fn restore_turn_with_git(
         .modified_files
         .iter()
         .filter(|p| {
-            !state.created_files.contains(*p)
-                && !state.pre_turn_untracked_blobs.contains_key(*p)
+            !state.created_files.contains(*p) && !state.pre_turn_untracked_blobs.contains_key(*p)
         })
         .cloned()
         .collect();
@@ -1726,8 +1754,7 @@ fn restore_turn_with_git(
     let mut tracked_patch_fallback: Option<String> = None;
     if !tracked_modified.is_empty() {
         let post_exists = state.post_turn_commit_hash.as_deref().is_some_and(|h| {
-            !h.is_empty()
-                && run_git_bytes(&resolved_root, &["cat-file", "-e", h], &[0]).is_some()
+            !h.is_empty() && run_git_bytes(&resolved_root, &["cat-file", "-e", h], &[0]).is_some()
         });
         if !post_exists {
             let Some(raw_diff) = summary.raw_diff.as_deref() else {
@@ -1930,8 +1957,12 @@ fn restore_checkpoint_with_git(working_dir: &Path, snapshot: &PreTurnGitSnapshot
         return false;
     };
     let tree_ref = format!("{base_ref}^{{tree}}");
-    let has_base_tree =
-        run_git_bytes(&resolved_root, &["rev-parse", "--verify", "-q", &tree_ref], &[0]).is_some();
+    let has_base_tree = run_git_bytes(
+        &resolved_root,
+        &["rev-parse", "--verify", "-q", &tree_ref],
+        &[0],
+    )
+    .is_some();
     if !has_base_tree && base_ref != "HEAD" {
         return false;
     }
@@ -1949,7 +1980,12 @@ fn restore_checkpoint_with_git(working_dir: &Path, snapshot: &PreTurnGitSnapshot
     }
 
     if has_base_tree {
-        if run_git_bytes(&resolved_root, &["read-tree", "--reset", "-u", base_ref], &[0]).is_none()
+        if run_git_bytes(
+            &resolved_root,
+            &["read-tree", "--reset", "-u", base_ref],
+            &[0],
+        )
+        .is_none()
         {
             all_ok = false;
         } else if let Some(idx_hash) = snapshot
@@ -1958,9 +1994,14 @@ fn restore_checkpoint_with_git(working_dir: &Path, snapshot: &PreTurnGitSnapshot
             .filter(|h| !h.is_empty() && *h != base_ref)
         {
             let idx_tree = format!("{idx_hash}^{{tree}}");
-            if run_git_bytes(&resolved_root, &["rev-parse", "--verify", "-q", &idx_tree], &[0])
-                .is_some()
-                && run_git_bytes(&resolved_root, &["read-tree", "--reset", idx_hash], &[0]).is_none()
+            if run_git_bytes(
+                &resolved_root,
+                &["rev-parse", "--verify", "-q", &idx_tree],
+                &[0],
+            )
+            .is_some()
+                && run_git_bytes(&resolved_root, &["read-tree", "--reset", idx_hash], &[0])
+                    .is_none()
             {
                 all_ok = false;
             }
@@ -2125,8 +2166,11 @@ index 1234567..89abcdef 100644
         let backend = GitTurnDiffBackend;
         let snapshot = backend.capture_snapshot(&repo).expect("git snapshot");
 
-        std::fs::write(repo.join("tracked.txt"), "line1\npre-turn-dirty\nturn-added\n")
-            .expect("modify tracked");
+        std::fs::write(
+            repo.join("tracked.txt"),
+            "line1\npre-turn-dirty\nturn-added\n",
+        )
+        .expect("modify tracked");
         std::fs::write(repo.join("pre_untracked.txt"), "before\nafter\n")
             .expect("modify untracked");
         std::fs::create_dir_all(repo.join("nested/dir")).expect("mkdir nested");
@@ -2405,7 +2449,10 @@ index 1234567..89abcdef 100644
         assert!(!repo.join("extra/sub/temp.rs").exists());
         assert!(!repo.join("extra").exists());
         // Exact staging area must also match checkpoint (staged_file.txt staged, committed.txt unstaged).
-        assert_eq!(run(&["diff", "--cached", "--name-only"]).trim(), "staged_file.txt");
+        assert_eq!(
+            run(&["diff", "--cached", "--name-only"]).trim(),
+            "staged_file.txt"
+        );
 
         // Undo Restore must bring back the post-turn state cleanly.
         assert!(backend.restore_checkpoint(&repo, &pre_restore_json));
@@ -2467,14 +2514,19 @@ staged_file.txt"
         std::fs::write(subdir.join("main.rs"), "fn a() {}\nfn b() {}\n").expect("modify");
         std::fs::write(subdir.join("extra.rs"), "pub fn x() {}\n").expect("create");
 
-        let mut summary = backend.compute_summary(&subdir, &snapshot).expect("summary");
+        let mut summary = backend
+            .compute_summary(&subdir, &snapshot)
+            .expect("summary");
         let paths: Vec<&str> = summary.files.iter().map(|f| f.path.as_str()).collect();
         assert!(paths.contains(&"packages/app/main.rs"));
         assert!(paths.contains(&"packages/app/extra.rs"));
 
         assert!(backend.revert_turn(Some(&subdir), &mut summary));
         assert!(summary.is_reverted);
-        assert_eq!(std::fs::read_to_string(subdir.join("main.rs")).expect("read main.rs"), "fn a() {}\n");
+        assert_eq!(
+            std::fs::read_to_string(subdir.join("main.rs")).expect("read main.rs"),
+            "fn a() {}\n"
+        );
         assert!(!subdir.join("extra.rs").exists());
 
         assert!(backend.restore_turn(Some(&subdir), &mut summary));
@@ -2486,14 +2538,18 @@ staged_file.txt"
         assert!(subdir.join("extra.rs").exists());
 
         assert!(backend.restore_checkpoint(&subdir, &cp));
-        assert_eq!(std::fs::read_to_string(subdir.join("main.rs")).expect("read main.rs"), "fn a() {}\n");
+        assert_eq!(
+            std::fs::read_to_string(subdir.join("main.rs")).expect("read main.rs"),
+            "fn a() {}\n"
+        );
         assert!(!subdir.join("extra.rs").exists());
 
         let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
-    fn revert_aborts_atomically_on_missing_base_ref_and_restore_handles_binary_with_pruned_post_hash() {
+    fn revert_aborts_atomically_on_missing_base_ref_and_restore_handles_binary_with_pruned_post_hash()
+     {
         use aera_agent_chat::TurnDiffBackend as _;
 
         let repo = std::env::temp_dir().join(format!(
@@ -2544,13 +2600,18 @@ staged_file.txt"
         assert!(backend.revert_turn(Some(&repo), &mut summary));
         assert!(!repo.join("image.bin").exists());
         let mut state = GitTurnState::from_summary(&summary);
-        state.post_turn_commit_hash =
-            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+        state.post_turn_commit_hash = Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
         state.save_into(&mut summary);
         assert!(backend.restore_turn(Some(&repo), &mut summary));
         assert!(!summary.is_reverted);
-        assert_eq!(std::fs::read_to_string(repo.join("tracked.txt")).expect("read tracked.txt"), "hello\nworld\n");
-        assert_eq!(std::fs::read(repo.join("image.bin")).expect("read image.bin"), bin_bytes);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tracked.txt")).expect("read tracked.txt"),
+            "hello\nworld\n"
+        );
+        assert_eq!(
+            std::fs::read(repo.join("image.bin")).expect("read image.bin"),
+            bin_bytes
+        );
 
         let _ = std::fs::remove_dir_all(&repo);
     }

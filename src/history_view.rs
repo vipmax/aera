@@ -494,7 +494,9 @@ pub fn render_history_row(
                             .text_size(px(10.0))
                             .text_color(theme.foreground.alpha(0.60))
                             .flex_shrink_0()
-                            .tooltip(move |_, cx| HistoryTooltip::new(count_tooltip.clone(), theme, cx))
+                            .tooltip(move |_, cx| {
+                                HistoryTooltip::new(count_tooltip.clone(), theme, cx)
+                            })
                             .child(count_label),
                     ),
             )
@@ -660,7 +662,9 @@ pub fn render_history_row(
                             .justify_center()
                             .cursor(CursorStyle::PointingHand)
                             .hover(|s| s.bg(theme.button_hover_bg()))
-                            .tooltip(move |_, cx| HistoryTooltip::new("View commit details", theme, cx))
+                            .tooltip(move |_, cx| {
+                                HistoryTooltip::new("View commit details", theme, cx)
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |ev, window, cx| {
                                 cx.stop_propagation();
@@ -1165,11 +1169,13 @@ pub fn render_commit_detail_popover(
                                                             .flex()
                                                             .items_center()
                                                             .gap(px(6.0))
-                                                            .child(aera_file_icons::render_file_icon(
-                                                                &file.path,
-                                                                12.0,
-                                                                theme.foreground.alpha(0.55),
-                                                            ))
+                                                            .child(
+                                                                aera_file_icons::render_file_icon(
+                                                                    &file.path,
+                                                                    12.0,
+                                                                    theme.foreground.alpha(0.55),
+                                                                ),
+                                                            )
                                                             .child(
                                                                 div()
                                                                     .text_size(px(11.0))
