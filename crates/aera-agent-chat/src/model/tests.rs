@@ -243,7 +243,7 @@ fn tiny_png_bytes() -> Vec<u8> {
 
 #[test]
 fn serialize_and_restore_preserves_image_blocks() {
-    use crate::text_input::InlineImage;
+    use crate::inline_image::InlineImage;
 
     let png = tiny_png_bytes();
     let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
@@ -283,7 +283,7 @@ fn serialize_and_restore_preserves_image_blocks() {
 
 #[test]
 fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed() {
-    use crate::text_input::InlineImage;
+    use crate::inline_image::InlineImage;
     use agent_client_protocol::v1::schema::{
         ContentBlock, ContentChunk, ImageContent, SessionId, TextContent,
     };

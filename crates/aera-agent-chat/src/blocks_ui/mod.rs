@@ -22,6 +22,12 @@ use crate::chat_view::{
     ReviewDiffsRequested, StickyAvatarState,
 };
 use crate::image_viewer::OpenImageViewerRequested;
+use crate::inline_image::{
+    INLINE_IMAGE_FALLBACK_SIZE, INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP,
+    build_inline_image_container, compute_inline_zoom_bounds, fit_inline_image_size,
+    inline_zoom_factor_from_pinch, inline_zoom_factor_from_scroll, render_inline_image_zoom_pill,
+    scaled_inline_image_size,
+};
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
 use crate::quote::{
     InlineQuoteDraft, compute_text_split_plan, extract_focused_quote, slice_highlights_for_segment,
@@ -30,12 +36,6 @@ use crate::quote::{
 use crate::selection::{
     ResolvedSelection, SelectableText, TrackQuoteBounds, TrackRowBounds,
     parse_markdown_inline_with_links_streaming_themed,
-};
-use crate::text_input::{
-    INLINE_IMAGE_FALLBACK_SIZE, INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP,
-    build_inline_image_container, compute_inline_zoom_bounds, fit_inline_image_size,
-    inline_zoom_factor_from_pinch, inline_zoom_factor_from_scroll, render_inline_image_zoom_pill,
-    scaled_inline_image_size,
 };
 use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 

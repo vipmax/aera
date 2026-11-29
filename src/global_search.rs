@@ -2,11 +2,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aera_agent_chat::text_input::{Down, Newline, PromptInput, Submit, Up};
 use aera_multibuffer::{
     DisplayMap, MultiBuffer, MultiBufferTheme, MultiBufferView, ProjectSearchQuery, search_project,
     update_project_search_files,
 };
+use aera_ui::TextInput;
+use aera_ui::text_input::{Down, Newline, Submit, Up};
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Styled, Subscription, Task, Window, div,
@@ -29,9 +30,9 @@ pub struct GlobalSearchState {
     pub total_files_matched: usize,
     pub regex_error: Option<String>,
     pub view: Entity<MultiBufferView>,
-    pub query_input: Entity<PromptInput>,
-    pub include_input: Entity<PromptInput>,
-    pub exclude_input: Entity<PromptInput>,
+    pub query_input: Entity<TextInput>,
+    pub include_input: Entity<TextInput>,
+    pub exclude_input: Entity<TextInput>,
     pub search_seq: u64,
     pub last_submitted_query: Option<ProjectSearchQuery>,
     pub search_task: Option<Task<()>>,
@@ -60,12 +61,11 @@ impl GlobalSearchState {
             MultiBufferView::new(dm, mb_theme, cx)
                 .with_file_icon_painter(Some(std::sync::Arc::new(aera_file_icons::paint_file_icon)))
         });
-        let query_input =
-            cx.new(|cx| PromptInput::new("Find in project...", cx).with_compact(true));
+        let query_input = cx.new(|cx| TextInput::new("Find in project...", cx).with_compact(true));
         let include_input =
-            cx.new(|cx| PromptInput::new("Include (e.g. *.rs, src/*)", cx).with_compact(true));
+            cx.new(|cx| TextInput::new("Include (e.g. *.rs, src/*)", cx).with_compact(true));
         let exclude_input =
-            cx.new(|cx| PromptInput::new("Exclude (e.g. *.lock)", cx).with_compact(true));
+            cx.new(|cx| TextInput::new("Exclude (e.g. *.lock)", cx).with_compact(true));
 
         let idx = panel_id.index();
         let sub_q = cx.observe(&query_input, move |this: &mut AeraApp, _, cx| {

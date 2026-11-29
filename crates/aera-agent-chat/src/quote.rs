@@ -7,8 +7,9 @@ use gpui::{
     Window,
 };
 
+use crate::inline_image::INLINE_IMAGE_MARKER;
 use crate::selection::{MarkdownLink, clamp_char_boundary};
-use crate::text_input::{INLINE_IMAGE_MARKER, PromptInput};
+use crate::text_input::PromptInput;
 
 const FOCUSED_MARKER_PREFIX: &str = "\n(Focused on: \"";
 const FOCUSED_MARKER_SUFFIX: &str = "\")";

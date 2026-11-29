@@ -17,6 +17,7 @@ mod chat_search;
 mod chat_selection;
 mod chat_view;
 mod image_viewer;
+mod inline_image;
 mod markdown;
 pub mod model;
 mod quote;
@@ -54,6 +55,7 @@ pub use turn_diff::{
 
 /// Registers the key bindings required by [`ChatView`] and [`TextInputState`].
 pub fn init(cx: &mut App) {
+    aera_ui::init(cx);
     text_input::bind_keys(cx);
     chat_view::bind_chat_keys(cx);
 }

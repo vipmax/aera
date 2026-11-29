@@ -35,6 +35,10 @@ use crate::chat_list::{ChatListState, chat_list};
 use crate::chat_search::{ChatSearchMatch, ChatSearchResults, ChatSearchState, recompute_matches};
 use crate::chat_selection::SelectionMode;
 use crate::image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested};
+use crate::inline_image::{
+    INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER, InlineImage, ZoomPillTimer,
+    fit_inline_image_size, step_inline_zoom,
+};
 use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp};
 use crate::quote::{
     InlineQuoteDraft, MultibufferQuoteTarget, OpenedTerminalInlineQuote,
@@ -48,9 +52,7 @@ use crate::selection::{
     RenderedTextBlock, clamp_char_boundary, plain_text_for_item,
 };
 use crate::text_input::{
-    Down, INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER, InlineImage, Newline,
-    OpenImageRequested, PromptInput, PromptPart, Submit, SubmitPrompt, Up, fit_inline_image_size,
-    step_inline_zoom,
+    Down, Newline, OpenImageRequested, PromptInput, PromptPart, Submit, SubmitPrompt, Up,
 };
 use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 use crate::turn_diff::{EditedFilesSummary, TurnCheckpoint, TurnDiffBackend, TurnDiffSnapshot};
@@ -266,7 +268,7 @@ pub(crate) struct ChatAvatarState {
 
 pub(crate) struct ChatUiOverlays {
     pub(crate) inline_image_zooms: HashMap<u64, f32>,
-    pub(crate) zoom_pill: crate::text_input::ZoomPillTimer,
+    pub(crate) zoom_pill: ZoomPillTimer,
     pub(crate) image_viewer: Option<Entity<ImageViewerModal>>,
     pub(crate) external_image_viewer: bool,
     pub(crate) image_viewer_sub: Option<Subscription>,
@@ -804,7 +806,7 @@ impl ChatView {
             },
             overlays: ChatUiOverlays {
                 inline_image_zooms: HashMap::new(),
-                zoom_pill: crate::text_input::ZoomPillTimer::default(),
+                zoom_pill: ZoomPillTimer::default(),
                 image_viewer: None,
                 external_image_viewer: false,
                 image_viewer_sub: None,

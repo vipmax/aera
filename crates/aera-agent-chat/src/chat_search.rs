@@ -1,6 +1,6 @@
 use crate::model::{BlockKind, ChatBlockItem};
 use crate::selection::{parse_markdown_inline_with_links, plain_text_for_item};
-use crate::text_input::PromptInput;
+use aera_ui::TextInput;
 use gpui::Entity;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ pub struct ChatSearchResults {
 #[derive(Debug)]
 pub struct ChatSearchState {
     pub open: bool,
-    pub input: Entity<PromptInput>,
+    pub input: Entity<TextInput>,
     pub results: Option<ChatSearchResults>,
     pub last_query: String,
     pub last_current_anchor: Option<(u64, usize)>,
@@ -31,7 +31,7 @@ pub struct ChatSearchState {
 }
 
 impl ChatSearchState {
-    pub fn new(input: Entity<PromptInput>) -> Self {
+    pub fn new(input: Entity<TextInput>) -> Self {
         Self {
             open: false,
             input,

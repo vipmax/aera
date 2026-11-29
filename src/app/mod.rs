@@ -9,7 +9,6 @@ use aera_agent_chat::{
     AgentPanel, AgentSessionStore, ChatTheme, OpenedTerminalInlineQuote, SavedAgentSession,
     SessionPersistenceCallbacks, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
     WorktreeOption,
-    text_input::{PromptInput, SubmitPrompt},
 };
 use aera_markdown_preview::{
     MarkdownPreviewEvent, MarkdownPreviewTheme, MarkdownPreviewView, is_markdown_path,
@@ -21,6 +20,7 @@ use aera_terminal::{
     LINE_HEIGHT as TERMINAL_LINE_HEIGHT, TerminalInlineQuoteBlock, TerminalInlineQuoteSlot,
     TerminalOptions, TerminalPanel, TerminalPanelEvent, TerminalQuoteHighlightRange, TerminalTheme,
 };
+use aera_ui::{SubmitPrompt, TextInput};
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem,
@@ -90,6 +90,7 @@ const TRAFFIC_LIGHTS_INSET: f32 = 88.0;
 
 /// Registers global key bindings, the menu bar and application-level actions.
 pub fn init(cx: &mut App) {
+    aera_ui::init(cx);
     aera_agent_chat::init(cx);
     aera_multibuffer::init(cx);
     aera_markdown_preview::init(cx);
@@ -252,8 +253,8 @@ impl std::ops::IndexMut<usize> for PanelSlots {
 
 pub(crate) struct SettingsUiState {
     pub(crate) search_open: bool,
-    pub(crate) search_input: Entity<PromptInput>,
-    pub(crate) shell_input: Entity<PromptInput>,
+    pub(crate) search_input: Entity<TextInput>,
+    pub(crate) shell_input: Entity<TextInput>,
     pub(crate) theme_picker_open: bool,
     pub(crate) theme_scroll_handle: gpui::ScrollHandle,
     pub(crate) scroll_handle: gpui::ScrollHandle,
@@ -264,7 +265,7 @@ pub(crate) struct SettingsUiState {
 pub(crate) struct ProjectPopoverState {
     pub(crate) recent_projects: Vec<String>,
     pub(crate) open: bool,
-    pub(crate) path_input: Entity<PromptInput>,
+    pub(crate) path_input: Entity<TextInput>,
     pub(crate) error: Option<String>,
     pub(crate) scroll_handle: gpui::ScrollHandle,
 }
@@ -273,10 +274,10 @@ pub(crate) struct BranchPopoverState {
     pub(crate) metadata: GitBranchMetadata,
     pub(crate) comparison_target: ComparisonTarget,
     pub(crate) open: bool,
-    pub(crate) filter_input: Entity<PromptInput>,
+    pub(crate) filter_input: Entity<TextInput>,
     pub(crate) new_worktree_open: bool,
-    pub(crate) new_worktree_branch_input: Entity<PromptInput>,
-    pub(crate) new_worktree_base_input: Entity<PromptInput>,
+    pub(crate) new_worktree_branch_input: Entity<TextInput>,
+    pub(crate) new_worktree_base_input: Entity<TextInput>,
     pub(crate) worktree_creating: bool,
     pub(crate) worktree_error: Option<String>,
     pub(crate) scroll_handle: gpui::ScrollHandle,
@@ -285,13 +286,13 @@ pub(crate) struct BranchPopoverState {
 pub(crate) struct ChangesPanelState {
     pub(crate) git_files: Vec<GitChangedFile>,
     pub(crate) search_open: bool,
-    pub(crate) search_input: Entity<PromptInput>,
+    pub(crate) search_input: Entity<TextInput>,
 }
 
 pub(crate) struct FilesPanelState {
     pub(crate) tree: FileTreeState,
     pub(crate) search_open: bool,
-    pub(crate) search_input: Entity<PromptInput>,
+    pub(crate) search_input: Entity<TextInput>,
     pub(crate) search_task: Option<gpui::Task<()>>,
     pub(crate) manually_opened: HashSet<String>,
 }
@@ -538,19 +539,19 @@ impl AeraApp {
             }));
         }
 
-        let changes_search_input = cx.new(|cx| PromptInput::new("Filter changes...", cx));
+        let changes_search_input = cx.new(|cx| TextInput::new("Filter changes...", cx));
         cx.observe(&changes_search_input, |_, _, cx| cx.notify())
             .detach();
 
         let history_search_input =
-            cx.new(|cx| PromptInput::new("Filter commits (message, author, hash)...", cx));
+            cx.new(|cx| TextInput::new("Filter commits (message, author, hash)...", cx));
         cx.observe(&history_search_input, |this, input, cx| {
             let query = input.read(cx).value().to_string();
             this.trigger_history_search(&query, cx);
         })
         .detach();
 
-        let files_search_input = cx.new(|cx| PromptInput::new("Filter files...", cx));
+        let files_search_input = cx.new(|cx| TextInput::new("Filter files...", cx));
         cx.observe(&files_search_input, |this, input, cx| {
             let query = input.read(cx).value().to_string();
             this.update_files_search_query(&query, cx);
@@ -577,8 +578,7 @@ impl AeraApp {
             .detach();
         }
 
-        let project_path_input =
-            cx.new(|cx| PromptInput::new("~/path/to/project or /Users/...", cx));
+        let project_path_input = cx.new(|cx| TextInput::new("~/path/to/project or /Users/...", cx));
         cx.observe(&project_path_input, |_, _, cx| cx.notify())
             .detach();
         cx.subscribe(&project_path_input, |this, _, _: &SubmitPrompt, cx| {
@@ -586,11 +586,11 @@ impl AeraApp {
         })
         .detach();
 
-        let branch_filter_input = cx.new(|cx| PromptInput::new("Filter branches...", cx));
+        let branch_filter_input = cx.new(|cx| TextInput::new("Filter branches...", cx));
         cx.observe(&branch_filter_input, |_, _, cx| cx.notify())
             .detach();
 
-        let new_worktree_branch_input = cx.new(|cx| PromptInput::new("New branch name...", cx));
+        let new_worktree_branch_input = cx.new(|cx| TextInput::new("New branch name...", cx));
         cx.observe(&new_worktree_branch_input, |_, _, cx| cx.notify())
             .detach();
         cx.subscribe(
@@ -601,7 +601,7 @@ impl AeraApp {
         )
         .detach();
 
-        let new_worktree_base_input = cx.new(|cx| PromptInput::new("Base ref (optional)", cx));
+        let new_worktree_base_input = cx.new(|cx| TextInput::new("Base ref (optional)", cx));
         cx.observe(&new_worktree_base_input, |_, _, cx| cx.notify())
             .detach();
         cx.subscribe(&new_worktree_base_input, |this, _, _: &SubmitPrompt, cx| {
@@ -610,12 +610,12 @@ impl AeraApp {
         .detach();
 
         let settings_search_input =
-            cx.new(|cx| PromptInput::new("Search settings...", cx).with_compact(true));
+            cx.new(|cx| TextInput::new("Search settings...", cx).with_compact(true));
         cx.observe(&settings_search_input, |_, _, cx| cx.notify())
             .detach();
 
         let settings_shell_input =
-            cx.new(|cx| PromptInput::new("System default ($SHELL)", cx).with_compact(true));
+            cx.new(|cx| TextInput::new("System default ($SHELL)", cx).with_compact(true));
         if !settings.terminal_shell.is_empty() {
             let initial_shell = settings.terminal_shell.clone();
             settings_shell_input.update(cx, |input, cx| input.set_value(initial_shell, cx));
@@ -802,7 +802,7 @@ impl AeraApp {
         let mut files_tree = FileTreeState::default();
         let _ = files_tree.set_root(Some(project_dir.clone()));
 
-        let history_search_input = cx.new(|cx| PromptInput::new("Filter commits...", cx));
+        let history_search_input = cx.new(|cx| TextInput::new("Filter commits...", cx));
         let mut history = HistoryState::new(history_search_input);
         history.graph_visible = settings.history_show_graph;
 
@@ -814,8 +814,8 @@ impl AeraApp {
             settings,
             settings_ui: SettingsUiState {
                 search_open: false,
-                search_input: cx.new(|cx| PromptInput::new("Search settings...", cx)),
-                shell_input: cx.new(|cx| PromptInput::new("Shell...", cx)),
+                search_input: cx.new(|cx| TextInput::new("Search settings...", cx)),
+                shell_input: cx.new(|cx| TextInput::new("Shell...", cx)),
                 theme_picker_open: false,
                 theme_scroll_handle: gpui::ScrollHandle::new(),
                 scroll_handle: gpui::ScrollHandle::new(),
@@ -828,7 +828,7 @@ impl AeraApp {
             project_popover: ProjectPopoverState {
                 recent_projects: Vec::new(),
                 open: false,
-                path_input: cx.new(|cx| PromptInput::new("Path...", cx)),
+                path_input: cx.new(|cx| TextInput::new("Path...", cx)),
                 error: None,
                 scroll_handle: gpui::ScrollHandle::new(),
             },
@@ -836,10 +836,10 @@ impl AeraApp {
                 metadata: GitBranchMetadata::default(),
                 comparison_target: ComparisonTarget::WorkingTree,
                 open: false,
-                filter_input: cx.new(|cx| PromptInput::new("Branch...", cx)),
+                filter_input: cx.new(|cx| TextInput::new("Branch...", cx)),
                 new_worktree_open: false,
-                new_worktree_branch_input: cx.new(|cx| PromptInput::new("New branch...", cx)),
-                new_worktree_base_input: cx.new(|cx| PromptInput::new("Base...", cx)),
+                new_worktree_branch_input: cx.new(|cx| TextInput::new("New branch...", cx)),
+                new_worktree_base_input: cx.new(|cx| TextInput::new("Base...", cx)),
                 worktree_creating: false,
                 worktree_error: None,
                 scroll_handle: gpui::ScrollHandle::new(),
@@ -864,12 +864,12 @@ impl AeraApp {
             changes: ChangesPanelState {
                 git_files: Vec::new(),
                 search_open: false,
-                search_input: cx.new(|cx| PromptInput::new("Filter changes...", cx)),
+                search_input: cx.new(|cx| TextInput::new("Filter changes...", cx)),
             },
             files: FilesPanelState {
                 tree: files_tree,
                 search_open: false,
-                search_input: cx.new(|cx| PromptInput::new("Filter files...", cx)),
+                search_input: cx.new(|cx| TextInput::new("Filter files...", cx)),
                 search_task: None,
                 manually_opened: HashSet::new(),
             },

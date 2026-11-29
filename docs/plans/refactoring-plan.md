@@ -154,7 +154,7 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 - [x] Вынести самодостаточный `OverlayScrollbar` элемент в `aera-ui` (убраны все `*_scrollbar_visible`/`*_scrollbar_seq`, `ScrollbarKind` и таймеры в `AeraApp`, `HistoryState`, `ChatView`, `AgentPanel`, `MarkdownPreviewView` и `TerminalPanel`).
 - [ ] Вынести **`VirtualScrollController`** (общая физика плавного скролла, axis-lock, decay, drag/jump по thumb) — разгружает `multibuffer/element` и `terminal/block_element`.
 - [ ] Вынести общие примитивы **rich-text selection** (`SelectableRichText`, `PrepaintReset`, `hit_test_direct`, `hit_test_blocks`, `paint_text_range`) — перевести `aera-markdown-preview` и `aera-agent-chat`.
-- [ ] Отделить базовый **`TextInput`** (без чат-специфичных картинок/зума) в `aera-ui` и перевести 12 полей ввода из `src/`.
+- [x] Отделить базовый **`TextInput`** (без чат-специфичных картинок/зума) в `aera-ui` (`TextEditCore`, `TextInputTheme`, `element`) и перевести plain-text поля ввода из `src/` и `aera-agent-chat`.
 
 ---
 
@@ -184,7 +184,7 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 - [ ] Отвязать `ChatSessionModel::default()` от `acp_mock` и (опционально) заменить перегруженные поля `ChatBlockItem` на `BlockPayload`.
 
 #### 3.2 `text_input.rs` (2 629 LOC) и `selection.rs` (1 778 LOC)
-- [ ] Из `text_input.rs` выделить `inline_image.rs` (математика, зум, нормализация PNG, zoom pill).
+- [x] Разделить `text_input.rs` на `inline_image.rs` (математика, зум, нормализация PNG, zoom pill) и `text_input/{mod,element}.rs`.
 - [ ] Из `selection.rs` перенести inline-парсер Markdown и раскладку таблиц (476 LOC) в `markdown/{mod,inline,table}.rs`, а GPUI-элементы трекинга в `chat_view/tracking.rs`.
 
 #### 3.3 `chat_view.rs` (5 998 LOC) + `blocks_ui.rs` (2 620 LOC) → `chat_view/` и `blocks_ui/`

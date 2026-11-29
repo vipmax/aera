@@ -2,7 +2,7 @@ use super::*;
 
 impl ChatView {
     pub(super) fn init_search(cx: &mut Context<Self>) -> (ChatSearchState, Subscription) {
-        let search_input = cx.new(|cx| PromptInput::new("Find in chat...", cx));
+        let search_input = cx.new(|cx| aera_ui::TextInput::new("Find in chat...", cx));
         let sub_search = cx.observe(&search_input, |this, _, cx| {
             if this.search.open {
                 let query = this.search.input.read(cx).value();

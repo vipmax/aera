@@ -20,8 +20,8 @@ use gpui::{
 use crate::acp_registry::InstalledAgent;
 use crate::aura::render_agent_aura;
 use crate::chat_view::ConfigMenuOpened;
-use crate::text_input::{PromptInput, SubmitPrompt};
 use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
+use aera_ui::{SubmitPrompt, TextInput};
 
 pub(super) const AGENT_AVATAR_PNG: &[u8] = include_bytes!("../../assets/avatar_agent.png");
 pub(super) const SEARCH_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>"#;
@@ -160,15 +160,15 @@ pub struct AgentPanel {
     pub(super) empty_tab: EmptyTab,
     pub(super) registry_search_open: bool,
     pub(super) registry_installed_only: bool,
-    pub(super) registry_search: Entity<PromptInput>,
+    pub(super) registry_search: Entity<TextInput>,
     sessions_search_open: bool,
-    sessions_search: Entity<PromptInput>,
+    sessions_search: Entity<TextInput>,
     sessions_search_cache: RefCell<Option<CachedSessionsSearch>>,
     armed_session_action: Option<ArmedSessionAction>,
     pub(super) profile_menu: Option<ProfileMenuState>,
-    pub(super) profile_name_input: Entity<PromptInput>,
+    pub(super) profile_name_input: Entity<TextInput>,
     pub(super) work_in_menu: Option<Point<Pixels>>,
-    pub(super) work_in_filter: Entity<PromptInput>,
+    pub(super) work_in_filter: Entity<TextInput>,
     pub(super) work_in_scroll: ScrollHandle,
     selector_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(super) agent_avatar: Arc<Image>,
@@ -227,18 +227,18 @@ impl AgentPanel {
             this.close_sessions_popover(cx);
         });
 
-        let registry_search = cx.new(|cx| PromptInput::new("Search ACP agents…", cx));
+        let registry_search = cx.new(|cx| TextInput::new("Search ACP agents…", cx));
         let search_sub = cx.observe(&registry_search, |_, _, cx| cx.notify());
 
-        let sessions_search = cx.new(|cx| PromptInput::new("Search sessions…", cx));
+        let sessions_search = cx.new(|cx| TextInput::new("Search sessions…", cx));
         let sessions_search_sub = cx.observe(&sessions_search, |_, _, cx| cx.notify());
 
-        let profile_name_input = cx.new(|cx| PromptInput::new("Profile name (e.g. Work)…", cx));
+        let profile_name_input = cx.new(|cx| TextInput::new("Profile name (e.g. Work)…", cx));
         let profile_sub = cx.subscribe(&profile_name_input, |this, _, _: &SubmitPrompt, cx| {
             this.submit_new_profile(cx);
         });
 
-        let work_in_filter = cx.new(|cx| PromptInput::new("Filter worktrees…", cx));
+        let work_in_filter = cx.new(|cx| TextInput::new("Filter worktrees…", cx));
         let work_in_sub = cx.observe(&work_in_filter, |_, _, cx| cx.notify());
 
         Self {

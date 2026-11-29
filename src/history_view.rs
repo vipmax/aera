@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
-use aera_agent_chat::text_input::PromptInput;
 use aera_multibuffer::{MultiBuffer, MultiBufferView};
+use aera_ui::TextInput;
 use gpui::{
     Anchor, AnyElement, AnyView, App, AppContext as _, BorderStyle, Bounds, Context, Corners,
     CursorStyle, Edges, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -76,7 +76,7 @@ pub struct HistoryState {
     pub has_more: bool,
     pub graph_visible: bool,
     pub search_open: bool,
-    pub search_input: Entity<PromptInput>,
+    pub search_input: Entity<TextInput>, 
     pub search_task: Option<gpui::Task<()>>,
     pub load_generation: u64,
     pub popover: Option<CommitDetailPopoverState>,
@@ -84,7 +84,7 @@ pub struct HistoryState {
 }
 
 impl HistoryState {
-    pub fn new(search_input: Entity<PromptInput>) -> Self {
+    pub fn new(search_input: Entity<TextInput>) -> Self {
         Self {
             commits: Vec::new(),
             graph_rows: Vec::new(),

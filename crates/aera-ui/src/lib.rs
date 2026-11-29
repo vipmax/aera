@@ -1,5 +1,14 @@
 //! Shared GPUI primitives used across Aera panels and components.
 
+pub mod text_input;
+
+pub use text_input::{SubmitPrompt, TextInput, TextInputTheme};
+
+/// Registers global key bindings required by `aera_ui` components (such as [`TextInput`]).
+pub fn init(cx: &mut App) {
+    text_input::bind_keys(cx);
+}
+
 use std::time::{Duration, Instant};
 
 use aera_text::clamp_finite_f32;

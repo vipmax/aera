@@ -11,7 +11,7 @@ use gpui::{
     rgba,
 };
 
-use crate::text_input::INLINE_IMAGE_FALLBACK_SIZE;
+use crate::inline_image::INLINE_IMAGE_FALLBACK_SIZE;
 use crate::theme::ChatTheme;
 
 pub const MIN_IMAGE_ZOOM: f32 = 0.05;

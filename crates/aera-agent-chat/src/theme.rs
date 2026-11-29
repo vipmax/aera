@@ -116,8 +116,17 @@ impl ChatTheme {
         cx.try_global::<Self>().cloned().unwrap_or_default()
     }
 
-    /// Sets the global [`ChatTheme`].
+    /// Sets the global [`ChatTheme`] and synchronizes `aera_ui::TextInputTheme`.
     pub fn set_global(theme: Self, cx: &mut App) {
+        aera_ui::TextInputTheme::set_global(
+            aera_ui::TextInputTheme {
+                text: theme.text,
+                placeholder: theme.dim,
+                cursor: theme.accent,
+                selection_bg: theme.selection_bg,
+            },
+            cx,
+        );
         cx.set_global(theme);
     }
 

@@ -436,7 +436,7 @@ fn test_inline_images_match_size_and_position_between_input_and_chat(cx: &mut Te
         image::ImageFormat::Png,
     )
     .expect("encode test png");
-    let (expected_w, expected_h) = crate::text_input::fit_inline_image_size(320, 180);
+    let (expected_w, expected_h) = crate::inline_image::fit_inline_image_size(320, 180);
 
     // 1. Measure inline image bounds while sitting in the composer input.
     let composer_bounds = cx.update(|window, cx| {
@@ -452,9 +452,9 @@ fn test_inline_images_match_size_and_position_between_input_and_chat(cx: &mut Te
                 );
             });
         });
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        let bounds = crate::text_input::take_recorded_image_bounds();
+        let bounds = crate::inline_image::take_recorded_image_bounds();
         assert_eq!(bounds.len(), 1, "expected 1 inline image in composer");
         bounds[0]
     });
@@ -467,9 +467,9 @@ fn test_inline_images_match_size_and_position_between_input_and_chat(cx: &mut Te
         view.update(cx, |v, cx| {
             v.submit_input(cx);
         });
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        let bounds = crate::text_input::take_recorded_image_bounds();
+        let bounds = crate::inline_image::take_recorded_image_bounds();
         assert_eq!(bounds.len(), 1, "expected 1 inline image in chat");
         bounds[0]
     });
@@ -1203,9 +1203,9 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
                 );
             });
         });
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        crate::text_input::take_recorded_image_bounds()[0]
+        crate::inline_image::take_recorded_image_bounds()[0]
     });
 
     let rm_pt = gpui::point(first_bounds.right() - px(10.), first_bounds.top() + px(10.));
@@ -1235,9 +1235,9 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
                 );
             });
         });
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        crate::text_input::take_recorded_image_bounds()[0]
+        crate::inline_image::take_recorded_image_bounds()[0]
     });
 
     cx.simulate_click(thumb_bounds.center(), gpui::Modifiers::default());
@@ -1370,9 +1370,9 @@ fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppC
             });
             v.submit_input(cx);
         });
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        let bounds = crate::text_input::take_recorded_image_bounds();
+        let bounds = crate::inline_image::take_recorded_image_bounds();
         assert_eq!(bounds.len(), 1);
         bounds[0]
     });
@@ -1504,9 +1504,9 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
     });
 
     let (base_bounds, _follow_row_before) = cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        let img_b = crate::text_input::take_recorded_image_bounds()
+        let img_b = crate::inline_image::take_recorded_image_bounds()
             .pop()
             .expect("image bounds");
         let row_b = view
@@ -1526,9 +1526,9 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         source: gpui::ScrollSource::Pointer,
     });
     cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        let after_plain_scroll = crate::text_input::take_recorded_image_bounds()
+        let after_plain_scroll = crate::inline_image::take_recorded_image_bounds()
             .pop()
             .expect("image bounds after plain scroll");
         assert!(
@@ -1548,15 +1548,15 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         );
         // Scroll back to bottom so the image and following row are both in view.
         view.update(cx, |v, _| v.scroll_to_end());
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
     });
 
     let (img_before_zoom, follow_before_zoom) = cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
         (
-            crate::text_input::take_recorded_image_bounds()
+            crate::inline_image::take_recorded_image_bounds()
                 .pop()
                 .expect("img bounds"),
             view.read(cx).row_bounds(follow_ix).expect("follow row"),
@@ -1575,10 +1575,10 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         source: gpui::ScrollSource::Pointer,
     });
     let (img_after_cmd_scroll, follow_after_cmd_scroll) = cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
         (
-            crate::text_input::take_recorded_image_bounds()
+            crate::inline_image::take_recorded_image_bounds()
                 .pop()
                 .expect("zoomed img bounds"),
             view.read(cx)
@@ -1614,9 +1614,9 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         phase: gpui::TouchPhase::Moved,
     });
     let img_after_pinch = cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        crate::text_input::take_recorded_image_bounds()
+        crate::inline_image::take_recorded_image_bounds()
             .pop()
             .expect("pinched img bounds")
     });
@@ -1631,10 +1631,10 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
     cx.simulate_click(reset_pt, gpui::Modifiers::default());
     cx.run_until_parked();
     let (img_after_reset, follow_row_after_reset) = cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
         (
-            crate::text_input::take_recorded_image_bounds()
+            crate::inline_image::take_recorded_image_bounds()
                 .pop()
                 .expect("reset img bounds"),
             view.read(cx)
@@ -1674,9 +1674,9 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
     cx.simulate_mouse_move(plus_pt, None, gpui::Modifiers::default());
     cx.simulate_click(plus_pt, gpui::Modifiers::default());
     let img_after_plus = cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        crate::text_input::take_recorded_image_bounds()
+        crate::inline_image::take_recorded_image_bounds()
             .pop()
             .expect("img bounds after +")
     });
@@ -1694,9 +1694,9 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
     cx.simulate_mouse_move(minus_pt, None, gpui::Modifiers::default());
     cx.simulate_click(minus_pt, gpui::Modifiers::default());
     let img_after_minus = cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        crate::text_input::take_recorded_image_bounds()
+        crate::inline_image::take_recorded_image_bounds()
             .pop()
             .expect("img bounds after -")
     });
@@ -1760,9 +1760,9 @@ fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
                 input.images()[0].id
             })
         });
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        let bounds = crate::text_input::take_recorded_image_bounds()[0];
+        let bounds = crate::inline_image::take_recorded_image_bounds()[0];
         let comp_h = view
             .read(cx)
             .row_bounds(0)
@@ -1781,9 +1781,9 @@ fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
     });
     cx.run_until_parked();
     let (thumb_after_pinch, composer_h_after) = cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        let bounds = crate::text_input::take_recorded_image_bounds()[0];
+        let bounds = crate::inline_image::take_recorded_image_bounds()[0];
         let comp_h = view
             .read(cx)
             .row_bounds(0)
@@ -1816,9 +1816,9 @@ fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
     cx.simulate_click(reset_pt, gpui::Modifiers::default());
     cx.run_until_parked();
     let thumb_after_reset = cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        crate::text_input::take_recorded_image_bounds()[0]
+        crate::inline_image::take_recorded_image_bounds()[0]
     });
     view.read_with(cx, |v, cx| {
         assert!(v.overlays.image_viewer.is_none());
@@ -1895,9 +1895,9 @@ fn test_inline_image_zoom_pill_auto_hides_after_one_second(cx: &mut TestAppConte
     });
 
     let (chat_bounds, prompt_bounds) = cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        let bounds = crate::text_input::take_recorded_image_bounds();
+        let bounds = crate::inline_image::take_recorded_image_bounds();
         assert_eq!(
             bounds.len(),
             2,
@@ -1930,9 +1930,9 @@ fn test_inline_image_zoom_pill_auto_hides_after_one_second(cx: &mut TestAppConte
     });
     cx.run_until_parked();
     let (chat_bounds_after, prompt_bounds_after) = cx.update(|window, cx| {
-        crate::text_input::clear_recorded_image_bounds();
+        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
-        let bounds = crate::text_input::take_recorded_image_bounds();
+        let bounds = crate::inline_image::take_recorded_image_bounds();
         assert_eq!(bounds.len(), 2);
         (bounds[0], bounds[1])
     });
