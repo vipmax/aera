@@ -9,7 +9,7 @@ use gpui::{
     CursorStyle, Edges, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, Render, Rgba, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled, Window, anchored, canvas, deferred, div,
-    font, point, prelude::FluentBuilder as _, px, quad, rgb, size, transparent_black,
+    point, prelude::FluentBuilder as _, px, quad, rgb, size, transparent_black,
 };
 
 use crate::git::GitChangedFile;
@@ -570,7 +570,7 @@ pub fn render_history_row(
                     .gap(px(5.0))
                     .child(
                         div()
-                            .font(font("Menlo"))
+                            .font(aera_ui::monospace_font())
                             .text_size(px(10.0))
                             .text_color(meta_color)
                             .flex_shrink_0()
@@ -631,7 +631,7 @@ pub fn render_history_row(
                     .when(additions > 0, |bottom| {
                         bottom.child(
                             div()
-                                .font(font("Menlo"))
+                                .font(aera_ui::monospace_font())
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(add_color)
@@ -642,7 +642,7 @@ pub fn render_history_row(
                     .when(deletions > 0, |bottom| {
                         bottom.child(
                             div()
-                                .font(font("Menlo"))
+                                .font(aera_ui::monospace_font())
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(del_color)
@@ -884,7 +884,7 @@ pub fn render_commit_detail_popover(
                                                         .gap(px(4.0))
                                                         .child(
                                                             div()
-                                                                .font(font("Menlo"))
+                                                                .font(aera_ui::monospace_font())
                                                                 .text_size(px(11.0))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(theme.foreground)
@@ -996,7 +996,7 @@ pub fn render_commit_detail_popover(
                                                 .when(!commit.body.is_empty(), |col| {
                                                     col.child(
                                                         div()
-                                                            .font(font("Menlo"))
+                                                            .font(aera_ui::monospace_font())
                                                             .text_size(px(11.0))
                                                             .text_color(
                                                                 theme.foreground.alpha(0.85),
@@ -1110,7 +1110,7 @@ pub fn render_commit_detail_popover(
                                                         .when(total_adds > 0, |el| {
                                                             el.child(
                                                                 div()
-                                                                    .font(font("Menlo"))
+                                                                    .font(aera_ui::monospace_font())
                                                                     .text_size(px(10.5))
                                                                     .font_weight(FontWeight::BOLD)
                                                                     .text_color(add_color)
@@ -1122,7 +1122,7 @@ pub fn render_commit_detail_popover(
                                                         .when(total_dels > 0, |el| {
                                                             el.child(
                                                                 div()
-                                                                    .font(font("Menlo"))
+                                                                    .font(aera_ui::monospace_font())
                                                                     .text_size(px(10.5))
                                                                     .font_weight(FontWeight::BOLD)
                                                                     .text_color(del_color)
@@ -1211,7 +1211,10 @@ pub fn render_commit_detail_popover(
                                                             .when(adds > 0, |s| {
                                                                 s.child(
                                                                     div()
-                                                                        .font(font("Menlo"))
+                                                                        .font(
+                                                                            aera_ui::monospace_font(
+                                                                            ),
+                                                                        )
                                                                         .text_size(px(10.0))
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
@@ -1223,7 +1226,10 @@ pub fn render_commit_detail_popover(
                                                             .when(dels > 0, |s| {
                                                                 s.child(
                                                                     div()
-                                                                        .font(font("Menlo"))
+                                                                        .font(
+                                                                            aera_ui::monospace_font(
+                                                                            ),
+                                                                        )
                                                                         .text_size(px(10.0))
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,

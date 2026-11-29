@@ -1,0 +1,689 @@
+use std::collections::BTreeMap;
+
+use gpui::TestAppContext;
+
+use super::*;
+
+#[gpui::test]
+fn two_panels_on_one_store_can_open_different_sessions(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (left_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let right_panel = window.update(|_, cx| cx.new(|cx| AgentPanel::new(store.clone(), cx)));
+
+    window.update(|window, cx| {
+        left_panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        right_panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+    });
+
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(store.read(cx).sessions().len(), 2);
+        let left_id = left_panel.read(cx).active_session_id();
+        let right_id = right_panel.read(cx).active_session_id();
+        assert!(left_id.is_some());
+        assert!(right_id.is_some());
+        assert_ne!(left_id, right_id);
+
+        // Closing the left session resets only the left panel back to the picker.
+        let id_to_close = left_id.expect("left session id");
+        left_panel.update(cx, |panel, cx| panel.close_session(id_to_close, cx));
+    });
+
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(store.read(cx).sessions().len(), 1);
+        assert!(!left_panel.read(cx).is_in_session());
+        assert!(right_panel.read(cx).is_in_session());
+    });
+}
+
+#[gpui::test]
+fn header_controls_and_new_session_like_work(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+    });
+
+    let first_id = window.update(|window, cx| {
+        let id = {
+            let p = panel.read(cx);
+            let t = ChatTheme::vesper();
+            assert!(p.render_header_selector(t.accent, t.dim, cx).is_some());
+            p.active_session_id().expect("active session")
+        };
+        let session = store.read(cx).get(id).expect("session");
+        let chat = session.chat.clone();
+        assert_eq!(
+            chat.read(cx).model.context_usage.map(|u| u.percentage()),
+            Some(72)
+        );
+        assert!(!chat.read(cx).can_send(cx));
+
+        chat.update(cx, |chat, cx| {
+            chat.input_state.update(cx, |input, cx| {
+                input.set_value("hello", cx);
+            });
+        });
+        assert!(chat.read(cx).can_send(cx));
+
+        chat.update(cx, super::super::chat_view::ChatView::submit_input);
+        assert!(chat.read(cx).model.is_streaming);
+        assert_eq!(
+            chat.read(cx).model.context_usage.map(|u| u.percentage()),
+            Some(76)
+        );
+
+        chat.update(cx, super::super::chat_view::ChatView::cancel_turn);
+        assert!(!chat.read(cx).model.is_streaming);
+
+        panel.update(cx, |panel, cx| panel.start_new_session_like(id, window, cx));
+        id
+    });
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(store.read(cx).sessions().len(), 2);
+        let second_id = panel.read(cx).active_session_id().expect("second session");
+        assert_ne!(first_id, second_id);
+    });
+}
+
+#[gpui::test]
+fn restores_and_persists_profile_and_mock_config_settings(cx: &mut TestAppContext) {
+    use std::sync::{Arc, Mutex};
+
+    cx.update(crate::init);
+
+    let saved_writes = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+    let writes_handle = Arc::clone(&saved_writes);
+
+    let mut initial = BTreeMap::new();
+    initial.insert(
+        "profile:claude-acp".to_string(),
+        "claude-acp--work".to_string(),
+    );
+    initial.insert(
+        "config:mock:model".to_string(),
+        "claude-sonnet-5.5".to_string(),
+    );
+    initial.insert(
+        "config:mock:reasoning_effort".to_string(),
+        "medium".to_string(),
+    );
+
+    let store = cx.new(|cx| {
+        AgentSessionStore::new_with_settings(
+            initial,
+            move |key, value| {
+                if let Ok(mut guard) = writes_handle.lock() {
+                    guard.insert(key.to_string(), value.to_string());
+                }
+            },
+            cx,
+        )
+    });
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let session_id = window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        panel.read(cx).active_session_id().expect("mock session")
+    });
+
+    cx.update(|cx| {
+        let chat = store
+            .read(cx)
+            .get(session_id)
+            .expect("session")
+            .chat
+            .clone();
+        let model_opt = chat
+            .read(cx)
+            .model
+            .config_options
+            .iter()
+            .find(|opt| opt.id == "model")
+            .expect("model option");
+        assert_eq!(model_opt.current_value, "claude-sonnet-5.5");
+
+        let effort_opt = chat
+            .read(cx)
+            .model
+            .config_options
+            .iter()
+            .find(|opt| opt.id == "reasoning_effort")
+            .expect("reasoning_effort option");
+        assert_eq!(effort_opt.current_value, "medium");
+
+        store.update(cx, |store, cx| {
+            store.select_profile("codex-acp", "codex-acp--personal", cx);
+        });
+    });
+
+    cx.run_until_parked();
+
+    let writes = saved_writes.lock().expect("lock writes");
+    assert_eq!(
+        writes.get("profile:codex-acp").map(String::as_str),
+        Some("codex-acp--personal")
+    );
+}
+
+#[gpui::test]
+fn running_sessions_list_scrolls_independently_of_empty_picker(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    window.update(|window, cx| {
+        for _ in 0..5 {
+            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        }
+        panel.update(cx, |panel, cx| {
+            panel.active_session = None;
+            cx.notify();
+        });
+    });
+
+    window.run_until_parked();
+
+    let (max_y, offset_y_after_scroll) = window.update(|window, cx| {
+        window.refresh();
+        let max_y = panel.read(cx).empty_scroll.handle.max_offset().y;
+        panel
+            .read(cx)
+            .empty_scroll
+            .handle
+            .set_offset(gpui::point(px(0.), px(-40.)));
+        window.refresh();
+        let offset_y = panel.read(cx).empty_scroll.handle.offset().y;
+        (max_y, offset_y)
+    });
+
+    assert!(
+        max_y > px(0.),
+        "expected running sessions list to overflow: {max_y:?}"
+    );
+    assert!(
+        offset_y_after_scroll < px(0.),
+        "expected running sessions scroll offset to persist: {offset_y_after_scroll:?}"
+    );
+}
+
+#[gpui::test]
+fn sessions_sorted_by_recent_activity(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let (first_id, second_id) = window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        let first_id = panel.read(cx).active_session_id().expect("first");
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        let second_id = panel.read(cx).active_session_id().expect("second");
+        (first_id, second_id)
+    });
+
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let ordered: Vec<usize> = store
+            .read(cx)
+            .sessions_by_recent()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ordered, vec![second_id, first_id]);
+
+        // Send a new message in the first (older) session; it should move to the top.
+        let chat = store
+            .read(cx)
+            .get(first_id)
+            .expect("first session")
+            .chat
+            .clone();
+        chat.update(cx, |chat, cx| {
+            chat.input_state.update(cx, |input, cx| {
+                input.set_value("new prompt", cx);
+            });
+            chat.submit_input(cx);
+        });
+    });
+
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let ordered: Vec<usize> = store
+            .read(cx)
+            .sessions_by_recent()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ordered, vec![first_id, second_id]);
+    });
+}
+
+#[gpui::test]
+fn saved_session_close_and_delete_require_two_clicks(cx: &mut TestAppContext) {
+    use std::sync::{Arc, Mutex};
+
+    cx.update(crate::init);
+
+    let saved_store = Arc::new(Mutex::new(Vec::<SavedAgentSession>::new()));
+    let saved_for_load = Arc::clone(&saved_store);
+    let saved_for_items = Arc::clone(&saved_store);
+    let saved_for_search = Arc::clone(&saved_store);
+    let saved_for_save = Arc::clone(&saved_store);
+    let saved_for_delete = Arc::clone(&saved_store);
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.set_session_persistence(
+            SessionPersistenceCallbacks {
+                load: Arc::new(move |_| {
+                    saved_for_load
+                        .lock()
+                        .expect("load")
+                        .iter()
+                        .map(|rec| {
+                            let mut meta = rec.clone();
+                            meta.items_json = String::new();
+                            meta
+                        })
+                        .collect()
+                }),
+                load_items: Arc::new(move |id| {
+                    saved_for_items
+                        .lock()
+                        .expect("load_items")
+                        .iter()
+                        .find(|x| x.id == id)
+                        .map(|x| x.items_json.clone())
+                }),
+                search_snippets: Arc::new(move |_, query| {
+                    saved_for_search
+                        .lock()
+                        .expect("search_snippets")
+                        .iter()
+                        .filter_map(|x| {
+                            crate::model::extract_search_snippet(&x.items_json, query)
+                                .map(|snip| (x.id.clone(), snip))
+                        })
+                        .collect()
+                }),
+                save: Arc::new(move |rec| {
+                    let mut guard = saved_for_save.lock().expect("save");
+                    guard.retain(|x| x.id != rec.id);
+                    guard.insert(0, rec.clone());
+                }),
+                delete: Arc::new(move |id| {
+                    saved_for_delete
+                        .lock()
+                        .expect("delete")
+                        .retain(|x| x.id != id);
+                }),
+            },
+            cx,
+        );
+        s
+    });
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    // Start a session and send a message so it is persisted as both running and saved.
+    let (running_id, persistent_id) = window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        let running_id = panel.read(cx).active_session_id().expect("running id");
+        let chat = store.read(cx).get(running_id).expect("sess").chat.clone();
+        chat.update(cx, |chat, cx| {
+            chat.input_state
+                .update(cx, |input, cx| input.set_value("hello", cx));
+            chat.submit_input(cx);
+            chat.cancel_turn(cx);
+        });
+        let persistent_id = store
+            .read(cx)
+            .get(running_id)
+            .and_then(|s| s.persistent_id.clone())
+            .expect("persistent_id");
+        panel.update(cx, |panel, cx| {
+            panel.empty_tab = EmptyTab::Sessions;
+            panel.go_back(cx);
+        });
+        (running_id, persistent_id)
+    });
+    window.run_until_parked();
+
+    // First click on close (`x`) only arms CloseRunning, keeps running and saved sessions intact.
+    window.update(|window, cx| {
+        window.refresh();
+        panel.update(cx, |panel, cx| {
+            panel.handle_close_running_session_click(running_id, cx);
+        });
+        assert_eq!(
+            panel.read(cx).armed_session_action,
+            Some(ArmedSessionAction::CloseRunning(running_id))
+        );
+        assert_eq!(store.read(cx).sessions().len(), 1);
+        assert_eq!(store.read(cx).saved_sessions().len(), 1);
+
+        // Second click closes the running agent, while preserving the saved session.
+        panel.update(cx, |panel, cx| {
+            panel.handle_close_running_session_click(running_id, cx);
+        });
+        assert_eq!(panel.read(cx).armed_session_action, None);
+        assert_eq!(store.read(cx).sessions().len(), 0);
+        assert_eq!(store.read(cx).saved_sessions().len(), 1);
+
+        // Re-open (restore) so it's running again, then test two-click trash deletion.
+        let restored_id = store.update(cx, |store, cx| {
+            let saved = store.saved_sessions()[0].clone();
+            store.restore_saved_session(&saved, window, cx)
+        });
+        assert_eq!(store.read(cx).sessions().len(), 1);
+
+        // First click on trash only arms DeleteSaved.
+        panel.update(cx, |panel, cx| {
+            panel.handle_delete_saved_session_click(&persistent_id, cx);
+        });
+        assert_eq!(
+            panel.read(cx).armed_session_action,
+            Some(ArmedSessionAction::DeleteSaved(persistent_id.clone()))
+        );
+        assert_eq!(store.read(cx).saved_sessions().len(), 1);
+
+        // Clicking elsewhere clears armed state; clicking trash twice deletes both saved & running.
+        panel.update(cx, super::AgentPanel::clear_armed_session_action);
+        assert_eq!(panel.read(cx).armed_session_action, None);
+
+        panel.update(cx, |panel, cx| {
+            panel.handle_delete_saved_session_click(&persistent_id, cx);
+        });
+        assert_eq!(
+            panel.read(cx).armed_session_action,
+            Some(ArmedSessionAction::DeleteSaved(persistent_id.clone()))
+        );
+        panel.update(cx, |panel, cx| {
+            panel.handle_delete_saved_session_click(&persistent_id, cx);
+        });
+        assert_eq!(panel.read(cx).armed_session_action, None);
+        assert_eq!(store.read(cx).saved_sessions(), []);
+        assert!(store.read(cx).get(restored_id).is_none());
+    });
+}
+
+#[gpui::test]
+fn sessions_search_closes_on_escape(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store, cx));
+
+    window.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.empty_tab = EmptyTab::Sessions;
+            panel.toggle_sessions_search(window, cx);
+            panel
+                .sessions_search
+                .update(cx, |input, cx| input.set_value("hello", cx));
+        });
+        window.refresh();
+        assert!(panel.read(cx).sessions_search_open);
+    });
+
+    window.simulate_keystrokes("escape");
+
+    window.update(|_, cx| {
+        assert!(!panel.read(cx).sessions_search_open);
+        assert_eq!(panel.read(cx).sessions_search.read(cx).value(), "");
+    });
+}
+
+#[gpui::test]
+fn store_set_theme_propagates_to_open_sessions(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let session_id = window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        panel.read(cx).active_session_id().expect("mock session")
+    });
+
+    cx.update(|cx| {
+        let mut light = ChatTheme::vesper();
+        light.is_dark = false;
+        light.bg = gpui::rgb(0xFFFFFF).into();
+        light.fg = gpui::rgb(0x1F2328).into();
+        light.accent = gpui::rgb(0x0969DA).into();
+
+        ChatTheme::set_global(light.clone(), cx);
+        store.update(cx, |store, cx| store.set_theme(light.clone(), cx));
+
+        assert_eq!(store.read(cx).theme().bg, light.bg);
+        assert!(!store.read(cx).theme().is_dark);
+
+        let chat = store
+            .read(cx)
+            .get(session_id)
+            .expect("session")
+            .chat
+            .clone();
+        assert_eq!(chat.read(cx).theme.bg, light.bg);
+        assert_eq!(chat.read(cx).theme.accent, light.accent);
+        assert!(!chat.read(cx).theme.is_dark);
+    });
+}
+
+#[gpui::test]
+fn restore_saved_acp_session_preserves_turn_diff_backend(cx: &mut TestAppContext) {
+    use crate::acp_registry::InstalledAgent;
+    use crate::turn_diff::{EditedFilesSummary, TurnDiffBackend, TurnDiffSnapshot};
+    use std::sync::Arc;
+
+    struct NoopBackend;
+    impl TurnDiffBackend for NoopBackend {
+        fn capture_snapshot(&self, _working_dir: &std::path::Path) -> Option<TurnDiffSnapshot> {
+            None
+        }
+        fn compute_summary(
+            &self,
+            _working_dir: &std::path::Path,
+            _snapshot: &TurnDiffSnapshot,
+        ) -> Option<EditedFilesSummary> {
+            None
+        }
+        fn revert_turn(
+            &self,
+            _working_dir: Option<&std::path::Path>,
+            _summary: &mut EditedFilesSummary,
+        ) -> bool {
+            false
+        }
+        fn restore_turn(
+            &self,
+            _working_dir: Option<&std::path::Path>,
+            _summary: &mut EditedFilesSummary,
+        ) -> bool {
+            false
+        }
+    }
+
+    cx.update(crate::init);
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.set_turn_diff_backend(Some(Arc::new(NoopBackend)), cx);
+        s.push_installed_agent_for_test(InstalledAgent {
+            id: "test-acp".to_string(),
+            name: "Test ACP".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            provider: String::new(),
+            command: "/nonexistent-acp-bin".to_string(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            is_npx: false,
+            profile: None,
+        });
+        s
+    });
+    let (_, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let saved = SavedAgentSession {
+        id: "acp-saved-1".to_string(),
+        agent_id: "test-acp".to_string(),
+        agent_name: "Test ACP".to_string(),
+        profile: String::new(),
+        cwd: "/tmp".to_string(),
+        title: "Saved ACP".to_string(),
+        created_at: 1,
+        updated_at: 1,
+        message_count: 1,
+        prompt_count: 1,
+        items_json: "[]".to_string(),
+    };
+
+    window.update(|window, cx| {
+        let sid = store.update(cx, |store, cx| {
+            store.restore_saved_session(&saved, window, cx)
+        });
+        let chat = store
+            .read(cx)
+            .get(sid)
+            .expect("restored session")
+            .chat
+            .clone();
+        assert!(chat.read(cx).turn_diff_backend.is_some());
+    });
+}
+
+#[gpui::test]
+fn store_set_layout_widths_propagates_to_open_and_new_sessions(cx: &mut TestAppContext) {
+    use crate::chat_view::{ChatLayoutWidths, MIN_CHAT_CONTENT_WIDTH};
+
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let first_id = window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        panel.read(cx).active_session_id().expect("first session")
+    });
+
+    let expected = ChatLayoutWidths {
+        text_max_width: Some(MIN_CHAT_CONTENT_WIDTH),
+        tool_max_width: Some(900.0),
+    };
+
+    window.update(|window, cx| {
+        store.update(cx, |store, cx| {
+            store.set_layout_widths(
+                ChatLayoutWidths {
+                    text_max_width: Some(120.0),
+                    tool_max_width: Some(900.0),
+                },
+                cx,
+            );
+        });
+        assert_eq!(store.read(cx).layout_widths(), expected);
+        let first_chat = store
+            .read(cx)
+            .get(first_id)
+            .expect("first session")
+            .chat
+            .clone();
+        assert_eq!(first_chat.read(cx).layout_widths, expected);
+
+        let second_id = store.update(cx, |store, cx| store.launch_mock_agent(window, cx));
+        let saved = SavedAgentSession {
+            id: "mock-restored-width-1".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock Agent".to_string(),
+            profile: "Default".to_string(),
+            cwd: String::new(),
+            title: "Restored".to_string(),
+            created_at: 1,
+            updated_at: 1,
+            message_count: 1,
+            prompt_count: 1,
+            items_json: "[]".to_string(),
+        };
+        let restored_id = store.update(cx, |store, cx| {
+            store.restore_saved_session(&saved, window, cx)
+        });
+
+        let second_chat = store
+            .read(cx)
+            .get(second_id)
+            .expect("second session")
+            .chat
+            .clone();
+        let restored_chat = store
+            .read(cx)
+            .get(restored_id)
+            .expect("restored session")
+            .chat
+            .clone();
+        assert_eq!(second_chat.read(cx).layout_widths, expected);
+        assert_eq!(restored_chat.read(cx).layout_widths, expected);
+    });
+}
+
+#[gpui::test]
+fn store_external_image_viewer_propagates_and_forwards_requests(cx: &mut TestAppContext) {
+    use crate::image_viewer::OpenImageViewerRequested;
+    use std::sync::{Arc, Mutex};
+
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let events: Arc<Mutex<Vec<OpenImageViewerRequested>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_ref = events.clone();
+    let _sub = window.update(|_, cx| {
+        cx.subscribe(&store, move |_, ev: &OpenImageViewerRequested, _| {
+            events_ref.lock().expect("lock").push(ev.clone());
+        })
+    });
+
+    let first_id = window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        store.update(cx, |store, cx| store.set_external_image_viewer(true, cx));
+        panel.read(cx).active_session_id().expect("first session")
+    });
+
+    window.update(|window, cx| {
+        let chat = store.read(cx).get(first_id).expect("session").chat.clone();
+        let img = Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            vec![1, 2, 3, 4],
+        ));
+        chat.update(cx, |view, cx| {
+            view.open_image_viewer(
+                OpenImageViewerRequested {
+                    image: img,
+                    width: 640,
+                    height: 480,
+                    title: Some("Test".to_string()),
+                },
+                Some(window),
+                cx,
+            );
+            assert!(view.image_viewer.is_none());
+        });
+    });
+    cx.run_until_parked();
+    let captured = events.lock().expect("lock");
+    assert_eq!(captured.len(), 1);
+    assert_eq!((captured[0].width, captured[0].height), (640, 480));
+}

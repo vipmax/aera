@@ -81,8 +81,10 @@ impl PtySession {
         let shell = shell_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned()));
+            .map_or_else(
+                || std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned()),
+                ToOwned::to_owned,
+            );
         let mut cmd = CommandBuilder::new(&shell);
         cmd.arg("-l");
         if working_dir.exists() {

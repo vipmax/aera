@@ -1,0 +1,651 @@
+use super::*;
+
+impl AeraApp {
+    pub(super) fn toggle_files_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.files_search_open = !self.files_search_open;
+        if self.files_search_open {
+            let focus = self.files_search_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            self.files_search_task = None;
+            self.files_search_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            let _ = self.files_tree.set_search_query("");
+        }
+        cx.notify();
+    }
+
+    pub(super) fn spawn_load_file_dirs(&self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if dirs.is_empty() {
+            return;
+        }
+        let root_gen = self.files_tree.root_generation();
+        let root_dir = self.files_tree.root_dir().map(Path::to_path_buf);
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { load_directories_batch(dirs, root_dir.as_deref()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.files_tree.apply_loaded_dirs(root_gen, loaded);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn set_files_root(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.files_search_task = None;
+        if let Some(root_to_load) = self.files_tree.set_root(dir) {
+            self.spawn_load_file_dirs(vec![root_to_load], cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_files_dir(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(dir_to_load) = self.files_tree.toggle_expand(path) {
+            self.spawn_load_file_dirs(vec![dir_to_load], cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn reload_files_tree(&mut self, ensure_root_expanded: bool, cx: &mut Context<Self>) {
+        let dirs = self.files_tree.prepare_reload(ensure_root_expanded);
+        self.spawn_load_file_dirs(dirs, cx);
+
+        let query = self.files_tree.search_query().to_string();
+        if !query.trim().is_empty() {
+            let _ = self.files_tree.set_search_query("");
+            if let Some(req) = self.files_tree.set_search_query(&query) {
+                let root_gen = self.files_tree.root_generation();
+                self.spawn_files_search(root_gen, req, false, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn update_files_search_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        if let Some(req) = self.files_tree.set_search_query(query) {
+            let root_gen = self.files_tree.root_generation();
+            cx.notify();
+            self.spawn_files_search(root_gen, req, true, cx);
+        } else {
+            self.files_search_task = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn spawn_files_search(
+        &mut self,
+        root_gen: u64,
+        req: FileSearchRequest,
+        debounce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_search_task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(50))
+                    .await;
+            }
+            let search_gen = req.search_gen;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    search_project_files(&req.root_dir, &req.query_lower, &req.cached_dirs)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.files_tree
+                    .apply_search_result(root_gen, search_gen, result);
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn open_file_context_menu(
+        &mut self,
+        full_path: PathBuf,
+        rel_path: String,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.history.context_menu = None;
+        self.file_context_menu = Some(FileContextMenuState {
+            full_path,
+            rel_path,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_file_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.file_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_files_header_extra(
+        &self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let root_label = self.files_tree.root_name().unwrap_or("").to_string();
+        let can_collapse = self.files_tree.can_collapse_all();
+        let search_color = if self.files_search_open {
+            theme.accent
+        } else {
+            theme.gutter_foreground
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(theme.gutter_foreground.alpha(0.8))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(root_label),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(can_collapse, |actions| {
+                        actions.child(
+                            IconButton::new(
+                                ("files-collapse-all", panel_id.index()),
+                                Icon::CollapseAll,
+                                theme.gutter_foreground,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.files_tree.collapse_all();
+                                    cx.notify();
+                                }),
+                            )
+                            .icon_size(13.0)
+                            .frame(22.0, 22.0, 5.0),
+                        )
+                    })
+                    .child(
+                        IconButton::new(
+                            ("files-refresh", panel_id.index()),
+                            Icon::Refresh,
+                            theme.gutter_foreground,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.reload_files_tree(true, cx);
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("files-search", panel_id.index()),
+                            Icon::Search,
+                            search_color,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_files_search(window, cx);
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0),
+                    ),
+            )
+    }
+
+    pub(super) fn render_files_search_bar(
+        &self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme;
+        let border_color = theme.gutter_foreground.alpha(0.22);
+        div()
+            .w_full()
+            .px_2()
+            .py_1p5()
+            .border_b_1()
+            .border_color(border_color)
+            .child(
+                div()
+                    .w_full()
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(6.0))
+                    .bg(theme.row_alt_bg())
+                    .border_1()
+                    .border_color(border_color)
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(crate::icons::render_icon(
+                        Icon::Search,
+                        12.0,
+                        theme.gutter_foreground,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.files_search_input.clone()),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("files-search-close", panel_id.index()),
+                            Icon::Close,
+                            theme.fold_placeholder_foreground,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_files_search(window, cx);
+                            }),
+                        )
+                        .icon_size(11.0)
+                        .frame(18.0, 18.0, 4.0),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_files_tree(
+        &self,
+        panel_id: PanelId,
+        scroll_handle: &gpui::UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let search_bar = self
+            .files_search_open
+            .then(|| self.render_files_search_bar(panel_id, cx));
+        let visible_rows = self.files_tree.visible_rows().to_vec();
+        let is_searching = !self.files_tree.search_query().trim().is_empty();
+
+        let list_body = if visible_rows.is_empty() {
+            render_files_empty_state(self.files_tree.root_dir().is_none(), is_searching, theme)
+        } else {
+            let count = visible_rows.len();
+            let app_entity = cx.entity().clone();
+            let scroll_for_canvas = scroll_handle.clone();
+            let git_status_map: HashMap<String, GitChangeStatus> = self
+                .git_files
+                .iter()
+                .map(|f| (f.path.clone(), f.status))
+                .collect();
+            let open_file_paths: HashSet<Arc<str>> = self
+                .multi_buffer
+                .excerpts
+                .iter()
+                .map(|e| Arc::clone(&e.file_path))
+                .collect();
+            let previewed_file_paths: HashSet<String> = PanelId::ALL
+                .into_iter()
+                .filter(|&id| {
+                    self.workspace.panel(id).visible
+                        && self.workspace.panel(id).content == Some(PanelContent::Editor)
+                })
+                .filter_map(|id| self.markdown_previews[id.index()].as_ref())
+                .map(|p| p.rel_path.clone())
+                .collect();
+            let selected_file_path = self.files_tree.selected_file_path.clone();
+            let repo_root = self.repo_root.clone();
+
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .on_scroll(cx.listener(|this, _, _, cx| {
+                    this.flash_scrollbar(ScrollbarKind::Files, cx);
+                }))
+                .child(
+                    uniform_list(
+                        ("files-tree", panel_id.index()),
+                        count,
+                        move |range, _window, _cx| {
+                            range
+                                .map(|row_idx| {
+                                    let row = &visible_rows[row_idx];
+                                    let rel_path = repo_relative_path(
+                                        &row.entry.full_path,
+                                        &row.entry.relative_path,
+                                        repo_root.as_deref(),
+                                    );
+                                    let git_status = if row.entry.is_directory {
+                                        None
+                                    } else {
+                                        git_status_map.get(&rel_path).copied()
+                                    };
+                                    let is_open = !row.entry.is_directory
+                                        && open_file_paths.contains(rel_path.as_str());
+                                    let is_previewed = !row.entry.is_directory
+                                        && previewed_file_paths.contains(&rel_path);
+                                    let is_selected = !row.entry.is_directory
+                                        && selected_file_path.as_deref() == Some(rel_path.as_str());
+                                    render_file_tree_row(
+                                        panel_id,
+                                        row_idx,
+                                        row,
+                                        rel_path,
+                                        FileRowVisuals {
+                                            git_status,
+                                            is_open,
+                                            is_previewed,
+                                            is_selected,
+                                            is_searching,
+                                        },
+                                        theme,
+                                        app_entity.clone(),
+                                    )
+                                })
+                                .collect()
+                        },
+                    )
+                    .h_full()
+                    .w_full()
+                    .track_scroll(scroll_handle),
+                )
+                .when(self.files_scrollbar_visible, |el| {
+                    el.child(render_uniform_scrollbar_overlay(
+                        scroll_for_canvas,
+                        self.theme.foreground.alpha(0.30).into(),
+                    ))
+                })
+                .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when_some(search_bar, gpui::ParentElement::child)
+            .child(list_body)
+            .into_any_element()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FileRowVisuals {
+    git_status: Option<GitChangeStatus>,
+    is_open: bool,
+    is_previewed: bool,
+    is_selected: bool,
+    is_searching: bool,
+}
+
+fn render_files_empty_state(no_root: bool, is_searching: bool, theme: &Theme) -> gpui::AnyElement {
+    let msg = if no_root {
+        "No project open"
+    } else if is_searching {
+        "No matching files"
+    } else {
+        "Empty directory"
+    };
+    div()
+        .flex_1()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_sm()
+        .text_color(theme.gutter_foreground)
+        .child(msg)
+        .into_any_element()
+}
+
+pub(super) fn git_status_color(status: GitChangeStatus, theme: &Theme) -> gpui::Rgba {
+    match status {
+        GitChangeStatus::Added => theme.diff_added_gutter,
+        GitChangeStatus::Deleted => theme.diff_deleted_gutter,
+        GitChangeStatus::Modified | GitChangeStatus::Renamed => theme.diff_modified_gutter,
+    }
+}
+
+fn render_file_row_badges(visuals: FileRowVisuals, theme: &Theme) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .pr(px(4.0))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .when(visuals.is_open, |trailing| {
+            trailing.child(div().size(px(5.0)).rounded_full().bg(theme.accent))
+        })
+        .when_some(visuals.git_status, |trailing, status| {
+            let badge_color = git_status_color(status, theme);
+            trailing.child(
+                div()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(badge_color.alpha(0.14))
+                    .text_size(px(10.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(badge_color)
+                    .child(status.badge()),
+            )
+        })
+}
+
+fn render_file_row_label(
+    name: String,
+    search_parent: Option<String>,
+    name_weight: gpui::FontWeight,
+    name_color: gpui::Rgba,
+    theme: &Theme,
+) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(name_weight)
+                .text_color(name_color)
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(name),
+        )
+        .when_some(search_parent, |el, parent| {
+            el.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(10.5))
+                    .text_color(theme.gutter_foreground.alpha(0.75))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(parent),
+            )
+        })
+}
+
+fn render_file_tree_row(
+    panel_id: PanelId,
+    row_idx: usize,
+    row: &VisibleFileRow,
+    rel_path: String,
+    visuals: FileRowVisuals,
+    theme: &'static Theme,
+    app_handle: Entity<AeraApp>,
+) -> gpui::Div {
+    let hover_bg = theme.row_hover_bg();
+    let row_bg = if visuals.is_selected {
+        theme.row_selected_bg()
+    } else {
+        theme.panel_bg()
+    };
+    let indent_px = f32::from(u16::try_from(row.level.min(32)).unwrap_or(32)) * 14.0;
+    let is_dir = row.entry.is_directory;
+    let row_icon: gpui::AnyElement = if is_dir {
+        let icon = if row.is_expanded {
+            Icon::FolderOpen
+        } else {
+            Icon::Folder
+        };
+        crate::icons::render_icon(icon, 14.0, theme.accent.alpha(0.85)).into_any_element()
+    } else {
+        aera_file_icons::render_file_icon(&row.entry.name, 14.0, theme.gutter_foreground)
+    };
+    let name_color = if !is_dir && let Some(status) = visuals.git_status {
+        git_status_color(status, theme)
+    } else {
+        theme.foreground
+    };
+    let name_weight = if (is_dir && row.level == 0) || visuals.is_selected {
+        gpui::FontWeight::SEMIBOLD
+    } else {
+        gpui::FontWeight::NORMAL
+    };
+    let search_parent = visuals
+        .is_searching
+        .then(|| {
+            row.entry
+                .relative_path
+                .rsplit_once('/')
+                .map(|(dir, _)| dir.to_string())
+                .filter(|dir| !dir.is_empty())
+        })
+        .flatten();
+    let full_path = row.entry.full_path.clone();
+    let name = row.entry.name.clone();
+    let can_preview_md = !is_dir && is_markdown_path(&name);
+    let ctx_app = app_handle.clone();
+    let ctx_full_path = full_path.clone();
+    let ctx_rel_path = rel_path.clone();
+    let preview_app = app_handle.clone();
+    let preview_full_path = full_path.clone();
+    let preview_rel_path = rel_path.clone();
+    let preview_selector = format!("file-tree-preview-{rel_path}");
+    let eye_color = if visuals.is_previewed {
+        theme.accent
+    } else {
+        theme.gutter_foreground.alpha(0.75)
+    };
+    let row_item_id = panel_id.index() * 100_000 + row_idx;
+
+    div().w_full().px(px(4.0)).child(
+        div()
+            .id(("file-tree-row", row_item_id))
+            .h(px(26.0))
+            .w_full()
+            .px(px(6.0))
+            .rounded(px(5.0))
+            .bg(row_bg)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |style| style.bg(hover_bg))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(indent_px > 0.0, |el| {
+                        el.child(div().w(px(indent_px)).flex_shrink_0())
+                    })
+                    .child(row_icon)
+                    .child(render_file_row_label(
+                        name,
+                        search_parent,
+                        name_weight,
+                        name_color,
+                        theme,
+                    )),
+            )
+            .when(
+                can_preview_md || (!is_dir && (visuals.is_open || visuals.git_status.is_some())),
+                |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(can_preview_md, |trailing| {
+                                trailing.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .debug_selector(move || preview_selector.clone())
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            IconButton::new(
+                                                ("file-tree-preview", row_item_id),
+                                                Icon::Eye,
+                                                eye_color,
+                                                theme,
+                                                move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    preview_app.update(cx, |this, cx| {
+                                                        this.close_file_context_menu(cx);
+                                                        this.open_markdown_preview(
+                                                            preview_full_path.clone(),
+                                                            preview_rel_path.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )
+                                            .icon_size(13.0)
+                                            .frame(20.0, 20.0, 4.0)
+                                            .tooltip("Preview Markdown", theme),
+                                        ),
+                                )
+                            })
+                            .when(
+                                !is_dir && (visuals.is_open || visuals.git_status.is_some()),
+                                |trailing| trailing.child(render_file_row_badges(visuals, theme)),
+                            ),
+                    )
+                },
+            )
+            .when(can_preview_md, |el| {
+                el.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                    cx.stop_propagation();
+                    ctx_app.update(cx, |this, cx| {
+                        this.open_file_context_menu(
+                            ctx_full_path.clone(),
+                            ctx_rel_path.clone(),
+                            ev.position,
+                            cx,
+                        );
+                    });
+                })
+            })
+            .on_click(move |_, _, cx| {
+                app_handle.update(cx, |this, cx| {
+                    this.close_file_context_menu(cx);
+                    if is_dir {
+                        this.toggle_files_dir(&full_path, cx);
+                    } else {
+                        this.open_file_in_multibuffer(&full_path, &rel_path, cx);
+                    }
+                });
+            }),
+    )
+}

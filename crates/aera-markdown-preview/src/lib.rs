@@ -2,10 +2,10 @@
 //! syntax-highlighted code blocks, tables, images, anchor navigation,
 //! cross-block text selection, and in-document search.
 
-pub mod parser;
-pub mod selection;
-pub mod theme;
-pub mod view;
+mod parser;
+mod selection;
+mod theme;
+mod view;
 
 pub use parser::{
     MdAlertKind, MdAlignment, MdBlock, MdLink, MdListItem, ParsedDocument, RichText, StyledSpan,

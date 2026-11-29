@@ -147,6 +147,7 @@ impl FlatLines {
         Arc::ptr_eq(&self.text, &other.text)
     }
 
+    #[allow(clippy::iter_without_into_iter)]
     pub fn iter(&self) -> FlatLineIter<'_> {
         FlatLineIter {
             text: &self.text,
@@ -302,6 +303,7 @@ pub struct ChunkedLines {
 }
 
 impl ChunkedLines {
+    #[allow(clippy::needless_pass_by_value)]
     pub fn from_flat(flat: FlatLines) -> Self {
         let total_lines = flat.len();
         if total_lines == 0 {
@@ -409,6 +411,7 @@ impl ChunkedLines {
         self.chunks.get(chunk_idx)?.line(local_row)
     }
 
+    #[allow(clippy::iter_without_into_iter)]
     pub fn iter(&self) -> ChunkedLineIter<'_> {
         self.iter_range(0..self.total_lines)
     }
@@ -506,7 +509,7 @@ impl ChunkedLines {
             extra_chunks.push(LineChunk::Owned(Arc::new(head)));
         }
         self.chunks
-            .splice((chunk_idx + 1)..(chunk_idx + 1), extra_chunks);
+            .splice((chunk_idx + 1)..=chunk_idx, extra_chunks);
     }
 
     /// Replaces `range` (`start..end` row indices) with `replacement` rows, mutating only touched chunks.
@@ -704,7 +707,7 @@ impl FusedIterator for ChunkedLineIter<'_> {}
 pub enum BufferStorage {
     /// Unpromoted git diff buffer: holds 0 materialized line strings until promoted from disk.
     LazyDiff { line_count: usize },
-    /// Chunked CoW line storage for full-file or in-memory buffers.
+    /// Chunked `CoW` line storage for full-file or in-memory buffers.
     Chunked(ChunkedLines),
 }
 
@@ -737,6 +740,7 @@ impl BufferStorage {
         }
     }
 
+    #[allow(clippy::iter_without_into_iter)]
     pub fn iter(&self) -> BufferLineIter<'_> {
         match self {
             Self::LazyDiff { .. } => BufferLineIter::Empty,
@@ -820,6 +824,7 @@ impl BaselineLines {
         }
     }
 
+    #[allow(clippy::iter_without_into_iter)]
     pub fn iter(&self) -> BufferLineIter<'_> {
         match self {
             Self::None => BufferLineIter::Empty,
@@ -844,11 +849,7 @@ pub fn split_lines_preserving_trailing_newline(text: &str) -> (Vec<String>, bool
 }
 
 fn clamp_utf8_col(s: &str, col: usize) -> usize {
-    let mut i = col.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
+    aera_text::clamp_char_boundary(s, col)
 }
 
 /// Text buffer representing a file or diff snapshot.

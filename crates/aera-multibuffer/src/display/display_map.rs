@@ -10,11 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 fn clamp_utf8(s: &str, col: usize) -> usize {
-    let mut i = col.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
+    aera_text::clamp_char_boundary(s, col)
 }
 
 /// Resolved buffer coordinate corresponding to a visual display point.
@@ -501,10 +497,10 @@ impl DisplayMap {
             code_delta += c_delta;
         }
 
-        let header_display_lines = if !any_display_delta {
-            self.header_display_lines.clone()
-        } else {
+        let header_display_lines = if any_display_delta {
             Arc::new(Self::collect_header_lines(&locations))
+        } else {
+            self.header_display_lines.clone()
         };
 
         Self {
@@ -1034,7 +1030,7 @@ impl DisplayMap {
         let mut low = 0;
         let mut high = self.excerpt_locations.len() - 1;
         while low <= high {
-            let mid = (low + high) / 2;
+            let mid = usize::midpoint(low, high);
             let range = &self.excerpt_locations[mid].display_range;
             if line_idx < range.start {
                 if mid == 0 {

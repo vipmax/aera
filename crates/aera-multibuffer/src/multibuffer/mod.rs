@@ -33,7 +33,7 @@ const EXCERPT_CHUNK_SPLIT_LIMIT: usize = 128;
 /// Sharded copy-on-write map from [`BufferId`] to `Arc<Buffer>`.
 ///
 /// Cloning [`BufferMap`] bumps at most `BUFFER_SHARDS` (128) `Arc` refcounts regardless of total
-/// buffer count, and single-buffer edits only trigger CoW on one small sorted shard.
+/// buffer count, and single-buffer edits only trigger `CoW` on one small sorted shard.
 type BufferShard = Arc<Vec<(BufferId, Arc<Buffer>)>>;
 
 #[derive(Clone)]
@@ -44,7 +44,9 @@ pub struct BufferMap {
 
 impl std::fmt::Debug for BufferMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BufferMap").field("len", &self.len).finish()
+        f.debug_struct("BufferMap")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
     }
 }
 
@@ -360,7 +362,7 @@ impl ExcerptList {
                 let head = std::mem::replace(&mut rest, next_tail);
                 extra.push(Arc::new(head));
             }
-            self.chunks.splice((ci + 1)..(ci + 1), extra);
+            self.chunks.splice((ci + 1)..=ci, extra);
         }
         self.rebuild_ends();
     }
@@ -579,8 +581,7 @@ impl MultiBuffer {
                 .buffers
                 .get(&id)
                 .filter(|b| b.is_dirty)
-                .map(|b| vec![b.file_path.to_string()])
-                .unwrap_or_default();
+                .map_or_default(|b| vec![b.file_path.to_string()]);
         }
         let mut seen: HashSet<Arc<str>> = HashSet::new();
         let mut out = Vec::new();
@@ -1686,6 +1687,7 @@ impl MultiBuffer {
 ///
 /// Splits edited `Unchanged` lines into `Deleted` + `Added`, updates modified `Added` text,
 /// and restores matching `Deleted` + `Added` pairs back to `Unchanged`, then refreshes word diffs.
+#[allow(clippy::many_single_char_names)]
 fn refresh_stable_hunk_presentation<'a>(
     hunk: &DiffHunk,
     mut new_slice: impl Iterator<Item = &'a str>,

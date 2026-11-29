@@ -1,0 +1,10 @@
+[package]
+name = "aera-text"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust UTF-8 boundary, word segmentation, case-insensitive search, numeric clamping, and base64 utilities for Aera"
+publish = false
+
+[lints]
+workspace = true

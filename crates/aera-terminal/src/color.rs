@@ -11,7 +11,7 @@ pub enum TerminalColor {
     Rgb(u8, u8, u8),
 }
 
-/// Colors used to render both MultiBuffer and Interactive terminal views.
+/// Colors used to render both `MultiBuffer` and Interactive terminal views.
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalTheme {
     pub is_dark: bool,

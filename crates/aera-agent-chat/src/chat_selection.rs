@@ -101,8 +101,7 @@ impl ChatView {
                 .iter()
                 .find(|b| b.id == hit.item_id)
                 .and_then(plain_text_for_item)
-                .map(|p| p.len())
-                .unwrap_or(hit.offset);
+                .map_or(hit.offset, |p| p.len());
             self.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: hit.item_id,
@@ -293,12 +292,9 @@ impl ChatView {
                 let base_ix = self.model.items.iter().position(|b| b.id == base_item_id);
                 let hit_ix = self.model.items.iter().position(|b| b.id == hit.item_id);
                 if let (Some(bi), Some(hi)) = (base_ix, hit_ix) {
-                    let base_len = plain_text_for_item(&self.model.items[bi])
-                        .map(|p| p.len())
-                        .unwrap_or(0);
-                    let hit_len = plain_text_for_item(&self.model.items[hi])
-                        .map(|p| p.len())
-                        .unwrap_or(0);
+                    let base_len =
+                        plain_text_for_item(&self.model.items[bi]).map_or(0, |p| p.len());
+                    let hit_len = plain_text_for_item(&self.model.items[hi]).map_or(0, |p| p.len());
                     if hi < bi {
                         self.selection = Some(ChatSelection {
                             anchor: TextAnchor {
@@ -383,7 +379,11 @@ impl ChatView {
     fn finish_selection(&mut self, cx: &mut Context<Self>) {
         self.is_selecting = false;
         self.drag_pos = None;
-        if self.selection.as_ref().is_some_and(|s| s.is_empty()) {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(super::selection::ChatSelection::is_empty)
+        {
             self.selection = None;
         }
         cx.notify();

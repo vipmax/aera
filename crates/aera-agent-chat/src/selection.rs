@@ -122,7 +122,7 @@ impl Element for PrepaintReset {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
+        (): &mut Self::RequestLayoutState,
         _: &mut Window,
         _: &mut App,
     ) {
@@ -136,8 +136,8 @@ impl Element for PrepaintReset {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
+        (): &mut Self::RequestLayoutState,
+        (): &mut Self::PrepaintState,
         window: &mut Window,
         _: &mut App,
     ) {
@@ -213,7 +213,7 @@ impl Element for PostListSync {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
+        (): &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -227,8 +227,8 @@ impl Element for PostListSync {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
+        (): &mut Self::RequestLayoutState,
+        (): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -710,19 +710,6 @@ pub fn parse_markdown_inline_with_links(
     bold_color: Hsla,
 ) -> (String, HighlightRuns, Vec<MarkdownLink>) {
     parse_markdown_inline_with_links_streaming(src, base_color, bold_color, false)
-}
-
-pub fn parse_markdown_inline_with_links_themed(
-    src: &str,
-    base_color: Hsla,
-    bold_color: Hsla,
-    link_color: Hsla,
-    code_color: Hsla,
-    code_bg: Hsla,
-) -> (String, HighlightRuns, Vec<MarkdownLink>) {
-    parse_markdown_inline_with_links_streaming_themed(
-        src, base_color, bold_color, link_color, code_color, code_bg, false,
-    )
 }
 
 pub fn parse_markdown_inline_with_links_streaming(
@@ -1211,64 +1198,6 @@ pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
     }
 }
 
-/// Merges a selection background range with existing non-overlapping highlights,
-/// producing strictly sorted, non-overlapping spans required by `StyledText::with_highlights`.
-pub fn merge_selection_highlights(
-    text_len: usize,
-    base: Vec<(Range<usize>, HighlightStyle)>,
-    sel: Option<Range<usize>>,
-) -> Vec<(Range<usize>, HighlightStyle)> {
-    let Some(sel) = sel.filter(|r| !r.is_empty() && r.start < text_len) else {
-        return base;
-    };
-    let sel_start = sel.start.min(text_len);
-    let sel_end = sel.end.min(text_len);
-    let sel_bg: Hsla = ChatTheme::vesper().selection_bg;
-
-    let mut pts = Vec::with_capacity(base.len() * 2 + 4);
-    pts.push(0);
-    pts.push(text_len);
-    pts.push(sel_start);
-    pts.push(sel_end);
-    for (r, _) in &base {
-        pts.push(r.start.min(text_len));
-        pts.push(r.end.min(text_len));
-    }
-    pts.sort_unstable();
-    pts.dedup();
-
-    let mut out = Vec::with_capacity(pts.len());
-    for win in pts.windows(2) {
-        let a = win[0];
-        let b = win[1];
-        if a >= b {
-            continue;
-        }
-        let in_sel = a >= sel_start && b <= sel_end;
-        let base_style = base
-            .iter()
-            .find(|(r, _)| a >= r.start && b <= r.end)
-            .map(|(_, s)| *s);
-
-        match (base_style, in_sel) {
-            (Some(mut style), true) => {
-                style.background_color = Some(sel_bg);
-                out.push((a..b, style));
-            }
-            (Some(style), false) => out.push((a..b, style)),
-            (None, true) => out.push((
-                a..b,
-                HighlightStyle {
-                    background_color: Some(sel_bg),
-                    ..Default::default()
-                },
-            )),
-            (None, false) => {}
-        }
-    }
-    out
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct ResolvedSelection {
     pub start_ix: usize,
@@ -1334,16 +1263,6 @@ impl ChatSelection {
             start_offset: start.offset,
             end_offset: end.offset,
         })
-    }
-
-    #[allow(dead_code)]
-    pub fn range_for_item(
-        &self,
-        item_idx: usize,
-        plain_len: usize,
-        items: &[ChatBlockItem],
-    ) -> Option<Range<usize>> {
-        self.resolve(items)?.range_for_index(item_idx, plain_len)
     }
 
     pub fn extract_text(&self, items: &[ChatBlockItem]) -> String {
@@ -1452,47 +1371,7 @@ fn selection_range_bounds(
     acc
 }
 
-pub fn clamp_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-pub fn word_range_at(s: &str, raw_offset: usize) -> Range<usize> {
-    if s.is_empty() {
-        return 0..0;
-    }
-    let off = clamp_char_boundary(s, raw_offset).min(s.len());
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-
-    let probe = if off == s.len() {
-        s.char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
-    } else {
-        off
-    };
-    let Some(ch) = s[probe..].chars().next() else {
-        return off..off;
-    };
-    if !is_word(ch) {
-        let next = probe + ch.len_utf8();
-        return probe..next;
-    }
-
-    let start = s[..probe]
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !is_word(*c))
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(0);
-    let end = s[probe..]
-        .char_indices()
-        .find(|(_, c)| !is_word(*c))
-        .map(|(i, _)| probe + i)
-        .unwrap_or(s.len());
-    start..end
-}
+pub use aera_text::{clamp_char_boundary, word_range_at};
 
 /// Strict hit-test for double/triple clicks: only matches when `pos` lands
 /// directly on a text block's rendered text, never falling back to a neighboring block.
@@ -1598,30 +1477,6 @@ mod tests {
     use crate::model::ChatSessionModel;
 
     #[test]
-    fn merges_selection_into_sorted_non_overlapping_ranges() {
-        let text = "Hello bold world";
-        let base = vec![(
-            6..10,
-            HighlightStyle {
-                font_weight: Some(FontWeight::BOLD),
-                ..Default::default()
-            },
-        )];
-        let merged = merge_selection_highlights(text.len(), base, Some(3..8));
-        let mut cursor = 0;
-        for (r, _) in &merged {
-            assert!(r.start >= cursor && r.start < r.end && r.end <= text.len());
-            cursor = r.end;
-        }
-        assert_eq!(merged.len(), 3); // 3..6, 6..8 (bold+sel), 8..10 (bold)
-        assert!(merged[0].1.background_color.is_some());
-        assert!(merged[1].1.background_color.is_some());
-        assert_eq!(merged[1].1.font_weight, Some(FontWeight::BOLD));
-        assert!(merged[2].1.background_color.is_none());
-        assert_eq!(merged[2].1.font_weight, Some(FontWeight::BOLD));
-    }
-
-    #[test]
     fn extracts_cross_block_selection_even_reversed() {
         let mut model = ChatSessionModel::default();
         model.load_initial_demo();
@@ -1649,7 +1504,7 @@ mod tests {
         };
         let extracted = sel.extract_text(&model.items);
         assert!(extracted.contains('\n'));
-        assert!(!extracted.is_empty());
+        assert_ne!(extracted, "");
     }
 
     #[test]
@@ -1692,7 +1547,7 @@ mod tests {
         let (plain_stream, hl_stream, links_stream) =
             parse_markdown_inline_with_links_streaming(partial, gpui::black(), gpui::black(), true);
         assert_eq!(plain_stream, "- acp_mock.rs");
-        assert!(links_stream.is_empty());
+        assert_eq!(links_stream, []);
         assert_eq!(hl_stream.len(), 1);
         assert_eq!(hl_stream[0].0, 2..plain_stream.len());
 

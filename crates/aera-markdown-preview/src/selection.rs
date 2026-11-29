@@ -461,44 +461,7 @@ impl Element for SelectableRichText {
     }
 }
 
-pub fn clamp_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-pub fn word_range_at(s: &str, raw_offset: usize) -> Range<usize> {
-    if s.is_empty() {
-        return 0..0;
-    }
-    let off = clamp_char_boundary(s, raw_offset).min(s.len());
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-
-    let probe = if off == s.len() {
-        s.char_indices().next_back().map_or(0, |(i, _)| i)
-    } else {
-        off
-    };
-    let Some(ch) = s[probe..].chars().next() else {
-        return off..off;
-    };
-    if !is_word(ch) {
-        return probe..(probe + ch.len_utf8());
-    }
-
-    let start = s[..probe]
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !is_word(*c))
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let end = s[probe..]
-        .char_indices()
-        .find(|(_, c)| !is_word(*c))
-        .map_or(s.len(), |(i, _)| probe + i);
-    start..end
-}
+pub use aera_text::{clamp_char_boundary, word_range_at};
 
 pub fn hit_test_direct(blocks: &[TextBlockRecord], pos: Point<Pixels>) -> Option<TextPos> {
     let mut sorted: Vec<&TextBlockRecord> = blocks.iter().collect();
@@ -641,29 +604,21 @@ pub fn find_matches_in_blocks(blocks: &[(usize, String)], query: &str) -> Vec<Se
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let needle = trimmed.to_lowercase();
+    let query_lower = trimmed.to_lowercase();
+    let query_chars: Vec<char> = if query_lower.is_ascii() {
+        Vec::new()
+    } else {
+        query_lower.chars().collect()
+    };
     let mut matches = Vec::new();
     for (block_id, text) in blocks {
-        let hay_lower = text.to_lowercase();
-        let mut start = 0usize;
-        while let Some(found) = hay_lower[start..].find(&needle) {
-            let match_start = start + found;
-            let match_end = match_start + needle.len();
-            // Lowercasing can change byte lengths for non-ASCII; clamp safely.
-            let mapped_start = clamp_char_boundary(text, match_start);
-            let mapped_end = clamp_char_boundary(text, match_end);
-            if mapped_start < mapped_end {
-                matches.push(SearchMatch {
-                    block_id: *block_id,
-                    start: mapped_start,
-                    end: mapped_end,
-                });
-            }
-            start = match_end.max(start + 1);
-            if start >= hay_lower.len() {
-                break;
-            }
-        }
+        aera_text::find_case_insensitive_ranges(text, &query_lower, &query_chars, |range| {
+            matches.push(SearchMatch {
+                block_id: *block_id,
+                start: range.start,
+                end: range.end,
+            });
+        });
     }
     matches
 }

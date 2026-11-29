@@ -1,0 +1,281 @@
+use super::{
+    BlockTerminalSession, BlockViewState, Context, FocusHandle, InteractiveState, PathBuf,
+    PtyEvent, PtySession, TerminalDisplayMode, TerminalInlineQuoteSlot, TerminalOptions,
+    TerminalPanel, TerminalScreen, folder_display_name, next_tab_id,
+};
+
+/// A single terminal tab owning both a persistent `MultiBuffer` session and an Interactive PTY.
+pub struct TerminalTab {
+    pub id: u64,
+    pub custom_title: Option<String>,
+    pub display_mode: TerminalDisplayMode,
+    pub block_session: BlockTerminalSession,
+    pub block_view_state: BlockViewState,
+    pub input_focus: FocusHandle,
+    pub search_focus: FocusHandle,
+    pub interactive_focus: FocusHandle,
+
+    pub interactive_pty: Option<PtySession>,
+    pub interactive_rx: Option<async_channel::Receiver<PtyEvent>>,
+    pub interactive_screen: TerminalScreen,
+    pub interactive_parser: vte::Parser,
+    pub interactive_state: InteractiveState,
+    pub interactive_running: bool,
+    pub interactive_exit_code: Option<i32>,
+    pub inline_quote_slots: Vec<TerminalInlineQuoteSlot>,
+    pub shell_override: Option<String>,
+    sync_flush_generation: u64,
+}
+
+impl std::fmt::Debug for TerminalTab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalTab")
+            .field("id", &self.id)
+            .field("display_mode", &self.display_mode)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TerminalTab {
+    pub fn new(working_dir: PathBuf, cx: &mut Context<TerminalPanel>) -> Self {
+        Self::new_with_options(working_dir, &TerminalOptions::default(), cx)
+    }
+
+    pub fn new_with_options(
+        working_dir: PathBuf,
+        options: &TerminalOptions,
+        cx: &mut Context<TerminalPanel>,
+    ) -> Self {
+        let id = next_tab_id();
+        let block_session = BlockTerminalSession::new(working_dir);
+        let rx = block_session.event_rx.clone();
+        Self::spawn_block_listener(id, rx, cx);
+
+        let mut interactive_state = InteractiveState::default();
+        if options.font_size.is_finite() {
+            interactive_state.font_size = options.font_size.clamp(9.0, 24.0);
+        }
+
+        let mut tab = Self {
+            id,
+            custom_title: None,
+            display_mode: options.default_display_mode,
+            block_session,
+            block_view_state: BlockViewState::default(),
+            input_focus: cx.focus_handle(),
+            search_focus: cx.focus_handle(),
+            interactive_focus: cx.focus_handle(),
+            interactive_pty: None,
+            interactive_rx: None,
+            interactive_screen: TerminalScreen::new(100, 30),
+            interactive_parser: vte::Parser::new(),
+            interactive_state,
+            interactive_running: false,
+            interactive_exit_code: None,
+            inline_quote_slots: Vec::new(),
+            shell_override: options.shell.clone(),
+            sync_flush_generation: 0,
+        };
+        if tab.display_mode == TerminalDisplayMode::Interactive {
+            tab.ensure_interactive_started(cx);
+        }
+        tab
+    }
+
+    pub(super) fn spawn_block_listener(
+        tab_id: u64,
+        rx: async_channel::Receiver<PtyEvent>,
+        cx: &mut Context<TerminalPanel>,
+    ) {
+        cx.spawn(async move |weak, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let mut batch = Vec::with_capacity(16);
+                batch.push(ev);
+                while batch.len() < 64
+                    && let Ok(more) = rx.try_recv()
+                {
+                    batch.push(more);
+                }
+                let updated = weak.update(cx, |panel, cx| {
+                    if let Some(tab) = panel.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        let mut changed = false;
+                        for ev in batch {
+                            changed |= tab.block_session.handle_pty_event(ev);
+                        }
+                        if changed {
+                            let sync_active = tab.block_session.is_alternate_buffer_active
+                                && tab.block_session.alt_screen.synchronized_output;
+                            if sync_active {
+                                tab.sync_flush_generation =
+                                    tab.sync_flush_generation.wrapping_add(1);
+                                let sync_gen = tab.sync_flush_generation;
+                                let timer = cx
+                                    .background_executor()
+                                    .timer(std::time::Duration::from_millis(50));
+                                cx.spawn(async move |weak, cx| {
+                                    timer.await;
+                                    let _ = weak.update(cx, |panel, cx| {
+                                        if let Some(tab) =
+                                            panel.tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && tab.sync_flush_generation == sync_gen
+                                            && tab.block_session.alt_screen.synchronized_output
+                                        {
+                                            tab.block_session.alt_screen.synchronized_output =
+                                                false;
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
+                            } else {
+                                tab.sync_flush_generation =
+                                    tab.sync_flush_generation.wrapping_add(1);
+                                tab.block_view_state.scroll_to_bottom_if_sticky();
+                                cx.notify();
+                            }
+                        }
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn ensure_interactive_started(&mut self, cx: &mut Context<TerminalPanel>) {
+        if self.interactive_pty.is_some() && self.interactive_running {
+            return;
+        }
+        let (tx, rx) = async_channel::unbounded();
+        let cols = u16::try_from(self.interactive_screen.cols).unwrap_or(100);
+        let rows = u16::try_from(self.interactive_screen.rows).unwrap_or(30);
+        if let Ok(pty) = PtySession::spawn_with_shell(
+            &self.block_session.current_directory,
+            cols,
+            rows,
+            tx,
+            self.shell_override.as_deref(),
+        ) {
+            let tab_id = self.id;
+            self.interactive_pty = Some(pty);
+            self.interactive_rx = Some(rx.clone());
+            self.interactive_running = true;
+            self.interactive_exit_code = None;
+
+            cx.spawn(async move |weak, cx| {
+                while let Ok(ev) = rx.recv().await {
+                    let mut batch = Vec::with_capacity(16);
+                    batch.push(ev);
+                    while batch.len() < 64
+                        && let Ok(more) = rx.try_recv()
+                    {
+                        batch.push(more);
+                    }
+                    let updated = weak.update(cx, |panel, cx| {
+                        if let Some(tab) = panel.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            let mut had_output = false;
+                            let mut exited = false;
+                            for ev in batch {
+                                match ev {
+                                    PtyEvent::Output(bytes) => {
+                                        tab.interactive_parser
+                                            .advance(&mut tab.interactive_screen, &bytes);
+                                        if !tab.interactive_screen.pending_responses.is_empty()
+                                            && let Some(pty) = &tab.interactive_pty
+                                        {
+                                            for resp in tab.interactive_screen.drain_responses() {
+                                                pty.write_bytes(&resp);
+                                            }
+                                        }
+                                        tab.interactive_state.scroll_offset = 0;
+                                        had_output = true;
+                                    }
+                                    PtyEvent::Exited(code) => {
+                                        tab.interactive_running = false;
+                                        tab.interactive_exit_code = code;
+                                        exited = true;
+                                    }
+                                }
+                            }
+                            if exited || (had_output && !tab.interactive_screen.synchronized_output)
+                            {
+                                tab.sync_flush_generation =
+                                    tab.sync_flush_generation.wrapping_add(1);
+                                cx.notify();
+                            } else if had_output && tab.interactive_screen.synchronized_output {
+                                tab.sync_flush_generation =
+                                    tab.sync_flush_generation.wrapping_add(1);
+                                let sync_gen = tab.sync_flush_generation;
+                                let timer = cx
+                                    .background_executor()
+                                    .timer(std::time::Duration::from_millis(50));
+                                cx.spawn(async move |weak, cx| {
+                                    timer.await;
+                                    let _ = weak.update(cx, |panel, cx| {
+                                        if let Some(tab) =
+                                            panel.tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && tab.sync_flush_generation == sync_gen
+                                            && tab.interactive_screen.synchronized_output
+                                        {
+                                            tab.interactive_screen.synchronized_output = false;
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
+                        }
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub fn restart_interactive(&mut self, cx: &mut Context<TerminalPanel>) {
+        self.interactive_pty = None;
+        self.interactive_running = false;
+        self.interactive_screen.clear_all();
+        self.ensure_interactive_started(cx);
+    }
+
+    pub fn is_showing_interactive(&self) -> bool {
+        self.display_mode == TerminalDisplayMode::Interactive
+            || self.block_session.is_alternate_buffer_active
+    }
+
+    pub fn is_running(&self) -> bool {
+        if self.is_showing_interactive() {
+            if self.block_session.is_alternate_buffer_active {
+                self.block_session.is_process_running
+            } else {
+                self.interactive_running
+            }
+        } else {
+            self.block_session.is_process_running
+        }
+    }
+
+    pub fn last_exit_code(&self) -> Option<i32> {
+        if self.is_showing_interactive() && !self.block_session.is_alternate_buffer_active {
+            self.interactive_exit_code
+        } else {
+            self.block_session.blocks.last().and_then(|b| b.exit_code)
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        if let Some(custom) = &self.custom_title {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        folder_display_name(&self.block_session.current_directory)
+    }
+}

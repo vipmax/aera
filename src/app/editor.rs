@@ -1,0 +1,1241 @@
+use super::*;
+
+impl AeraApp {
+    pub(super) fn reload_repo(&mut self, cx: &mut Context<Self>) {
+        self.refresh_all_active_markdown_previews(cx);
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        self.repo_generation = self.repo_generation.wrapping_add(1);
+        let generation = self.repo_generation;
+        let target = self.comparison_target.clone();
+        cx.spawn(async move |this, cx| {
+            let (snapshot, meta) = cx
+                .background_executor()
+                .spawn(async move {
+                    (
+                        crate::git::load_repo_snapshot_for_target(&root, &target),
+                        crate::git::load_branch_metadata(&root),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.repo_generation != generation {
+                    return;
+                }
+                app.branch_metadata = meta;
+                app.apply_repo_snapshot(snapshot, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn reload_clean_files_async(&self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(base) = self.repo_root.clone().or_else(|| self.project_path.clone()) else {
+            return;
+        };
+        let root_gen = self.files_tree.root_generation();
+        let collapsed: HashMap<String, bool> = paths
+            .iter()
+            .map(|p| (p.clone(), self.multi_buffer.is_file_collapsed(p)))
+            .collect();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|rel_path| {
+                            let full_path = base.join(&rel_path);
+                            let buf = load_clean_file_buffer(&full_path, &rel_path);
+                            (rel_path, buf)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.files_tree.root_generation() != root_gen {
+                    return;
+                }
+                let mut changed = false;
+                for (rel_path, loaded_opt) in loaded {
+                    if !app.manually_opened_files.contains(&rel_path)
+                        || app.multi_buffer.is_file_dirty(&rel_path)
+                    {
+                        continue;
+                    }
+                    let has_git_diff = app.git_files.iter().any(|f| f.path == rel_path);
+                    if has_git_diff {
+                        continue;
+                    }
+                    if let Some((buffer, mut excerpt)) = loaded_opt {
+                        excerpt.is_collapsed = collapsed.get(&rel_path).copied().unwrap_or(false);
+                        Arc::make_mut(&mut app.multi_buffer).replace_file(
+                            &rel_path,
+                            vec![buffer],
+                            vec![excerpt],
+                        );
+                        changed = true;
+                    } else {
+                        Arc::make_mut(&mut app.multi_buffer).remove_file(&rel_path);
+                        app.manually_opened_files.remove(&rel_path);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    app.refresh_display_map(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn is_editing_allowed(&self) -> bool {
+        !self.is_editing_locked && matches!(self.comparison_target, ComparisonTarget::WorkingTree)
+    }
+
+    pub(super) fn sync_editor_editability(&self, cx: &mut Context<Self>) {
+        let editable = self.is_editing_allowed();
+        for editor in self.editor_panels.iter().flatten() {
+            editor.update(cx, |view, cx| view.set_editable(editable, cx));
+        }
+    }
+
+    pub(super) fn toggle_editing_lock(&mut self, cx: &mut Context<Self>) {
+        if !self.is_editing_locked {
+            self.flush_dirty_saves(cx);
+        }
+        self.is_editing_locked = !self.is_editing_locked;
+        self.sync_editor_editability(cx);
+        cx.notify();
+    }
+
+    pub(super) fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        self.autosave_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(600))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.flush_dirty_saves(cx);
+            });
+        }));
+    }
+
+    pub(super) fn flush_dirty_saves(&mut self, cx: &mut Context<Self>) {
+        self.autosave_task = None;
+        if !self.multi_buffer.has_dirty_buffers() {
+            return;
+        }
+        let (saved_paths, _errors) = Arc::make_mut(&mut self.multi_buffer).save_all_dirty_buffers();
+        if saved_paths.is_empty() {
+            return;
+        }
+        self.display_map = Arc::new(DisplayMap::from_shared(self.multi_buffer.clone()));
+        for editor in self.editor_panels.iter().flatten() {
+            let dm = self.display_map.clone();
+            editor.update(cx, |view, cx| {
+                view.update_display_map_preserving_state(dm, cx);
+            });
+        }
+        self.refresh_markdown_preview_if_changed(&saved_paths, cx);
+        self.refresh_git_files_for_saved_paths(&saved_paths, cx);
+        cx.notify();
+    }
+
+    pub(super) fn refresh_git_files_for_saved_paths(
+        &self,
+        saved_paths: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if saved_paths.is_empty()
+            || self.review_state.is_some()
+            || !matches!(self.comparison_target, ComparisonTarget::WorkingTree)
+        {
+            return;
+        }
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        if !root.join(".git").exists() {
+            return;
+        }
+        let generation = self.repo_generation;
+        let collapsed_flags: Vec<(String, bool)> = saved_paths
+            .iter()
+            .map(|p| (p.clone(), self.multi_buffer.is_file_collapsed(p)))
+            .collect();
+
+        cx.spawn(async move |this, cx| {
+            let updates = cx
+                .background_executor()
+                .spawn(async move {
+                    collapsed_flags
+                        .into_iter()
+                        .map(|(path, collapsed)| {
+                            let diff = crate::git::load_file_diff(&root, &path, collapsed);
+                            (path, diff)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.repo_generation != generation
+                    || app.review_state.is_some()
+                    || !matches!(app.comparison_target, ComparisonTarget::WorkingTree)
+                {
+                    return;
+                }
+                app.apply_saved_git_file_updates(updates, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn apply_saved_git_file_updates(
+        &mut self,
+        updates: Vec<(String, crate::git::SingleFileDiff)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut status_changed = false;
+        for (path, diff) in updates {
+            if let Some(mut changed_file) = diff.file {
+                if self.multi_buffer.is_file_dirty(&path)
+                    && let Some((adds, dels)) = self.multi_buffer.full_file_diff_counts(&path)
+                {
+                    changed_file.additions = adds;
+                    changed_file.deletions = dels;
+                }
+                let target_status = diff
+                    .excerpts
+                    .first()
+                    .map_or(FileDiffStatus::Modified, |e| e.file_status);
+                if Arc::make_mut(&mut self.multi_buffer).set_file_status(&path, target_status) {
+                    status_changed = true;
+                }
+                if let Some(existing) = self.git_files.iter_mut().find(|f| f.path == path) {
+                    *existing = changed_file;
+                } else {
+                    let pos = self
+                        .git_files
+                        .iter()
+                        .position(|f| f.path > path)
+                        .unwrap_or(self.git_files.len());
+                    self.git_files.insert(pos, changed_file);
+                }
+            } else if !self.multi_buffer.is_file_dirty(&path) {
+                self.git_files.retain(|f| f.path != path);
+                if Arc::make_mut(&mut self.multi_buffer)
+                    .set_file_status(&path, FileDiffStatus::Unmodified)
+                {
+                    status_changed = true;
+                }
+            }
+        }
+        if status_changed {
+            self.display_map = Arc::new(DisplayMap::from_shared(self.multi_buffer.clone()));
+            for editor in self.editor_panels.iter().flatten() {
+                let dm = self.display_map.clone();
+                editor.update(cx, |view, cx| {
+                    view.update_display_map_preserving_state(dm, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_editor_edited(
+        &mut self,
+        source_editor: &Entity<MultiBufferView>,
+        edited_paths: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let source_dm = source_editor.read(cx).display_map.clone();
+        self.multi_buffer = source_dm.multi_buffer.clone();
+        if self.repo_root.is_some()
+            && self.review_state.is_none()
+            && matches!(self.comparison_target, ComparisonTarget::WorkingTree)
+        {
+            for edited_path in edited_paths {
+                if let Some((adds, dels)) = self.multi_buffer.full_file_diff_counts(edited_path)
+                    && let Some(file) = self.git_files.iter_mut().find(|f| f.path == *edited_path)
+                {
+                    file.additions = adds;
+                    file.deletions = dels;
+                }
+            }
+        }
+        self.display_map = if source_dm.inline_blocks.is_empty() && source_dm.show_headers {
+            source_dm
+        } else {
+            Arc::new(source_dm.with_inline_blocks(Vec::new()))
+        };
+        for editor in self.editor_panels.iter().flatten() {
+            if editor != source_editor {
+                let dm = self.display_map.clone();
+                editor.update(cx, |view, cx| {
+                    view.update_display_map_preserving_state(dm, cx);
+                });
+            }
+        }
+        if self.multi_buffer.has_dirty_buffers() {
+            self.schedule_autosave(cx);
+        } else {
+            self.autosave_task = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_editor_expanded(
+        &mut self,
+        source_editor: &Entity<MultiBufferView>,
+        cx: &mut Context<Self>,
+    ) {
+        let source_dm = source_editor.read(cx).display_map.clone();
+        self.multi_buffer = source_dm.multi_buffer.clone();
+        self.display_map = if source_dm.inline_blocks.is_empty() && source_dm.show_headers {
+            source_dm
+        } else {
+            Arc::new(source_dm.with_inline_blocks(Vec::new()))
+        };
+        for editor in self.editor_panels.iter().flatten() {
+            if editor != source_editor {
+                let dm = self.display_map.clone();
+                editor.update(cx, |view, cx| {
+                    view.update_display_map_preserving_state(dm, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn apply_repo_snapshot(
+        &mut self,
+        snapshot: crate::git::GitRepoSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_files = snapshot.files;
+        let old_multi_buffer =
+            std::mem::replace(&mut self.multi_buffer, Arc::new(snapshot.multi_buffer));
+        let missing_manual = {
+            let next_mb = Arc::make_mut(&mut self.multi_buffer);
+            if next_mb.base_directory.is_none() {
+                next_mb.base_directory =
+                    self.repo_root.clone().or_else(|| self.project_path.clone());
+            }
+            let missing_manual = preserve_manual_files_on_snapshot(
+                &old_multi_buffer,
+                next_mb,
+                &self.manually_opened_files,
+            );
+            preserve_dirty_files_on_snapshot(&old_multi_buffer, next_mb);
+            missing_manual
+        };
+
+        self.refresh_display_map(cx);
+        if !missing_manual.is_empty() {
+            self.reload_clean_files_async(missing_manual, cx);
+        }
+    }
+
+    pub(super) fn refresh_display_map(&mut self, cx: &mut Context<Self>) {
+        self.display_map = Arc::new(DisplayMap::from_shared(self.multi_buffer.clone()));
+        for editor in self.editor_panels.iter().flatten() {
+            let dm = self.display_map.clone();
+            editor.update(cx, |view, cx| view.set_display_map(dm, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_repo_watch_event(
+        &mut self,
+        event: RepoWatchEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.reload_files_tree(false, cx);
+
+        match event {
+            RepoWatchEvent::GitStateChanged => {
+                self.refresh_all_active_markdown_previews(cx);
+                for id in PanelId::ALL {
+                    if self.global_searches[id.index()]
+                        .as_ref()
+                        .is_some_and(|gs| gs.active && !gs.query.is_empty())
+                    {
+                        self.refresh_global_search_full(id, cx);
+                    }
+                }
+                let Some(root) = self.repo_root.clone() else {
+                    return;
+                };
+                self.load_history_commits(false, cx);
+                self.repo_generation = self.repo_generation.wrapping_add(1);
+                let generation = self.repo_generation;
+                let target = self.comparison_target.clone();
+                cx.spawn(async move |this, cx| {
+                    let (snapshot, meta) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            (
+                                crate::git::load_repo_snapshot_for_target(&root, &target),
+                                crate::git::load_branch_metadata(&root),
+                            )
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.repo_generation != generation {
+                            return;
+                        }
+                        app.branch_metadata = meta;
+                        app.apply_repo_snapshot(snapshot, cx);
+                    });
+                })
+                .detach();
+            }
+            RepoWatchEvent::FilesChanged(paths) => {
+                let base_dir = self.repo_root.clone().or_else(|| self.project_path.clone());
+                let paths: Vec<String> = paths
+                    .into_iter()
+                    .filter(|p| {
+                        if self.multi_buffer.is_file_dirty(p) {
+                            return false;
+                        }
+                        if let Some(ref base) = base_dir
+                            && self.multi_buffer.should_ignore_self_saved(p, &base.join(p))
+                        {
+                            return false;
+                        }
+                        true
+                    })
+                    .collect();
+                if paths.is_empty() {
+                    return;
+                }
+                self.refresh_markdown_preview_if_changed(&paths, cx);
+                for id in PanelId::ALL {
+                    if self.global_searches[id.index()]
+                        .as_ref()
+                        .is_some_and(|gs| gs.active && !gs.query.is_empty())
+                    {
+                        self.refresh_global_search_files(id, paths.clone(), cx);
+                    }
+                }
+                let Some(root) = self.repo_root.clone() else {
+                    let clean_paths: Vec<String> = paths
+                        .into_iter()
+                        .filter(|p| self.manually_opened_files.contains(p))
+                        .collect();
+                    if !clean_paths.is_empty() {
+                        self.reload_clean_files_async(clean_paths, cx);
+                    }
+                    return;
+                };
+                if !matches!(self.comparison_target, ComparisonTarget::WorkingTree) {
+                    self.reload_repo(cx);
+                    return;
+                }
+                let generation = self.repo_generation;
+                let collapsed_flags: Vec<(String, bool)> = paths
+                    .into_iter()
+                    .map(|p| {
+                        let collapsed = self.multi_buffer.is_file_collapsed(&p);
+                        (p, collapsed)
+                    })
+                    .collect();
+
+                cx.spawn(async move |this, cx| {
+                    let updates = cx
+                        .background_executor()
+                        .spawn(async move {
+                            collapsed_flags
+                                .into_iter()
+                                .map(|(path, collapsed)| {
+                                    let diff = crate::git::load_file_diff(&root, &path, collapsed);
+                                    (path, diff)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+
+                    let _ = this.update(cx, |app, cx| {
+                        if app.repo_generation != generation {
+                            return;
+                        }
+                        app.apply_file_updates(updates, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub(super) fn apply_file_updates(
+        &mut self,
+        updates: Vec<(String, crate::git::SingleFileDiff)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        let mut clean_to_reload = Vec::new();
+        for (path, diff) in updates {
+            if self.multi_buffer.is_file_dirty(&path) {
+                continue;
+            }
+            changed = true;
+            if let Some(changed_file) = diff.file {
+                Arc::make_mut(&mut self.multi_buffer).replace_file(
+                    &path,
+                    diff.buffers,
+                    diff.excerpts,
+                );
+                if let Some(existing) = self.git_files.iter_mut().find(|f| f.path == path) {
+                    *existing = changed_file;
+                } else {
+                    let pos = self
+                        .git_files
+                        .iter()
+                        .position(|f| f.path > path)
+                        .unwrap_or(self.git_files.len());
+                    self.git_files.insert(pos, changed_file);
+                }
+            } else {
+                self.git_files.retain(|f| f.path != path);
+                if self.manually_opened_files.contains(&path) {
+                    clean_to_reload.push(path);
+                } else {
+                    Arc::make_mut(&mut self.multi_buffer).remove_file(&path);
+                }
+            }
+        }
+        if changed {
+            self.refresh_display_map(cx);
+        }
+        if !clean_to_reload.is_empty() {
+            self.reload_clean_files_async(clean_to_reload, cx);
+        }
+    }
+
+    pub(super) fn scroll_editors_to_file(&self, file_path: &str, cx: &mut Context<Self>) {
+        self.scroll_editors_to_file_at(file_path, None, cx);
+    }
+
+    pub(super) fn scroll_editors_to_file_at(
+        &self,
+        file_path: &str,
+        target_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(line) = target_line {
+            for editor in self.editor_panels.iter().flatten() {
+                editor.update(cx, |view, cx| {
+                    view.scroll_to_file_line(file_path, line, cx);
+                });
+            }
+            return;
+        }
+        let Some(excerpt_idx) = self
+            .multi_buffer
+            .excerpts
+            .iter()
+            .position(|ex| ex.file_path.as_ref() == file_path)
+        else {
+            return;
+        };
+        for editor in self.editor_panels.iter().flatten() {
+            editor.update(cx, |view, cx| {
+                view.scroll_to_excerpt(excerpt_idx, cx);
+            });
+        }
+    }
+
+    pub(super) fn scroll_panel_editor_to_file_at(
+        &self,
+        panel_id: PanelId,
+        file_path: &str,
+        target_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = &self.editor_panels[panel_id.index()] else {
+            return;
+        };
+        if let Some(line) = target_line {
+            editor.update(cx, |view, cx| {
+                view.scroll_to_file_line(file_path, line, cx);
+            });
+            return;
+        }
+        let Some(excerpt_idx) = self
+            .multi_buffer
+            .excerpts
+            .iter()
+            .position(|ex| ex.file_path.as_ref() == file_path)
+        else {
+            return;
+        };
+        editor.update(cx, |view, cx| {
+            view.scroll_to_excerpt(excerpt_idx, cx);
+        });
+    }
+
+    pub(super) fn active_chat_view(&self, cx: &App) -> Option<Entity<aera_agent_chat::ChatView>> {
+        PanelId::ALL
+            .into_iter()
+            .filter(|&id| {
+                self.workspace.panel(id).visible
+                    && self.workspace.panel(id).content == Some(PanelContent::Agent)
+            })
+            .chain(PanelId::ALL)
+            .find_map(|id| {
+                self.agent_panels[id.index()]
+                    .as_ref()
+                    .and_then(|panel| panel.read(cx).active_chat_view(cx))
+            })
+    }
+
+    pub(super) fn handle_multibuffer_inline_quote(
+        &mut self,
+        mb_view: &Entity<MultiBufferView>,
+        ev: &MultiBufferEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.active_chat_view(cx) {
+            chat.update(cx, |chat, cx| {
+                let _ = chat.open_inline_quote_from_multibuffer_event(mb_view, None, ev, cx);
+            });
+        }
+    }
+
+    pub(super) fn handle_multibuffer_slots_removed(&mut self, ids: &[u64], cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_view(cx) {
+            chat.update(cx, |chat, cx| {
+                for &id in ids {
+                    chat.detach_or_dismiss_inline_quote(id, cx);
+                }
+            });
+        }
+    }
+
+    pub(super) fn handle_multibuffer_slots_remapped(
+        &mut self,
+        remapped: &[aera_multibuffer::RemappedInlineQuoteSlot],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.active_chat_view(cx) {
+            chat.update(cx, |chat, cx| {
+                chat.remap_inline_quotes(remapped, cx);
+            });
+        }
+    }
+
+    pub(super) fn create_editor_entity(&self, cx: &mut Context<Self>) -> Entity<MultiBufferView> {
+        let dm = self.display_map.clone();
+        let theme = self.multibuffer_theme.clone();
+        let editable = self.is_editing_allowed();
+        let entity = cx.new(|cx| {
+            MultiBufferView::new(dm, theme, cx)
+                .with_editable(editable)
+                .with_inline_quote_enabled(true)
+                .with_file_icon_painter(Some(Arc::new(aera_file_icons::paint_file_icon)))
+        });
+        cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(
+            &entity,
+            |this, mb_ent, ev: &MultiBufferEvent, cx| match ev {
+                MultiBufferEvent::CloseFileRequested(path) => {
+                    this.close_file_in_multibuffer(path, cx);
+                }
+                MultiBufferEvent::PreviewMarkdownRequested(path) => {
+                    if let Some(panel_id) = this.panel_id_for_editor(&mb_ent) {
+                        this.open_markdown_preview_by_rel_path_in_panel(panel_id, path, cx);
+                    } else {
+                        this.open_markdown_preview_by_rel_path(path, cx);
+                    }
+                }
+                MultiBufferEvent::InlineQuoteRequested { .. } => {
+                    this.handle_multibuffer_inline_quote(&mb_ent, ev, cx);
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                    this.handle_multibuffer_slots_removed(ids, cx);
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
+                    this.handle_multibuffer_slots_remapped(remapped, cx);
+                }
+                MultiBufferEvent::Edited { edited_paths, .. } => {
+                    this.handle_editor_edited(&mb_ent, edited_paths, cx);
+                }
+                MultiBufferEvent::ExcerptExpanded => {
+                    this.handle_editor_expanded(&mb_ent, cx);
+                }
+                MultiBufferEvent::SaveRequested => {
+                    this.flush_dirty_saves(cx);
+                }
+            },
+        )
+        .detach();
+        entity
+    }
+
+    pub(super) fn handle_terminal_inline_quote(
+        &mut self,
+        term_ent: &Entity<TerminalPanel>,
+        ev: &TerminalPanelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let TerminalPanelEvent::InlineQuoteRequested {
+            tab_id,
+            start_block_id,
+            start_line_idx,
+            start_col,
+            end_block_id,
+            end_line_idx,
+            end_col,
+            command,
+            working_directory,
+            selected_text,
+            context_text,
+            initial_char,
+        } = ev
+        else {
+            return;
+        };
+        let Some(chat) = self.active_chat_view(cx) else {
+            return;
+        };
+
+        if let Some(existing_slot_id) = term_ent.read(cx).find_inline_quote_slot(
+            *tab_id,
+            *start_block_id,
+            *start_line_idx,
+            *start_col,
+            *end_block_id,
+            *end_line_idx,
+            *end_col,
+        ) && let Some(focus) = chat.update(cx, |c, cx| {
+            c.focus_inline_quote_slot(existing_slot_id, initial_char, cx)
+        }) {
+            term_ent.update(cx, |p, cx| p.set_pending_inline_focus(focus, cx));
+            return;
+        }
+
+        let weak_for_height = term_ent.downgrade();
+        let weak_for_remove = term_ent.downgrade();
+        let weak_for_focus = term_ent.downgrade();
+        let target_tab_id = *tab_id;
+        let callbacks = TerminalQuoteCallbacks {
+            set_height: Arc::new(move |slot_id, lines, cx| {
+                let _ = weak_for_height.update(cx, |p, cx| {
+                    p.set_inline_quote_height(slot_id, lines, cx);
+                });
+            }),
+            remove_slot: Arc::new(move |slot_id, cx| {
+                let _ = weak_for_remove.update(cx, |p, cx| {
+                    p.remove_inline_quote_slot(slot_id, cx);
+                });
+            }),
+            focus_source: Arc::new(move |window, cx| {
+                if let Ok(focus) =
+                    weak_for_focus.update(cx, |p, _cx| p.focus_handle_for_tab(target_tab_id))
+                {
+                    window.focus(&focus, cx);
+                }
+            }),
+        };
+
+        let req = TerminalInlineQuoteRequest {
+            tab_id: *tab_id,
+            start_block_id: *start_block_id,
+            start_line_idx: *start_line_idx,
+            start_col: *start_col,
+            end_block_id: *end_block_id,
+            end_line_idx: *end_line_idx,
+            end_col: *end_col,
+            command: command.clone(),
+            working_directory: working_directory.clone(),
+            selected_text: selected_text.clone(),
+            context_text: context_text.clone(),
+            initial_char: initial_char.clone(),
+            line_height: TERMINAL_LINE_HEIGHT,
+        };
+
+        let opened: OpenedTerminalInlineQuote = chat.update(cx, |c, cx| {
+            c.open_inline_quote_from_terminal(req, callbacks, cx)
+        });
+
+        let slot = TerminalInlineQuoteSlot {
+            block: TerminalInlineQuoteBlock {
+                id: opened.slot_id,
+                tab_id: *tab_id,
+                block_id: *end_block_id,
+                after_line_idx: *end_line_idx,
+                height_in_lines: initial_char.matches('\n').count() + 1,
+            },
+            highlight: TerminalQuoteHighlightRange {
+                block_id: opened.slot_id,
+                start_block_id: *start_block_id,
+                start_line_idx: *start_line_idx,
+                start_col: *start_col,
+                end_block_id: *end_block_id,
+                end_line_idx: *end_line_idx,
+                end_col: *end_col,
+            },
+            render: opened.render,
+        };
+
+        term_ent.update(cx, |p, cx| {
+            p.insert_inline_quote_slot(slot, cx);
+            p.set_pending_inline_focus(opened.focus_handle, cx);
+        });
+    }
+
+    pub(super) fn handle_terminal_slots_removed(&mut self, ids: &[u64], cx: &mut Context<Self>) {
+        let mut seen = Vec::new();
+        for panel in self.agent_panels.iter().flatten() {
+            if let Some(chat) = panel.read(cx).active_chat_view(cx)
+                && !seen
+                    .iter()
+                    .any(|c: &Entity<aera_agent_chat::ChatView>| c == &chat)
+            {
+                seen.push(chat);
+            }
+        }
+        for chat in seen {
+            chat.update(cx, |chat, cx| {
+                for &id in ids {
+                    chat.detach_or_dismiss_inline_quote(id, cx);
+                }
+            });
+        }
+    }
+
+    pub(super) fn terminal_options(&self) -> TerminalOptions {
+        TerminalOptions {
+            default_display_mode: self.settings.terminal_default_mode.into(),
+            font_size: self.settings.terminal_font_size,
+            shell: self.settings.terminal_shell_override(),
+        }
+    }
+
+    pub(super) fn create_terminal_entity(&self, cx: &mut Context<Self>) -> Entity<TerminalPanel> {
+        let cwd = self.terminal_cwd();
+        let term_theme = terminal_theme_from(self.theme);
+        let term_options = self.terminal_options();
+        let entity = cx.new(|cx| {
+            TerminalPanel::new_with_options(cwd, term_theme, term_options, cx)
+                .with_inline_quote_enabled(true)
+        });
+        cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(
+            &entity,
+            |this, term_ent, ev: &TerminalPanelEvent, cx| match ev {
+                TerminalPanelEvent::InlineQuoteRequested { .. } => {
+                    this.handle_terminal_inline_quote(&term_ent, ev, cx);
+                }
+                TerminalPanelEvent::InlineQuoteSlotsRemoved(ids) => {
+                    this.handle_terminal_slots_removed(ids, cx);
+                }
+            },
+        )
+        .detach();
+        entity
+    }
+
+    pub(crate) fn ensure_editor_panel_visible(&mut self, cx: &mut Context<Self>) -> PanelId {
+        let existing_editor = PanelId::ALL
+            .into_iter()
+            .find(|&id| self.workspace.panel(id).content == Some(PanelContent::Editor));
+
+        let target = if let Some(id) = existing_editor {
+            if !self.workspace.panel(id).visible {
+                self.workspace.toggle(id);
+                self.workspace.save();
+            }
+            id
+        } else {
+            let slot = if self.workspace.panel(PanelId::Center).content.is_none() {
+                PanelId::Center
+            } else if self.workspace.panel(PanelId::Right).content.is_none() {
+                PanelId::Right
+            } else if self.workspace.panel(PanelId::Center).content != Some(PanelContent::Agent) {
+                PanelId::Center
+            } else {
+                PanelId::Right
+            };
+            self.workspace.select_content(slot, PanelContent::Editor);
+            if !self.workspace.panel(slot).visible {
+                self.workspace.toggle(slot);
+            }
+            self.workspace.save();
+            slot
+        };
+
+        if self.editor_panels[target.index()].is_none() {
+            let entity = self.create_editor_entity(cx);
+            self.editor_panels[target.index()] = Some(entity);
+        }
+
+        target
+    }
+
+    pub(super) fn panel_id_for_editor(&self, editor: &Entity<MultiBufferView>) -> Option<PanelId> {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| self.editor_panels[id.index()].as_ref() == Some(editor))
+    }
+
+    pub(crate) fn target_editor_panel(&mut self, cx: &mut Context<Self>) -> PanelId {
+        if let Some(id) = self.last_focused_editor_panel
+            && self.workspace.panel(id).visible
+            && self.workspace.panel(id).content == Some(PanelContent::Editor)
+        {
+            if self.editor_panels[id.index()].is_none() {
+                let entity = self.create_editor_entity(cx);
+                self.editor_panels[id.index()] = Some(entity);
+            }
+            return id;
+        }
+        let visible_editor = PanelId::ALL.into_iter().find(|&id| {
+            self.workspace.panel(id).visible
+                && self.workspace.panel(id).content == Some(PanelContent::Editor)
+        });
+        if let Some(id) = visible_editor {
+            if self.editor_panels[id.index()].is_none() {
+                let entity = self.create_editor_entity(cx);
+                self.editor_panels[id.index()] = Some(entity);
+            }
+            return id;
+        }
+        self.ensure_editor_panel_visible(cx)
+    }
+
+    pub(super) fn open_file_in_multibuffer(
+        &mut self,
+        full_path: &Path,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_in_multibuffer_at(full_path, rel_path, None, cx);
+    }
+
+    pub(super) fn open_file_in_multibuffer_at(
+        &mut self,
+        full_path: &Path,
+        rel_path: &str,
+        target_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let panel_id = self.target_editor_panel(cx);
+        self.open_file_in_multibuffer_in_panel(panel_id, full_path, rel_path, target_line, cx);
+    }
+
+    pub(super) fn open_file_in_multibuffer_in_panel(
+        &mut self,
+        panel_id: PanelId,
+        full_path: &Path,
+        rel_path: &str,
+        target_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_context_menu = None;
+        let idx = panel_id.index();
+        self.markdown_previews[idx] = None;
+        self.markdown_preview_generations[idx] =
+            self.markdown_preview_generations[idx].wrapping_add(1);
+        self.files_tree.selected_file_path = Some(rel_path.to_string());
+        self.review_state = None;
+        self.last_focused_editor_panel = Some(panel_id);
+        if self.workspace.panel(panel_id).content != Some(PanelContent::Editor) {
+            self.workspace
+                .select_content(panel_id, PanelContent::Editor);
+        }
+        if !self.workspace.panel(panel_id).visible {
+            self.workspace.toggle(panel_id);
+            self.workspace.save();
+        }
+        if self.editor_panels[idx].is_none() {
+            let entity = self.create_editor_entity(cx);
+            self.editor_panels[idx] = Some(entity);
+        }
+
+        let already_in_mb = self
+            .multi_buffer
+            .excerpts
+            .iter()
+            .any(|ex| ex.file_path.as_ref() == rel_path);
+
+        if already_in_mb {
+            self.scroll_panel_editor_to_file_at(panel_id, rel_path, target_line, cx);
+            cx.notify();
+            return;
+        }
+
+        let root_gen = self.files_tree.root_generation();
+        let full_path_buf = full_path.to_path_buf();
+        let rel_path_owned = rel_path.to_string();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    load_clean_file_buffer(&full_path_buf, &rel_path_owned)
+                        .map(|res| (rel_path_owned, res))
+                })
+                .await;
+
+            let Some((rel_path, (buffer, excerpt))) = loaded else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.files_tree.root_generation() != root_gen {
+                    return;
+                }
+                let already = app
+                    .multi_buffer
+                    .excerpts
+                    .iter()
+                    .any(|ex| ex.file_path.as_ref() == rel_path.as_str());
+                if !already {
+                    Arc::make_mut(&mut app.multi_buffer).replace_file(
+                        &rel_path,
+                        vec![buffer],
+                        vec![excerpt],
+                    );
+                    app.manually_opened_files.insert(rel_path.clone());
+                    app.refresh_display_map(cx);
+                }
+                app.scroll_panel_editor_to_file_at(panel_id, &rel_path, target_line, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn close_file_in_multibuffer(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        if self.multi_buffer.is_file_dirty(rel_path) {
+            self.flush_dirty_saves(cx);
+        }
+        self.manually_opened_files.remove(rel_path);
+        if self.files_tree.selected_file_path.as_deref() == Some(rel_path) {
+            self.files_tree.selected_file_path = None;
+        }
+        if Arc::make_mut(&mut self.multi_buffer).remove_file(rel_path) {
+            self.refresh_display_map(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_editor_header_extra(
+        &self,
+        panel_id: PanelId,
+        editor_panel: &Entity<MultiBufferView>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let all_collapsed = editor_panel.read(cx).are_all_collapsed();
+        let collapse_btn_color = if all_collapsed {
+            theme.accent
+        } else {
+            theme.gutter_foreground
+        };
+        let file_count = self.git_files.len();
+        let open_clean_count = self.manually_opened_files.len();
+        let changes_label = if file_count == 0 && open_clean_count > 0 {
+            if open_clean_count == 1 {
+                "1 file".to_string()
+            } else {
+                format!("{open_clean_count} files")
+            }
+        } else if file_count == 1 {
+            "1 change".to_string()
+        } else {
+            format!("{file_count} changes")
+        };
+
+        let (total_additions, total_deletions) = self
+            .git_files
+            .iter()
+            .fold((0usize, 0usize), |(adds, dels), f| {
+                (adds + f.additions, dels + f.deletions)
+            });
+
+        let editor_handle = editor_panel.clone();
+        let is_branch_target = !matches!(self.comparison_target, ComparisonTarget::WorkingTree);
+        let is_locked = self.is_editing_locked || is_branch_target;
+        let lock_icon = if is_locked {
+            Icon::Lock
+        } else {
+            Icon::LockOpen
+        };
+        let lock_color = if self.is_editing_locked {
+            theme.accent
+        } else {
+            theme.gutter_foreground
+        };
+        let lock_tooltip = if is_branch_target {
+            "Read-only in branch comparison mode"
+        } else if self.is_editing_locked {
+            "Editing locked (⇧⌘L to unlock)"
+        } else {
+            "Editing unlocked (⇧⌘L to lock read-only)"
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.gutter_foreground)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(changes_label),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        IconButton::new(
+                            ("editor-lock-toggle", panel_id.index()),
+                            lock_icon,
+                            lock_color,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if matches!(this.comparison_target, ComparisonTarget::WorkingTree) {
+                                    this.toggle_editing_lock(cx);
+                                }
+                            }),
+                        )
+                        .icon_size(12.5)
+                        .frame(22.0, 22.0, 5.0)
+                        .tooltip(lock_tooltip, theme),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("editor-global-search", panel_id.index()),
+                            Icon::Search,
+                            theme.gutter_foreground,
+                            theme,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_global_search(panel_id, window, cx);
+                            }),
+                        )
+                        .icon_size(12.5)
+                        .frame(22.0, 22.0, 5.0),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("collapse-all-files", panel_id.index()),
+                            Icon::ChevronsUpDown,
+                            collapse_btn_color,
+                            theme,
+                            move |_, _, cx| {
+                                editor_handle.update(cx, MultiBufferView::toggle_collapse_all);
+                            },
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0),
+                    )
+                    .when(total_additions > 0 || total_deletions > 0, |el| {
+                        el.child(
+                            div()
+                                .pr(px(4.0))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .when(total_additions > 0, |stats| {
+                                    stats.child(
+                                        div()
+                                            .text_color(theme.diff_added_gutter)
+                                            .child(format!("+{total_additions}")),
+                                    )
+                                })
+                                .when(total_deletions > 0, |stats| {
+                                    stats.child(
+                                        div()
+                                            .text_color(theme.diff_deleted_gutter)
+                                            .child(format!("-{total_deletions}")),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+    }
+}
+
+pub(super) fn preserve_manual_files_on_snapshot(
+    old_multi_buffer: &MultiBuffer,
+    next_multi_buffer: &mut MultiBuffer,
+    manually_opened_files: &HashSet<String>,
+) -> Vec<String> {
+    let missing_manual: Vec<String> = manually_opened_files
+        .iter()
+        .filter(|rel_path| {
+            !next_multi_buffer
+                .excerpts
+                .iter()
+                .any(|ex| ex.file_path.as_ref() == **rel_path)
+        })
+        .cloned()
+        .collect();
+
+    for rel_path in &missing_manual {
+        let carried_excerpts: Vec<aera_multibuffer::Excerpt> = old_multi_buffer
+            .excerpts
+            .iter()
+            .filter(|ex| ex.file_path.as_ref() == *rel_path)
+            .cloned()
+            .collect();
+        if !carried_excerpts.is_empty() {
+            let mut seen_bufs = HashSet::new();
+            let carried_buffers: Vec<aera_multibuffer::Buffer> = carried_excerpts
+                .iter()
+                .filter(|ex| seen_bufs.insert(ex.buffer_id))
+                .filter_map(|ex| old_multi_buffer.buffer(ex.buffer_id).cloned())
+                .collect();
+            next_multi_buffer.replace_file(rel_path, carried_buffers, carried_excerpts);
+        }
+    }
+
+    missing_manual
+}
+
+fn preserve_dirty_files_on_snapshot(
+    old_multi_buffer: &MultiBuffer,
+    next_multi_buffer: &mut MultiBuffer,
+) {
+    for rel_path in old_multi_buffer.dirty_file_paths() {
+        let carried_excerpts: Vec<aera_multibuffer::Excerpt> = old_multi_buffer
+            .excerpts
+            .iter()
+            .filter(|ex| ex.file_path.as_ref() == rel_path.as_str())
+            .cloned()
+            .collect();
+        if carried_excerpts.is_empty() {
+            continue;
+        }
+        let mut seen_bufs = HashSet::new();
+        let carried_buffers: Vec<aera_multibuffer::Buffer> = carried_excerpts
+            .iter()
+            .filter(|ex| seen_bufs.insert(ex.buffer_id))
+            .filter_map(|ex| old_multi_buffer.buffer(ex.buffer_id).cloned())
+            .collect();
+        next_multi_buffer.replace_file(&rel_path, carried_buffers, carried_excerpts);
+    }
+}

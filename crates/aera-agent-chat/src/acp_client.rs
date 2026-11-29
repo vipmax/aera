@@ -281,26 +281,21 @@ pub async fn run_acp_connection(
                 && supports_load
             {
                 let req = LoadSessionRequest::new(SessionId::new(resume_id.clone()), config.cwd.clone());
-                match connection.send_request(req).block_task().await {
-                    Ok(resp) => (
-                        SessionId::new(resume_id.clone()),
-                        resp.config_options
-                            .as_deref()
-                            .map(convert_acp_config_options)
-                            .unwrap_or_default(),
-                    ),
-                    Err(_) => {
-                        let new_resp = connection
-                            .send_request(NewSessionRequest::new(config.cwd))
-                            .block_task()
-                            .await?;
-                        let opts = new_resp
-                            .config_options
-                            .as_deref()
-                            .map(convert_acp_config_options)
-                            .unwrap_or_default();
-                        (new_resp.session_id, opts)
-                    }
+                if let Ok(resp) = connection.send_request(req).block_task().await { (
+                    SessionId::new(resume_id.clone()),
+                    resp.config_options
+                        .as_deref()
+                        .map_or_default(convert_acp_config_options),
+                ) } else {
+                    let new_resp = connection
+                        .send_request(NewSessionRequest::new(config.cwd))
+                        .block_task()
+                        .await?;
+                    let opts = new_resp
+                        .config_options
+                        .as_deref()
+                        .map_or_default(convert_acp_config_options);
+                    (new_resp.session_id, opts)
                 }
             } else {
                 let new_sess_resp = connection
@@ -310,8 +305,7 @@ pub async fn run_acp_connection(
                 let opts = new_sess_resp
                     .config_options
                     .as_deref()
-                    .map(convert_acp_config_options)
-                    .unwrap_or_default();
+                    .map_or_default(convert_acp_config_options);
                 (new_sess_resp.session_id, opts)
             };
 
@@ -462,7 +456,6 @@ fn permission_tool_kind_label(kind: Option<ToolKind>) -> Option<String> {
         ToolKind::Move => "Move",
         ToolKind::Fetch => "Fetch",
         ToolKind::SwitchMode => "Mode",
-        ToolKind::Think | ToolKind::Other => return None,
         _ => return None,
     };
     Some(label.to_string())

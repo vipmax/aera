@@ -14,8 +14,8 @@ use crate::acp_registry::{
     install_agent, is_cache_fresh, remove_agent_bin, run_on_tokio,
 };
 use crate::chat_view::{
-    ChatLayoutWidths, ChatView, ConfigMenuOpened, ConfigOptionSelected, PreviewMarkdownRequested,
-    RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged,
+    AvatarSettingsChanged, ChatLayoutWidths, ChatView, ConfigMenuOpened, ConfigOptionSelected,
+    PreviewMarkdownRequested, RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged,
 };
 use crate::image_viewer::OpenImageViewerRequested;
 use crate::model::AuthorRole;
@@ -211,11 +211,11 @@ pub struct AgentSessionStore {
     pub(super) install_progress: f32,
     pub(super) updating_agent_ids: BTreeSet<String>,
     install_tasks: Vec<gpui::Task<()>>,
-    _auto_update_task: Option<gpui::Task<()>>,
+    auto_update_task: Option<gpui::Task<()>>,
     theme: ChatTheme,
     layout_widths: ChatLayoutWidths,
     external_image_viewer: bool,
-    _chat_subscriptions: Vec<(usize, Subscription)>,
+    chat_subscriptions: Vec<(usize, Subscription)>,
 }
 
 impl std::fmt::Debug for AgentSessionStore {
@@ -260,8 +260,7 @@ impl AgentSessionStore {
         let (registry_agents, registry_fetched_at) = settings
             .get(ACP_REGISTRY_CACHE_KEY)
             .and_then(|raw| serde_json::from_str::<RegistryCache>(raw).ok())
-            .map(|p| (p.agents, p.fetched_at))
-            .unwrap_or_default();
+            .map_or_default(|p| (p.agents, p.fetched_at));
 
         let selected_profiles = settings
             .iter()
@@ -304,11 +303,11 @@ impl AgentSessionStore {
             install_progress: 0.0,
             updating_agent_ids: BTreeSet::new(),
             install_tasks: Vec::new(),
-            _auto_update_task: None,
+            auto_update_task: None,
             theme: ChatTheme::global(cx),
             layout_widths: ChatLayoutWidths::default(),
             external_image_viewer: false,
-            _chat_subscriptions: Vec::new(),
+            chat_subscriptions: Vec::new(),
         };
         if has_persistence {
             store.sync_registry_icons(cx);
@@ -317,6 +316,7 @@ impl AgentSessionStore {
         store
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn save_setting(&mut self, key: String, value: String) {
         self.settings.insert(key.clone(), value.clone());
         if let Some(cb) = &self.on_save_setting {
@@ -414,6 +414,7 @@ impl AgentSessionStore {
         }
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn set_theme(&mut self, theme: ChatTheme, cx: &mut Context<Self>) {
         if self.theme == theme {
             return;
@@ -475,12 +476,12 @@ impl AgentSessionStore {
         backend: Option<Arc<dyn TurnDiffBackend>>,
         cx: &mut Context<Self>,
     ) {
-        self.turn_diff_backend = backend.clone();
         for sess in &self.sessions {
             let b = backend.clone();
             sess.chat
                 .update(cx, |chat, cx| chat.set_turn_diff_backend(b, cx));
         }
+        self.turn_diff_backend = backend;
         cx.notify();
     }
 
@@ -490,14 +491,14 @@ impl AgentSessionStore {
         painter: Option<aera_multibuffer::PaintFileIconFn>,
         cx: &mut Context<Self>,
     ) {
-        self.file_icon_renderer = renderer.clone();
-        self.file_icon_painter = painter.clone();
         for sess in &self.sessions {
             let r = renderer.clone();
             let p = painter.clone();
             sess.chat
                 .update(cx, |chat, cx| chat.set_file_icon_providers(r, p, cx));
         }
+        self.file_icon_renderer = renderer;
+        self.file_icon_painter = painter;
         cx.notify();
     }
 
@@ -560,7 +561,7 @@ impl AgentSessionStore {
         if !matching_running_ids.is_empty() {
             self.sessions
                 .retain(|s| !matching_running_ids.contains(&s.id));
-            self._chat_subscriptions
+            self.chat_subscriptions
                 .retain(|(sid, _)| !matching_running_ids.contains(sid));
         }
 
@@ -733,7 +734,7 @@ impl AgentSessionStore {
     ) {
         let cwd_changed = self.default_cwd != default_cwd;
         self.repo_name = repo_name;
-        self.default_cwd = default_cwd.clone();
+        self.default_cwd.clone_from(&default_cwd);
         self.worktrees = worktrees;
         if let Some(WorkInTarget::Existing(ref p)) = self.work_in
             && !self.worktrees.iter().any(|w| &w.path == p)
@@ -781,10 +782,10 @@ impl AgentSessionStore {
             .iter()
             .find(|w| w.path == session.cwd && !w.is_main)
         {
-            if wt.branch != folder {
-                Some(format!("{folder} ({})", wt.branch))
-            } else {
+            if wt.branch == folder {
                 Some(format!("⎇ {folder}"))
+            } else {
+                Some(format!("{folder} ({})", wt.branch))
             }
         } else {
             Some(folder.to_string())
@@ -809,17 +810,16 @@ impl AgentSessionStore {
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or_else(|| "HEAD".to_string()),
-            None => self
-                .worktrees
-                .first()
-                .map(|w| w.branch.clone())
-                .unwrap_or_else(|| {
+            None => self.worktrees.first().map_or_else(
+                || {
                     if self.repo_name.is_empty() {
                         "current".to_string()
                     } else {
                         self.repo_name.clone()
                     }
-                }),
+                },
+                |w| w.branch.clone(),
+            ),
         }
     }
 
@@ -834,8 +834,7 @@ impl AgentSessionStore {
                     .worktrees
                     .iter()
                     .find(|w| w.is_main)
-                    .map(|w| w.path.clone())
-                    .unwrap_or_else(|| fallback.clone());
+                    .map_or_else(|| fallback.clone(), |w| w.path.clone());
                 if let Some(ref creator) = self.on_create_worktree
                     && let Ok(created) = creator(&base)
                 {
@@ -930,9 +929,12 @@ impl AgentSessionStore {
         let agents = self.registry_agents.clone();
         let icons_dir = default_registry_icons_dir();
         cx.spawn(async move |this, cx| {
-            let paths =
+            let Ok(paths) =
                 run_on_tokio(async move { download_registry_icons(&agents, &icons_dir).await })
-                    .await;
+                    .await
+            else {
+                return;
+            };
             let _ = this.update(cx, |store, cx| {
                 for (id, path) in paths {
                     store
@@ -993,62 +995,105 @@ impl AgentSessionStore {
             .and_then(|v| v.parse::<f32>().ok())
     }
 
-    fn handle_chat_option_selected(
-        &mut self,
-        default_agent_id: &str,
-        ev: &ConfigOptionSelected,
-        cx: &mut Context<Self>,
-    ) {
-        if ev.option_id == "__avatar_size__" {
-            self.save_setting("chat:avatar_size".to_string(), ev.value.clone());
-            if let Ok(size) = ev.value.parse::<f32>() {
-                for sess in &self.sessions {
-                    sess.chat
-                        .update(cx, |chat, cx| chat.set_avatar_size(size, cx));
-                }
-            }
-            return;
-        }
-        if ev.option_id == "__avatar_user_path__" {
-            self.save_setting("avatar:user:path".to_string(), ev.value.clone());
-            let bytes = if ev.value.is_empty() {
-                ChatView::default_user_avatar_bytes().to_vec()
-            } else {
-                std::fs::read(&ev.value)
-                    .unwrap_or_else(|_| ChatView::default_user_avatar_bytes().to_vec())
-            };
-            for sess in &self.sessions {
-                let b = bytes.clone();
-                sess.chat
-                    .update(cx, |chat, cx| chat.apply_custom_avatars(Some(b), None, cx));
-            }
-            return;
-        }
-        if let Some(target_id) = ev.option_id.strip_prefix("__avatar_agent_path__:") {
-            self.save_setting(format!("avatar:agent:{target_id}:path"), ev.value.clone());
-            let bytes = if ev.value.is_empty() {
-                ChatView::default_agent_avatar_bytes().to_vec()
-            } else {
-                std::fs::read(&ev.value)
-                    .unwrap_or_else(|_| ChatView::default_agent_avatar_bytes().to_vec())
-            };
-            let new_paths = self.saved_agent_avatar_paths();
-            for sess in &self.sessions {
-                let b = bytes.clone();
-                let paths = new_paths.clone();
-                sess.chat.update(cx, |chat, cx| {
-                    chat.saved_agent_avatar_paths = paths;
-                    if chat.agent_id == target_id {
-                        chat.apply_custom_avatars(None, Some(b), cx);
-                    }
-                });
-            }
-            return;
-        }
+    fn handle_chat_option_selected(&mut self, default_agent_id: &str, ev: &ConfigOptionSelected) {
         self.save_setting(
             format!("config:{default_agent_id}:{}", ev.option_id),
             ev.value.clone(),
         );
+    }
+
+    fn handle_avatar_settings_changed(
+        &mut self,
+        ev: &AvatarSettingsChanged,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            AvatarSettingsChanged::Size(size) => {
+                self.save_setting("chat:avatar_size".to_string(), format!("{}", *size as u32));
+                for sess in &self.sessions {
+                    sess.chat
+                        .update(cx, |chat, cx| chat.set_avatar_size(*size, cx));
+                }
+            }
+            AvatarSettingsChanged::UserPath(path) => {
+                self.save_setting("avatar:user:path".to_string(), path.clone());
+                let bytes = if path.is_empty() {
+                    ChatView::default_user_avatar_bytes().to_vec()
+                } else {
+                    std::fs::read(path)
+                        .unwrap_or_else(|_| ChatView::default_user_avatar_bytes().to_vec())
+                };
+                for sess in &self.sessions {
+                    let b = bytes.clone();
+                    sess.chat
+                        .update(cx, |chat, cx| chat.apply_custom_avatars(Some(b), None, cx));
+                }
+            }
+            AvatarSettingsChanged::AgentPath { agent_id, path } => {
+                self.save_setting(format!("avatar:agent:{agent_id}:path"), path.clone());
+                let bytes = if path.is_empty() {
+                    ChatView::default_agent_avatar_bytes().to_vec()
+                } else {
+                    std::fs::read(path)
+                        .unwrap_or_else(|_| ChatView::default_agent_avatar_bytes().to_vec())
+                };
+                let new_paths = self.saved_agent_avatar_paths();
+                for sess in &self.sessions {
+                    let b = bytes.clone();
+                    let paths = new_paths.clone();
+                    sess.chat.update(cx, |chat, cx| {
+                        chat.saved_agent_avatar_paths = paths;
+                        if chat.agent_id == *agent_id {
+                            chat.apply_custom_avatars(None, Some(b), cx);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    fn attachchat_subscriptions(
+        &mut self,
+        id: usize,
+        agent_id: String,
+        chat: &Entity<ChatView>,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.observe(chat, move |store, chat, cx| {
+            store.on_chat_updated(id, &chat, cx);
+            cx.notify();
+        });
+        let sub_cfg = cx.subscribe(chat, move |store, _, ev: &ConfigOptionSelected, _| {
+            store.handle_chat_option_selected(&agent_id, ev);
+        });
+        let sub_avatar = cx.subscribe(chat, |store, _, ev: &AvatarSettingsChanged, cx| {
+            store.handle_avatar_settings_changed(ev, cx);
+        });
+        let sub_menu = cx.subscribe(chat, |_, _, _: &ConfigMenuOpened, cx| {
+            cx.emit(ConfigMenuOpened);
+        });
+        let sub_review = cx.subscribe(chat, |_, _, ev: &ReviewDiffsRequested, cx| {
+            cx.emit(ev.clone());
+        });
+        let sub_wt = cx.subscribe(chat, |_, _, _: &WorkingTreeChanged, cx| {
+            cx.emit(WorkingTreeChanged);
+        });
+        let sub_img = cx.subscribe(chat, |_, _, ev: &OpenImageViewerRequested, cx| {
+            cx.emit(ev.clone());
+        });
+        let sub_md = cx.subscribe(chat, |_, _, ev: &PreviewMarkdownRequested, cx| {
+            cx.emit(ev.clone());
+        });
+        self.chat_subscriptions.extend([
+            (id, sub),
+            (id, sub_cfg),
+            (id, sub_avatar),
+            (id, sub_menu),
+            (id, sub_review),
+            (id, sub_wt),
+            (id, sub_img),
+            (id, sub_md),
+        ]);
     }
 
     /// Starts a new Mock Agent session and returns its id.
@@ -1090,28 +1135,7 @@ impl AgentSessionStore {
                     cx,
                 )
         });
-        let sub = cx.observe(&chat, move |store, chat, cx| {
-            store.on_chat_updated(id, &chat, cx);
-            cx.notify();
-        });
-        let sub_cfg = cx.subscribe(&chat, |store, _, ev: &ConfigOptionSelected, cx| {
-            store.handle_chat_option_selected("mock", ev, cx);
-        });
-        let sub_menu = cx.subscribe(&chat, |_, _, _: &ConfigMenuOpened, cx| {
-            cx.emit(ConfigMenuOpened);
-        });
-        let sub_review = cx.subscribe(&chat, |_, _, ev: &ReviewDiffsRequested, cx| {
-            cx.emit(ev.clone());
-        });
-        let sub_wt = cx.subscribe(&chat, |_, _, _: &WorkingTreeChanged, cx| {
-            cx.emit(WorkingTreeChanged);
-        });
-        let sub_img = cx.subscribe(&chat, |_, _, ev: &OpenImageViewerRequested, cx| {
-            cx.emit(ev.clone());
-        });
-        let sub_md = cx.subscribe(&chat, |_, _, ev: &PreviewMarkdownRequested, cx| {
-            cx.emit(ev.clone());
-        });
+        self.attachchat_subscriptions(id, "mock".to_string(), &chat, cx);
 
         let now = unix_now_secs();
         let activity_seq = self.bump_activity_seq();
@@ -1131,13 +1155,6 @@ impl AgentSessionStore {
             last_persisted_revision: 0,
             chat,
         });
-        self._chat_subscriptions.push((id, sub));
-        self._chat_subscriptions.push((id, sub_cfg));
-        self._chat_subscriptions.push((id, sub_menu));
-        self._chat_subscriptions.push((id, sub_review));
-        self._chat_subscriptions.push((id, sub_wt));
-        self._chat_subscriptions.push((id, sub_img));
-        self._chat_subscriptions.push((id, sub_md));
         cx.notify();
         id
     }
@@ -1187,29 +1204,7 @@ impl AgentSessionStore {
                     cx,
                 )
         });
-        let sub = cx.observe(&chat, move |store, chat, cx| {
-            store.on_chat_updated(id, &chat, cx);
-            cx.notify();
-        });
-        let agent_id = agent.id.clone();
-        let sub_cfg = cx.subscribe(&chat, move |store, _, ev: &ConfigOptionSelected, cx| {
-            store.handle_chat_option_selected(&agent_id, ev, cx);
-        });
-        let sub_menu = cx.subscribe(&chat, |_, _, _: &ConfigMenuOpened, cx| {
-            cx.emit(ConfigMenuOpened);
-        });
-        let sub_review = cx.subscribe(&chat, |_, _, ev: &ReviewDiffsRequested, cx| {
-            cx.emit(ev.clone());
-        });
-        let sub_wt = cx.subscribe(&chat, |_, _, _: &WorkingTreeChanged, cx| {
-            cx.emit(WorkingTreeChanged);
-        });
-        let sub_img = cx.subscribe(&chat, |_, _, ev: &OpenImageViewerRequested, cx| {
-            cx.emit(ev.clone());
-        });
-        let sub_md = cx.subscribe(&chat, |_, _, ev: &PreviewMarkdownRequested, cx| {
-            cx.emit(ev.clone());
-        });
+        self.attachchat_subscriptions(id, agent.id.clone(), &chat, cx);
 
         let now = unix_now_secs();
         let activity_seq = self.bump_activity_seq();
@@ -1229,13 +1224,6 @@ impl AgentSessionStore {
             last_persisted_revision: 0,
             chat,
         });
-        self._chat_subscriptions.push((id, sub));
-        self._chat_subscriptions.push((id, sub_cfg));
-        self._chat_subscriptions.push((id, sub_menu));
-        self._chat_subscriptions.push((id, sub_review));
-        self._chat_subscriptions.push((id, sub_wt));
-        self._chat_subscriptions.push((id, sub_img));
-        self._chat_subscriptions.push((id, sub_md));
         cx.notify();
         id
     }
@@ -1310,7 +1298,6 @@ impl AgentSessionStore {
                     .with_theme(chat_theme)
                     .with_layout_widths(layout_widths)
                     .with_external_image_viewer(self.external_image_viewer)
-                    .with_external_image_viewer(self.external_image_viewer)
                     .with_turn_diff_backend(self.turn_diff_backend.clone())
                     .with_file_icon_providers(
                         self.file_icon_renderer.clone(),
@@ -1340,7 +1327,6 @@ impl AgentSessionStore {
                     .with_theme(chat_theme)
                     .with_layout_widths(layout_widths)
                     .with_external_image_viewer(self.external_image_viewer)
-                    .with_external_image_viewer(self.external_image_viewer)
                     .with_working_dir(chat_cwd)
                     .with_turn_diff_backend(self.turn_diff_backend.clone())
                     .with_file_icon_providers(
@@ -1362,28 +1348,7 @@ impl AgentSessionStore {
         };
 
         let initial_rev = chat.read(cx).model.metadata_revision;
-        let sub = cx.observe(&chat, move |store, chat, cx| {
-            store.on_chat_updated(id, &chat, cx);
-            cx.notify();
-        });
-        let sub_cfg = cx.subscribe(&chat, move |store, _, ev: &ConfigOptionSelected, cx| {
-            store.handle_chat_option_selected(&agent_id_for_sub, ev, cx);
-        });
-        let sub_menu = cx.subscribe(&chat, |_, _, _: &ConfigMenuOpened, cx| {
-            cx.emit(ConfigMenuOpened);
-        });
-        let sub_review = cx.subscribe(&chat, |_, _, ev: &ReviewDiffsRequested, cx| {
-            cx.emit(ev.clone());
-        });
-        let sub_wt = cx.subscribe(&chat, |_, _, _: &WorkingTreeChanged, cx| {
-            cx.emit(WorkingTreeChanged);
-        });
-        let sub_img = cx.subscribe(&chat, |_, _, ev: &OpenImageViewerRequested, cx| {
-            cx.emit(ev.clone());
-        });
-        let sub_md = cx.subscribe(&chat, |_, _, ev: &PreviewMarkdownRequested, cx| {
-            cx.emit(ev.clone());
-        });
+        self.attachchat_subscriptions(id, agent_id_for_sub, &chat, cx);
 
         let activity_seq = self.bump_activity_seq();
         self.sessions.push(AgentSession {
@@ -1402,13 +1367,6 @@ impl AgentSessionStore {
             last_persisted_revision: initial_rev,
             chat,
         });
-        self._chat_subscriptions.push((id, sub));
-        self._chat_subscriptions.push((id, sub_cfg));
-        self._chat_subscriptions.push((id, sub_menu));
-        self._chat_subscriptions.push((id, sub_review));
-        self._chat_subscriptions.push((id, sub_wt));
-        self._chat_subscriptions.push((id, sub_img));
-        self._chat_subscriptions.push((id, sub_md));
         cx.notify();
         id
     }
@@ -1422,7 +1380,7 @@ impl AgentSessionStore {
         }
         let before = self.sessions.len();
         self.sessions.retain(|s| s.id != id);
-        self._chat_subscriptions.retain(|(sid, _)| *sid != id);
+        self.chat_subscriptions.retain(|(sid, _)| *sid != id);
         if self.sessions.len() != before {
             cx.notify();
         }
@@ -1443,7 +1401,8 @@ impl AgentSessionStore {
             let result = run_on_tokio(async move {
                 fetch_registry(DEFAULT_REGISTRY_URL, cached, cache_fresh, force_refresh).await
             })
-            .await;
+            .await
+            .and_then(|res| res);
 
             let _ = this.update(cx, |store, cx| {
                 store.registry_loading = false;
@@ -1493,7 +1452,8 @@ impl AgentSessionStore {
         let main_task = cx.spawn(async move |this, cx| {
             let result =
                 run_on_tokio(async move { install_agent(&entry, &bin_dir, Some(prog_tx)).await })
-                    .await;
+                    .await
+                    .and_then(|res| res);
 
             let _ = this.update(cx, |store, cx| {
                 store.installing_agent_id = None;
@@ -1600,11 +1560,11 @@ impl AgentSessionStore {
         for existing in &mut self.installed_agents {
             if existing.root_agent_id() == updated.id {
                 found_any = true;
-                existing.version = updated.version.clone();
-                existing.description = updated.description.clone();
-                existing.provider = updated.provider.clone();
-                existing.command = updated.command.clone();
-                existing.args = updated.args.clone();
+                existing.version.clone_from(&updated.version);
+                existing.description.clone_from(&updated.description);
+                existing.provider.clone_from(&updated.provider);
+                existing.command.clone_from(&updated.command);
+                existing.args.clone_from(&updated.args);
                 existing.is_npx = updated.is_npx;
                 let mut merged_env = updated.env.clone();
                 for (k, v) in &existing.env {
@@ -1632,7 +1592,7 @@ impl AgentSessionStore {
                     .await;
             }
         });
-        self._auto_update_task = Some(task);
+        self.auto_update_task = Some(task);
     }
 
     async fn run_auto_update_pass(this: &gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
@@ -1648,7 +1608,8 @@ impl AgentSessionStore {
         let fetch_result = run_on_tokio(async move {
             fetch_registry(DEFAULT_REGISTRY_URL, cached, cache_fresh, false).await
         })
-        .await;
+        .await
+        .and_then(|res| res);
 
         let Ok(agents) = fetch_result else {
             return;
@@ -1699,7 +1660,9 @@ impl AgentSessionStore {
 
             let bin_dir_c = bin_dir.clone();
             let install_res =
-                run_on_tokio(async move { install_agent(&entry, &bin_dir_c, None).await }).await;
+                run_on_tokio(async move { install_agent(&entry, &bin_dir_c, None).await })
+                    .await
+                    .and_then(|res| res);
 
             let updated = this.update(cx, |store, cx| {
                 store.updating_agent_ids.remove(&entry_id);

@@ -208,7 +208,7 @@ fn collect_path_completions(
             if !name.starts_with(name_prefix) {
                 return None;
             }
-            let is_dir = entry.file_type().ok().is_some_and(|ft| ft.is_dir());
+            let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
             if dirs_only && !is_dir {
                 return None;
             }

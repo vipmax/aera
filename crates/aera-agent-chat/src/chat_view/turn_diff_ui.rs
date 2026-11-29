@@ -1,0 +1,561 @@
+use super::*;
+
+impl ChatView {
+    pub fn with_turn_diff_backend(mut self, backend: Option<Arc<dyn TurnDiffBackend>>) -> Self {
+        self.turn_diff_backend = backend;
+        self
+    }
+
+    pub fn set_turn_diff_backend(
+        &mut self,
+        backend: Option<Arc<dyn TurnDiffBackend>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.turn_diff_backend = backend;
+        if self.turn_diff_backend.is_none() {
+            self.active_turn_snapshot = None;
+            self.live_diff_in_flight = false;
+            self.live_diff_pending = false;
+            self.live_diff_task = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn schedule_live_turn_diff(&mut self, cx: &mut Context<Self>) {
+        if !self.model.is_streaming {
+            return;
+        }
+        let Some(backend) = self.turn_diff_backend.clone() else {
+            return;
+        };
+        let Some((turn_id, dir, snapshot)) = self.active_turn_snapshot.as_ref() else {
+            return;
+        };
+        if !self.model.turn_has_tool_calls(*turn_id) {
+            return;
+        }
+        if self.live_diff_in_flight {
+            self.live_diff_pending = true;
+            return;
+        }
+        self.live_diff_in_flight = true;
+        let turn_id = *turn_id;
+        let dir = dir.clone();
+        let snapshot = snapshot.clone();
+        let diff_gen = self.turn_diff_generation;
+
+        self.live_diff_task = Some(cx.spawn(async move |this, cx| {
+            let summary = cx
+                .background_executor()
+                .spawn(async move { backend.compute_summary(&dir, &snapshot) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.live_diff_in_flight = false;
+                if view.turn_diff_generation == diff_gen
+                    && view.model.is_streaming
+                    && view.model.active_streaming_turn_id() == Some(turn_id)
+                {
+                    let ops = if let Some(sum) = summary {
+                        view.model.upsert_edited_files_for_turn(turn_id, sum)
+                    } else {
+                        view.model.remove_edited_files_for_turn(turn_id)
+                    };
+                    if !ops.is_empty() {
+                        view.apply_ops(ops);
+                        view.emit_live_review_update(turn_id, cx);
+                        cx.notify();
+                    }
+                }
+                if view.live_diff_pending {
+                    view.live_diff_pending = false;
+                    view.schedule_live_turn_diff(cx);
+                }
+            });
+        }));
+    }
+
+    pub(crate) fn finalize_turn_diff(
+        &mut self,
+        prev_turn: Option<i32>,
+        drain_queue: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_diff_in_flight = false;
+        self.live_diff_pending = false;
+        self.live_diff_task = None;
+        self.turn_diff_generation = self.turn_diff_generation.wrapping_add(1);
+        let diff_gen = self.turn_diff_generation;
+
+        let snapshot_entry = self.active_turn_snapshot.take();
+        if let Some(backend) = self.turn_diff_backend.clone()
+            && let Some(turn_id) = prev_turn
+            && self.model.turn_has_tool_calls(turn_id)
+        {
+            let fallback_diffs = self.model.turn_tool_diffs(turn_id);
+            if let Some((snap_turn, dir, snapshot)) =
+                snapshot_entry.filter(|(t, _, _)| *t == turn_id)
+            {
+                self.finalizing_turn_diff = drain_queue;
+                let dir_bg = dir.clone();
+                self.turn_diff_task = Some(cx.spawn(async move |this, cx| {
+                    let computed = cx
+                        .background_executor()
+                        .spawn(async move { backend.compute_summary(&dir_bg, &snapshot) })
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.turn_diff_task = None;
+                        view.finalizing_turn_diff = false;
+                        if view.turn_diff_generation == diff_gen {
+                            let resolved = computed.or_else(|| {
+                                EditedFilesSummary::from_tool_diffs(&fallback_diffs, Some(&dir))
+                            });
+                            let ops = if let Some(summary) = resolved {
+                                view.model.upsert_edited_files_for_turn(snap_turn, summary)
+                            } else {
+                                view.model.remove_edited_files_for_turn(snap_turn)
+                            };
+                            if !ops.is_empty() {
+                                view.apply_ops(ops);
+                                view.emit_live_review_update(snap_turn, cx);
+                            }
+                        }
+                        if drain_queue
+                            && !view.dispatch_next_queued_if_ready(cx)
+                            && !view.queued_prompts.is_empty()
+                        {
+                            view.remeasure_composer_row();
+                        }
+                        cx.notify();
+                    });
+                }));
+                return;
+            }
+
+            let working_dir = self.working_dir.clone();
+            if let Some(summary) =
+                EditedFilesSummary::from_tool_diffs(&fallback_diffs, working_dir.as_deref())
+            {
+                let ops = self.model.upsert_edited_files_for_turn(turn_id, summary);
+                if !ops.is_empty() {
+                    self.apply_ops(ops);
+                    self.emit_live_review_update(turn_id, cx);
+                }
+            }
+        }
+
+        if drain_queue && !self.dispatch_next_queued_if_ready(cx) && !self.queued_prompts.is_empty()
+        {
+            self.remeasure_composer_row();
+        }
+    }
+
+    pub(super) fn emit_live_review_update(&self, turn_id: i32, cx: &mut Context<Self>) {
+        let turn_key = Some((cx.entity_id(), turn_id));
+        let turn_label = self.model.preceding_user_turn_text(turn_id);
+        if let Some(summary) = self
+            .model
+            .items
+            .iter()
+            .find(|b| b.turn_id == turn_id && b.kind == BlockKind::EditedFiles)
+            .and_then(|b| b.edited_files.as_ref())
+        {
+            if summary.raw_diff.as_deref().is_some_and(|s| !s.is_empty())
+                || !summary.fallback_diffs.is_empty()
+            {
+                cx.emit(ReviewDiffsRequested {
+                    diffs: summary.fallback_diffs.clone(),
+                    raw_patch: summary.raw_diff.clone(),
+                    focus_path: None,
+                    turn_label,
+                    turn_key,
+                    is_live_update: true,
+                });
+            }
+        } else {
+            cx.emit(ReviewDiffsRequested {
+                diffs: Vec::new(),
+                raw_patch: None,
+                focus_path: None,
+                turn_label,
+                turn_key,
+                is_live_update: true,
+            });
+        }
+    }
+
+    pub fn review_edited_files(
+        &mut self,
+        item_id: u64,
+        focus_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((turn_id, summary)) = self
+            .model
+            .items
+            .iter()
+            .find(|b| b.id == item_id && b.kind == BlockKind::EditedFiles)
+            .and_then(|b| b.edited_files.as_ref().map(|s| (b.turn_id, s)))
+        else {
+            return;
+        };
+        let turn_key = Some((cx.entity_id(), turn_id));
+        let turn_label = self.model.preceding_user_turn_text(turn_id);
+        if summary.raw_diff.as_deref().is_some_and(|s| !s.is_empty())
+            || !summary.fallback_diffs.is_empty()
+        {
+            cx.emit(ReviewDiffsRequested {
+                diffs: summary.fallback_diffs.clone(),
+                raw_patch: summary.raw_diff.clone(),
+                focus_path,
+                turn_label,
+                turn_key,
+                is_live_update: false,
+            });
+            return;
+        }
+        if let (Some(backend), Some(dir)) = (
+            self.turn_diff_backend.clone(),
+            self.working_dir.clone().filter(|d| d.exists()),
+        ) {
+            let summary_bg = summary.clone();
+            cx.spawn(async move |this, cx| {
+                let patch = cx
+                    .background_executor()
+                    .spawn(async move { backend.load_patch(&dir, &summary_bg) })
+                    .await
+                    .filter(|s| !s.trim().is_empty());
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(raw_patch) = patch {
+                        cx.emit(ReviewDiffsRequested {
+                            diffs: Vec::new(),
+                            raw_patch: Some(raw_patch),
+                            focus_path,
+                            turn_label,
+                            turn_key,
+                            is_live_update: false,
+                        });
+                        return;
+                    }
+                    view.show_toast("No diff available to review", cx);
+                });
+            })
+            .detach();
+        } else {
+            self.show_toast("No diff available to review", cx);
+        }
+    }
+
+    pub fn toggle_revert_edited_files(&mut self, item_id: u64, cx: &mut Context<Self>) {
+        if self.reverting_item_ids.contains(&item_id) {
+            return;
+        }
+        let Some(backend) = self.turn_diff_backend.clone() else {
+            return;
+        };
+        let Some(mut summary) = self
+            .model
+            .items
+            .iter()
+            .find(|b| b.id == item_id && b.kind == BlockKind::EditedFiles)
+            .and_then(|b| b.edited_files.clone())
+        else {
+            return;
+        };
+        let working_dir = self.working_dir.clone();
+        let was_reverted = summary.is_reverted;
+        self.reverting_item_ids.insert(item_id);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (ok, updated_summary) = cx
+                .background_executor()
+                .spawn(async move {
+                    let ok = if was_reverted {
+                        backend.restore_turn(working_dir.as_deref(), &mut summary)
+                    } else {
+                        backend.revert_turn(working_dir.as_deref(), &mut summary)
+                    };
+                    (ok, summary)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.reverting_item_ids.remove(&item_id);
+                if ok {
+                    let ops = view
+                        .model
+                        .set_edited_files_for_item(item_id, updated_summary);
+                    view.apply_ops(ops);
+                    cx.emit(WorkingTreeChanged);
+                } else {
+                    let msg = if was_reverted {
+                        "Failed to restore turn changes"
+                    } else {
+                        "Failed to revert turn changes"
+                    };
+                    view.show_toast(msg, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_checkpoint_menu(
+        &mut self,
+        turn_id: i32,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.turn_diff_backend.is_none() || self.model.checkpoint_for_turn(turn_id).is_none() {
+            return;
+        }
+        self.config_menu = None;
+        self.avatar_popover = None;
+        self.checkpoint_menu = Some(CheckpointMenuState { turn_id, anchor });
+        cx.notify();
+    }
+
+    pub(crate) fn close_checkpoint_menu(&mut self, cx: &mut Context<Self>) {
+        if self.checkpoint_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn restore_checkpoint_for_turn(&mut self, turn_id: i32, cx: &mut Context<Self>) {
+        if !self.restoring_checkpoint_turns.is_empty() {
+            return;
+        }
+        if self.model.is_streaming {
+            self.show_toast("Stop streaming before restoring checkpoint", cx);
+            return;
+        }
+        let Some(backend) = self.turn_diff_backend.clone() else {
+            return;
+        };
+        let Some(dir) = self.working_dir.clone().filter(|d| d.exists()) else {
+            self.show_toast("Working directory unavailable", cx);
+            return;
+        };
+        let Some(mut checkpoint) = self.model.checkpoint_for_turn(turn_id).cloned() else {
+            return;
+        };
+        self.restoring_checkpoint_turns.insert(turn_id);
+        cx.notify();
+
+        let target_snapshot = checkpoint.snapshot.clone();
+        let existing_undo = checkpoint.undo_restore_snapshot.clone();
+        cx.spawn(async move |this, cx| {
+            let (ok, pre_restore) = cx
+                .background_executor()
+                .spawn(async move {
+                    let pre_restore = if existing_undo.is_none() {
+                        backend
+                            .capture_snapshot(&dir)
+                            .and_then(|s| backend.snapshot_to_checkpoint(&s))
+                    } else {
+                        existing_undo
+                    };
+                    let ok = backend.restore_checkpoint(&dir, &target_snapshot);
+                    (ok, pre_restore)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.restoring_checkpoint_turns.remove(&turn_id);
+                if ok {
+                    checkpoint.undo_restore_snapshot = pre_restore;
+                    let mut ops = view.model.set_checkpoint_for_turn(turn_id, checkpoint);
+                    ops.extend(view.model.set_checkpoint_reverted_after_turn(turn_id, true));
+                    view.apply_ops(ops);
+                    cx.emit(WorkingTreeChanged);
+                    view.show_toast("Checkpoint restored", cx);
+                } else {
+                    view.show_toast("Failed to restore checkpoint", cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn undo_restore_checkpoint_for_turn(&mut self, turn_id: i32, cx: &mut Context<Self>) {
+        if !self.restoring_checkpoint_turns.is_empty() {
+            return;
+        }
+        if self.model.is_streaming {
+            self.show_toast("Stop streaming before undoing restore", cx);
+            return;
+        }
+        let Some(backend) = self.turn_diff_backend.clone() else {
+            return;
+        };
+        let Some(dir) = self.working_dir.clone().filter(|d| d.exists()) else {
+            self.show_toast("Working directory unavailable", cx);
+            return;
+        };
+        let Some(mut checkpoint) = self.model.checkpoint_for_turn(turn_id).cloned() else {
+            return;
+        };
+        let Some(undo_snapshot) = checkpoint.undo_restore_snapshot.clone() else {
+            return;
+        };
+        self.restoring_checkpoint_turns.insert(turn_id);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let ok = cx
+                .background_executor()
+                .spawn(async move { backend.restore_checkpoint(&dir, &undo_snapshot) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.restoring_checkpoint_turns.remove(&turn_id);
+                if ok {
+                    checkpoint.undo_restore_snapshot = None;
+                    let mut ops = view.model.set_checkpoint_for_turn(turn_id, checkpoint);
+                    ops.extend(
+                        view.model
+                            .set_checkpoint_reverted_after_turn(turn_id, false),
+                    );
+                    view.apply_ops(ops);
+                    cx.emit(WorkingTreeChanged);
+                    view.show_toast("Checkpoint restore undone", cx);
+                } else {
+                    view.show_toast("Failed to undo checkpoint restore", cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_checkpoint_popover(
+        &self,
+        menu: &CheckpointMenuState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &self.theme;
+        let turn_id = menu.turn_id;
+        let anchor = menu.anchor;
+        let hover_bg = t.hover;
+        let is_restoring = !self.restoring_checkpoint_turns.is_empty();
+        let can_undo_restore = self
+            .model
+            .checkpoint_for_turn(turn_id)
+            .is_some_and(|cp| cp.undo_restore_snapshot.is_some());
+        let msg_text = self.model.user_turn_text(turn_id);
+
+        let mut rows = div().flex().flex_col().gap(px(2.));
+        if can_undo_restore {
+            rows = rows.child(
+                div()
+                    .id("checkpoint-menu-undo-restore")
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.5))
+                    .text_color(if is_restoring { t.muted } else { t.info })
+                    .when(!is_restoring, |d| {
+                        d.hover(move |s| s.bg(hover_bg))
+                            .cursor(CursorStyle::PointingHand)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_checkpoint_menu(cx);
+                                this.undo_restore_checkpoint_for_turn(turn_id, cx);
+                            }))
+                    })
+                    .child(if is_restoring {
+                        "Undoing Restore..."
+                    } else {
+                        "Undo Restore"
+                    }),
+            );
+        }
+        rows = rows.child(
+            div()
+                .id("checkpoint-menu-restore")
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(12.5))
+                .text_color(if is_restoring { t.muted } else { t.fg })
+                .when(!is_restoring, |d| {
+                    d.hover(move |s| s.bg(hover_bg))
+                        .cursor(CursorStyle::PointingHand)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_checkpoint_menu(cx);
+                            this.restore_checkpoint_for_turn(turn_id, cx);
+                        }))
+                })
+                .child(if is_restoring {
+                    "Restoring Checkpoint..."
+                } else {
+                    "Restore Checkpoint"
+                }),
+        );
+        if !msg_text.is_empty() {
+            rows = rows
+                .child(div().h(px(1.)).mx(px(6.)).my(px(2.)).bg(t.border))
+                .child(
+                    div()
+                        .id("checkpoint-menu-copy")
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.5))
+                        .text_color(t.fg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor(CursorStyle::PointingHand)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(msg_text.clone()));
+                            this.close_checkpoint_menu(cx);
+                        }))
+                        .child("Copy Message"),
+                );
+        }
+
+        div()
+            .id("checkpoint-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_checkpoint_menu(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| this.close_checkpoint_menu(cx)),
+            )
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(deferred(
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .position(anchor)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id("checkpoint-menu-popover")
+                            .w(px(210.))
+                            .p(px(5.))
+                            .rounded(px(10.))
+                            .bg(t.surface_elevated)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .shadow_md()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .child(rows),
+                    ),
+            ))
+            .into_any_element()
+    }
+}

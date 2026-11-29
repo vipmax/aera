@@ -1,0 +1,10 @@
+[package]
+name = "aera-syntax"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Lightweight line-oriented syntax tokenizer and language detection for Aera"
+publish = false
+
+[lints]
+workspace = true

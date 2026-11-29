@@ -1,0 +1,858 @@
+use super::*;
+
+impl AeraApp {
+    pub(super) fn sync_agent_store_worktrees(&self, cx: &mut Context<Self>) {
+        let repo_name = self.current_project_name();
+        let default_cwd = self.repo_root.clone().or_else(|| self.project_path.clone());
+        let worktrees: Vec<WorktreeOption> = self
+            .branch_metadata
+            .worktrees
+            .iter()
+            .map(|w| WorktreeOption {
+                path: w.path.clone(),
+                branch: w.branch.clone(),
+                is_main: w.is_main,
+            })
+            .collect();
+        self.agent_store.update(cx, |store, cx| {
+            store.set_project_worktrees(repo_name, default_cwd, worktrees, cx);
+        });
+    }
+
+    pub(super) fn terminal_cwd(&self) -> PathBuf {
+        self.project_path
+            .clone()
+            .or_else(|| self.repo_root.clone())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")))
+    }
+
+    pub(super) fn toggle_branch_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_popover_open = false;
+        self.branch_popover_open = !self.branch_popover_open;
+        self.worktree_error = None;
+        if self.branch_popover_open {
+            self.new_worktree_open = false;
+            self.branch_filter_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            let focus = self.branch_filter_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            if let Some(ref root) = self.repo_root {
+                let root_clone = root.clone();
+                let generation = self.repo_generation;
+                cx.spawn(async move |this, cx| {
+                    let meta = cx
+                        .background_executor()
+                        .spawn(async move { crate::git::load_branch_metadata(&root_clone) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.repo_generation != generation {
+                            return;
+                        }
+                        app.branch_metadata = meta;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_branch_popover(&mut self, cx: &mut Context<Self>) {
+        if self.branch_popover_open {
+            self.branch_popover_open = false;
+            self.new_worktree_open = false;
+            self.worktree_error = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn select_comparison_target(
+        &mut self,
+        target: ComparisonTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_dirty_saves(cx);
+        self.autosave_task = None;
+        self.comparison_target = target;
+        self.branch_popover_open = false;
+        self.sync_editor_editability(cx);
+        self.reload_repo(cx);
+        cx.notify();
+    }
+
+    pub(super) fn switch_to_worktree(&mut self, wt_path: PathBuf, cx: &mut Context<Self>) {
+        let resolved = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
+        if !resolved.is_dir() {
+            return;
+        }
+        self.flush_dirty_saves(cx);
+        self.autosave_task = None;
+        self.branch_popover_open = false;
+        self.new_worktree_open = false;
+        self.worktree_error = None;
+        self.comparison_target = ComparisonTarget::WorkingTree;
+        self.sync_editor_editability(cx);
+        self.changes_search_open = false;
+        self.changes_search_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.files_search_open = false;
+        self.files_search_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.file_context_menu = None;
+        self.clear_all_markdown_previews();
+        self.commit_diff = None;
+        self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
+        self.history.reset();
+        self.history.search_open = false;
+        self.history
+            .search_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.manually_opened_files.clear();
+        self.set_files_root(Some(resolved.clone()), cx);
+
+        self.repo_root = Some(resolved.clone());
+        self.repo_generation = self.repo_generation.wrapping_add(1);
+        let generation = self.repo_generation;
+        self.repo_watcher = None;
+        self.watcher_task = None;
+
+        for terminal_panel in self.terminal_panels.iter().flatten() {
+            let cwd = resolved.clone();
+            terminal_panel.update(cx, |tp, _| tp.set_working_dir(cwd));
+        }
+
+        let root_clone = resolved.clone();
+        cx.spawn(async move |this, cx| {
+            let (snapshot, meta) = cx
+                .background_executor()
+                .spawn(async move {
+                    (
+                        crate::git::load_repo_snapshot(&root_clone),
+                        crate::git::load_branch_metadata(&root_clone),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.repo_generation != generation {
+                    return;
+                }
+                app.branch_metadata = meta;
+                app.sync_agent_store_worktrees(cx);
+                app.apply_repo_snapshot(snapshot, cx);
+            });
+        })
+        .detach();
+
+        self.load_history_commits(true, cx);
+
+        if let Some((watcher, rx)) = RepoWatcher::start(resolved) {
+            self.repo_watcher = Some(watcher);
+            self.watcher_task = Some(cx.spawn(async move |this, cx| {
+                while let Ok(event) = rx.recv().await {
+                    let _ = this.update(cx, |app, cx| {
+                        app.handle_repo_watch_event(event, cx);
+                    });
+                }
+            }));
+        }
+
+        cx.notify();
+    }
+
+    pub(super) fn create_new_worktree(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let branch = self
+            .new_worktree_branch_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if branch.is_empty() {
+            self.worktree_error = Some("Enter a branch name".to_string());
+            cx.notify();
+            return;
+        }
+        let base_raw = self
+            .new_worktree_base_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let base = if base_raw.is_empty() {
+            None
+        } else {
+            Some(base_raw)
+        };
+
+        self.worktree_creating = true;
+        self.worktree_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::git::create_worktree(&root, &branch, base.as_deref()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.worktree_creating = false;
+                match res {
+                    Ok(wt_path) => {
+                        app.new_worktree_branch_input
+                            .update(cx, |input, cx| input.set_value("", cx));
+                        app.new_worktree_base_input
+                            .update(cx, |input, cx| input.set_value("", cx));
+                        app.switch_to_worktree(wt_path, cx);
+                    }
+                    Err(err) => {
+                        app.worktree_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn remove_worktree(&mut self, wt_path: PathBuf, cx: &mut Context<Self>) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let switching_away = std::fs::canonicalize(&root).ok().as_ref()
+            == std::fs::canonicalize(&wt_path).ok().as_ref();
+        let main_wt = self
+            .branch_metadata
+            .worktrees
+            .iter()
+            .find(|w| w.is_main)
+            .map(|w| w.path.clone());
+
+        let cmd_root = if switching_away {
+            main_wt.clone().unwrap_or_else(|| root.clone())
+        } else {
+            root
+        };
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::git::remove_worktree(&cmd_root, &wt_path, false) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(()) => {
+                    if switching_away && let Some(main_path) = main_wt {
+                        app.switch_to_worktree(main_path, cx);
+                    } else if let Some(ref cur) = app.repo_root {
+                        let cur_clone = cur.clone();
+                        cx.spawn(async move |this, cx| {
+                            let meta = cx
+                                .background_executor()
+                                .spawn(async move { crate::git::load_branch_metadata(&cur_clone) })
+                                .await;
+                            let _ = this.update(cx, |app, cx| {
+                                app.branch_metadata = meta;
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                }
+                Err(err) => {
+                    app.worktree_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_branch_popover(
+        &self,
+        left_inset: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let border_color = theme.gutter_foreground.alpha(0.24);
+        let query = self
+            .branch_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+
+        let current_repo_canon = self
+            .repo_root
+            .as_deref()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+
+        let worktrees: Vec<_> = self
+            .branch_metadata
+            .worktrees
+            .iter()
+            .filter(|w| {
+                query.is_empty()
+                    || w.branch.to_ascii_lowercase().contains(&query)
+                    || w.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        let branches: Vec<_> = self
+            .branch_metadata
+            .local_branches
+            .iter()
+            .filter(|b| query.is_empty() || b.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect();
+
+        let is_working_tree_target =
+            matches!(self.comparison_target, ComparisonTarget::WorkingTree);
+
+        div()
+            .id("branch-popover-backdrop")
+            .absolute()
+            .top(px(TOOLBAR_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_branch_popover(cx)),
+            )
+            .child(
+                div()
+                    .id("branch-popover-card")
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(left_inset + 170.0))
+                    .w(px(360.0))
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(theme.panel_header_bg())
+                    .border_1()
+                    .border_color(border_color)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(7.0))
+                            .bg(theme.row_alt_bg())
+                            .border_1()
+                            .border_color(border_color)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(crate::icons::render_icon(
+                                Icon::Search,
+                                12.0,
+                                theme.gutter_foreground,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.branch_filter_input.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(2.0))
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme.gutter_foreground)
+                            .child("COMPARISON TARGET"),
+                    )
+                    .child(
+                        div()
+                            .id("branch-target-working-tree")
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(if is_working_tree_target {
+                                theme.row_selected_bg()
+                            } else {
+                                theme.panel_header_bg()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(theme.row_hover_bg()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_comparison_target(ComparisonTarget::WorkingTree, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(crate::icons::render_icon(
+                                        Icon::History,
+                                        14.0,
+                                        theme.accent,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child("Working Tree (Uncommitted)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.gutter_foreground)
+                                                    .child("staged + unstaged vs HEAD"),
+                                            ),
+                                    ),
+                            )
+                            .when(is_working_tree_target, |row| {
+                                row.child(crate::icons::render_icon(
+                                    Icon::Check,
+                                    13.0,
+                                    theme.accent,
+                                ))
+                            }),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(border_color))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(
+                                div()
+                                    .id("branch-popover-scroll")
+                                    .w_full()
+                                    .max_h(px(340.0))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.branch_scroll_handle)
+                                    .on_scroll(cx.listener(|this, _, _, cx| {
+                                        this.flash_scrollbar(ScrollbarKind::BranchPopover, cx);
+                                    }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(2.0))
+                                    .py(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(theme.gutter_foreground)
+                                            .child(format!("WORKTREES ({})", worktrees.len())),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("new-worktree-toggle")
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(|s| s.bg(theme.button_hover_bg()))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.new_worktree_open = !this.new_worktree_open;
+                                                this.worktree_error = None;
+                                                if this.new_worktree_open {
+                                                    let focus = this
+                                                        .new_worktree_branch_input
+                                                        .read(cx)
+                                                        .focus_handle(cx);
+                                                    window.focus(&focus, cx);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(crate::icons::render_icon(
+                                                Icon::Plus,
+                                                10.0,
+                                                theme.accent,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.accent)
+                                                    .child("New"),
+                                            ),
+                                    ),
+                            )
+                            .when(self.new_worktree_open, |card| {
+                                card.child(
+                                    div()
+                                        .w_full()
+                                        .p(px(8.0))
+                                        .my(px(2.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.row_alt_bg())
+                                        .border_1()
+                                        .border_color(border_color)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.panel_bg())
+                                                .border_1()
+                                                .border_color(border_color)
+                                                .flex()
+                                                .items_center()
+                                                .child(self.new_worktree_branch_input.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.panel_bg())
+                                                .border_1()
+                                                .border_color(border_color)
+                                                .flex()
+                                                .items_center()
+                                                .child(self.new_worktree_base_input.clone()),
+                                        )
+                                        .when_some(self.worktree_error.clone(), |form, err| {
+                                            form.child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.diff_deleted_gutter)
+                                                    .child(err),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("new-worktree-cancel")
+                                                        .px(px(8.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .text_xs()
+                                                        .text_color(theme.gutter_foreground)
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .hover(|s| s.bg(theme.button_hover_bg()))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.new_worktree_open = false;
+                                                            this.worktree_error = None;
+                                                            cx.notify();
+                                                        }))
+                                                        .child("Cancel"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("new-worktree-create")
+                                                        .px(px(10.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(theme.accent.alpha(0.22))
+                                                        .border_1()
+                                                        .border_color(theme.accent.alpha(0.45))
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme.foreground)
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .hover(|s| s.bg(theme.accent.alpha(0.32)))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if !this.worktree_creating {
+                                                                this.create_new_worktree(cx);
+                                                            }
+                                                        }))
+                                                        .child(if self.worktree_creating {
+                                                            "Creating..."
+                                                        } else {
+                                                            "Create"
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .children(worktrees.into_iter().enumerate().map(|(ix, wt)| {
+                                let wt_canon = std::fs::canonicalize(&wt.path).ok();
+                                let is_active_wt =
+                                    current_repo_canon.is_some() && current_repo_canon == wt_canon;
+                                let title = if wt.is_main {
+                                    format!("{} (main)", wt.branch)
+                                } else {
+                                    wt.branch.clone()
+                                };
+                                let subtitle = wt.path.to_string_lossy().to_string();
+                                let path_for_switch = wt.path.clone();
+                                let path_for_remove = wt.path.clone();
+
+                                div()
+                                    .id(("worktree-row", ix))
+                                    .group("worktree-row")
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(if is_active_wt {
+                                        theme.row_selected_bg()
+                                    } else {
+                                        theme.panel_header_bg()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(theme.row_hover_bg()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.switch_to_worktree(path_for_switch.clone(), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(crate::icons::render_icon(
+                                                if wt.is_main {
+                                                    Icon::Files
+                                                } else {
+                                                    Icon::GitBranch
+                                                },
+                                                13.0,
+                                                if is_active_wt {
+                                                    theme.accent
+                                                } else {
+                                                    theme.gutter_foreground
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(theme.foreground)
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .whitespace_nowrap()
+                                                            .child(title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme.gutter_foreground)
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .whitespace_nowrap()
+                                                            .child(subtitle),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .when(is_active_wt, |el| {
+                                                el.child(crate::icons::render_icon(
+                                                    Icon::Check,
+                                                    13.0,
+                                                    theme.accent,
+                                                ))
+                                            })
+                                            .when(!wt.is_main, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(("remove-worktree", ix))
+                                                        .w(px(18.0))
+                                                        .h(px(18.0))
+                                                        .rounded(px(4.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .opacity(0.0)
+                                                        .group_hover("worktree-row", |s| {
+                                                            s.opacity(0.8)
+                                                        })
+                                                        .hover(|s| {
+                                                            s.bg(theme.button_hover_bg())
+                                                                .opacity(1.0)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.remove_worktree(
+                                                                    path_for_remove.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(crate::icons::render_icon(
+                                                            Icon::Close,
+                                                            10.0,
+                                                            theme.gutter_foreground,
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                            }))
+                            .when(!branches.is_empty(), |col| {
+                                col.child(div().w_full().h(px(1.0)).my(px(4.0)).bg(border_color))
+                                    .child(
+                                        div()
+                                            .px(px(2.0))
+                                            .py(px(2.0))
+                                            .text_size(px(10.0))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(theme.gutter_foreground)
+                                            .child(format!("BRANCHES ({})", branches.len())),
+                                    )
+                                    .children(branches.into_iter().enumerate().map(
+                                        |(ix, branch)| {
+                                            let is_current =
+                                                branch == self.branch_metadata.current_branch;
+                                            let is_selected_target = matches!(
+                                                &self.comparison_target,
+                                                ComparisonTarget::Branch(b) if b == &branch
+                                            );
+                                            let subtitle = if is_current {
+                                                "Active checkout".to_string()
+                                            } else {
+                                                format!("Compare against {branch}")
+                                            };
+                                            let target_branch = branch.clone();
+
+                                            div()
+                                                .id(("branch-row", ix))
+                                                .w_full()
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(if is_selected_target {
+                                                    theme.row_selected_bg()
+                                                } else {
+                                                    theme.panel_header_bg()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .hover(|s| s.bg(theme.row_hover_bg()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if is_current {
+                                                        this.select_comparison_target(
+                                                            ComparisonTarget::WorkingTree,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        this.select_comparison_target(
+                                                            ComparisonTarget::Branch(
+                                                                target_branch.clone(),
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .child(crate::icons::render_icon(
+                                                            Icon::GitBranch,
+                                                            13.0,
+                                                            if is_selected_target || is_current {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.gutter_foreground
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(theme.foreground)
+                                                                        .overflow_hidden()
+                                                                        .text_ellipsis()
+                                                                        .whitespace_nowrap()
+                                                                        .child(branch),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(
+                                                                            theme.gutter_foreground,
+                                                                        )
+                                                                        .overflow_hidden()
+                                                                        .text_ellipsis()
+                                                                        .whitespace_nowrap()
+                                                                        .child(subtitle),
+                                                                ),
+                                                        ),
+                                                )
+                                                .when(is_selected_target, |row| {
+                                                    row.child(crate::icons::render_icon(
+                                                        Icon::Check,
+                                                        13.0,
+                                                        theme.accent,
+                                                    ))
+                                                })
+                                        },
+                                    ))
+                            }),
+                            )
+                            .when(self.branch_scrollbar_visible, |el| {
+                                el.child(render_scroll_overlay(
+                                    self.branch_scroll_handle.clone(),
+                                    theme.foreground.alpha(0.30).into(),
+                                ))
+                            }),
+                    ),
+            )
+    }
+}

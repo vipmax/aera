@@ -117,9 +117,7 @@ pub fn resolve_environment(env: &BTreeMap<String, String>) -> BTreeMap<String, S
         return BTreeMap::new();
     }
 
-    let home_dir = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let home_dir = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
     let home_str = home_dir.to_string_lossy();
 
     let mut resolved = BTreeMap::new();

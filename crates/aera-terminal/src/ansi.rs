@@ -1,4 +1,4 @@
-//! Incremental ANSI escape parser for MultiBuffer command block output.
+//! Incremental ANSI escape parser for `MultiBuffer` command block output.
 
 use std::ops::Range;
 
@@ -78,7 +78,7 @@ impl std::fmt::Debug for AnsiOutputParser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnsiOutputParser")
             .field("lines", &self.state.completed_lines.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -128,11 +128,11 @@ impl AnsiOutputParser {
             target.pop();
         }
         target.append(&mut self.state.completed_lines);
-        if !self.state.current_row.is_empty() {
+        if self.state.current_row.is_empty() {
+            self.last_sync_had_trailing = false;
+        } else {
             target.push(ParserState::build_line(&self.state.current_row));
             self.last_sync_had_trailing = true;
-        } else {
-            self.last_sync_had_trailing = false;
         }
     }
 

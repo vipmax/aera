@@ -1,0 +1,1032 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::avatar_settings::{
+    AvatarPopoverState, DEFAULT_AVATAR_SIZE, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE,
+    load_avatar_image_from_path,
+};
+
+/// Custom element renderer for file icons in chat cards.
+pub type RenderFileIconFn = Arc<dyn Fn(&str, f32, gpui::Rgba) -> AnyElement + Send + Sync>;
+
+use agent_client_protocol::v1::schema::{
+    ContentBlock, ImageContent, SessionId, SessionUpdate, TextContent,
+};
+use gpui::{
+    Anchor, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Entity,
+    EntityInputHandler as _, EventEmitter, FocusHandle, Focusable as _, FontWeight, HighlightStyle,
+    Hsla, Image, ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
+    MouseButton, Pixels, Point, SharedString, Subscription, WeakEntity, Window, WindowControlArea,
+    actions, anchored, deferred, div, prelude::*, px, svg,
+};
+
+use crate::acp_client::{
+    AcpCommand, AcpEvent, AcpLaunchConfig, PermissionKind, PermissionOptionChoice,
+    run_acp_connection,
+};
+use crate::acp_mock;
+use crate::blocks_ui::AuraState;
+use crate::chat_list::{ChatListState, chat_list};
+use crate::chat_search::{ChatSearchMatch, ChatSearchResults, ChatSearchState, recompute_matches};
+use crate::chat_selection::SelectionMode;
+use crate::image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested};
+use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp};
+use crate::quote::{
+    InlineQuoteDraft, MultibufferQuoteTarget, OpenedTerminalInlineQuote,
+    RenderTerminalInlineQuoteSlotFn, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
+    TerminalQuoteTarget, extract_context_for_selection, format_code_location_range,
+    format_code_quote_prompt, format_inline_quote_prompt, format_terminal_quote_prompt,
+    terminal_source_label,
+};
+use crate::selection::{
+    ChatSelection, MarkdownLink, PostListSync, PrepaintReset, QuoteBoundsRegistry,
+    RenderedTextBlock, clamp_char_boundary, plain_text_for_item,
+};
+use crate::text_input::{
+    Down, INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER, InlineImage, Newline,
+    OpenImageRequested, PromptInput, PromptPart, Submit, SubmitPrompt, Up, fit_inline_image_size,
+    step_inline_zoom,
+};
+use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
+use crate::turn_diff::{EditedFilesSummary, TurnCheckpoint, TurnDiffBackend, TurnDiffSnapshot};
+
+actions!(
+    chat_view,
+    [CopySelection, ClearSelection, Find, FindNext, FindPrev]
+);
+
+pub fn bind_chat_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-c", CopySelection, Some("ChatView")),
+        KeyBinding::new("escape", ClearSelection, Some("ChatView")),
+        KeyBinding::new("cmd-f", Find, Some("ChatView")),
+        KeyBinding::new("cmd-g", FindNext, Some("ChatView")),
+        KeyBinding::new("cmd-shift-g", FindPrev, Some("ChatView")),
+    ]);
+}
+
+const AGENT_AVATAR_PNG: &[u8] = include_bytes!("../../assets/avatar_agent.png");
+const USER_AVATAR_PNG: &[u8] = include_bytes!("../../assets/avatar_user.png");
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StickyAvatarState {
+    pub active_turn_id: Option<i32>,
+    pub active_role: AuthorRole,
+    pub is_sticking: bool,
+    pub sticky_y: Pixels,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConfigMenuState {
+    pub anchor: Point<Pixels>,
+    pub active_option_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingPermission {
+    pub title: String,
+    pub tool_kind: Option<String>,
+    pub detail: Option<String>,
+    pub options: Vec<PermissionOptionChoice>,
+    pub reply: async_channel::Sender<Option<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueuedPrompt {
+    pub id: u64,
+    pub parts: Vec<PromptPart>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigOptionSelected {
+    pub option_id: String,
+    pub value: String,
+}
+
+impl EventEmitter<ConfigOptionSelected> for ChatView {}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AvatarSettingsChanged {
+    Size(f32),
+    UserPath(String),
+    AgentPath { agent_id: String, path: String },
+}
+
+impl EventEmitter<AvatarSettingsChanged> for ChatView {}
+
+#[derive(Clone, Debug)]
+pub struct ConfigMenuOpened;
+
+impl EventEmitter<ConfigMenuOpened> for ChatView {}
+
+#[derive(Clone, Debug)]
+pub struct ReviewDiffsRequested {
+    pub diffs: Vec<crate::model::ToolDiff>,
+    pub raw_patch: Option<String>,
+    pub focus_path: Option<String>,
+    pub turn_label: Option<String>,
+    pub turn_key: Option<(gpui::EntityId, i32)>,
+    pub is_live_update: bool,
+}
+
+impl EventEmitter<ReviewDiffsRequested> for ChatView {}
+
+#[derive(Clone, Debug)]
+pub struct WorkingTreeChanged;
+
+impl EventEmitter<WorkingTreeChanged> for ChatView {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewMarkdownRequested {
+    pub path: String,
+}
+
+impl EventEmitter<PreviewMarkdownRequested> for ChatView {}
+
+impl EventEmitter<OpenImageViewerRequested> for ChatView {}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CheckpointMenuState {
+    pub turn_id: i32,
+    pub anchor: Point<Pixels>,
+}
+
+pub type RenderedRowBounds = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
+
+pub(crate) const CHAT_LIST_OVERDRAW: Pixels = px(120.);
+pub(crate) const CHAT_LIST_ESTIMATED_ROW_HEIGHT: Pixels = px(48.);
+
+pub const MIN_CHAT_CONTENT_WIDTH: f32 = 360.0;
+pub const MAX_CHAT_CONTENT_WIDTH: f32 = 1600.0;
+pub const DEFAULT_CUSTOM_CHAT_TEXT_WIDTH: f32 = 720.0;
+pub const DEFAULT_CUSTOM_CHAT_TOOL_WIDTH: f32 = 920.0;
+pub const CHAT_CONTENT_WIDTH_STEP: f32 = 20.0;
+
+pub fn clamp_optional_chat_width(width: Option<f32>) -> Option<f32> {
+    width.filter(|w| w.is_finite()).map(|w| {
+        w.round()
+            .clamp(MIN_CHAT_CONTENT_WIDTH, MAX_CHAT_CONTENT_WIDTH)
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChatLayoutWidths {
+    /// Maximum width in pixels for prose messages, quotes, and composer (`None` = full width).
+    pub text_max_width: Option<f32>,
+    /// Maximum width in pixels for tool calls, tool groups, code blocks, and edited files (`None` = full width).
+    pub tool_max_width: Option<f32>,
+}
+
+impl ChatLayoutWidths {
+    pub fn clamped(self) -> Self {
+        Self {
+            text_max_width: clamp_optional_chat_width(self.text_max_width),
+            tool_max_width: clamp_optional_chat_width(self.tool_max_width),
+        }
+    }
+}
+
+pub(crate) struct CachedTextBlock {
+    pub(crate) source: String,
+    pub(crate) is_heading: bool,
+    pub(crate) allow_incomplete_links: bool,
+    pub(crate) base_color: Hsla,
+    pub(crate) bold_color: Hsla,
+    pub(crate) plain: SharedString,
+    pub(crate) highlights: Vec<(Range<usize>, HighlightStyle)>,
+    pub(crate) links: Vec<MarkdownLink>,
+}
+
+pub(crate) struct CachedCodeBlock {
+    pub(crate) raw_text: SharedString,
+    pub(crate) code_lang: String,
+    pub(crate) lang_upper: SharedString,
+    pub(crate) highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+pub(crate) struct CachedTableCell {
+    pub(crate) plain: SharedString,
+    pub(crate) highlights: Vec<(Range<usize>, HighlightStyle)>,
+    pub(crate) links: Vec<MarkdownLink>,
+    pub(crate) base_offset: usize,
+}
+
+pub(crate) struct CachedTableBlock {
+    pub(crate) source: String,
+    pub(crate) allow_incomplete_links: bool,
+    pub(crate) header_color: Hsla,
+    pub(crate) body_color: Hsla,
+    pub(crate) bold_color: Hsla,
+    pub(crate) alignments: Vec<crate::markdown::TableAlign>,
+    pub(crate) header_cells: Vec<CachedTableCell>,
+    pub(crate) body_rows: Vec<Vec<CachedTableCell>>,
+    pub(crate) plain_len: usize,
+}
+
+pub struct ChatView {
+    pub model: ChatSessionModel,
+    pub list_state: ChatListState,
+    pub focus_handle: FocusHandle,
+    pub input_state: Entity<PromptInput>,
+    pub search: ChatSearchState,
+    pub selection: Option<ChatSelection>,
+    pub(crate) selection_mode: SelectionMode,
+    pub is_selecting: bool,
+    pub drag_pos: Option<Point<Pixels>>,
+    pub autoscroll_active: bool,
+    pub rendered_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
+    pub rendered_row_bounds: RenderedRowBounds,
+    pub rendered_inline_quote_bounds: QuoteBoundsRegistry,
+    pub(crate) last_render_sticky: StickyAvatarState,
+    pub last_render_scrolled_up: bool,
+    pub agent_avatar: Arc<Image>,
+    pub user_avatar: Arc<Image>,
+    pub agent_avatar_bytes: Arc<Vec<u8>>,
+    pub user_avatar_bytes: Arc<Vec<u8>>,
+    pub avatar_size: f32,
+    pub layout_widths: ChatLayoutWidths,
+    pub agent_id: String,
+    pub agent_label: String,
+    pub available_agent_profiles: Vec<(String, String)>,
+    pub saved_agent_avatar_paths: BTreeMap<String, PathBuf>,
+    pub(crate) avatar_popover: Option<AvatarPopoverState>,
+    pub(crate) inline_image_zooms: HashMap<u64, f32>,
+    pub(crate) zoom_pill: crate::text_input::ZoomPillTimer,
+    pub image_viewer: Option<Entity<ImageViewerModal>>,
+    pub(crate) external_image_viewer: bool,
+    image_viewer_sub: Option<Subscription>,
+    pub theme: ChatTheme,
+    pub toast: Option<SharedString>,
+    pub toast_seq: u64,
+    pub(crate) last_escape_at: Option<Instant>,
+    scrollbar_visible: bool,
+    scrollbar_seq: u64,
+    pub fading_aura_turn: Option<i32>,
+    fading_aura_seq: usize,
+    pub(crate) config_menu: Option<ConfigMenuState>,
+    pub(crate) checkpoint_menu: Option<CheckpointMenuState>,
+    saved_config_options: BTreeMap<String, String>,
+    pub(crate) tool_multibuffers:
+        RefCell<BTreeMap<u64, (usize, Entity<aera_multibuffer::MultiBufferView>)>>,
+    pub(crate) tool_multibuffer_subs: RefCell<BTreeMap<u64, Vec<Subscription>>>,
+    pub(crate) tool_mb_theme: Arc<aera_multibuffer::MultiBufferTheme>,
+    pub(crate) text_render_cache: RefCell<HashMap<u64, CachedTextBlock>>,
+    pub(crate) code_render_cache: RefCell<HashMap<u64, CachedCodeBlock>>,
+    pub(crate) table_render_cache: RefCell<HashMap<u64, Rc<CachedTableBlock>>>,
+    show_titlebar: bool,
+    pub(crate) is_top_aligned: bool,
+    follow_tail_on_overflow: bool,
+    scroll_handler_attached: bool,
+    pub is_connecting: bool,
+    pub connecting_tick: u8,
+    pub(crate) pending_replay_clear: bool,
+    replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
+    pub working_dir: Option<PathBuf>,
+    pub(crate) turn_diff_backend: Option<Arc<dyn TurnDiffBackend>>,
+    pub(crate) file_icon_renderer: Option<RenderFileIconFn>,
+    pub(crate) file_icon_painter: Option<aera_multibuffer::PaintFileIconFn>,
+    pub(crate) active_turn_snapshot: Option<(i32, PathBuf, TurnDiffSnapshot)>,
+    pub(crate) live_diff_in_flight: bool,
+    pub(crate) live_diff_pending: bool,
+    pub(crate) finalizing_turn_diff: bool,
+    pub(crate) turn_diff_generation: u64,
+    pub(crate) reverting_item_ids: HashSet<u64>,
+    pub(crate) restoring_checkpoint_turns: HashSet<i32>,
+    pub(crate) active_prompt_task: Option<gpui::Task<()>>,
+    pub(crate) turn_diff_task: Option<gpui::Task<()>>,
+    pub(crate) live_diff_task: Option<gpui::Task<()>>,
+    pub(crate) acp_cmd_tx: Option<async_channel::Sender<AcpCommand>>,
+    pub(crate) is_acp_session: bool,
+    pub(crate) pending_permission: Option<PendingPermission>,
+    pub queued_prompts: Vec<QueuedPrompt>,
+    pub(crate) stashed_input_draft: Option<Vec<PromptPart>>,
+    next_queued_id: u64,
+    pub inline_quote_drafts: Vec<InlineQuoteDraft>,
+    next_inline_quote_id: u64,
+    pending_restore_focus: bool,
+    pending_focus_handle: Option<FocusHandle>,
+    pending_reveal_inline_quote: Option<(u64, u64)>,
+    pending_reveal_composer: bool,
+    restore_tail_on_inline_quote_dismiss: bool,
+    mock_stream_task: Option<gpui::Task<()>>,
+    acp_tasks: Vec<gpui::Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl std::fmt::Debug for ChatView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatView")
+            .field("agent_id", &self.agent_id)
+            .field("agent_label", &self.agent_label)
+            .field("items", &self.model.items.len())
+            .field("is_streaming", &self.model.is_streaming)
+            .field("queued_prompts", &self.queued_prompts.len())
+            .finish_non_exhaustive()
+    }
+}
+
+pub(super) fn tool_multibuffer_theme(chat_theme: &ChatTheme) -> aera_multibuffer::MultiBufferTheme {
+    let mut theme = (*chat_theme.syntax).clone();
+    theme.bg_editor = chat_theme.bg.into();
+    theme.bg_file_header = chat_theme.control.into();
+    theme.bg_hunk_header = chat_theme.surface.into();
+    theme.border = chat_theme.border.into();
+    theme
+}
+
+mod acp;
+mod inline_quotes;
+mod popovers;
+mod queue;
+mod scroll;
+mod search;
+mod turn_diff_ui;
+
+#[cfg(test)]
+pub(crate) use queue::{
+    primary_allow_option_index, should_stack_permission_options, summarize_queued_parts,
+};
+
+impl ChatView {
+    pub fn can_send(&self, cx: &App) -> bool {
+        !self.model.is_streaming
+            && (!self.is_acp_session || self.acp_cmd_tx.is_some())
+            && (!self.input_state.read(cx).parts().is_empty()
+                || self.has_sendable_inline_quotes(cx))
+    }
+
+    fn sync_input_placeholder(&self, cx: &mut Context<Self>) {
+        let placeholder =
+            if self.model.is_streaming || self.is_connecting || self.pending_permission.is_some() {
+                "Queue a follow-up… (Enter)"
+            } else {
+                "Ask anything…"
+            };
+        self.input_state.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, cx);
+        });
+    }
+    pub fn input_focus_handle(&self, cx: &App) -> gpui::FocusHandle {
+        self.input_state.focus_handle(cx)
+    }
+
+    pub fn with_titlebar(mut self, show: bool) -> Self {
+        self.show_titlebar = show;
+        self
+    }
+
+    pub fn with_working_dir(mut self, cwd: Option<PathBuf>) -> Self {
+        self.working_dir = cwd;
+        self
+    }
+
+    pub fn with_restored_items(mut self, session_id: &str, items_json: &str) -> Self {
+        self.model.session_id =
+            agent_client_protocol::v1::schema::SessionId::new(session_id.to_string());
+        let op = self.model.restore_items(items_json);
+        self.apply_ops(vec![op]);
+        if !self.model.items.is_empty() {
+            let total = self.model.items.len() + 1;
+            self.list_state = ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
+                .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
+            self.is_top_aligned = false;
+            self.scroll_handler_attached = false;
+        }
+        self
+    }
+
+    pub fn default_user_avatar_bytes() -> &'static [u8] {
+        USER_AVATAR_PNG
+    }
+
+    pub fn default_agent_avatar_bytes() -> &'static [u8] {
+        AGENT_AVATAR_PNG
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+    pub fn with_avatar_settings(
+        mut self,
+        agent_id: String,
+        agent_label: String,
+        available_agent_profiles: Vec<(String, String)>,
+        saved_user_path: Option<PathBuf>,
+        saved_agent_avatar_paths: BTreeMap<String, PathBuf>,
+        avatar_size: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        self.agent_id.clone_from(&agent_id);
+        self.agent_label = agent_label;
+        self.available_agent_profiles = available_agent_profiles;
+        self.saved_agent_avatar_paths = saved_agent_avatar_paths.clone();
+        if let Some(size) = avatar_size {
+            self.avatar_size = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        }
+        self.sync_composer_top_padding(cx);
+        if let Some(path) = saved_user_path
+            && let Some((bytes, img)) = load_avatar_image_from_path(&path)
+        {
+            self.user_avatar = img;
+            self.user_avatar_bytes = Arc::new(bytes);
+        }
+        if let Some(path) = saved_agent_avatar_paths.get(&agent_id)
+            && let Some((bytes, img)) = load_avatar_image_from_path(path)
+        {
+            self.agent_avatar = img;
+            self.agent_avatar_bytes = Arc::new(bytes);
+        }
+        self
+    }
+
+    pub fn with_file_icon_providers(
+        mut self,
+        renderer: Option<RenderFileIconFn>,
+        painter: Option<aera_multibuffer::PaintFileIconFn>,
+    ) -> Self {
+        self.file_icon_renderer = renderer;
+        self.file_icon_painter = painter;
+        self
+    }
+
+    pub fn set_file_icon_providers(
+        &mut self,
+        renderer: Option<RenderFileIconFn>,
+        painter: Option<aera_multibuffer::PaintFileIconFn>,
+        cx: &mut Context<Self>,
+    ) {
+        for (_, mb_view) in self.tool_multibuffers.borrow().values() {
+            let p = painter.clone();
+            mb_view.update(cx, |view, cx| view.set_file_icon_painter(p, cx));
+        }
+        self.file_icon_renderer = renderer;
+        self.file_icon_painter = painter;
+        cx.notify();
+    }
+
+    pub fn with_layout_widths(mut self, widths: ChatLayoutWidths) -> Self {
+        self.layout_widths = widths.clamped();
+        self
+    }
+
+    pub fn set_layout_widths(&mut self, widths: ChatLayoutWidths, cx: &mut Context<Self>) {
+        let normalized = widths.clamped();
+        if self.layout_widths == normalized {
+            return;
+        }
+        self.layout_widths = normalized;
+        self.list_state
+            .remeasure_items(0..self.list_state.item_count());
+        cx.notify();
+    }
+
+    pub fn with_external_image_viewer(mut self, external: bool) -> Self {
+        self.external_image_viewer = external;
+        self
+    }
+
+    pub fn set_external_image_viewer(&mut self, external: bool, cx: &mut Context<Self>) {
+        if self.external_image_viewer == external {
+            return;
+        }
+        self.external_image_viewer = external;
+        if external {
+            self.image_viewer = None;
+            self.image_viewer_sub = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_image_viewer(
+        &mut self,
+        req: OpenImageViewerRequested,
+        _window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(req.clone());
+        if self.external_image_viewer {
+            return;
+        }
+        let viewer = cx.new(|cx| ImageViewerModal::new(req, self.theme.clone(), cx));
+        let sub = cx.subscribe(&viewer, |this, _, _: &ImageViewerClosed, cx| {
+            this.image_viewer = None;
+            this.image_viewer_sub = None;
+            cx.notify();
+        });
+        self.image_viewer = Some(viewer);
+        self.image_viewer_sub = Some(sub);
+        cx.notify();
+    }
+
+    pub fn close_image_viewer(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(viewer) = self.image_viewer.take() else {
+            return;
+        };
+        self.image_viewer_sub = None;
+        if let Some(win) = window {
+            let prev = viewer.update(cx, |v, _| v.previous_focus.take());
+            if let Some(prev) = prev {
+                win.focus(&prev, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn inline_image_zoom(&self, item_id: u64) -> f32 {
+        self.inline_image_zooms
+            .get(&item_id)
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    pub fn inline_image_zoom_pill_visible(&self, item_id: u64) -> bool {
+        self.zoom_pill.is_visible(item_id)
+    }
+
+    pub(crate) fn inline_image_avail_width(&self) -> Option<f32> {
+        let vp_w: f32 = self.list_state.viewport_bounds().size.width.into();
+        let row_avail = (vp_w > 1.0).then(|| (vp_w - (self.avatar_size + 62.0)).max(120.0));
+        match (row_avail, self.layout_widths.text_max_width) {
+            (Some(r), Some(max_w)) => Some(r.min(max_w)),
+            (Some(r), None) => Some(r),
+            (None, Some(max_w)) => Some(max_w),
+            (None, None) => None,
+        }
+    }
+
+    pub fn zoom_inline_image_by(
+        &mut self,
+        item_id: u64,
+        factor: f32,
+        snap_threshold: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self
+            .model
+            .items
+            .iter()
+            .find(|b| b.id == item_id && b.kind == BlockKind::Image)
+        else {
+            return;
+        };
+        let (nat_w, nat_h) = item.image_size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
+        let (base_w, base_h) = fit_inline_image_size(nat_w, nat_h);
+        let avail_w = self.inline_image_avail_width();
+        let cur = self.inline_image_zoom(item_id);
+        let next = step_inline_zoom(
+            cur,
+            factor,
+            base_w,
+            base_h,
+            nat_w,
+            nat_h,
+            avail_w,
+            snap_threshold,
+        );
+        if (next - cur).abs() < 0.001 {
+            return;
+        }
+        if (next - 1.0).abs() < 0.005 {
+            self.inline_image_zooms.remove(&item_id);
+        } else {
+            self.inline_image_zooms.insert(item_id, next);
+        }
+        self.remeasure_item_by_id(item_id);
+        self.zoom_pill.flash(item_id, cx, |v| &mut v.zoom_pill);
+        cx.notify();
+    }
+
+    pub fn reset_inline_image_zoom(&mut self, item_id: u64, cx: &mut Context<Self>) {
+        let removed_zoom = self.inline_image_zooms.remove(&item_id).is_some();
+        let removed_timer = self.zoom_pill.clear_for(item_id);
+        if removed_zoom || removed_timer {
+            if removed_zoom {
+                self.remeasure_item_by_id(item_id);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn with_theme(mut self, theme: ChatTheme) -> Self {
+        self.tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
+        self.theme = theme;
+        self
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn set_theme(&mut self, theme: ChatTheme, cx: &mut Context<Self>) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme.clone();
+        if let Some(viewer) = &self.image_viewer {
+            viewer.update(cx, |v, cx| v.set_theme(theme.clone(), cx));
+        }
+        self.text_render_cache.borrow_mut().clear();
+        self.code_render_cache.borrow_mut().clear();
+        self.table_render_cache.borrow_mut().clear();
+        self.input_state.update(cx, |_, cx| cx.notify());
+        self.search.input.update(cx, |_, cx| cx.notify());
+        for draft in &self.inline_quote_drafts {
+            draft.input.update(cx, |_, cx| cx.notify());
+            draft.composer_input.update(cx, |_, cx| cx.notify());
+        }
+        let mb_theme = Arc::new(tool_multibuffer_theme(&theme));
+        self.set_tool_mb_theme(mb_theme, cx);
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn set_tool_mb_theme(
+        &mut self,
+        theme: Arc<aera_multibuffer::MultiBufferTheme>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tool_mb_theme = theme.clone();
+        let views: Vec<Entity<aera_multibuffer::MultiBufferView>> = self
+            .tool_multibuffers
+            .borrow()
+            .values()
+            .map(|(_, view)| view.clone())
+            .collect();
+        for view in views {
+            view.update(cx, |v, cx| v.set_theme(theme.clone(), cx));
+        }
+        cx.notify();
+    }
+
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut model = ChatSessionModel::default();
+        model.load_initial_demo();
+
+        let total_rows = model.items.len() + 1;
+        let list_state = ChatListState::new(total_rows, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
+            .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
+
+        let input_state = cx.new(|cx| PromptInput::new("Ask anything…", cx));
+
+        let sub_submit = cx.subscribe(&input_state, |this, _, _: &SubmitPrompt, cx| {
+            this.submit_input(cx);
+        });
+        let sub_img = cx.subscribe(&input_state, |this, _, ev: &OpenImageRequested, cx| {
+            this.open_image_viewer(
+                OpenImageViewerRequested {
+                    image: ev.image.clone(),
+                    width: ev.width,
+                    height: ev.height,
+                    title: ev.label.clone(),
+                },
+                None,
+                cx,
+            );
+        });
+        let mut last_input_layout_rev = input_state.read(cx).layout_revision();
+        let sub_input = cx.observe(&input_state, move |this, ent, cx| {
+            let rev = ent.read(cx).layout_revision();
+            if rev != last_input_layout_rev {
+                last_input_layout_rev = rev;
+                this.remeasure_composer_row();
+            }
+            cx.notify();
+        });
+        let (search, sub_search) = Self::init_search(cx);
+
+        let png_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
+        let theme = ChatTheme::global(cx);
+        let tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
+
+        Self {
+            model,
+            list_state,
+            focus_handle: cx.focus_handle(),
+            input_state,
+            search,
+            selection: None,
+            selection_mode: SelectionMode::Char,
+            is_selecting: false,
+            drag_pos: None,
+            autoscroll_active: false,
+            rendered_texts: Rc::new(RefCell::new(Vec::new())),
+            rendered_row_bounds: Rc::new(RefCell::new(Vec::new())),
+            rendered_inline_quote_bounds: Rc::new(RefCell::new(Vec::new())),
+            last_render_sticky: StickyAvatarState {
+                active_turn_id: None,
+                active_role: AuthorRole::Agent,
+                is_sticking: false,
+                sticky_y: px(8.),
+            },
+            last_render_scrolled_up: false,
+            agent_avatar: png_img(AGENT_AVATAR_PNG),
+            user_avatar: png_img(USER_AVATAR_PNG),
+            agent_avatar_bytes: Arc::new(AGENT_AVATAR_PNG.to_vec()),
+            user_avatar_bytes: Arc::new(USER_AVATAR_PNG.to_vec()),
+            avatar_size: DEFAULT_AVATAR_SIZE,
+            layout_widths: ChatLayoutWidths::default(),
+            agent_id: "mock".to_string(),
+            agent_label: "Mock Agent".to_string(),
+            available_agent_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],
+            saved_agent_avatar_paths: BTreeMap::new(),
+            avatar_popover: None,
+            inline_image_zooms: HashMap::new(),
+            zoom_pill: crate::text_input::ZoomPillTimer::default(),
+            image_viewer: None,
+            external_image_viewer: false,
+            image_viewer_sub: None,
+            theme,
+            toast: None,
+            toast_seq: 0,
+            last_escape_at: None,
+            scrollbar_visible: false,
+            scrollbar_seq: 0,
+            fading_aura_turn: None,
+            fading_aura_seq: 0,
+            config_menu: None,
+            checkpoint_menu: None,
+            saved_config_options: BTreeMap::new(),
+            tool_multibuffers: RefCell::new(BTreeMap::new()),
+            tool_multibuffer_subs: RefCell::new(BTreeMap::new()),
+            tool_mb_theme,
+            text_render_cache: RefCell::new(HashMap::new()),
+            code_render_cache: RefCell::new(HashMap::new()),
+            table_render_cache: RefCell::new(HashMap::new()),
+            show_titlebar: true,
+            is_top_aligned: false,
+            follow_tail_on_overflow: false,
+            scroll_handler_attached: false,
+            is_connecting: false,
+            connecting_tick: 0,
+            pending_replay_clear: false,
+            replay_buffer: Vec::new(),
+            working_dir: None,
+            turn_diff_backend: None,
+            file_icon_renderer: None,
+            file_icon_painter: None,
+            active_turn_snapshot: None,
+            live_diff_in_flight: false,
+            live_diff_pending: false,
+            finalizing_turn_diff: false,
+            turn_diff_generation: 0,
+            reverting_item_ids: HashSet::new(),
+            restoring_checkpoint_turns: HashSet::new(),
+            active_prompt_task: None,
+            turn_diff_task: None,
+            live_diff_task: None,
+            acp_cmd_tx: None,
+            is_acp_session: false,
+            pending_permission: None,
+            queued_prompts: Vec::new(),
+            stashed_input_draft: None,
+            next_queued_id: 1,
+            inline_quote_drafts: Vec::new(),
+            next_inline_quote_id: 1,
+            pending_restore_focus: false,
+            pending_focus_handle: None,
+            pending_reveal_inline_quote: None,
+            pending_reveal_composer: false,
+            restore_tail_on_inline_quote_dismiss: false,
+            mock_stream_task: None,
+            acp_tasks: Vec::new(),
+            _subscriptions: vec![sub_submit, sub_img, sub_input, sub_search],
+        }
+    }
+
+    pub fn is_at_bottom(&self) -> bool {
+        let count = self.model.items.len() + 1;
+        if self.list_state.logical_scroll_top().item_ix >= count {
+            return true;
+        }
+        let raw_max = self.list_state.max_offset_for_scrollbar().y;
+        let max_y = if f32::from(raw_max).is_finite() {
+            raw_max.max(px(0.))
+        } else {
+            px(0.)
+        };
+        let raw_cur = -self.list_state.scroll_px_offset_for_scrollbar().y;
+        let cur_y = if f32::from(raw_cur).is_finite() {
+            raw_cur.clamp(px(0.), max_y)
+        } else {
+            px(0.)
+        };
+        max_y <= px(2.) || (max_y - cur_y) <= px(16.)
+    }
+
+    pub fn row_bounds(&self, ix: usize) -> Option<Bounds<Pixels>> {
+        self.list_state.bounds_for_item(ix).or_else(|| {
+            self.rendered_row_bounds
+                .borrow()
+                .iter()
+                .find(|(row_ix, _)| *row_ix == ix)
+                .map(|(_, bounds)| *bounds)
+        })
+    }
+}
+
+impl Render for ChatView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_restore_focus {
+            self.pending_restore_focus = false;
+            let focus = self.input_state.focus_handle(cx);
+            window.focus(&focus, cx);
+        } else if let Some(focus) = self.pending_focus_handle.take() {
+            window.focus(&focus, cx);
+        }
+        if self.search.open && self.search.dirty.replace(false) {
+            self.recompute_search_matches(false, cx);
+        }
+        let block_count = self.model.items.len();
+        let is_streaming = self.model.is_streaming;
+        let status_text = SharedString::from(self.model.status_text.clone());
+        let sticky = self.compute_sticky_avatar();
+        let scrolled_up = !self.is_at_bottom();
+        let resolved_sel = self
+            .selection
+            .and_then(|sel| sel.resolve(&self.model.items));
+        self.last_render_sticky = sticky.clone();
+        self.last_render_scrolled_up = scrolled_up;
+
+        let entity = cx.entity().clone();
+        let sticky_for_list = sticky.clone();
+        let chat_list = chat_list(self.list_state.clone(), move |idx, _window, cx| {
+            entity.update(cx, |this, cx| {
+                if idx == this.model.items.len() {
+                    this.render_composer_row(cx)
+                } else if let Some(item) = this.model.items.get(idx) {
+                    this.render_row(idx, item, &sticky_for_list, resolved_sel, cx)
+                } else {
+                    div().into_any_element()
+                }
+            })
+        });
+
+        let sticky_aura_state = if sticky.is_sticking && sticky.active_role == AuthorRole::Agent {
+            if self.model.active_streaming_turn_id().is_some()
+                && sticky.active_turn_id == self.model.active_streaming_turn_id()
+            {
+                AuraState::Active
+            } else if self.fading_aura_turn.is_some()
+                && sticky.active_turn_id == self.fading_aura_turn
+            {
+                AuraState::Fading
+            } else {
+                AuraState::Hidden
+            }
+        } else {
+            AuraState::Hidden
+        };
+        let sticky_avatar_el = if sticky.is_sticking {
+            Some(div().absolute().left(px(18.)).top(sticky.sticky_y).child(
+                self.render_avatar_with_aura(
+                    &sticky.active_role,
+                    sticky_aura_state,
+                    "chat-sticky-aura",
+                    cx,
+                ),
+            ))
+        } else {
+            None
+        };
+
+        div()
+            .id("chat-view-root")
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.image_viewer.is_some() {
+                    this.close_image_viewer(Some(window), cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_drop(
+                cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.input_state.update(cx, |input, cx| {
+                        input.insert_image_paths(paths, window, cx);
+                    });
+                }),
+            )
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .bg(self.theme.bg)
+            .text_color(self.theme.text)
+            .when(self.show_titlebar, |d| {
+                d.child(self.render_titlebar(block_count, is_streaming, cx))
+                    .child(self.render_subheader(is_streaming, status_text))
+            })
+            .child(
+                div()
+                    .id("chat-viewport")
+                    .key_context("ChatView")
+                    .track_focus(&self.focus_handle)
+                    .on_action(cx.listener(Self::copy_selection))
+                    .on_action(cx.listener(Self::clear_selection))
+                    .on_action(cx.listener(Self::find))
+                    .on_action(cx.listener(Self::find_next))
+                    .on_action(cx.listener(Self::find_prev))
+                    .on_key_down(cx.listener(Self::on_chat_key_down))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child({
+                        let weak_move = cx.weak_entity();
+                        let weak_up = cx.weak_entity();
+                        PrepaintReset::new(
+                            self.rendered_texts.clone(),
+                            self.rendered_row_bounds.clone(),
+                            self.rendered_inline_quote_bounds.clone(),
+                            move |ev, _, cx| {
+                                let _ = weak_move
+                                    .update(cx, |this, cx| this.handle_global_mouse_move(ev, cx));
+                            },
+                            move |_, _, cx| {
+                                let _ = weak_up.update(cx, ChatView::handle_global_mouse_up);
+                            },
+                        )
+                    })
+                    .child(chat_list)
+                    .child({
+                        let weak_sync = cx.weak_entity();
+                        PostListSync::new(
+                            self.list_state.clone(),
+                            self.scrollbar_visible,
+                            move |_, cx| {
+                                let _ = weak_sync.update(cx, ChatView::sync_after_list_prepaint);
+                            },
+                        )
+                    })
+                    .when_some(sticky_avatar_el, gpui::ParentElement::child)
+                    .when(self.search.open, |d| d.child(self.render_search_bar(cx)))
+                    .when_some(self.toast.clone(), |d, msg| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(10.))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .px(px(12.))
+                                        .py(px(5.))
+                                        .rounded_full()
+                                        .bg(self.theme.hover)
+                                        .border_1()
+                                        .border_color(self.theme.border)
+                                        .text_xs()
+                                        .text_color(self.theme.fg)
+                                        .child(msg),
+                                ),
+                        )
+                    })
+                    .when(scrolled_up, |d| {
+                        d.child(
+                            div()
+                                .id("scroll-to-bottom")
+                                .absolute()
+                                .right(px(22.))
+                                .bottom(px(16.))
+                                .w(px(34.))
+                                .h(px(34.))
+                                .rounded_full()
+                                .bg(self.theme.control)
+                                .border_1()
+                                .border_color(self.theme.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover({
+                                    let hover_bg = self.theme.hover;
+                                    move |s| s.bg(hover_bg)
+                                })
+                                .text_size(px(15.))
+                                .text_color(self.theme.fg)
+                                .child("↓")
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.scroll_to_end();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when_some(self.config_menu.as_ref(), |d, menu| {
+                        d.child(self.render_config_popover(menu, cx))
+                    })
+                    .when_some(self.checkpoint_menu.as_ref(), |d, menu| {
+                        d.child(self.render_checkpoint_popover(menu, cx))
+                    })
+                    .when_some(self.avatar_popover.as_ref(), |d, pop| {
+                        d.child(self.render_avatar_popover(pop, cx))
+                    }),
+            )
+            .when_some(self.image_viewer.as_ref(), |d, viewer| {
+                d.child(viewer.clone())
+            })
+    }
+}

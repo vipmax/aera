@@ -1,20 +1,11 @@
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
-use std::path::Path;
-
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, HeadingLevel, MetadataBlockKind,
     Options, Parser, Tag, TagEnd,
 };
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
-/// Returns `true` if `path` has a recognized Markdown extension.
-pub fn is_markdown_path(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("md")
-            || ext.eq_ignore_ascii_case("markdown")
-            || ext.eq_ignore_ascii_case("mdx")
-    })
-}
+pub use aera_text::is_markdown_path;
 
 /// Generates a GitHub-style heading anchor slug from heading plain text.
 pub fn generate_heading_slug(text: &str) -> String {

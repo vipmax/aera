@@ -1,0 +1,553 @@
+use super::*;
+
+#[test]
+fn groups_nine_shell_calls_and_collapses_cleanly() {
+    let mut model = ChatSessionModel::default();
+    model.load_initial_demo();
+    let group_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind == BlockKind::ToolGroup && b.tool_title == "worked (9 shells)")
+        .expect("worked (9 shells) group should exist");
+    assert!(model.items[group_idx].is_first_in_turn);
+    assert!(!model.items[group_idx].expanded);
+
+    let before = model.items.len();
+    let ops = model.toggle_expanded(group_idx);
+    assert_eq!(model.items.len(), before + 9);
+    assert!(model.items[group_idx].expanded);
+    assert!(matches!(ops.first(), Some(ListOp::Splice { count: 9, .. })));
+
+    let ops = model.toggle_expanded(group_idx);
+    assert_eq!(model.items.len(), before);
+    assert!(!model.items[group_idx].expanded);
+    assert!(matches!(ops.first(), Some(ListOp::Splice { count: 0, .. })));
+}
+
+#[test]
+fn handles_1000_tool_calls_and_binary_search_turn_bounds() {
+    let mut model = ChatSessionModel::default();
+    model.load_initial_demo();
+    let before = model.items.len();
+    model.append_stress_tools(1000);
+    // 1 user block + 1 collapsed ToolGroup header + 1 summary block
+    assert_eq!(model.items.len(), before + 3);
+
+    let big_group_ix = model
+        .items
+        .iter()
+        .rposition(|b| b.kind == BlockKind::ToolGroup)
+        .expect("expected 1000-tool group");
+    let tid = model.items[big_group_ix].turn_id;
+    assert_eq!(model.turn_first_index(tid), Some(big_group_ix));
+    assert!(model.next_turn_start_index(tid).is_none());
+
+    model.toggle_expanded(big_group_ix);
+    assert_eq!(model.items.len(), before + 1003);
+    assert_eq!(model.turn_first_index(tid), Some(big_group_ix));
+
+    model.toggle_expanded(big_group_ix);
+    assert_eq!(model.items.len(), before + 3);
+}
+
+#[test]
+fn dynamic_config_options_update_model_and_modes() {
+    let mut model = ChatSessionModel::default();
+    assert_eq!(model.selected_model_label(), "Gemini 4 Hydrogen");
+    assert!(model.set_config_option("model", "claude-sonnet-5.5".to_string()));
+    assert_eq!(model.selected_model_label(), "Claude Sonnet 5.5");
+    assert!(!model.set_config_option("model", "claude-sonnet-5.5".to_string()));
+    assert!(model.set_config_option("reasoning_effort", "medium".to_string()));
+    assert_eq!(
+        model
+            .config_options
+            .iter()
+            .find(|o| o.id == "reasoning_effort")
+            .map(SessionConfigOption::current_label),
+        Some("Medium")
+    );
+}
+
+#[test]
+fn streaming_chunks_replace_loading_placeholder_without_duplicating() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, TextContent};
+
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("тестовый запрос");
+
+    let make_chunk = |text: &str| {
+        SessionNotification::new(
+            agent_client_protocol::v1::schema::SessionId::new("s1"),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(text),
+            ))),
+        )
+    };
+
+    model.apply_acp_notification(make_chunk("Привет: проверка «стриминга» — расска"));
+    model.apply_acp_notification(make_chunk("жи подробнее:\n"));
+    model.apply_acp_notification(make_chunk("- Вариант 1\n- Вариант 2"));
+    model.finish_acp_turn("end_turn");
+
+    let agent_texts: Vec<&str> = model
+        .items
+        .iter()
+        .filter(|b| b.author == AuthorRole::Agent)
+        .map(|b| b.raw_text.as_str())
+        .collect();
+
+    assert_eq!(
+        agent_texts,
+        vec![
+            "Привет: проверка «стриминга» — расскажи подробнее:",
+            "• Вариант 1",
+            "• Вариант 2",
+        ]
+    );
+}
+
+#[test]
+fn extract_search_snippet_matches_content_not_json_keys() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, TextContent};
+
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("первый вопрос");
+    let notif = SessionNotification::new(
+        agent_client_protocol::v1::schema::SessionId::new("s1"),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "Здесь подробный ответ про синхронизацию мультибуффера и выделение текста.",
+        )))),
+    );
+    model.apply_acp_notification(notif);
+    model.finish_acp_turn("end_turn");
+    let json = model.serialize_items();
+
+    assert_eq!(extract_search_snippet(&json, "markdown"), None);
+    let snip = extract_search_snippet(&json, "мультибуффера").expect("should match cyrillic");
+    assert!(snip.contains("мультибуффера"));
+}
+
+#[test]
+fn tool_group_active_tracks_streaming_and_completion() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, TextContent, ToolCall, ToolCallStatus,
+        ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    };
+
+    let mut model = ChatSessionModel::default();
+    let sid = SessionId::new("s1");
+    model.begin_user_and_agent_turn("check tools");
+
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("t1", "ls")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::InProgress),
+        ),
+    ));
+    let gid = model
+        .items
+        .iter()
+        .find(|b| b.kind == BlockKind::ToolGroup)
+        .expect("tool group exists")
+        .group_id;
+    assert!(model.is_tool_group_active(gid));
+
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "t1",
+            ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+        )),
+    ));
+    assert!(model.is_tool_group_active(gid));
+
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "Done.",
+        )))),
+    ));
+    assert!(!model.is_tool_group_active(gid));
+
+    model.finish_acp_turn("end_turn");
+    assert!(!model.is_tool_group_active(gid));
+}
+
+#[test]
+fn tool_group_title_pluralizes_categories_by_count() {
+    use agent_client_protocol::v1::schema::{SessionId, ToolCall, ToolCallStatus, ToolKind};
+
+    let mut model = ChatSessionModel::default();
+    let sid = SessionId::new("s1");
+    model.begin_user_and_agent_turn("check pluralization");
+
+    let push_tool = |model: &mut ChatSessionModel, id: &str, kind: ToolKind| {
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::ToolCall(
+                ToolCall::new(id.to_string(), id.to_string())
+                    .kind(kind)
+                    .status(ToolCallStatus::Completed),
+            ),
+        ));
+    };
+
+    push_tool(&mut model, "r1", ToolKind::Read);
+    push_tool(&mut model, "s1", ToolKind::Execute);
+    push_tool(&mut model, "e1", ToolKind::Edit);
+    push_tool(&mut model, "q1", ToolKind::Search);
+    push_tool(&mut model, "f1", ToolKind::Fetch);
+    push_tool(&mut model, "o1", ToolKind::Other);
+
+    let group_title = model
+        .items
+        .iter()
+        .find(|b| b.kind == BlockKind::ToolGroup)
+        .expect("singular group")
+        .tool_title
+        .clone();
+    assert_eq!(
+        group_title,
+        "worked (1 read, 1 shell, 1 edit, 1 search, 1 fetch, 1 tool)"
+    );
+
+    push_tool(&mut model, "r2", ToolKind::Read);
+    push_tool(&mut model, "s2", ToolKind::Execute);
+    push_tool(&mut model, "e2", ToolKind::Edit);
+    push_tool(&mut model, "q2", ToolKind::Search);
+    push_tool(&mut model, "f2", ToolKind::Fetch);
+    push_tool(&mut model, "o2", ToolKind::Other);
+
+    let group_title = model
+        .items
+        .iter()
+        .find(|b| b.kind == BlockKind::ToolGroup)
+        .expect("plural group")
+        .tool_title
+        .clone();
+    assert_eq!(
+        group_title,
+        "worked (2 reads, 2 shells, 2 edits, 2 searches, 2 fetches, 2 tools)"
+    );
+}
+
+fn tiny_png_bytes() -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 199, 153, 255]));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encode tiny png");
+    out
+}
+
+#[test]
+fn serialize_and_restore_preserves_image_blocks() {
+    use crate::text_input::InlineImage;
+
+    let png = tiny_png_bytes();
+    let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
+    let mut model = ChatSessionModel::default();
+    model.begin_user_parts_and_agent_turn(&[
+        PromptPart::Text("Look at screenshot".to_string()),
+        PromptPart::Image(InlineImage {
+            id: 1,
+            bytes: png.clone(),
+            mime_type: "image/png".to_string(),
+            width: 4,
+            height: 2,
+            gpui_image: gpui_img,
+        }),
+    ]);
+    model.finish_acp_turn("end_turn");
+
+    let json = model.serialize_items();
+    let mut restored = ChatSessionModel::default();
+    let _ = restored.restore_items(&json);
+
+    let img_block = restored
+        .items
+        .iter()
+        .find(|b| b.kind == BlockKind::Image)
+        .expect("restored image block");
+    assert!(
+        img_block.image.is_some(),
+        "gpui image should be decoded on restore"
+    );
+    assert_eq!(img_block.image_size, Some((4, 2)));
+    assert_eq!(
+        img_block.image_data.as_ref().map(|d| d.mime_type.as_str()),
+        Some("image/png")
+    );
+}
+
+#[test]
+fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed() {
+    use crate::text_input::InlineImage;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, ImageContent, SessionId, TextContent,
+    };
+
+    let png = tiny_png_bytes();
+    let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
+    let sid = SessionId::new("s-img");
+
+    // Build model with two user turns containing images: turn 1 (text+image) and turn 2 (image-only)
+    let mut model = ChatSessionModel::default();
+    model.begin_user_parts_and_agent_turn(&[
+        PromptPart::Text("first prompt".to_string()),
+        PromptPart::Image(InlineImage {
+            id: 1,
+            bytes: png.clone(),
+            mime_type: "image/png".to_string(),
+            width: 4,
+            height: 2,
+            gpui_image: gpui_img.clone(),
+        }),
+    ]);
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "first reply",
+        )))),
+    ));
+    model.finish_acp_turn("end_turn");
+
+    model.begin_user_parts_and_agent_turn(&[PromptPart::Image(InlineImage {
+        id: 2,
+        bytes: png.clone(),
+        mime_type: "image/png".to_string(),
+        width: 4,
+        height: 2,
+        gpui_image: gpui_img,
+    })]);
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "second reply",
+        )))),
+    ));
+    model.finish_acp_turn("end_turn");
+
+    // Case A: ACP replay drops images (only sends text for turn 1, skips turn 2 user chunk completely)
+    let snapshot = model.user_images_snapshot();
+    let _ = model.clear_for_replay();
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "first prompt",
+        )))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "first reply",
+        )))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "second reply",
+        )))),
+    ));
+    model.restore_user_images(&snapshot);
+
+    let img_count = model
+        .items
+        .iter()
+        .filter(|b| b.kind == BlockKind::Image && b.image.is_some())
+        .count();
+    assert_eq!(img_count, 2, "both omitted user images should be restored");
+
+    // Case B: ACP replay includes ContentBlock::Image for turn 1 -> no duplicates!
+    let _ = model.clear_for_replay();
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "first prompt",
+        )))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Image(ImageContent::new(
+            encode_base64(&png),
+            "image/png",
+        )))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "first reply",
+        )))),
+    ));
+    model.restore_user_images(&snapshot);
+
+    let img_count_after_replayed = model
+        .items
+        .iter()
+        .filter(|b| b.kind == BlockKind::Image && b.image.is_some())
+        .count();
+    assert_eq!(img_count_after_replayed, 2);
+}
+
+#[test]
+fn edited_files_stays_pinned_at_end_of_turn_and_roundtrips_json_and_replay() {
+    use crate::turn_diff::{EditedFileItem, EditedFilesSummary};
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let sid = SessionId::new("s-ef");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_parts_and_agent_turn(&[PromptPart::Text("edit files".to_string())]);
+    let agent_turn_id = model.active_streaming_turn_id().expect("streaming turn");
+
+    let summary = EditedFilesSummary {
+        files: vec![EditedFileItem {
+            path: "src/lib.rs".to_string(),
+            additions: 12,
+            deletions: 3,
+        }],
+        can_revert: true,
+        ..Default::default()
+    };
+
+    // Upsert while Loading is present: Loading stays last, EditedFiles sits before Loading.
+    let _ = model.upsert_edited_files_for_turn(agent_turn_id, summary.clone());
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "Updated lib.rs cleanly.",
+        )))),
+    ));
+    model.finish_acp_turn("end_turn");
+
+    let turn_blocks: Vec<&ChatBlockItem> = model
+        .items
+        .iter()
+        .filter(|b| b.turn_id == agent_turn_id)
+        .collect();
+    assert_eq!(turn_blocks.len(), 2);
+    assert_eq!(turn_blocks[0].kind, BlockKind::Text);
+    assert!(!turn_blocks[0].is_last_in_turn);
+    assert_eq!(turn_blocks[1].kind, BlockKind::EditedFiles);
+    assert!(turn_blocks[1].is_last_in_turn);
+    assert_eq!(turn_blocks[1].edited_files.as_ref(), Some(&summary));
+
+    // JSON serialize / restore roundtrip preserves edited_files summary.
+    let json = model.serialize_items();
+    let mut restored = ChatSessionModel::default();
+    let _ = restored.restore_items(&json);
+    let restored_card = restored
+        .items
+        .iter()
+        .find(|b| b.kind == BlockKind::EditedFiles)
+        .expect("restored card");
+    assert_eq!(restored_card.edited_files.as_ref(), Some(&summary));
+
+    // ACP replay snapshot / restore preserves card at end of matching assistant turn.
+    let snap = model.edited_files_snapshot();
+    assert_eq!(snap.len(), 1);
+    let _ = model.clear_for_replay();
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "edit files",
+        )))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "Updated lib.rs cleanly.",
+        )))),
+    ));
+    model.restore_edited_files(&snap);
+    let replayed_card = model
+        .items
+        .iter()
+        .find(|b| b.kind == BlockKind::EditedFiles)
+        .expect("replayed card");
+    assert_eq!(replayed_card.edited_files.as_ref(), Some(&summary));
+    assert!(replayed_card.is_last_in_turn);
+}
+
+#[test]
+fn user_checkpoints_roundtrip_json_and_acp_replay() {
+    use crate::turn_diff::TurnCheckpoint;
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let sid = SessionId::new("s-cp");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_parts_and_agent_turn(&[PromptPart::Text("first prompt".to_string())]);
+    let user_turn = model.last_user_turn_id().expect("user turn");
+    let cp = TurnCheckpoint {
+        snapshot: serde_json::json!({ "base_commit_hash": "abc123", "is_git_repository": true }),
+        undo_restore_snapshot: Some(
+            serde_json::json!({ "base_commit_hash": "def456", "is_git_repository": true }),
+        ),
+    };
+    let rev_before = model.metadata_revision;
+    let ops = model.set_checkpoint_for_turn(user_turn, cp.clone());
+    assert!(!ops.is_empty());
+    assert!(model.metadata_revision > rev_before);
+    assert_eq!(model.checkpoint_for_turn(user_turn), Some(&cp));
+
+    let json = model.serialize_items();
+    let mut restored = ChatSessionModel::default();
+    restored.restore_items(&json);
+    let r_turn = restored.last_user_turn_id().expect("restored user turn");
+    assert_eq!(restored.checkpoint_for_turn(r_turn), Some(&cp));
+
+    let snap = restored.user_checkpoints_snapshot();
+    assert_eq!(snap.len(), 1);
+    let _ = restored.clear_for_replay();
+    restored.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "first prompt",
+        )))),
+    ));
+    restored.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "reply",
+        )))),
+    ));
+    restored.restore_user_checkpoints(&snap);
+    let replayed_turn = restored.last_user_turn_id().expect("replayed user turn");
+    assert_eq!(restored.checkpoint_for_turn(replayed_turn), Some(&cp));
+}
+
+#[test]
+fn streaming_agent_chunks_transition_cleanly_to_table_block() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let sid = SessionId::new("s-table");
+    let mut model = ChatSessionModel::default();
+    model.items.clear();
+
+    let chunks = [
+        "Summary:\n| Name | Value |\n",
+        "| :--- | ---: |\n",
+        "| alpha | 1 |\n| beta | 2 |",
+    ];
+    for c in chunks {
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(c),
+            ))),
+        ));
+    }
+
+    assert_eq!(model.items.len(), 2);
+    assert_eq!(model.items[0].kind, BlockKind::Text);
+    assert_eq!(model.items[0].raw_text, "Summary:");
+    assert_eq!(model.items[1].kind, BlockKind::Table);
+    assert_eq!(model.items[1].raw_text, "Name\tValue\nalpha\t1\nbeta\t2");
+
+    let json = model.serialize_items();
+    let mut restored = ChatSessionModel::default();
+    let _ = restored.restore_items(&json);
+    assert_eq!(restored.items.len(), 2);
+    assert_eq!(restored.items[1].kind, BlockKind::Table);
+    assert_eq!(restored.items[1].markdown, model.items[1].markdown);
+}

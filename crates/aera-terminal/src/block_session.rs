@@ -1,4 +1,4 @@
-//! Persistent shell session that executes commands into collapsible MultiBuffer blocks.
+//! Persistent shell session that executes commands into collapsible `MultiBuffer` blocks.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ pub enum BlockStatus {
     Cancelled,
 }
 
-/// A single command execution block in MultiBuffer mode.
+/// A single command execution block in `MultiBuffer` mode.
 #[derive(Clone, Debug)]
 pub struct TerminalBlock {
     pub id: u64,
@@ -147,15 +147,12 @@ impl Utf8ChunkDecoder {
                     {
                         out.push_str(valid);
                     }
-                    match err.error_len() {
-                        Some(invalid_len) => {
-                            out.push('\u{FFFD}');
-                            rest = &rest[valid_up_to + invalid_len..];
-                        }
-                        None => {
-                            self.pending.extend_from_slice(&rest[valid_up_to..]);
-                            break;
-                        }
+                    if let Some(invalid_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        rest = &rest[valid_up_to + invalid_len..];
+                    } else {
+                        self.pending.extend_from_slice(&rest[valid_up_to..]);
+                        break;
                     }
                 }
             }
@@ -197,7 +194,7 @@ impl std::fmt::Debug for BlockTerminalSession {
             .field("blocks", &self.blocks.len())
             .field("current_directory", &self.current_directory)
             .field("is_process_running", &self.is_process_running)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -528,10 +525,8 @@ impl BlockTerminalSession {
                 }
                 let skip = if rest.starts_with("\r\n") {
                     2
-                } else if rest.starts_with('\n') {
-                    1
                 } else {
-                    0
+                    usize::from(rest.starts_with('\n'))
                 };
                 self.stream_buffer.drain(..after + skip);
                 self.has_seen_start_marker = true;
@@ -554,7 +549,7 @@ impl BlockTerminalSession {
                 if let Some(newline_rel) = self.stream_buffer[after_marker..].find('\n') {
                     let meta =
                         self.stream_buffer[after_marker..after_marker + newline_rel].to_owned();
-                    self.stream_buffer.drain(..after_marker + newline_rel + 1);
+                    self.stream_buffer.drain(..=(after_marker + newline_rel));
                     self.handle_prompt_meta(&meta);
                     continue;
                 }

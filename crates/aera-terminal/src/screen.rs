@@ -196,7 +196,9 @@ impl TerminalScreen {
             }
         } else if new_rows < self.rows {
             let excess = self.rows - new_rows;
-            if !self.is_alternate_buffer {
+            if self.is_alternate_buffer {
+                self.lines.truncate(new_rows);
+            } else {
                 for _ in 0..excess {
                     if self.cursor_y < self.lines.len() - 1 {
                         self.lines.pop();
@@ -206,8 +208,6 @@ impl TerminalScreen {
                         self.cursor_y = self.cursor_y.saturating_sub(1);
                     }
                 }
-            } else {
-                self.lines.truncate(new_rows);
             }
         }
         self.cols = new_cols;
@@ -571,7 +571,7 @@ impl Perform for TerminalScreen {
             && (params[0] == b"0" || params[0] == b"2")
             && let Ok(title) = std::str::from_utf8(params[1])
         {
-            self.title = title.to_owned();
+            title.clone_into(&mut self.title);
         }
     }
 
@@ -714,7 +714,7 @@ impl Perform for TerminalScreen {
         if intermediates == b"?" {
             let set = action == 'h';
             if action == 'h' || action == 'l' {
-                for param in params.iter() {
+                for param in params {
                     match param[0] {
                         1 => self.application_cursor_keys = set,
                         9 => {

@@ -1,0 +1,669 @@
+use super::*;
+
+impl AeraApp {
+    pub(super) fn load_history_commits(&mut self, clear_immediately: bool, cx: &mut Context<Self>) {
+        self.history.load_generation = self.history.load_generation.wrapping_add(1);
+        let load_gen = self.history.load_generation;
+
+        if clear_immediately {
+            self.history.commits.clear();
+            self.history.graph_rows.clear();
+            self.history.has_more = true;
+        }
+
+        let Some(root) = self.repo_root.clone() else {
+            self.history.commits.clear();
+            self.history.graph_rows.clear();
+            self.history.is_loading = false;
+            self.history.is_loading_more = false;
+            self.history.has_more = false;
+            cx.notify();
+            return;
+        };
+
+        let query = self.history.search_input.read(cx).value().to_string();
+        self.history.is_loading = clear_immediately || self.history.commits.is_empty();
+        self.history.is_loading_more = false;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (commits, graph_rows) = cx
+                .background_executor()
+                .spawn(async move {
+                    let commits = read_commits(&root, HISTORY_BATCH_SIZE, 0);
+                    let rows = calculate_graph_rows_with_search(&commits, &query, Some(&root));
+                    (commits, rows)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.history.load_generation != load_gen {
+                    return;
+                }
+                app.history.has_more = commits.len() >= HISTORY_BATCH_SIZE;
+                app.history.commits = commits;
+                app.history.graph_rows = graph_rows;
+                app.history.is_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn load_more_history(&mut self, cx: &mut Context<Self>) {
+        if self.history.is_loading || self.history.is_loading_more || !self.history.has_more {
+            return;
+        }
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+
+        self.history.is_loading_more = true;
+        let load_gen = self.history.load_generation;
+        let skip = self.history.commits.len();
+
+        cx.spawn(async move |this, cx| {
+            let new_commits = cx
+                .background_executor()
+                .spawn(async move { read_commits(&root, HISTORY_BATCH_SIZE, skip) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.history.load_generation != load_gen {
+                    return;
+                }
+                app.history.is_loading_more = false;
+                app.history.has_more = new_commits.len() >= HISTORY_BATCH_SIZE;
+
+                let mut existing: HashSet<String> =
+                    app.history.commits.iter().map(|c| c.hash.clone()).collect();
+                for commit in new_commits {
+                    if existing.insert(commit.hash.clone()) {
+                        app.history.commits.push(commit);
+                    }
+                }
+
+                let query = app.history.search_input.read(cx).value().to_string();
+                if query.trim().is_empty() {
+                    app.history.graph_rows = build_graph_layout(&app.history.commits, true);
+                } else {
+                    app.trigger_history_search(&query, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_history_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        if query.trim().is_empty() {
+            self.history.search_task = None;
+            self.history.graph_rows = build_graph_layout(&self.history.commits, true);
+            cx.notify();
+            return;
+        }
+
+        let commits = self.history.commits.clone();
+        let root = self.repo_root.clone();
+        let query_owned = query.to_string();
+        let load_gen = self.history.load_generation;
+
+        self.history.search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let rows = cx
+                .background_executor()
+                .spawn(async move {
+                    calculate_graph_rows_with_search(&commits, &query_owned, root.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.history.load_generation != load_gen {
+                    return;
+                }
+                app.history.graph_rows = rows;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn toggle_history_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.search_open = !self.history.search_open;
+        if self.history.search_open {
+            let focus = self.history.search_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            self.history.search_task = None;
+            self.history
+                .search_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            self.history.graph_rows = build_graph_layout(&self.history.commits, true);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_history_graph(&mut self, cx: &mut Context<Self>) {
+        let next = !self.history.graph_visible;
+        self.update_settings(cx, |s| s.history_show_graph = next);
+    }
+
+    pub(super) fn select_working_changes(&mut self, cx: &mut Context<Self>) {
+        self.clear_all_markdown_previews();
+        self.commit_diff = None;
+        self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
+        self.review_state = None;
+        cx.notify();
+    }
+
+    pub(super) fn select_history_commit(
+        &mut self,
+        commit: &GitCommit,
+        target_file: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_all_markdown_previews();
+        self.review_state = None;
+        self.ensure_editor_panel_visible(cx);
+
+        if let Some(ref commit_diff) = self.commit_diff
+            && commit_diff.commit.hash == commit.hash
+        {
+            if let Some(file_path) = target_file
+                && let Some(excerpt_idx) = commit_diff
+                    .multi_buffer
+                    .excerpts
+                    .iter()
+                    .position(|ex| ex.file_path.as_ref() == file_path)
+            {
+                commit_diff.view.update(cx, |view, cx| {
+                    view.scroll_to_excerpt(excerpt_idx, cx);
+                });
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+
+        self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
+        let diff_gen = self.commit_diff_generation;
+        let commit_owned = commit.clone();
+        let hash = commit.hash.clone();
+        let target_file_owned = target_file.map(ToOwned::to_owned);
+
+        cx.spawn(async move |this, cx| {
+            let snapshot = cx
+                .background_executor()
+                .spawn(async move { crate::git::load_commit_diff_snapshot(&root, &hash) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.commit_diff_generation != diff_gen {
+                    return;
+                }
+                let (additions, deletions) = snapshot
+                    .files
+                    .iter()
+                    .fold((0usize, 0usize), |(adds, dels), f| {
+                        (adds + f.additions, dels + f.deletions)
+                    });
+                let dm = Arc::new(DisplayMap::new(snapshot.multi_buffer.clone()));
+                let theme = app.multibuffer_theme.clone();
+                let view = cx.new(|cx| {
+                    MultiBufferView::new(dm, theme, cx)
+                        .with_inline_quote_enabled(true)
+                        .with_file_icon_painter(Some(Arc::new(aera_file_icons::paint_file_icon)))
+                });
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                cx.subscribe(&view, |this, mb_ent, ev: &MultiBufferEvent, cx| match ev {
+                    MultiBufferEvent::InlineQuoteRequested { .. } => {
+                        this.handle_multibuffer_inline_quote(&mb_ent, ev, cx);
+                    }
+                    MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                        this.handle_multibuffer_slots_removed(ids, cx);
+                    }
+                    MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
+                        this.handle_multibuffer_slots_remapped(remapped, cx);
+                    }
+                    MultiBufferEvent::PreviewMarkdownRequested(path) => {
+                        this.open_markdown_preview_by_rel_path(path, cx);
+                    }
+                    MultiBufferEvent::CloseFileRequested(_)
+                    | MultiBufferEvent::Edited { .. }
+                    | MultiBufferEvent::ExcerptExpanded
+                    | MultiBufferEvent::SaveRequested => {}
+                })
+                .detach();
+
+                if let Some(ref file_path) = target_file_owned
+                    && let Some(excerpt_idx) = snapshot
+                        .multi_buffer
+                        .excerpts
+                        .iter()
+                        .position(|ex| ex.file_path.as_ref() == *file_path)
+                {
+                    view.update(cx, |v, cx| v.scroll_to_excerpt(excerpt_idx, cx));
+                }
+
+                app.commit_diff = Some(CommitDiffState {
+                    commit: commit_owned,
+                    files: snapshot.files,
+                    multi_buffer: snapshot.multi_buffer,
+                    view,
+                    additions,
+                    deletions,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_commit_detail_popover(
+        &mut self,
+        commit: &GitCommit,
+        anchor: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.history.context_menu = None;
+        let commit_owned = commit.clone();
+        let hash = commit.hash.clone();
+        let root = self.repo_root.clone();
+
+        self.history.popover = Some(CommitDetailPopoverState {
+            commit: commit_owned,
+            anchor,
+            files: Vec::new(),
+            is_loading_files: root.is_some(),
+            copied_hash: false,
+            copied_message: false,
+            scroll_handle: gpui::ScrollHandle::new(),
+        });
+        cx.notify();
+
+        let Some(root) = root else {
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            let hash_for_bg = hash.clone();
+            let files = cx
+                .background_executor()
+                .spawn(async move { read_commit_files(&root, &hash_for_bg) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if let Some(ref mut popover) = app.history.popover
+                    && popover.commit.hash == hash
+                {
+                    popover.files = files;
+                    popover.is_loading_files = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn close_commit_detail_popover(&mut self, cx: &mut Context<Self>) {
+        if self.history.popover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn copy_popover_hash(&mut self, hash: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(hash.to_string()));
+        let expected_hash = hash.to_string();
+        if let Some(ref mut popover) = self.history.popover {
+            popover.copied_hash = true;
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(ref mut popover) = app.history.popover
+                    && popover.commit.hash == expected_hash
+                {
+                    popover.copied_hash = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn copy_popover_message(&mut self, msg: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(msg.to_string()));
+        if let Some(ref mut popover) = self.history.popover {
+            popover.copied_message = true;
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(ref mut popover) = app.history.popover {
+                    popover.copied_message = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_commit_context_menu(
+        &mut self,
+        commit: &GitCommit,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.history.popover = None;
+        self.history.context_menu = Some(CommitContextMenuState {
+            commit: commit.clone(),
+            position,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_commit_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.history.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_history_header_extra(
+        &self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let commit_count = self.history.commits.len();
+        let graph_color = if self.history.graph_visible {
+            theme.accent
+        } else {
+            theme.gutter_foreground
+        };
+        let search_color = if self.history.search_open {
+            theme.accent
+        } else {
+            theme.gutter_foreground
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.gutter_foreground.alpha(0.8))
+                    .when(commit_count > 0, |el| el.child(commit_count.to_string())),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        IconButton::new(
+                            ("history-graph-toggle", panel_id.index()),
+                            Icon::GitGraph,
+                            graph_color,
+                            theme,
+                            cx.listener(|this, _, _, cx| this.toggle_history_graph(cx)),
+                        )
+                        .icon_size(13.5)
+                        .frame(22.0, 22.0, 5.0),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("history-refresh", panel_id.index()),
+                            Icon::Refresh,
+                            theme.gutter_foreground,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.load_history_commits(false, cx);
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("history-search", panel_id.index()),
+                            Icon::Search,
+                            search_color,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_history_search(window, cx);
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0),
+                    ),
+            )
+    }
+
+    pub(super) fn render_history_search_bar(
+        &self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme;
+        let border_color = theme.gutter_foreground.alpha(0.22);
+        div()
+            .w_full()
+            .px_2()
+            .py_1p5()
+            .border_b_1()
+            .border_color(border_color)
+            .child(
+                div()
+                    .w_full()
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(6.0))
+                    .bg(theme.row_alt_bg())
+                    .border_1()
+                    .border_color(border_color)
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(crate::icons::render_icon(
+                        Icon::Search,
+                        12.0,
+                        theme.gutter_foreground,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.history.search_input.clone()),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("history-search-close", panel_id.index()),
+                            Icon::Close,
+                            theme.fold_placeholder_foreground,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_history_search(window, cx);
+                            }),
+                        )
+                        .icon_size(11.0)
+                        .frame(18.0, 18.0, 4.0),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_history_panel(
+        &self,
+        panel_id: PanelId,
+        scroll_handle: &gpui::UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let search_bar = self
+            .history
+            .search_open
+            .then(|| self.render_history_search_bar(panel_id, cx));
+        let query_empty = self.history.search_input.read(cx).value().trim().is_empty();
+        let rows = self.history.graph_rows.clone();
+
+        let list_body = if self.history.is_loading && rows.is_empty() {
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.gutter_foreground)
+                .child("Loading commits...")
+                .into_any_element()
+        } else if rows.is_empty() {
+            let msg = if self.repo_root.is_none() {
+                "Not a git repository"
+            } else if !query_empty {
+                "No matching commits"
+            } else {
+                "No commits found"
+            };
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.gutter_foreground)
+                .child(msg)
+                .into_any_element()
+        } else {
+            let total_rows = rows.len();
+            let app_entity = cx.entity().clone();
+            let scroll_for_canvas = scroll_handle.clone();
+            let selected_commit_hash = self.commit_diff.as_ref().map(|cd| cd.commit.hash.clone());
+            let working_changes_count = self.git_files.len();
+            let graph_visible = self.history.graph_visible;
+            let has_more = self.history.has_more;
+            let is_loading = self.history.is_loading;
+            let is_loading_more = self.history.is_loading_more;
+            let now_secs = now_unix_seconds();
+
+            let app_wc = app_entity.clone();
+            let app_commit = app_entity.clone();
+            let app_details = app_entity.clone();
+            let app_menu = app_entity.clone();
+            let callbacks = Rc::new(HistoryRowCallbacks {
+                on_select_working_changes: Box::new(move |_, cx| {
+                    app_wc.update(cx, AeraApp::select_working_changes);
+                }),
+                on_select_commit: Box::new(move |commit, _, cx| {
+                    let commit_owned = commit.clone();
+                    app_commit.update(cx, |this, cx| {
+                        this.select_history_commit(&commit_owned, None, cx);
+                    });
+                }),
+                on_show_details: Box::new(move |commit, anchor, _, cx| {
+                    let commit_owned = commit.clone();
+                    app_details.update(cx, |this, cx| {
+                        this.open_commit_detail_popover(&commit_owned, anchor, cx);
+                    });
+                }),
+                on_context_menu: Box::new(move |commit, pos, _, cx| {
+                    let commit_owned = commit.clone();
+                    app_menu.update(cx, |this, cx| {
+                        this.open_commit_context_menu(&commit_owned, pos, cx);
+                    });
+                }),
+            });
+
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .on_scroll(cx.listener(|this, _, _, cx| {
+                    this.flash_scrollbar(ScrollbarKind::History, cx);
+                    this.close_commit_detail_popover(cx);
+                    this.close_commit_context_menu(cx);
+                }))
+                .child(
+                    uniform_list(
+                        ("history-list", panel_id.index()),
+                        total_rows,
+                        move |range, _window, cx| {
+                            if let Some(last) = range.clone().next_back()
+                                && has_more
+                                && !is_loading
+                                && !is_loading_more
+                                && query_empty
+                                && total_rows > 0
+                                && last + 25 >= total_rows
+                            {
+                                let app_more = app_entity.clone();
+                                cx.defer(move |cx| {
+                                    app_more.update(cx, |this, cx| {
+                                        this.load_more_history(cx);
+                                    });
+                                });
+                            }
+
+                            range
+                                .map(|row_idx| {
+                                    let row = rows[row_idx].clone();
+                                    let is_selected = if row.is_working_changes {
+                                        selected_commit_hash.is_none()
+                                    } else {
+                                        row.commit.as_ref().is_some_and(|c| {
+                                            selected_commit_hash.as_deref() == Some(c.hash.as_str())
+                                        })
+                                    };
+                                    render_history_row(
+                                        row_idx,
+                                        row,
+                                        is_selected,
+                                        working_changes_count,
+                                        graph_visible,
+                                        now_secs,
+                                        theme,
+                                        &callbacks,
+                                    )
+                                })
+                                .collect()
+                        },
+                    )
+                    .h_full()
+                    .w_full()
+                    .track_scroll(scroll_handle),
+                )
+                .when(self.history.scrollbar_visible, |el| {
+                    el.child(render_uniform_scrollbar_overlay(
+                        scroll_for_canvas,
+                        self.theme.foreground.alpha(0.30).into(),
+                    ))
+                })
+                .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when_some(search_bar, gpui::ParentElement::child)
+            .child(list_body)
+            .into_any_element()
+    }
+}

@@ -528,7 +528,6 @@ pub fn search_project(root: &Path, query: &ProjectSearchQuery) -> ProjectSearchO
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -537,22 +536,22 @@ mod tests {
     fn test_project_search_builds_context_excerpts_and_matches() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .expect("test unwrap")
             .as_nanos();
         let root = std::env::temp_dir().join(format!("aera_proj_search_{nanos}"));
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(root.join("src")).expect("test unwrap");
+        fs::create_dir_all(root.join("node_modules/pkg")).expect("test unwrap");
 
         fs::write(
             root.join("src/main.rs"),
             "line 0\nline 1\nfn needle_one() {}\nline 3\nline 4\nline 5\nline 6\nfn needle_two() {}\nline 8\n",
         )
-        .unwrap();
+        .expect("test unwrap");
         fs::write(
             root.join("node_modules/pkg/ignored.js"),
             "const needle_ignored = 1;\n",
         )
-        .unwrap();
+        .expect("test unwrap");
 
         let q = ProjectSearchQuery {
             query: "needle".into(),
@@ -571,12 +570,12 @@ mod tests {
     fn test_project_search_whole_word_and_regex_and_globs() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .expect("test unwrap")
             .as_nanos();
         let root = std::env::temp_dir().join(format!("aera_proj_search_glob_{nanos}"));
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("a.rs"), "foo foobar foo\n").unwrap();
-        fs::write(root.join("b.txt"), "foo\n").unwrap();
+        fs::create_dir_all(&root).expect("test unwrap");
+        fs::write(root.join("a.rs"), "foo foobar foo\n").expect("test unwrap");
+        fs::write(root.join("b.txt"), "foo\n").expect("test unwrap");
 
         let q = ProjectSearchQuery {
             query: "foo".into(),
@@ -603,11 +602,11 @@ mod tests {
     fn test_update_project_search_files_incremental() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .expect("test unwrap")
             .as_nanos();
         let root = std::env::temp_dir().join(format!("aera_proj_search_inc_{nanos}"));
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("a.rs"), "let target = 1;\n").unwrap();
+        fs::create_dir_all(&root).expect("test unwrap");
+        fs::write(root.join("a.rs"), "let target = 1;\n").expect("test unwrap");
 
         let q = ProjectSearchQuery {
             query: "target".into(),
@@ -618,7 +617,7 @@ mod tests {
         assert_eq!(initial.matches.len(), 1);
 
         // New file created with 2 matches
-        fs::write(root.join("b.rs"), "target one\ntarget two\n").unwrap();
+        fs::write(root.join("b.rs"), "target one\ntarget two\n").expect("test unwrap");
         let added = update_project_search_files(
             &root,
             &initial.display_map.multi_buffer,
@@ -629,7 +628,7 @@ mod tests {
         assert_eq!(added.matches.len(), 3);
 
         // Match removed from a.rs
-        fs::write(root.join("a.rs"), "let other = 1;\n").unwrap();
+        fs::write(root.join("a.rs"), "let other = 1;\n").expect("test unwrap");
         let removed = update_project_search_files(
             &root,
             &added.display_map.multi_buffer,

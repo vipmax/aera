@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, BorderStyle, Bounds, Context, Corners, CursorStyle,
-    Edges, Entity, Focusable as _, FontWeight, Hsla, Image, ImageFormat, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels,
-    Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Subscription,
-    WeakEntity, Window, canvas, div, font, img, prelude::*, px, quad, size, svg,
+    AnyElement, AnyView, App, AppContext as _, Bounds, Context, CursorStyle, Entity,
+    Focusable as _, FontWeight, Hsla, Image, ImageFormat, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Subscription, WeakEntity, Window,
+    canvas, div, img, prelude::*, px, svg,
 };
 
 use crate::acp_registry::InstalledAgent;
@@ -24,15 +24,15 @@ use crate::chat_view::ConfigMenuOpened;
 use crate::text_input::{PromptInput, SubmitPrompt};
 use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 
-const AGENT_AVATAR_PNG: &[u8] = include_bytes!("../../assets/avatar_agent.png");
-pub(super) const SEARCH_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>"##;
-pub(super) const REFRESH_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.75h-2.75"/></svg>"##;
-const PERSON_CIRCLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="6.2" r="2"/><path d="M4.5 12.6a4.2 4.2 0 0 1 7 0"/></svg>"##;
-const PLUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.25V12.75"/><path d="M3.25 8H12.75"/></svg>"##;
-const ARROW_UP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.2V3.8"/><path d="M4.3 7.5L8 3.8L11.7 7.5"/></svg>"##;
-const GIT_BRANCH_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13.5V8.5L4 4.5"/><path d="M4 7.5V4.5H7"/><path d="M9.7 6.8L12 4.5"/><path d="M9 4.5H12V7.5"/></svg>"##;
-const CLOSE_SVG: &[u8] = include_bytes!("../../../../assets/icons/close.svg");
-const TRASH_SVG: &[u8] = br##"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><path d="M2.75 4.25h10.5"/><path d="M6 4.25V2.75a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 .75.75v1.5"/><path d="M4.25 4.25l.6 8.25a1 1 0 0 0 1 .92h4.3a1 1 0 0 0 1-.92l.6-8.25"/><path d="M6.75 7v3.75M9.25 7v3.75"/></svg>"##;
+pub(super) const AGENT_AVATAR_PNG: &[u8] = include_bytes!("../../assets/avatar_agent.png");
+pub(super) const SEARCH_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>"#;
+pub(super) const REFRESH_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.75h-2.75"/></svg>"#;
+pub(super) const PERSON_CIRCLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="6.2" r="2"/><path d="M4.5 12.6a4.2 4.2 0 0 1 7 0"/></svg>"#;
+pub(super) const PLUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.25V12.75"/><path d="M3.25 8H12.75"/></svg>"#;
+pub(super) const ARROW_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.2V3.8"/><path d="M4.3 7.5L8 3.8L11.7 7.5"/></svg>"#;
+pub(super) const GIT_BRANCH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13.5V8.5L4 4.5"/><path d="M4 7.5V4.5H7"/><path d="M9.7 6.8L12 4.5"/><path d="M9 4.5H12V7.5"/></svg>"#;
+pub(super) const CLOSE_SVG: &[u8] = include_bytes!("../../assets/icons/close.svg");
+pub(super) const TRASH_SVG: &[u8] = br#"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><path d="M2.75 4.25h10.5"/><path d="M6 4.25V2.75a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 .75.75v1.5"/><path d="M4.25 4.25l.6 8.25a1 1 0 0 0 1 .92h4.3a1 1 0 0 0 1-.92l.6-8.25"/><path d="M6.75 7v3.75M9.25 7v3.75"/></svg>"#;
 
 pub(super) struct HeaderTooltip {
     text: SharedString,
@@ -40,7 +40,7 @@ pub(super) struct HeaderTooltip {
 
 impl HeaderTooltip {
     #[allow(clippy::new_ret_no_self)]
-    fn new(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
+    pub(super) fn new(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
         let text = text.into();
         cx.new(|_| Self { text }).into()
     }
@@ -62,9 +62,13 @@ impl Render for HeaderTooltip {
     }
 }
 
+mod agents_picker;
 mod menus;
 mod registry;
+mod sessions_view;
 mod store;
+#[cfg(test)]
+mod tests;
 
 pub use store::*;
 
@@ -110,7 +114,7 @@ pub(super) struct AutoHideScrollbar {
 }
 
 impl AutoHideScrollbar {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             handle: ScrollHandle::new(),
             visible: false,
@@ -401,7 +405,7 @@ impl AgentPanel {
                             move |bounds, _, _| {
                                 bounds_for_canvas.set(bounds);
                             },
-                            |_, _, _, _| {},
+                            |_, (), _, _| {},
                         )
                         .absolute()
                         .inset_0(),
@@ -441,7 +445,7 @@ impl AgentPanel {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _| {
+                    move |bounds, (), window, _| {
                         let center = Point::new(
                             bounds.origin.x + bounds.size.width * 0.5,
                             bounds.origin.y + bounds.size.height * 0.5,
@@ -516,7 +520,7 @@ impl AgentPanel {
                 )
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     cx.stop_propagation();
-                    chat_for_action.update(cx, |chat, cx| chat.cancel_turn(cx));
+                    chat_for_action.update(cx, super::chat_view::ChatView::cancel_turn);
                 })
         } else {
             let circle_bg = if can_send {
@@ -561,7 +565,7 @@ impl AgentPanel {
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     cx.stop_propagation();
                     if can_send {
-                        chat_for_action.update(cx, |chat, cx| chat.submit_input(cx));
+                        chat_for_action.update(cx, super::chat_view::ChatView::submit_input);
                     }
                 })
         };
@@ -599,7 +603,7 @@ impl AgentPanel {
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .when_some(model_selector, |d, el| d.child(el))
+                .when_some(model_selector, gpui::ParentElement::child)
                 .child(context_ring)
                 .child(send_or_stop)
                 .child(new_session_btn)
@@ -643,7 +647,7 @@ impl AgentPanel {
                 && let Some(session) = self.store.read(cx).get(id)
             {
                 let chat = session.chat.clone();
-                chat.update(cx, |chat, cx| chat.close_config_menu(cx));
+                chat.update(cx, super::chat_view::ChatView::close_config_menu);
             }
             self.sessions_popover = Some(anchor);
         }
@@ -734,6 +738,7 @@ impl AgentPanel {
         }
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn enter_rename_profile_mode(
         &mut self,
         target_id: String,
@@ -809,13 +814,17 @@ impl AgentPanel {
             .update(cx, |store, cx| store.close_session(id, cx));
     }
 
-    fn clear_armed_session_action(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clear_armed_session_action(&mut self, cx: &mut Context<Self>) {
         if self.armed_session_action.take().is_some() {
             cx.notify();
         }
     }
 
-    fn handle_close_running_session_click(&mut self, running_id: usize, cx: &mut Context<Self>) {
+    pub(super) fn handle_close_running_session_click(
+        &mut self,
+        running_id: usize,
+        cx: &mut Context<Self>,
+    ) {
         if self.armed_session_action == Some(ArmedSessionAction::CloseRunning(running_id)) {
             self.armed_session_action = None;
             self.close_session(running_id, cx);
@@ -825,7 +834,11 @@ impl AgentPanel {
         }
     }
 
-    fn handle_delete_saved_session_click(&mut self, persistent_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn handle_delete_saved_session_click(
+        &mut self,
+        persistent_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(
             &self.armed_session_action,
             Some(ArmedSessionAction::DeleteSaved(id)) if id == persistent_id
@@ -841,7 +854,7 @@ impl AgentPanel {
         }
     }
 
-    fn open_context_menu(
+    pub(super) fn open_context_menu(
         &mut self,
         session_id: usize,
         short_id: SharedString,
@@ -862,14 +875,14 @@ impl AgentPanel {
         }
     }
 
-    fn scrollbar_mut(&mut self, kind: SessionListKind) -> &mut AutoHideScrollbar {
+    pub(super) fn scrollbar_mut(&mut self, kind: SessionListKind) -> &mut AutoHideScrollbar {
         match kind {
             SessionListKind::Empty => &mut self.empty_scroll,
             SessionListKind::Popover => &mut self.popover_scroll,
         }
     }
 
-    fn flash_saved_scrollbar(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn flash_saved_scrollbar(&mut self, cx: &mut Context<Self>) {
         self.flash_auto_scrollbar(|this| &mut this.saved_scroll, cx);
     }
 
@@ -877,7 +890,7 @@ impl AgentPanel {
         self.flash_auto_scrollbar(|this| &mut this.registry_scroll, cx);
     }
 
-    fn flash_auto_scrollbar(
+    pub(super) fn flash_auto_scrollbar(
         &mut self,
         get_sb: fn(&mut Self) -> &mut AutoHideScrollbar,
         cx: &mut Context<Self>,
@@ -923,7 +936,7 @@ impl AgentPanel {
         .detach();
     }
 
-    fn render_avatar_with_status(
+    pub(super) fn render_avatar_with_status(
         avatar: Arc<Image>,
         session_id: usize,
         aura_prefix: &str,
@@ -1109,7 +1122,7 @@ impl AgentPanel {
                                     .gap(px(8.))
                                     .text_size(px(10.5))
                                     .text_color(theme.dim)
-                                    .child(div().font(font("Menlo")).child(short_id))
+                                    .child(div().font(aera_ui::monospace_font()).child(short_id))
                                     .child(format!("{msgs} msgs {tools} tools"))
                                     .when_some(connecting_tick, |d, tick| {
                                         let label = match tick % 3 {
@@ -1155,7 +1168,7 @@ impl AgentPanel {
             })
     }
 
-    fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let theme = store.theme().clone();
         let count = store.sessions().len();
@@ -1181,7 +1194,7 @@ impl AgentPanel {
             ))
     }
 
-    fn render_agent_card(
+    pub(super) fn render_agent_card(
         &self,
         id: &'static str,
         title: &'static str,
@@ -1265,971 +1278,11 @@ impl AgentPanel {
     }
 }
 
-impl AgentPanel {
-    fn render_agent_group_card(
-        &self,
-        ix: usize,
-        group: AgentGroup,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let name = SharedString::from(group.base.name.clone());
-        let profile_label = SharedString::from(group.selected.profile_display_name());
-        let root_id_for_pill = group.root_id.clone();
-        let selected_for_launch = group.selected.clone();
-        let pill_bounds = Rc::new(Cell::new(Bounds::default()));
-        let pill_bounds_canvas = Rc::clone(&pill_bounds);
-        let pill_bounds_click = Rc::clone(&pill_bounds);
-        let work_bounds = Rc::new(Cell::new(Bounds::default()));
-        let work_bounds_canvas = Rc::clone(&work_bounds);
-        let work_bounds_click = Rc::clone(&work_bounds);
-        let store_ref = self.store.read(cx);
-        let theme = store_ref.theme().clone();
-        let hover_strong = theme.hover_strong;
-        let fg_color = theme.fg;
-        let has_worktrees = !store_ref.worktrees().is_empty();
-        let is_new_worktree = matches!(store_ref.work_in_target(), Some(WorkInTarget::NewWorktree));
-        let work_in_label = SharedString::from(format!("Work in: {}", store_ref.work_in_label()));
-
-        div()
-            .id(("installed-agent-card", ix))
-            .w_full()
-            .px(px(14.))
-            .py(px(12.))
-            .rounded(px(14.))
-            .bg(theme.surface)
-            .cursor(CursorStyle::PointingHand)
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.launch_acp_agent(&selected_for_launch, window, cx);
-            }))
-            .child(
-                div()
-                    .w(px(46.))
-                    .h(px(46.))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .flex_shrink_0()
-                    .bg(theme.control)
-                    .child(
-                        img(self.agent_avatar.clone())
-                            .w(px(46.))
-                            .h(px(46.))
-                            .rounded_full(),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg)
-                            .text_center()
-                            .truncate()
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_center()
-                            .gap_x(px(4.))
-                            .gap_y(px(2.))
-                            .child(
-                                div()
-                                    .id(("agent-profile-pill", ix))
-                                    .relative()
-                                    .px(px(6.))
-                                    .py(px(2.5))
-                                    .rounded(px(6.))
-                                    .hover(move |s| s.bg(hover_strong).text_color(fg_color))
-                                    .cursor(CursorStyle::PointingHand)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.muted)
-                                    .child(
-                                        canvas(
-                                            move |bounds, _, _| {
-                                                pill_bounds_canvas.set(bounds);
-                                            },
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .inset_0(),
-                                    )
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(
-                                        move |this, ev: &gpui::ClickEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            let b = pill_bounds_click.get();
-                                            let anchor = if b.size.width > px(0.) {
-                                                Point::new(b.origin.x, b.bottom() + px(4.))
-                                            } else {
-                                                Point::new(
-                                                    ev.position().x,
-                                                    ev.position().y + px(10.),
-                                                )
-                                            };
-                                            this.open_profile_menu(
-                                                root_id_for_pill.clone(),
-                                                anchor,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                    .child(
-                                        svg()
-                                            .data(PERSON_CIRCLE_SVG)
-                                            .size(px(12.))
-                                            .flex_shrink_0()
-                                            .text_color(theme.muted),
-                                    )
-                                    .child(profile_label)
-                                    .child(
-                                        svg()
-                                            .data(CHEVRON_DOWN_SVG)
-                                            .size(px(10.))
-                                            .flex_shrink_0()
-                                            .text_color(theme.muted),
-                                    ),
-                            )
-                            .when(has_worktrees, |row| {
-                                let work_in_icon_color = if is_new_worktree {
-                                    theme.accent
-                                } else {
-                                    theme.muted
-                                };
-                                row.child(
-                                    div()
-                                        .id(("agent-work-in-pill", ix))
-                                        .relative()
-                                        .px(px(6.))
-                                        .py(px(2.5))
-                                        .rounded(px(6.))
-                                        .when(is_new_worktree, |d| d.bg(theme.accent.opacity(0.12)))
-                                        .hover(move |s| s.bg(hover_strong).text_color(fg_color))
-                                        .cursor(CursorStyle::PointingHand)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(work_in_icon_color)
-                                        .child(
-                                            canvas(
-                                                move |bounds, _, _| {
-                                                    work_bounds_canvas.set(bounds);
-                                                },
-                                                |_, _, _, _| {},
-                                            )
-                                            .absolute()
-                                            .inset_0(),
-                                        )
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(
-                                            move |this, ev: &gpui::ClickEvent, window, cx| {
-                                                cx.stop_propagation();
-                                                let b = work_bounds_click.get();
-                                                let anchor = if b.size.width > px(0.) {
-                                                    Point::new(b.origin.x, b.bottom() + px(4.))
-                                                } else {
-                                                    Point::new(
-                                                        ev.position().x,
-                                                        ev.position().y + px(10.),
-                                                    )
-                                                };
-                                                this.open_work_in_menu(anchor, window, cx);
-                                            },
-                                        ))
-                                        .child(work_in_label)
-                                        .child(
-                                            svg()
-                                                .data(CHEVRON_DOWN_SVG)
-                                                .size(px(10.))
-                                                .flex_shrink_0()
-                                                .text_color(work_in_icon_color),
-                                        ),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(46.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .pr(px(2.))
-                    .child(
-                        svg()
-                            .data(CHEVRON_RIGHT_SVG)
-                            .size(px(13.))
-                            .flex_shrink_0()
-                            .text_color(theme.dim),
-                    ),
-            )
-    }
-
-    fn toggle_sessions_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sessions_search_open = !self.sessions_search_open;
-        if self.sessions_search_open {
-            let focus = self.sessions_search.focus_handle(cx);
-            window.focus(&focus, cx);
-        } else {
-            self.sessions_search
-                .update(cx, |input, cx| input.set_value("", cx));
-        }
-        cx.notify();
-    }
-
-    fn close_sessions_search(&mut self, cx: &mut Context<Self>) {
-        if !self.sessions_search_open {
-            return;
-        }
-        self.sessions_search_open = false;
-        self.sessions_search
-            .update(cx, |input, cx| input.set_value("", cx));
-        cx.notify();
-    }
-
-    fn cached_session_snippets(&self, query: &str, cx: &App) -> HashMap<String, String> {
-        let store_ref = self.store.read(cx);
-        let show_all = store_ref.show_all_projects_sessions();
-        let all_saved = store_ref.saved_sessions();
-        let saved_len = all_saved.len();
-        let top_id = all_saved.first().map(|s| s.id.clone());
-        let top_updated = all_saved.first().map_or(0, |s| s.updated_at);
-
-        if let Some(cached) = self.sessions_search_cache.borrow().as_ref()
-            && cached.query == query
-            && cached.show_all == show_all
-            && cached.saved_len == saved_len
-            && cached.top_id == top_id
-            && cached.top_updated == top_updated
-        {
-            return cached.snippets.clone();
-        }
-
-        let snippets = store_ref.search_saved_session_snippets(query);
-        *self.sessions_search_cache.borrow_mut() = Some(CachedSessionsSearch {
-            query: query.to_string(),
-            show_all,
-            saved_len,
-            top_id,
-            top_updated,
-            snippets: snippets.clone(),
-        });
-        snippets
-    }
-
-    fn render_saved_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = if self.sessions_search_open {
-            self.sessions_search.read(cx).value().trim().to_lowercase()
-        } else {
-            String::new()
-        };
-        let snippet_matches = (!query.is_empty()).then(|| self.cached_session_snippets(&query, cx));
-        let store_ref = self.store.read(cx);
-        let theme = store_ref.theme().clone();
-        let hover_bg = theme.hover;
-        let hover_strong = theme.hover_strong;
-        let danger_bg = theme.danger.opacity(0.18);
-        let danger_hover_bg = theme.danger.opacity(0.28);
-        let all_saved = store_ref.saved_sessions();
-        let total_saved = all_saved.len();
-        let saved: Vec<(SavedAgentSession, Option<String>)> = if query.is_empty() {
-            all_saved.iter().cloned().map(|item| (item, None)).collect()
-        } else {
-            let snippets = snippet_matches.as_ref();
-            all_saved
-                .iter()
-                .filter_map(|item| {
-                    let meta_match = item.title.to_lowercase().contains(&query)
-                        || item.agent_name.to_lowercase().contains(&query)
-                        || item.profile.to_lowercase().contains(&query)
-                        || item.id.to_lowercase().contains(&query);
-                    let snippet = snippets.and_then(|map| map.get(&item.id).cloned());
-                    if meta_match || snippet.is_some() {
-                        Some((item.clone(), snippet))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-        let show_all = store_ref.show_all_projects_sessions();
-        let worktrees = store_ref.worktrees().to_vec();
-        let active_running_by_persistent: Vec<(String, usize, Arc<Image>, bool, bool)> = store_ref
-            .sessions()
-            .iter()
-            .filter_map(|s| {
-                s.persistent_id.clone().map(|pid| {
-                    let avatar = s.chat.read(cx).agent_avatar.clone();
-                    let streaming = s.is_streaming(cx);
-                    let connecting = s.connecting_tick(cx).is_some();
-                    (pid, s.id, avatar, streaming, connecting)
-                })
-            })
-            .collect();
-
-        let mut list = div()
-            .id("saved-sessions-list")
-            .w_full()
-            .h_full()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.saved_scroll.handle)
-            .on_scroll(cx.listener(|this, _, _, cx| {
-                this.flash_saved_scrollbar(cx);
-            }))
-            .flex()
-            .flex_col()
-            .gap(px(4.));
-
-        let is_empty_saved = saved.is_empty();
-        for (ix, (item, snippet)) in saved.into_iter().enumerate() {
-            let running_info = active_running_by_persistent
-                .iter()
-                .find(|(pid, _, _, _, _)| pid == &item.id)
-                .map(|(_, sid, avatar, streaming, connecting)| {
-                    (*sid, avatar.clone(), *streaming, *connecting)
-                });
-            let running_session_id = running_info.as_ref().map(|(sid, _, _, _)| *sid);
-            let short_id: String = item.id.chars().take(8).collect();
-            let mut meta_line = if item.profile.is_empty() || item.profile == "Default" {
-                item.agent_name.clone()
-            } else {
-                format!("{} ({})", item.agent_name, item.profile)
-            };
-            let mut wt_branch_label: Option<String> = None;
-            if !item.cwd.is_empty() {
-                let wt_branch = worktrees
-                    .iter()
-                    .find(|w| w.path == std::path::Path::new(&item.cwd) && !w.is_main)
-                    .map(|w| w.branch.as_str())
-                    .or_else(|| {
-                        item.cwd
-                            .contains("/worktrees/")
-                            .then(|| {
-                                std::path::Path::new(&item.cwd)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                            })
-                            .flatten()
-                    });
-                if let Some(branch) = wt_branch {
-                    wt_branch_label = Some(branch.to_string());
-                } else if show_all {
-                    let project = std::path::Path::new(&item.cwd)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&item.cwd);
-                    meta_line = format!("{meta_line} · {project}");
-                }
-            }
-            let time_line = format!("{short_id} · {}", format_relative_time(item.updated_at));
-            let item_for_click = item.clone();
-            let id_for_delete = item.id.clone();
-            let is_close_armed = running_session_id.is_some_and(|sid| {
-                self.armed_session_action == Some(ArmedSessionAction::CloseRunning(sid))
-            });
-            let is_delete_armed = matches!(
-                &self.armed_session_action,
-                Some(ArmedSessionAction::DeleteSaved(pid)) if pid == &item.id
-            );
-
-            list = list.child(
-                div()
-                    .id(("saved-session-row", ix))
-                    .group("saved-row")
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(move |s| s.bg(hover_bg))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.armed_session_action = None;
-                        let new_id = this.store.update(cx, |store, cx| {
-                            store.restore_saved_session(&item_for_click, window, cx)
-                        });
-                        this.active_session = Some(new_id);
-                        this.last_selected = Some(new_id);
-                        cx.notify();
-                    }))
-                    .when_some(running_info, |d, (sid, avatar, streaming, connecting)| {
-                        d.child(Self::render_avatar_with_status(
-                            avatar,
-                            sid,
-                            "saved-session-aura",
-                            36.0,
-                            theme.bg,
-                            streaming || connecting,
-                            &theme,
-                        ))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.fg)
-                                    .truncate()
-                                    .child(item.title),
-                            )
-                            .when_some(snippet, |d, snip| {
-                                d.child(
-                                    div()
-                                        .w_full()
-                                        .text_size(px(11.))
-                                        .text_color(theme.accent)
-                                        .truncate()
-                                        .child(snip),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted)
-                                    .child(div().truncate().child(meta_line))
-                                    .when_some(wt_branch_label, |d, branch| {
-                                        d.child(div().flex_shrink_0().child("·"))
-                                            .child(
-                                                svg()
-                                                    .data(GIT_BRANCH_SVG)
-                                                    .size(px(11.))
-                                                    .flex_shrink_0()
-                                                    .text_color(theme.muted),
-                                            )
-                                            .child(div().truncate().child(branch))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.dim)
-                                    .truncate()
-                                    .child(time_line),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .when_some(running_session_id, |d, running_id| {
-                                d.child(
-                                    div()
-                                        .id(("close-running-session", ix))
-                                        .w(px(20.))
-                                        .h(px(20.))
-                                        .rounded(px(5.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor(CursorStyle::PointingHand)
-                                        .tooltip(move |_, cx| {
-                                            HeaderTooltip::new(
-                                                if is_close_armed {
-                                                    "Click again to close agent"
-                                                } else {
-                                                    "Close Running Agent"
-                                                },
-                                                cx,
-                                            )
-                                        })
-                                        .when(!is_close_armed, |b| {
-                                            b.opacity(0.0)
-                                                .group_hover("saved-row", |s| s.opacity(1.0))
-                                                .hover(move |s| s.bg(hover_strong))
-                                        })
-                                        .when(is_close_armed, |b| {
-                                            b.opacity(1.0)
-                                                .bg(danger_bg)
-                                                .hover(move |s| s.bg(danger_hover_bg))
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.handle_close_running_session_click(running_id, cx);
-                                        }))
-                                        .child(
-                                            svg()
-                                                .data(CLOSE_SVG)
-                                                .size(px(12.))
-                                                .flex_shrink_0()
-                                                .text_color(if is_close_armed {
-                                                    theme.danger
-                                                } else {
-                                                    theme.muted
-                                                }),
-                                        ),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(("delete-saved-session", ix))
-                                    .w(px(20.))
-                                    .h(px(20.))
-                                    .rounded(px(5.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor(CursorStyle::PointingHand)
-                                    .tooltip(move |_, cx| {
-                                        HeaderTooltip::new(
-                                            if is_delete_armed {
-                                                "Click again to delete"
-                                            } else {
-                                                "Delete Session"
-                                            },
-                                            cx,
-                                        )
-                                    })
-                                    .when(!is_delete_armed, |b| {
-                                        b.opacity(0.0)
-                                            .group_hover("saved-row", |s| s.opacity(1.0))
-                                            .hover(move |s| s.bg(hover_strong))
-                                    })
-                                    .when(is_delete_armed, |b| {
-                                        b.opacity(1.0)
-                                            .bg(danger_bg)
-                                            .hover(move |s| s.bg(danger_hover_bg))
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.handle_delete_saved_session_click(&id_for_delete, cx);
-                                    }))
-                                    .child(
-                                        svg()
-                                            .data(TRASH_SVG)
-                                            .size(px(12.))
-                                            .flex_shrink_0()
-                                            .text_color(if is_delete_armed {
-                                                theme.danger
-                                            } else {
-                                                theme.muted
-                                            }),
-                                    ),
-                            ),
-                    ),
-            );
-        }
-
-        if is_empty_saved {
-            let msg = if total_saved == 0 {
-                "No saved sessions yet"
-            } else {
-                "No matching sessions"
-            };
-            list = list.child(
-                div()
-                    .px(px(10.))
-                    .py(px(12.))
-                    .text_size(px(12.))
-                    .text_color(theme.dim)
-                    .child(msg),
-            );
-        }
-
-        div()
-            .w_full()
-            .h_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.clear_armed_session_action(cx)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.fg)
-                                    .child("Sessions"),
-                            )
-                            .when(total_saved > 0, |d| {
-                                d.child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded_full()
-                                        .bg(theme.control)
-                                        .text_size(px(11.))
-                                        .text_color(theme.muted)
-                                        .child(total_saved.to_string()),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .id("toggle-saved-sessions-scope")
-                                    .h(px(22.))
-                                    .px(px(7.))
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor(CursorStyle::PointingHand)
-                                    .when(show_all, |d| d.bg(theme.control))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if show_all { theme.accent } else { theme.dim })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.armed_session_action = None;
-                                        this.store.update(cx, |store, cx| {
-                                            store.toggle_all_projects_sessions(cx);
-                                        });
-                                    }))
-                                    .child(if show_all {
-                                        "All projects"
-                                    } else {
-                                        "This project"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("toggle-saved-sessions-search")
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor(CursorStyle::PointingHand)
-                                    .when(self.sessions_search_open, |d| d.bg(hover_bg))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_sessions_search(window, cx);
-                                    }))
-                                    .child(
-                                        svg()
-                                            .data(SEARCH_ICON_SVG)
-                                            .size(px(12.))
-                                            .flex_shrink_0()
-                                            .text_color(if self.sessions_search_open {
-                                                theme.accent
-                                            } else {
-                                                theme.muted
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("refresh-saved-sessions")
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor(CursorStyle::PointingHand)
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.armed_session_action = None;
-                                        this.store.update(cx, |store, cx| {
-                                            store.reload_saved_sessions(cx);
-                                        });
-                                    }))
-                                    .child(
-                                        svg()
-                                            .data(REFRESH_ICON_SVG)
-                                            .size(px(12.))
-                                            .flex_shrink_0()
-                                            .text_color(theme.muted),
-                                    ),
-                            ),
-                    ),
-            )
-            .when(self.sessions_search_open, |d| {
-                d.child(
-                    div().w_full().px(px(10.)).child(
-                        div()
-                            .w_full()
-                            .px(px(9.))
-                            .py(px(5.))
-                            .rounded(px(7.))
-                            .bg(theme.surface)
-                            .border_1()
-                            .border_color(theme.border)
-                            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                if ev.keystroke.key == "escape" {
-                                    this.close_sessions_search(cx);
-                                    cx.stop_propagation();
-                                }
-                            }))
-                            .child(self.sessions_search.clone()),
-                    ),
-                )
-            })
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .child(list)
-                    .when(self.saved_scroll.visible, |el| {
-                        el.child(render_scrollbar_overlay(
-                            self.saved_scroll.handle.clone(),
-                            theme.scrollbar,
-                        ))
-                    }),
-            )
-    }
-
-    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let store = self.store.read(cx);
-        let theme = store.theme().clone();
-        let has_sessions = !store.sessions().is_empty();
-        let groups = store.agent_groups();
-        let mut installed_cards = Vec::with_capacity(groups.len());
-        for (ix, group) in groups.into_iter().enumerate() {
-            installed_cards.push(self.render_agent_group_card(ix, group, cx));
-        }
-
-        let picker_column = div()
-            .w_full()
-            .max_w(px(420.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(18.))
-            .when(has_sessions, |d| d.child(self.render_running_sessions(cx)))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .text_size(px(17.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.fg)
-                            .child("Choose an Agent"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme.muted)
-                            .text_center()
-                            .child(
-                                "Select an AI agent to inspect diffs, write code, and run commands.",
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .children(installed_cards)
-                    .child(self.render_agent_card(
-                        "agent-card-mock",
-                        "Mock Agent",
-                        "Default · Mock ACP v1",
-                        cx,
-                    )),
-            );
-
-        let is_agents_tab = self.empty_tab == EmptyTab::Agents;
-        let is_sessions_tab = self.empty_tab == EmptyTab::Sessions;
-        let is_registry_tab = self.empty_tab == EmptyTab::Registry;
-
-        div()
-            .relative()
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(theme.bg)
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(24.))
-                    .child(
-                        div()
-                            .id("empty-tab-agents")
-                            .relative()
-                            .pt(px(10.))
-                            .pb(px(9.))
-                            .cursor(CursorStyle::PointingHand)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.empty_tab = EmptyTab::Agents;
-                                this.armed_session_action = None;
-                                cx.notify();
-                            }))
-                            .child(render_tab_label("Agents", is_agents_tab, &theme)),
-                    )
-                    .child(
-                        div()
-                            .id("empty-tab-sessions")
-                            .relative()
-                            .pt(px(10.))
-                            .pb(px(9.))
-                            .cursor(CursorStyle::PointingHand)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.empty_tab = EmptyTab::Sessions;
-                                cx.notify();
-                            }))
-                            .child(render_tab_label("Sessions", is_sessions_tab, &theme)),
-                    )
-                    .child(
-                        div()
-                            .id("empty-tab-registry")
-                            .relative()
-                            .pt(px(10.))
-                            .pb(px(9.))
-                            .cursor(CursorStyle::PointingHand)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.armed_session_action = None;
-                                this.open_registry(cx);
-                            }))
-                            .child(render_tab_label("Registry", is_registry_tab, &theme)),
-                    ),
-            )
-            .child(if is_agents_tab {
-                div()
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .px(px(16.))
-                    .py(px(20.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("empty-picker-scroll")
-                            .w_full()
-                            .max_w(px(420.))
-                            .max_h_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.empty_picker_scroll)
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .child(picker_column),
-                    )
-                    .into_any_element()
-            } else if is_sessions_tab {
-                div()
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .px(px(16.))
-                    .py(px(16.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(460.))
-                            .h_full()
-                            .min_h_0()
-                            .child(self.render_saved_sessions(cx)),
-                    )
-                    .into_any_element()
-            } else {
-                self.render_registry(cx).into_any_element()
-            })
-            .when_some(self.context_menu.as_ref(), |d, menu| {
-                d.child(self.render_context_menu(menu, cx))
-            })
-            .when_some(self.profile_menu.as_ref(), |d, menu| {
-                d.child(self.render_profile_menu(menu, cx))
-            })
-            .when_some(self.work_in_menu, |d, anchor| {
-                d.child(self.render_work_in_menu(anchor, cx))
-            })
-    }
-}
-
-fn render_tab_label(label: &'static str, active: bool, theme: &ChatTheme) -> impl IntoElement {
+pub(super) fn render_tab_label(
+    label: &'static str,
+    active: bool,
+    theme: &ChatTheme,
+) -> impl IntoElement {
     div()
         .relative()
         .child(
@@ -2261,45 +1314,7 @@ pub(super) fn render_scrollbar_overlay(
     scroll_for_canvas: ScrollHandle,
     color: Hsla,
 ) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, (), window, _| {
-            let max_f = f32::from(scroll_for_canvas.max_offset().y);
-            let vp_f = f32::from(bounds.size.height);
-            if !max_f.is_finite() || !vp_f.is_finite() || max_f <= 0.5 || vp_f <= 16.0 {
-                return;
-            }
-            let raw_cur = -f32::from(scroll_for_canvas.offset().y);
-            let cur_f = if raw_cur.is_finite() {
-                raw_cur.clamp(0.0, max_f)
-            } else {
-                0.0
-            };
-            let min_thumb = 28.0_f32.min(vp_f);
-            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(min_thumb, vp_f);
-            let max_travel = (vp_f - thumb_h).max(0.0);
-            let ratio = cur_f / max_f;
-            let top_off = if ratio.is_finite() {
-                ratio.clamp(0.0, 1.0)
-            } else {
-                0.0
-            } * max_travel;
-            let thumb_bounds = Bounds::new(
-                gpui::point(bounds.right() - px(8.), bounds.top() + px(top_off)),
-                size(px(6.), px(thumb_h)),
-            );
-            window.paint_quad(quad(
-                thumb_bounds,
-                Corners::all(px(3.)),
-                color,
-                Edges::default(),
-                gpui::transparent_black(),
-                BorderStyle::default(),
-            ));
-        },
-    )
-    .absolute()
-    .inset_0()
+    aera_ui::render_scroll_overlay(scroll_for_canvas, color)
 }
 
 impl Render for AgentPanel {
@@ -2323,698 +1338,5 @@ impl Render for AgentPanel {
                 .into_any_element();
         }
         self.render_empty(cx).into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use gpui::TestAppContext;
-
-    use super::*;
-
-    #[gpui::test]
-    fn two_panels_on_one_store_can_open_different_sessions(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-
-        let store = cx.new(AgentSessionStore::new);
-        let (left_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
-        let right_panel = window.update(|_, cx| cx.new(|cx| AgentPanel::new(store.clone(), cx)));
-
-        window.update(|window, cx| {
-            left_panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
-            right_panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
-        });
-
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            assert_eq!(store.read(cx).sessions().len(), 2);
-            let left_id = left_panel.read(cx).active_session_id();
-            let right_id = right_panel.read(cx).active_session_id();
-            assert!(left_id.is_some());
-            assert!(right_id.is_some());
-            assert_ne!(left_id, right_id);
-
-            // Closing the left session resets only the left panel back to the picker.
-            let id_to_close = left_id.expect("left session id");
-            left_panel.update(cx, |panel, cx| panel.close_session(id_to_close, cx));
-        });
-
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            assert_eq!(store.read(cx).sessions().len(), 1);
-            assert!(!left_panel.read(cx).is_in_session());
-            assert!(right_panel.read(cx).is_in_session());
-        });
-    }
-
-    #[gpui::test]
-    fn header_controls_and_new_session_like_work(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-
-        let store = cx.new(AgentSessionStore::new);
-        let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
-
-        window.update(|window, cx| {
-            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
-        });
-
-        let first_id = window.update(|window, cx| {
-            let id = {
-                let p = panel.read(cx);
-                let t = ChatTheme::vesper();
-                assert!(p.render_header_selector(t.accent, t.dim, cx).is_some());
-                p.active_session_id().expect("active session")
-            };
-            let session = store.read(cx).get(id).expect("session");
-            let chat = session.chat.clone();
-            assert_eq!(
-                chat.read(cx).model.context_usage.map(|u| u.percentage()),
-                Some(72)
-            );
-            assert!(!chat.read(cx).can_send(cx));
-
-            chat.update(cx, |chat, cx| {
-                chat.input_state.update(cx, |input, cx| {
-                    input.set_value("hello", cx);
-                });
-            });
-            assert!(chat.read(cx).can_send(cx));
-
-            chat.update(cx, |chat, cx| chat.submit_input(cx));
-            assert!(chat.read(cx).model.is_streaming);
-            assert_eq!(
-                chat.read(cx).model.context_usage.map(|u| u.percentage()),
-                Some(76)
-            );
-
-            chat.update(cx, |chat, cx| chat.cancel_turn(cx));
-            assert!(!chat.read(cx).model.is_streaming);
-
-            panel.update(cx, |panel, cx| panel.start_new_session_like(id, window, cx));
-            id
-        });
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            assert_eq!(store.read(cx).sessions().len(), 2);
-            let second_id = panel.read(cx).active_session_id().expect("second session");
-            assert_ne!(first_id, second_id);
-        });
-    }
-
-    #[gpui::test]
-    fn restores_and_persists_profile_and_mock_config_settings(cx: &mut TestAppContext) {
-        use std::sync::{Arc, Mutex};
-
-        cx.update(crate::init);
-
-        let saved_writes = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
-        let writes_handle = Arc::clone(&saved_writes);
-
-        let mut initial = BTreeMap::new();
-        initial.insert(
-            "profile:claude-acp".to_string(),
-            "claude-acp--work".to_string(),
-        );
-        initial.insert(
-            "config:mock:model".to_string(),
-            "claude-sonnet-5.5".to_string(),
-        );
-        initial.insert(
-            "config:mock:reasoning_effort".to_string(),
-            "medium".to_string(),
-        );
-
-        let store = cx.new(|cx| {
-            AgentSessionStore::new_with_settings(
-                initial,
-                move |key, value| {
-                    if let Ok(mut guard) = writes_handle.lock() {
-                        guard.insert(key.to_string(), value.to_string());
-                    }
-                },
-                cx,
-            )
-        });
-        let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
-
-        let session_id = window.update(|window, cx| {
-            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
-            panel.read(cx).active_session_id().expect("mock session")
-        });
-
-        cx.update(|cx| {
-            let chat = store
-                .read(cx)
-                .get(session_id)
-                .expect("session")
-                .chat
-                .clone();
-            let model_opt = chat
-                .read(cx)
-                .model
-                .config_options
-                .iter()
-                .find(|opt| opt.id == "model")
-                .expect("model option");
-            assert_eq!(model_opt.current_value, "claude-sonnet-5.5");
-
-            let effort_opt = chat
-                .read(cx)
-                .model
-                .config_options
-                .iter()
-                .find(|opt| opt.id == "reasoning_effort")
-                .expect("reasoning_effort option");
-            assert_eq!(effort_opt.current_value, "medium");
-
-            store.update(cx, |store, cx| {
-                store.select_profile("codex-acp", "codex-acp--personal", cx);
-            });
-        });
-
-        cx.run_until_parked();
-
-        let writes = saved_writes.lock().expect("lock writes");
-        assert_eq!(
-            writes.get("profile:codex-acp").map(String::as_str),
-            Some("codex-acp--personal")
-        );
-    }
-
-    #[gpui::test]
-    fn running_sessions_list_scrolls_independently_of_empty_picker(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-
-        let store = cx.new(AgentSessionStore::new);
-        let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
-
-        window.update(|window, cx| {
-            for _ in 0..5 {
-                panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
-            }
-            panel.update(cx, |panel, cx| {
-                panel.active_session = None;
-                cx.notify();
-            });
-        });
-
-        window.run_until_parked();
-
-        let (max_y, offset_y_after_scroll) = window.update(|window, cx| {
-            window.refresh();
-            let max_y = panel.read(cx).empty_scroll.handle.max_offset().y;
-            panel
-                .read(cx)
-                .empty_scroll
-                .handle
-                .set_offset(gpui::point(px(0.), px(-40.)));
-            window.refresh();
-            let offset_y = panel.read(cx).empty_scroll.handle.offset().y;
-            (max_y, offset_y)
-        });
-
-        assert!(
-            max_y > px(0.),
-            "expected running sessions list to overflow: {max_y:?}"
-        );
-        assert!(
-            offset_y_after_scroll < px(0.),
-            "expected running sessions scroll offset to persist: {offset_y_after_scroll:?}"
-        );
-    }
-
-    #[gpui::test]
-    fn sessions_sorted_by_recent_activity(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-
-        let store = cx.new(AgentSessionStore::new);
-        let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
-
-        let (first_id, second_id) = window.update(|window, cx| {
-            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
-            let first_id = panel.read(cx).active_session_id().expect("first");
-            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
-            let second_id = panel.read(cx).active_session_id().expect("second");
-            (first_id, second_id)
-        });
-
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            let ordered: Vec<usize> = store
-                .read(cx)
-                .sessions_by_recent()
-                .iter()
-                .map(|s| s.id)
-                .collect();
-            assert_eq!(ordered, vec![second_id, first_id]);
-
-            // Send a new message in the first (older) session; it should move to the top.
-            let chat = store
-                .read(cx)
-                .get(first_id)
-                .expect("first session")
-                .chat
-                .clone();
-            chat.update(cx, |chat, cx| {
-                chat.input_state.update(cx, |input, cx| {
-                    input.set_value("new prompt", cx);
-                });
-                chat.submit_input(cx);
-            });
-        });
-
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            let ordered: Vec<usize> = store
-                .read(cx)
-                .sessions_by_recent()
-                .iter()
-                .map(|s| s.id)
-                .collect();
-            assert_eq!(ordered, vec![first_id, second_id]);
-        });
-    }
-
-    #[gpui::test]
-    fn saved_session_close_and_delete_require_two_clicks(cx: &mut TestAppContext) {
-        use std::sync::{Arc, Mutex};
-
-        cx.update(crate::init);
-
-        let saved_store = Arc::new(Mutex::new(Vec::<SavedAgentSession>::new()));
-        let saved_for_load = Arc::clone(&saved_store);
-        let saved_for_items = Arc::clone(&saved_store);
-        let saved_for_search = Arc::clone(&saved_store);
-        let saved_for_save = Arc::clone(&saved_store);
-        let saved_for_delete = Arc::clone(&saved_store);
-
-        let store = cx.new(|cx| {
-            let mut s = AgentSessionStore::new(cx);
-            s.set_session_persistence(
-                SessionPersistenceCallbacks {
-                    load: Arc::new(move |_| {
-                        saved_for_load
-                            .lock()
-                            .expect("load")
-                            .iter()
-                            .map(|rec| {
-                                let mut meta = rec.clone();
-                                meta.items_json = String::new();
-                                meta
-                            })
-                            .collect()
-                    }),
-                    load_items: Arc::new(move |id| {
-                        saved_for_items
-                            .lock()
-                            .expect("load_items")
-                            .iter()
-                            .find(|x| x.id == id)
-                            .map(|x| x.items_json.clone())
-                    }),
-                    search_snippets: Arc::new(move |_, query| {
-                        saved_for_search
-                            .lock()
-                            .expect("search_snippets")
-                            .iter()
-                            .filter_map(|x| {
-                                crate::model::extract_search_snippet(&x.items_json, query)
-                                    .map(|snip| (x.id.clone(), snip))
-                            })
-                            .collect()
-                    }),
-                    save: Arc::new(move |rec| {
-                        let mut guard = saved_for_save.lock().expect("save");
-                        guard.retain(|x| x.id != rec.id);
-                        guard.insert(0, rec.clone());
-                    }),
-                    delete: Arc::new(move |id| {
-                        saved_for_delete
-                            .lock()
-                            .expect("delete")
-                            .retain(|x| x.id != id);
-                    }),
-                },
-                cx,
-            );
-            s
-        });
-        let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
-
-        // Start a session and send a message so it is persisted as both running and saved.
-        let (running_id, persistent_id) = window.update(|window, cx| {
-            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
-            let running_id = panel.read(cx).active_session_id().expect("running id");
-            let chat = store.read(cx).get(running_id).expect("sess").chat.clone();
-            chat.update(cx, |chat, cx| {
-                chat.input_state
-                    .update(cx, |input, cx| input.set_value("hello", cx));
-                chat.submit_input(cx);
-                chat.cancel_turn(cx);
-            });
-            let persistent_id = store
-                .read(cx)
-                .get(running_id)
-                .and_then(|s| s.persistent_id.clone())
-                .expect("persistent_id");
-            panel.update(cx, |panel, cx| {
-                panel.empty_tab = EmptyTab::Sessions;
-                panel.go_back(cx);
-            });
-            (running_id, persistent_id)
-        });
-        window.run_until_parked();
-
-        // First click on close (`x`) only arms CloseRunning, keeps running and saved sessions intact.
-        window.update(|window, cx| {
-            window.refresh();
-            panel.update(cx, |panel, cx| {
-                panel.handle_close_running_session_click(running_id, cx);
-            });
-            assert_eq!(
-                panel.read(cx).armed_session_action,
-                Some(ArmedSessionAction::CloseRunning(running_id))
-            );
-            assert_eq!(store.read(cx).sessions().len(), 1);
-            assert_eq!(store.read(cx).saved_sessions().len(), 1);
-
-            // Second click closes the running agent, while preserving the saved session.
-            panel.update(cx, |panel, cx| {
-                panel.handle_close_running_session_click(running_id, cx);
-            });
-            assert_eq!(panel.read(cx).armed_session_action, None);
-            assert_eq!(store.read(cx).sessions().len(), 0);
-            assert_eq!(store.read(cx).saved_sessions().len(), 1);
-
-            // Re-open (restore) so it's running again, then test two-click trash deletion.
-            let restored_id = store.update(cx, |store, cx| {
-                let saved = store.saved_sessions()[0].clone();
-                store.restore_saved_session(&saved, window, cx)
-            });
-            assert_eq!(store.read(cx).sessions().len(), 1);
-
-            // First click on trash only arms DeleteSaved.
-            panel.update(cx, |panel, cx| {
-                panel.handle_delete_saved_session_click(&persistent_id, cx);
-            });
-            assert_eq!(
-                panel.read(cx).armed_session_action,
-                Some(ArmedSessionAction::DeleteSaved(persistent_id.clone()))
-            );
-            assert_eq!(store.read(cx).saved_sessions().len(), 1);
-
-            // Clicking elsewhere clears armed state; clicking trash twice deletes both saved & running.
-            panel.update(cx, |panel, cx| panel.clear_armed_session_action(cx));
-            assert_eq!(panel.read(cx).armed_session_action, None);
-
-            panel.update(cx, |panel, cx| {
-                panel.handle_delete_saved_session_click(&persistent_id, cx);
-            });
-            assert_eq!(
-                panel.read(cx).armed_session_action,
-                Some(ArmedSessionAction::DeleteSaved(persistent_id.clone()))
-            );
-            panel.update(cx, |panel, cx| {
-                panel.handle_delete_saved_session_click(&persistent_id, cx);
-            });
-            assert_eq!(panel.read(cx).armed_session_action, None);
-            assert!(store.read(cx).saved_sessions().is_empty());
-            assert!(store.read(cx).get(restored_id).is_none());
-        });
-    }
-
-    #[gpui::test]
-    fn sessions_search_closes_on_escape(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-        let store = cx.new(AgentSessionStore::new);
-        let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store, cx));
-
-        window.update(|window, cx| {
-            panel.update(cx, |panel, cx| {
-                panel.empty_tab = EmptyTab::Sessions;
-                panel.toggle_sessions_search(window, cx);
-                panel
-                    .sessions_search
-                    .update(cx, |input, cx| input.set_value("hello", cx));
-            });
-            window.refresh();
-            assert!(panel.read(cx).sessions_search_open);
-        });
-
-        window.simulate_keystrokes("escape");
-
-        window.update(|_, cx| {
-            assert!(!panel.read(cx).sessions_search_open);
-            assert_eq!(panel.read(cx).sessions_search.read(cx).value(), "");
-        });
-    }
-
-    #[gpui::test]
-    fn store_set_theme_propagates_to_open_sessions(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-
-        let store = cx.new(AgentSessionStore::new);
-        let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
-
-        let session_id = window.update(|window, cx| {
-            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
-            panel.read(cx).active_session_id().expect("mock session")
-        });
-
-        cx.update(|cx| {
-            let mut light = ChatTheme::vesper();
-            light.is_dark = false;
-            light.bg = gpui::rgb(0xFFFFFF).into();
-            light.fg = gpui::rgb(0x1F2328).into();
-            light.accent = gpui::rgb(0x0969DA).into();
-
-            ChatTheme::set_global(light.clone(), cx);
-            store.update(cx, |store, cx| store.set_theme(light.clone(), cx));
-
-            assert_eq!(store.read(cx).theme().bg, light.bg);
-            assert!(!store.read(cx).theme().is_dark);
-
-            let chat = store
-                .read(cx)
-                .get(session_id)
-                .expect("session")
-                .chat
-                .clone();
-            assert_eq!(chat.read(cx).theme.bg, light.bg);
-            assert_eq!(chat.read(cx).theme.accent, light.accent);
-            assert!(!chat.read(cx).theme.is_dark);
-        });
-    }
-
-    #[gpui::test]
-    fn restore_saved_acp_session_preserves_turn_diff_backend(cx: &mut TestAppContext) {
-        use crate::acp_registry::InstalledAgent;
-        use crate::turn_diff::{EditedFilesSummary, TurnDiffBackend, TurnDiffSnapshot};
-        use std::sync::Arc;
-
-        struct NoopBackend;
-        impl TurnDiffBackend for NoopBackend {
-            fn capture_snapshot(&self, _working_dir: &std::path::Path) -> Option<TurnDiffSnapshot> {
-                None
-            }
-            fn compute_summary(
-                &self,
-                _working_dir: &std::path::Path,
-                _snapshot: &TurnDiffSnapshot,
-            ) -> Option<EditedFilesSummary> {
-                None
-            }
-            fn revert_turn(
-                &self,
-                _working_dir: Option<&std::path::Path>,
-                _summary: &mut EditedFilesSummary,
-            ) -> bool {
-                false
-            }
-            fn restore_turn(
-                &self,
-                _working_dir: Option<&std::path::Path>,
-                _summary: &mut EditedFilesSummary,
-            ) -> bool {
-                false
-            }
-        }
-
-        cx.update(crate::init);
-        let store = cx.new(|cx| {
-            let mut s = AgentSessionStore::new(cx);
-            s.set_turn_diff_backend(Some(Arc::new(NoopBackend)), cx);
-            s.push_installed_agent_for_test(InstalledAgent {
-                id: "test-acp".to_string(),
-                name: "Test ACP".to_string(),
-                version: "1.0.0".to_string(),
-                description: String::new(),
-                provider: String::new(),
-                command: "/nonexistent-acp-bin".to_string(),
-                args: Vec::new(),
-                env: std::collections::BTreeMap::new(),
-                is_npx: false,
-                profile: None,
-            });
-            s
-        });
-        let (_, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
-
-        let saved = SavedAgentSession {
-            id: "acp-saved-1".to_string(),
-            agent_id: "test-acp".to_string(),
-            agent_name: "Test ACP".to_string(),
-            profile: String::new(),
-            cwd: "/tmp".to_string(),
-            title: "Saved ACP".to_string(),
-            created_at: 1,
-            updated_at: 1,
-            message_count: 1,
-            prompt_count: 1,
-            items_json: "[]".to_string(),
-        };
-
-        window.update(|window, cx| {
-            let sid = store.update(cx, |store, cx| {
-                store.restore_saved_session(&saved, window, cx)
-            });
-            let chat = store
-                .read(cx)
-                .get(sid)
-                .expect("restored session")
-                .chat
-                .clone();
-            assert!(chat.read(cx).turn_diff_backend.is_some());
-        });
-    }
-
-    #[gpui::test]
-    fn store_set_layout_widths_propagates_to_open_and_new_sessions(cx: &mut TestAppContext) {
-        use crate::chat_view::{ChatLayoutWidths, MIN_CHAT_CONTENT_WIDTH};
-
-        cx.update(crate::init);
-
-        let store = cx.new(AgentSessionStore::new);
-        let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
-
-        let first_id = window.update(|window, cx| {
-            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
-            panel.read(cx).active_session_id().expect("first session")
-        });
-
-        let expected = ChatLayoutWidths {
-            text_max_width: Some(MIN_CHAT_CONTENT_WIDTH),
-            tool_max_width: Some(900.0),
-        };
-
-        window.update(|window, cx| {
-            store.update(cx, |store, cx| {
-                store.set_layout_widths(
-                    ChatLayoutWidths {
-                        text_max_width: Some(120.0),
-                        tool_max_width: Some(900.0),
-                    },
-                    cx,
-                );
-            });
-            assert_eq!(store.read(cx).layout_widths(), expected);
-            let first_chat = store
-                .read(cx)
-                .get(first_id)
-                .expect("first session")
-                .chat
-                .clone();
-            assert_eq!(first_chat.read(cx).layout_widths, expected);
-
-            let second_id = store.update(cx, |store, cx| store.launch_mock_agent(window, cx));
-            let saved = SavedAgentSession {
-                id: "mock-restored-width-1".to_string(),
-                agent_id: "mock".to_string(),
-                agent_name: "Mock Agent".to_string(),
-                profile: "Default".to_string(),
-                cwd: String::new(),
-                title: "Restored".to_string(),
-                created_at: 1,
-                updated_at: 1,
-                message_count: 1,
-                prompt_count: 1,
-                items_json: "[]".to_string(),
-            };
-            let restored_id = store.update(cx, |store, cx| {
-                store.restore_saved_session(&saved, window, cx)
-            });
-
-            let second_chat = store
-                .read(cx)
-                .get(second_id)
-                .expect("second session")
-                .chat
-                .clone();
-            let restored_chat = store
-                .read(cx)
-                .get(restored_id)
-                .expect("restored session")
-                .chat
-                .clone();
-            assert_eq!(second_chat.read(cx).layout_widths, expected);
-            assert_eq!(restored_chat.read(cx).layout_widths, expected);
-        });
-    }
-
-    #[gpui::test]
-    fn store_external_image_viewer_propagates_and_forwards_requests(cx: &mut TestAppContext) {
-        use crate::image_viewer::OpenImageViewerRequested;
-        use std::sync::{Arc, Mutex};
-
-        cx.update(crate::init);
-
-        let store = cx.new(AgentSessionStore::new);
-        let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
-
-        let events: Arc<Mutex<Vec<OpenImageViewerRequested>>> = Arc::new(Mutex::new(Vec::new()));
-        let events_ref = events.clone();
-        let _sub = window.update(|_, cx| {
-            cx.subscribe(&store, move |_, ev: &OpenImageViewerRequested, _| {
-                events_ref.lock().expect("lock").push(ev.clone());
-            })
-        });
-
-        let first_id = window.update(|window, cx| {
-            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
-            store.update(cx, |store, cx| store.set_external_image_viewer(true, cx));
-            panel.read(cx).active_session_id().expect("first session")
-        });
-
-        window.update(|window, cx| {
-            let chat = store.read(cx).get(first_id).expect("session").chat.clone();
-            let img = Arc::new(gpui::Image::from_bytes(
-                gpui::ImageFormat::Png,
-                vec![1, 2, 3, 4],
-            ));
-            chat.update(cx, |view, cx| {
-                view.open_image_viewer(
-                    OpenImageViewerRequested {
-                        image: img,
-                        width: 640,
-                        height: 480,
-                        title: Some("Test".to_string()),
-                    },
-                    Some(window),
-                    cx,
-                );
-                assert!(view.image_viewer.is_none());
-            });
-        });
-        cx.run_until_parked();
-        let captured = events.lock().expect("lock");
-        assert_eq!(captured.len(), 1);
-        assert_eq!((captured[0].width, captured[0].height), (640, 480));
     }
 }

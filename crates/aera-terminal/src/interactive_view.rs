@@ -9,8 +9,7 @@ use gpui::{
     BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Edges,
     FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollEvent, ShapedLine,
-    SharedString, Styled, TextAlign, TextRun, Window, canvas, div, fill, font, point, px, quad,
-    size,
+    SharedString, Styled, TextAlign, TextRun, Window, canvas, div, fill, point, px, quad, size,
 };
 
 use crate::clamp_finite_f32;
@@ -352,7 +351,7 @@ pub fn render_interactive_terminal<V: 'static>(
     };
     let scroll_offset = state.scroll_offset;
     let scrollbar_visible = state.scrollbar_visible;
-    let term_font = font("Menlo");
+    let term_font = aera_ui::monospace_font();
     let mut prepared_rows: Vec<PreparedGridRow> = Vec::with_capacity(visible_rows);
 
     for row_idx in 0..visible_rows {
@@ -377,10 +376,10 @@ pub fn render_interactive_terminal<V: 'static>(
 
     let prev_bounds = state.last_bounds;
     let row_shape_cache = state.row_shape_cache.clone();
-    let cursor_style = if screen.mouse_tracking_mode != MouseTrackingMode::None {
-        CursorStyle::PointingHand
-    } else {
+    let cursor_style = if screen.mouse_tracking_mode == MouseTrackingMode::None {
         CursorStyle::IBeam
+    } else {
+        CursorStyle::PointingHand
     };
 
     div()

@@ -278,71 +278,13 @@ pub(crate) fn find_case_insensitive_ascii_or_utf8(
     row: usize,
     out: &mut Vec<SearchMatch>,
 ) {
-    if query_lower.is_empty() || text.is_empty() {
-        return;
-    }
-    if text.is_ascii() && query_lower.is_ascii() {
-        let tb = text.as_bytes();
-        let qb = query_lower.as_bytes();
-        if qb.len() > tb.len() {
-            return;
-        }
-        let mut i = 0;
-        while i + qb.len() <= tb.len() {
-            if tb[i..i + qb.len()].eq_ignore_ascii_case(qb) {
-                out.push(SearchMatch {
-                    row,
-                    start_col: i,
-                    end_col: i + qb.len(),
-                });
-                i += qb.len();
-            } else {
-                i += 1;
-            }
-        }
-        return;
-    }
-
-    let q_chars_owned;
-    let q_slice = if q_chars.is_empty() {
-        q_chars_owned = query_lower.chars().collect::<Vec<_>>();
-        &q_chars_owned[..]
-    } else {
-        q_chars
-    };
-    if q_slice.is_empty() {
-        return;
-    }
-
-    let mut iter = text.char_indices();
-    while let Some((start_col, first_ch)) = iter.next() {
-        if first_ch.to_lowercase().next() != Some(q_slice[0]) {
-            continue;
-        }
-        let mut lookahead = iter.clone();
-        let mut matched = true;
-        let mut last_end = start_col + first_ch.len_utf8();
-        for &qc in &q_slice[1..] {
-            if let Some((idx, ch)) = lookahead.next() {
-                if ch.to_lowercase().next() != Some(qc) {
-                    matched = false;
-                    break;
-                }
-                last_end = idx + ch.len_utf8();
-            } else {
-                matched = false;
-                break;
-            }
-        }
-        if matched {
-            out.push(SearchMatch {
-                row,
-                start_col,
-                end_col: last_end,
-            });
-            iter = lookahead;
-        }
-    }
+    aera_text::find_case_insensitive_ranges(text, query_lower, q_chars, |range| {
+        out.push(SearchMatch {
+            row,
+            start_col: range.start,
+            end_col: range.end,
+        });
+    });
 }
 
 #[cfg(test)]

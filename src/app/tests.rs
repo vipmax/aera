@@ -1,0 +1,1491 @@
+use super::editor::preserve_manual_files_on_snapshot;
+use aera_multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+use std::collections::HashSet;
+
+#[test]
+fn preserve_manual_files_on_snapshot_keeps_clean_committed_file_excerpts() {
+    let mut old_mb = MultiBuffer::new();
+    let buf_manual = Buffer::new("src/manual.rs", vec!["fn kept() {}".into()], 1, 0, 0);
+    let id_manual = old_mb.add_buffer(buf_manual);
+    old_mb.add_excerpt(Excerpt::new(
+        id_manual,
+        "src/manual.rs",
+        FileDiffStatus::Modified,
+        0..1,
+        None,
+        true,
+    ));
+    let buf_diff = Buffer::new("src/diff.rs", vec!["fn d() {}".into()], 1, 0, 0);
+    let id_diff = old_mb.add_buffer(buf_diff);
+    old_mb.add_excerpt(Excerpt::new(
+        id_diff,
+        "src/diff.rs",
+        FileDiffStatus::Modified,
+        0..1,
+        None,
+        true,
+    ));
+
+    let mut next_mb = MultiBuffer::new();
+    let buf_diff2 = Buffer::new("src/diff.rs", vec!["fn d2() {}".into()], 1, 0, 0);
+    let id_diff2 = next_mb.add_buffer(buf_diff2);
+    next_mb.add_excerpt(Excerpt::new(
+        id_diff2,
+        "src/diff.rs",
+        FileDiffStatus::Modified,
+        0..1,
+        None,
+        true,
+    ));
+
+    let mut manual = HashSet::new();
+    manual.insert("src/manual.rs".to_string());
+
+    let missing = preserve_manual_files_on_snapshot(&old_mb, &mut next_mb, &manual);
+    assert_eq!(missing, vec!["src/manual.rs".to_string()]);
+    assert!(
+        next_mb
+            .excerpts
+            .iter()
+            .any(|ex| ex.file_path.as_ref() == "src/manual.rs")
+    );
+    assert!(
+        next_mb
+            .excerpts
+            .iter()
+            .any(|ex| ex.file_path.as_ref() == "src/diff.rs")
+    );
+}
+
+#[test]
+fn compute_vertical_thumb_handles_small_viewport_and_nan() {
+    use super::compute_vertical_thumb;
+    // Previously panicked with `min > max` when 16.0 < vp_f < 28.0.
+    let (top, thumb) = compute_vertical_thumb(20.0, 100.0, 50.0).expect("visible");
+    assert_eq!(thumb, 20.0);
+    assert_eq!(top, 0.0);
+
+    let (top, thumb) = compute_vertical_thumb(200.0, 100.0, f32::NAN).expect("sanitized");
+    assert!(thumb.is_finite() && top == 0.0);
+
+    assert!(compute_vertical_thumb(f32::NAN, 100.0, 0.0).is_none());
+    assert!(compute_vertical_thumb(200.0, f32::NAN, 0.0).is_none());
+}
+
+#[gpui::test]
+fn markdown_preview_end_to_end_toggle_watcher_and_escape(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, RepoWatchEvent, init};
+    use aera_multibuffer::{Buffer, Excerpt, FileDiffStatus};
+    use gpui::Focusable as _;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-md-preview-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let md_file = dir.join("README.md");
+    std::fs::write(&md_file, "# Initial Title\n\nBody text.\n").expect("write md");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+
+        let buf = Buffer::new(
+            "README.md",
+            vec!["# Initial Title".into(), String::new(), "Body text.".into()],
+            1,
+            0,
+            0,
+        );
+        let mb = std::sync::Arc::make_mut(&mut app.multi_buffer);
+        let bid = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            bid,
+            "README.md",
+            FileDiffStatus::Modified,
+            0..3,
+            None,
+            true,
+        ));
+        app.manually_opened_files.insert("README.md".to_string());
+        app.refresh_display_map(cx);
+        app.ensure_editor_panel_visible(cx);
+        app
+    });
+
+    cx.run_until_parked();
+
+    // Trigger preview request from the active MultiBufferView (as eye icon click does).
+    let editor = app.read_with(cx, |app, _| {
+        super::PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+            .and_then(|id| app.editor_panels[id.index()].clone())
+            .expect("editor panel")
+    });
+
+    editor.update(cx, |mb, cx| {
+        mb.request_preview_markdown("README.md".to_string(), cx);
+    });
+    cx.run_until_parked();
+
+    let preview_panel = app.read_with(cx, |app, _| {
+        super::PanelId::ALL
+            .into_iter()
+            .find(|&id| {
+                app.markdown_previews[id.index()]
+                    .as_ref()
+                    .is_some_and(|p| p.rel_path == "README.md")
+            })
+            .expect("active preview panel")
+    });
+
+    // Verify live file watcher reloads updated markdown content on disk.
+    std::fs::write(&md_file, "# Updated Title\n\nFresh content.\n").expect("update md");
+    app.update(cx, |app, cx| {
+        app.handle_repo_watch_event(
+            RepoWatchEvent::FilesChanged(vec!["README.md".to_string()]),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    app.update(cx, |app, cx| {
+        let pv = app.markdown_previews[preview_panel.index()]
+            .as_ref()
+            .expect("active preview")
+            .view
+            .clone();
+        pv.update(cx, |v, cx| {
+            v.set_search_query("Updated".to_string(), cx);
+            assert_eq!(v.search_match_count(), 1);
+            v.set_search_query(String::new(), cx);
+        });
+    });
+
+    // Toggle back to editor via Cmd+E, then toggle back to preview via Cmd+E.
+    cx.update(|window, cx| {
+        let focus = app.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("cmd-e");
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| {
+        app.markdown_previews[preview_panel.index()].is_none()
+    }));
+
+    cx.simulate_keystrokes("cmd-e");
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| {
+        app.markdown_previews[preview_panel.index()].is_some()
+    }));
+
+    // Escape dismisses preview when no search/selection is active.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| {
+        app.markdown_previews[preview_panel.index()].is_none()
+    }));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_multibuffer::{Buffer, Excerpt, FileDiffStatus};
+    use gpui::Focusable as _;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-two-md-panels-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(dir.join("ONE.md"), "# First Document\n\nAlpha text.\n").expect("one");
+    std::fs::write(dir.join("TWO.md"), "# Second Document\n\nBeta text.\n").expect("two");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+
+        for (name, body) in [("ONE.md", "Alpha text."), ("TWO.md", "Beta text.")] {
+            let buf = Buffer::new(name, vec![format!("# {name}"), body.into()], 1, 0, 0);
+            let mb = std::sync::Arc::make_mut(&mut app.multi_buffer);
+            let bid = mb.add_buffer(buf);
+            mb.add_excerpt(Excerpt::new(
+                bid,
+                name,
+                FileDiffStatus::Modified,
+                0..2,
+                None,
+                true,
+            ));
+            app.manually_opened_files.insert(name.to_string());
+        }
+        app.refresh_display_map(cx);
+        app.workspace
+            .select_content(PanelId::Center, PanelContent::Editor);
+        app.workspace
+            .select_content(PanelId::Right, PanelContent::Editor);
+        if !app.workspace.panel(PanelId::Center).visible {
+            app.workspace.toggle(PanelId::Center);
+        }
+        if !app.workspace.panel(PanelId::Right).visible {
+            app.workspace.toggle(PanelId::Right);
+        }
+        let center_editor = app.create_editor_entity(cx);
+        let right_editor = app.create_editor_entity(cx);
+        app.editor_panels[PanelId::Center.index()] = Some(center_editor);
+        app.editor_panels[PanelId::Right.index()] = Some(right_editor);
+        app
+    });
+
+    cx.run_until_parked();
+
+    // Request different markdown previews from Center and Right editors independently.
+    let (center_editor, right_editor) = app.read_with(cx, |app, _| {
+        (
+            app.editor_panels[PanelId::Center.index()]
+                .clone()
+                .expect("center editor"),
+            app.editor_panels[PanelId::Right.index()]
+                .clone()
+                .expect("right editor"),
+        )
+    });
+
+    center_editor.update(cx, |mb, cx| {
+        mb.request_preview_markdown("ONE.md".to_string(), cx);
+    });
+    cx.run_until_parked();
+
+    right_editor.update(cx, |mb, cx| {
+        mb.request_preview_markdown("TWO.md".to_string(), cx);
+    });
+    cx.run_until_parked();
+
+    let (center_pv, right_pv) = app.read_with(cx, |app, _| {
+        let p1 = app.markdown_previews[PanelId::Center.index()]
+            .as_ref()
+            .expect("center preview");
+        let p2 = app.markdown_previews[PanelId::Right.index()]
+            .as_ref()
+            .expect("right preview");
+        assert_eq!(p1.rel_path, "ONE.md");
+        assert_eq!(p2.rel_path, "TWO.md");
+        assert_ne!(p1.view, p2.view);
+        (p1.view.clone(), p2.view.clone())
+    });
+
+    // Focusing Right preview and opening search (Cmd+F) must not open search in Center.
+    cx.update(|window, cx| {
+        let focus = right_pv.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("cmd-f");
+    cx.run_until_parked();
+    assert!(right_pv.read_with(cx, |v, _| v.is_search_open()));
+    assert!(!center_pv.read_with(cx, |v, _| v.is_search_open()));
+
+    // Escape closes Right's search bar without closing either preview.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!right_pv.read_with(cx, |v, _| v.is_search_open()));
+    assert!(app.read_with(cx, |app, _| {
+        app.markdown_previews[PanelId::Center.index()].is_some()
+            && app.markdown_previews[PanelId::Right.index()].is_some()
+    }));
+
+    // Cmd+E while focused on Right closes only Right preview, keeping Center open.
+    cx.simulate_keystrokes("cmd-e");
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| {
+        app.markdown_previews[PanelId::Center.index()].is_some()
+            && app.markdown_previews[PanelId::Right.index()].is_none()
+    }));
+
+    // Opening a non-markdown or another file in Right via target_editor_panel does not close Center preview.
+    std::fs::write(dir.join("THREE.md"), "# Third Document\n").expect("three");
+    app.update(cx, |app, cx| {
+        app.open_file_in_multibuffer(&dir.join("THREE.md"), "THREE.md", cx);
+    });
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| {
+        app.markdown_previews[PanelId::Center.index()]
+            .as_ref()
+            .is_some_and(|p| p.rel_path == "ONE.md")
+            && app.markdown_previews[PanelId::Right.index()].is_none()
+    }));
+
+    // Focusing Center preview and pressing Escape closes only Center preview.
+    cx.update(|window, cx| {
+        let focus = center_pv.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| {
+        app.markdown_previews[PanelId::Center.index()].is_none()
+    }));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn files_tree_eye_button_opens_markdown_preview(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use crate::files::load_directories_batch;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-files-eye-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(dir.join("README.md"), "# From Files\n\nPreview body.\n").expect("md");
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").expect("rs");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        let root_gen = app.files_tree.root_generation();
+        let loaded = load_directories_batch(vec![dir.clone()], Some(&dir));
+        app.files_tree.apply_loaded_dirs(root_gen, loaded);
+        app.workspace
+            .select_content(PanelId::Left, PanelContent::Files);
+        app.workspace
+            .select_content(PanelId::Center, PanelContent::Editor);
+        if !app.workspace.panel(PanelId::Left).visible {
+            app.workspace.toggle(PanelId::Left);
+        }
+        if !app.workspace.panel(PanelId::Center).visible {
+            app.workspace.toggle(PanelId::Center);
+        }
+        app
+    });
+
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let eye_bounds = cx
+        .debug_bounds("file-tree-preview-README.md")
+        .expect("eye button bounds for README.md");
+    assert!(cx.debug_bounds("file-tree-preview-main.rs").is_none());
+
+    cx.simulate_click(eye_bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(app.read_with(cx, |app, _| {
+        app.markdown_previews[PanelId::Center.index()]
+            .as_ref()
+            .is_some_and(|p| p.rel_path == "README.md")
+            && app.multi_buffer.excerpts.is_empty()
+    }));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn markdown_preview_reloads_on_watch_and_working_tree_events(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelId, init};
+    use crate::files::load_directories_batch;
+    use crate::watcher::RepoWatchEvent;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-live-md-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let md_path = dir.join("LIVE.md");
+    std::fs::write(&md_path, "# First Version\n\nAlpha body.\n").expect("write initial");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.repo_root = None;
+        let root_gen = app.files_tree.root_generation();
+        let batch = load_directories_batch(vec![dir.clone()], Some(&dir));
+        app.files_tree.apply_loaded_dirs(root_gen, batch);
+        app.ensure_editor_panel_visible(cx);
+        app.open_markdown_preview(md_path.clone(), "LIVE.md".to_string(), cx);
+        app
+    });
+
+    cx.run_until_parked();
+    let pv = app.read_with(cx, |app, _| {
+        app.markdown_previews[PanelId::Center.index()]
+            .as_ref()
+            .expect("preview installed")
+            .view
+            .clone()
+    });
+
+    let preview_contains = |cx: &mut gpui::VisualTestContext, needle: &str| -> bool {
+        let mut found = false;
+        pv.update(cx, |v, cx| {
+            v.set_search_query(needle.to_string(), cx);
+            found = v.search_match_count() == 1;
+            v.set_search_query(String::new(), cx);
+        });
+        found
+    };
+
+    assert!(preview_contains(cx, "Alpha"));
+
+    // 1. Non-git project: RepoWatchEvent::FilesChanged must refresh preview.
+    std::fs::write(&md_path, "# Second Version\n\nBravo body.\n").expect("write bravo");
+    app.update(cx, |app, cx| {
+        app.handle_repo_watch_event(RepoWatchEvent::FilesChanged(vec!["LIVE.md".into()]), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        preview_contains(cx, "Bravo"),
+        "expected preview to reload on FilesChanged in non-git workspace"
+    );
+
+    // 2. Normalized relative path (`./LIVE.md`) must match too.
+    std::fs::write(&md_path, "# Third Version\n\nCharlie body.\n").expect("write charlie");
+    app.update(cx, |app, cx| {
+        app.handle_repo_watch_event(RepoWatchEvent::FilesChanged(vec!["./LIVE.md".into()]), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        preview_contains(cx, "Charlie"),
+        "expected preview to reload on normalized ./LIVE.md FilesChanged"
+    );
+
+    // 3. Atomic write + rename followed by WorkingTreeChanged (agent edit).
+    let tmp_path = dir.join(".LIVE.md.tmp");
+    std::fs::write(&tmp_path, "# Fourth Version\n\nDelta body.\n").expect("write tmp");
+    std::fs::rename(&tmp_path, &md_path).expect("atomic rename");
+    app.update(cx, |app, cx| {
+        app.agent_store
+            .update(cx, |_, cx| cx.emit(aera_agent_chat::WorkingTreeChanged));
+    });
+    cx.run_until_parked();
+    assert!(
+        preview_contains(cx, "Delta"),
+        "expected preview to reload on WorkingTreeChanged"
+    );
+
+    // 4. Re-opening the same previewed file refreshes content from disk.
+    std::fs::write(&md_path, "# Fifth Version\n\nEcho body.\n").expect("write echo");
+    app.update(cx, |app, cx| {
+        app.open_markdown_preview(md_path.clone(), "LIVE.md".to_string(), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        preview_contains(cx, "Echo"),
+        "expected re-opening preview to refresh disk content"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[gpui::test]
+fn editor_lock_save_self_save_suppression_and_dirty_preservation(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, RepoWatchEvent, init};
+    use crate::files::load_clean_file_buffer;
+    use aera_multibuffer::{DisplayPoint, Selection};
+    use gpui::Focusable as _;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-edit-lock-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let rs_file = dir.join("main.rs");
+    std::fs::write(&rs_file, "fn main() {}\n").expect("write main.rs");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        let (buf, ex) = load_clean_file_buffer(&rs_file, "main.rs").expect("load clean");
+        std::sync::Arc::make_mut(&mut app.multi_buffer).replace_file(
+            "main.rs",
+            vec![buf],
+            vec![ex],
+        );
+        app.manually_opened_files.insert("main.rs".to_string());
+        app.refresh_display_map(cx);
+        app.ensure_editor_panel_visible(cx);
+        app
+    });
+
+    cx.run_until_parked();
+
+    let editor = app.read_with(cx, |app, _| {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+            .and_then(|id| app.editor_panels[id.index()].clone())
+            .expect("editor panel")
+    });
+
+    assert!(editor.read_with(cx, |v, _| v.is_editing_enabled()));
+
+    // Place cursor at end of line 1 ("fn main() {}") and type " // ok".
+    cx.update(|window, cx| {
+        editor.update(cx, |v, cx| {
+            let row = v.first_code_line().expect("first code line");
+            v.selection = Some(Selection::caret(DisplayPoint::new(row, 12)));
+            window.focus(&v.focus_handle, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("space / /");
+    cx.run_until_parked();
+
+    // Buffer is dirty and synced into AeraApp::multi_buffer.
+    assert!(app.read_with(cx, |app, _| app.multi_buffer.is_file_dirty("main.rs")));
+
+    // While buffer is dirty, a FilesChanged watcher event must NOT overwrite in-memory edits.
+    app.update(cx, |app, cx| {
+        app.handle_repo_watch_event(
+            RepoWatchEvent::FilesChanged(vec!["main.rs".to_string()]),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        editor.read_with(cx, |v, _| {
+            let del_row = v.first_code_line().expect("deleted line");
+            let add_row = v.last_code_line().expect("added line");
+            (
+                v.code_line_text(del_row).map(str::to_string),
+                v.code_line_text(add_row).map(str::to_string),
+            )
+        }),
+        (
+            Some("fn main() {}".to_string()),
+            Some("fn main() {} //".to_string()),
+        )
+    );
+
+    // Save explicitly via Cmd+S and confirm disk content + trailing newline + cleared dirty flag.
+    cx.simulate_keystrokes("cmd-s");
+    cx.run_until_parked();
+    assert!(!app.read_with(cx, |app, _| app.multi_buffer.has_dirty_buffers()));
+    assert_eq!(
+        std::fs::read_to_string(&rs_file).expect("read saved"),
+        "fn main() {} //\n"
+    );
+
+    // Immediately receiving FilesChanged for our own save must be suppressed by FileDiskState
+    // so cursor/selection and undo stack remain intact.
+    app.update(cx, |app, cx| {
+        app.handle_repo_watch_event(
+            RepoWatchEvent::FilesChanged(vec!["main.rs".to_string()]),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(editor.read_with(cx, |v, _| {
+        v.display_map.multi_buffer.undo_manager.can_undo()
+    }));
+
+    // Undo via Cmd+Z restores original text cleanly, then Cmd+Shift+L locks read-only
+    // after flushing pending dirty saves.
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    assert_eq!(
+        editor.read_with(cx, |v, _| {
+            let row = v.first_code_line().expect("line");
+            v.code_line_text(row).map(str::to_string)
+        }),
+        Some("fn main() {}".to_string())
+    );
+    assert!(app.read_with(cx, |app, _| app.multi_buffer.is_file_dirty("main.rs")));
+
+    cx.update(|window, cx| {
+        let focus = app.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("cmd-shift-l");
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| app.is_editing_locked));
+    assert!(!editor.read_with(cx, |v, _| v.is_editing_enabled()));
+    assert!(!app.read_with(cx, |app, _| app.multi_buffer.has_dirty_buffers()));
+    assert_eq!(
+        std::fs::read_to_string(&rs_file).expect("read flushed"),
+        "fn main() {}\n"
+    );
+
+    // Toggle back unlocked.
+    cx.simulate_keystrokes("cmd-shift-l");
+    cx.run_until_parked();
+    assert!(!app.read_with(cx, |app, _| app.is_editing_locked));
+    assert!(editor.read_with(cx, |v, _| v.is_editing_enabled()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[gpui::test]
+fn git_diff_lazy_file_promotion_multi_hunk_edit_undo_and_save(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_multibuffer::{DisplayPoint, Selection};
+    use std::process::Command;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-lazy-git-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    assert!(
+        Command::new("git")
+            .args(["init"])
+            .current_dir(&dir)
+            .status()
+            .expect("git init")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&dir)
+            .status()
+            .expect("git config email")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&dir)
+            .status()
+            .expect("git config name")
+            .success()
+    );
+
+    let file = dir.join("sample.rs");
+    let original = (1..=12)
+        .map(|i| format!("let line_{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&file, &original).expect("write original");
+    assert!(
+        Command::new("git")
+            .args(["add", "sample.rs"])
+            .current_dir(&dir)
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(&dir)
+            .status()
+            .expect("git commit")
+            .success()
+    );
+
+    // Modify lines 2 and 11 (2 separate hunks).
+    let modified = (1..=12)
+        .map(|i| match i {
+            2 => "let line_2 = 200;".to_string(),
+            11 => "let line_11 = 1100;".to_string(),
+            _ => format!("let line_{i} = {i};"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&file, &modified).expect("write modified");
+
+    let snapshot = crate::git::load_repo_snapshot(&dir);
+    assert_eq!(snapshot.multi_buffer.excerpts.len(), 2);
+    let lazy_buf_id = snapshot.multi_buffer.excerpts[0].buffer_id;
+    assert!(
+        !snapshot
+            .multi_buffer
+            .buffer(lazy_buf_id)
+            .expect("lazy buffer")
+            .is_full_file
+    );
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.apply_repo_snapshot(snapshot, cx);
+        app.ensure_editor_panel_visible(cx);
+        app
+    });
+
+    cx.run_until_parked();
+
+    let editor = app.read_with(cx, |app, _| {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+            .and_then(|id| app.editor_panels[id.index()].clone())
+            .expect("editor panel")
+    });
+
+    // Locate the Added line in hunk 2 ("let line_11 = 1100;") before promotion.
+    let target_row = editor.read_with(cx, |v, _| {
+        let total = v.display_map.total_display_lines();
+        (0..total)
+            .find(|&r| v.code_line_text(r) == Some("let line_11 = 1100;"))
+            .expect("hunk 2 added line")
+    });
+
+    cx.update(|window, cx| {
+        editor.update(cx, |v, cx| {
+            v.selection = Some(Selection::caret(DisplayPoint::new(
+                target_row,
+                "let line_11 = 1100;".len(),
+            )));
+            window.focus(&v.focus_handle, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // First keystroke promotes the lazy diff slice from disk and edits line 11.
+    cx.simulate_keystrokes("space / /");
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        let buf = app.multi_buffer.buffer(lazy_buf_id).expect("promoted buf");
+        assert!(buf.is_full_file);
+        assert!(buf.is_dirty);
+        assert_eq!(buf.line_count(), 12);
+        assert_eq!(buf.line(10), Some("let line_11 = 1100; //"));
+        assert_eq!(buf.baseline_line(10), Some("let line_11 = 11;"));
+    });
+
+    // Save via Cmd+S and verify untouched lines 1..10 & 12 stayed intact on disk.
+    cx.simulate_keystrokes("cmd-s");
+    cx.run_until_parked();
+    let saved = std::fs::read_to_string(&file).expect("read saved");
+    assert!(saved.contains("let line_6 = 6;\n"));
+    assert!(saved.contains("let line_11 = 1100; //\n"));
+    assert!(saved.ends_with("let line_12 = 12;\n"));
+
+    // Undo restores "let line_11 = 1100;" on line 11.
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    assert_eq!(
+        app.read_with(cx, |app, _| app
+            .multi_buffer
+            .buffer(lazy_buf_id)
+            .and_then(|b| b.line(10).map(str::to_string))),
+        Some("let line_11 = 1100;".to_string())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn clean_file_edit_renders_live_diff_and_promotes_to_git_changes_on_save(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use crate::files::load_clean_file_buffer;
+    use aera_multibuffer::{
+        DiffLineKind, DisplayPoint, FileDiffStatus, ResolvedDisplayLine, Selection,
+    };
+    use std::process::Command;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-clean-edit-git-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    assert!(
+        Command::new("git")
+            .args(["init"])
+            .current_dir(&dir)
+            .status()
+            .expect("git init")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&dir)
+            .status()
+            .expect("git config email")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&dir)
+            .status()
+            .expect("git config name")
+            .success()
+    );
+
+    let file = dir.join("clean.rs");
+    std::fs::write(&file, "let a = 1;\nlet b = 2;\n").expect("write clean.rs");
+    assert!(
+        Command::new("git")
+            .args(["add", "clean.rs"])
+            .current_dir(&dir)
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(&dir)
+            .status()
+            .expect("git commit")
+            .success()
+    );
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        let (buf, ex) = load_clean_file_buffer(&file, "clean.rs").expect("load clean");
+        std::sync::Arc::make_mut(&mut app.multi_buffer).replace_file(
+            "clean.rs",
+            vec![buf],
+            vec![ex],
+        );
+        app.manually_opened_files.insert("clean.rs".to_string());
+        app.refresh_display_map(cx);
+        app.ensure_editor_panel_visible(cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let editor = app.read_with(cx, |app, _| {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+            .and_then(|id| app.editor_panels[id.index()].clone())
+            .expect("editor panel")
+    });
+
+    let line2_row = editor.read_with(cx, |v, _| {
+        let total = v.display_map.total_display_lines();
+        (0..total)
+            .find(|&r| v.code_line_text(r) == Some("let b = 2;"))
+            .expect("line 2")
+    });
+
+    cx.update(|window, cx| {
+        editor.update(cx, |v, cx| {
+            v.selection = Some(Selection::caret(DisplayPoint::new(line2_row, 10)));
+            window.focus(&v.focus_handle, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // Edit line 2 -> +/- diff lines render immediately before save.
+    cx.simulate_keystrokes("space / /");
+    cx.run_until_parked();
+
+    editor.read_with(cx, |v, _| {
+        assert!(matches!(
+            v.display_map.resolve_display_line(line2_row),
+            Some(ResolvedDisplayLine::Code {
+                diff_kind: DiffLineKind::Deleted,
+                text: "let b = 2;",
+                ..
+            })
+        ));
+        assert!(matches!(
+            v.display_map.resolve_display_line(line2_row + 1),
+            Some(ResolvedDisplayLine::Code {
+                diff_kind: DiffLineKind::Added,
+                text: "let b = 2; //",
+                ..
+            })
+        ));
+        let buf = v
+            .display_map
+            .multi_buffer
+            .buffer_for_path("clean.rs")
+            .expect("buf");
+        assert_eq!(buf.total_additions, 1);
+        assert_eq!(buf.total_deletions, 1);
+    });
+
+    // Save via Cmd+S -> background git check promotes clean.rs into git_files + Modified status
+    // while keeping full-file buffer and undo stack intact.
+    cx.simulate_keystrokes("cmd-s");
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.git_files.len(), 1);
+        assert_eq!(app.git_files[0].path, "clean.rs");
+        assert_eq!(app.git_files[0].additions, 1);
+        assert_eq!(app.git_files[0].deletions, 1);
+        assert_eq!(
+            app.multi_buffer.excerpts[0].file_status,
+            FileDiffStatus::Modified
+        );
+        assert!(
+            app.multi_buffer
+                .buffer_for_path("clean.rs")
+                .expect("buf")
+                .is_full_file
+        );
+        assert!(app.multi_buffer.undo_manager.can_undo());
+    });
+
+    // Undo clears the live diff hunk immediately (even before save), and save reverts git_files.
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(app.multi_buffer.excerpts[0].hunk.is_none());
+        assert_eq!(app.git_files[0].additions, 0);
+        assert_eq!(app.git_files[0].deletions, 0);
+    });
+    cx.simulate_keystrokes("cmd-s");
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.git_files.len(), 0);
+        assert_eq!(
+            app.multi_buffer.excerpts[0].file_status,
+            FileDiffStatus::Unmodified
+        );
+        assert!(app.multi_buffer.excerpts[0].hunk.is_none());
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn autosave_timer_flushes_dirty_buffer_after_600ms_and_updates_markdown_preview(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use crate::files::load_clean_file_buffer;
+    use aera_multibuffer::{DisplayPoint, Selection};
+    use std::time::Duration;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-autosave-md-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let md_file = dir.join("README.md");
+    std::fs::write(&md_file, "# Title\n\nInitial paragraph.\n").expect("write README.md");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        let (buf, ex) = load_clean_file_buffer(&md_file, "README.md").expect("load md");
+        std::sync::Arc::make_mut(&mut app.multi_buffer).replace_file(
+            "README.md",
+            vec![buf],
+            vec![ex],
+        );
+        app.manually_opened_files.insert("README.md".to_string());
+        app.refresh_display_map(cx);
+        app.ensure_editor_panel_visible(cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let editor_panel_id = app.read_with(cx, |app, _| {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+            .expect("editor panel id")
+    });
+    let editor = app.read_with(cx, |app, _| {
+        app.editor_panels[editor_panel_id.index()]
+            .clone()
+            .expect("editor")
+    });
+
+    // Open Markdown Preview in Right panel side-by-side while editing README.md in Center.
+    app.update(cx, |app, cx| {
+        app.workspace
+            .select_content(PanelId::Right, PanelContent::Editor);
+        if !app.workspace.panel(PanelId::Right).visible {
+            app.workspace.toggle(PanelId::Right);
+        }
+        app.open_markdown_preview_in_panel(
+            PanelId::Right,
+            md_file.clone(),
+            "README.md".to_string(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| {
+        app.markdown_previews[PanelId::Right.index()].is_some()
+    }));
+
+    let body_row = editor.read_with(cx, |v, _| {
+        let total = v.display_map.total_display_lines();
+        (0..total)
+            .find(|&r| v.code_line_text(r) == Some("Initial paragraph."))
+            .expect("body row")
+    });
+    cx.update(|window, cx| {
+        editor.update(cx, |v, cx| {
+            v.selection = Some(Selection::caret(DisplayPoint::new(
+                body_row,
+                "Initial paragraph.".len(),
+            )));
+            window.focus(&v.focus_handle, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    cx.simulate_keystrokes("space o k");
+    cx.run_until_parked();
+
+    // Dirty right after typing, not yet flushed to disk before 600ms debounce expires.
+    assert!(app.read_with(cx, |app, _| app.multi_buffer.is_file_dirty("README.md")));
+    assert_eq!(
+        std::fs::read_to_string(&md_file).expect("disk before autosave"),
+        "# Title\n\nInitial paragraph.\n"
+    );
+
+    // Advance clock past 600ms autosave debounce -> disk updated, dirty cleared, undo kept.
+    cx.executor().advance_clock(Duration::from_millis(650));
+    cx.run_until_parked();
+
+    assert!(!app.read_with(cx, |app, _| app.multi_buffer.has_dirty_buffers()));
+    assert_eq!(
+        std::fs::read_to_string(&md_file).expect("disk after autosave"),
+        "# Title\n\nInitial paragraph. ok\n"
+    );
+    assert!(app.read_with(cx, |app, _| app.multi_buffer.undo_manager.can_undo()));
+
+    let preview_view = app.read_with(cx, |app, _| {
+        app.markdown_previews[PanelId::Right.index()]
+            .as_ref()
+            .expect("preview")
+            .view
+            .clone()
+    });
+    let mut preview_updated = false;
+    preview_view.update(cx, |pv, cx| {
+        pv.set_search_query("Initial paragraph. ok".to_string(), cx);
+        preview_updated = pv.search_match_count() == 1;
+        pv.set_search_query(String::new(), cx);
+    });
+    assert!(preview_updated);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn two_editor_panels_sync_edits_undo_and_selection_across_panels(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use crate::files::load_clean_file_buffer;
+    use aera_multibuffer::{DisplayPoint, Selection};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-two-editors-sync-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let rs_file = dir.join("shared.rs");
+    std::fs::write(&rs_file, "fn first() {}\nfn second() {}\n").expect("write shared.rs");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        let (buf, ex) = load_clean_file_buffer(&rs_file, "shared.rs").expect("load shared");
+        std::sync::Arc::make_mut(&mut app.multi_buffer).replace_file(
+            "shared.rs",
+            vec![buf],
+            vec![ex],
+        );
+        app.manually_opened_files.insert("shared.rs".to_string());
+        app.refresh_display_map(cx);
+        app.workspace
+            .select_content(PanelId::Center, PanelContent::Editor);
+        app.workspace
+            .select_content(PanelId::Right, PanelContent::Editor);
+        if !app.workspace.panel(PanelId::Center).visible {
+            app.workspace.toggle(PanelId::Center);
+        }
+        if !app.workspace.panel(PanelId::Right).visible {
+            app.workspace.toggle(PanelId::Right);
+        }
+        let center_editor = app.create_editor_entity(cx);
+        let right_editor = app.create_editor_entity(cx);
+        app.editor_panels[PanelId::Center.index()] = Some(center_editor);
+        app.editor_panels[PanelId::Right.index()] = Some(right_editor);
+        app
+    });
+    cx.run_until_parked();
+
+    let (center_editor, right_editor) = app.read_with(cx, |app, _| {
+        (
+            app.editor_panels[PanelId::Center.index()]
+                .clone()
+                .expect("center editor"),
+            app.editor_panels[PanelId::Right.index()]
+                .clone()
+                .expect("right editor"),
+        )
+    });
+
+    // Place caret in Center on line 1, and in Right on line 2.
+    cx.update(|window, cx| {
+        center_editor.update(cx, |v, cx| {
+            v.selection = Some(Selection::caret(DisplayPoint::new(1, 13)));
+            window.focus(&v.focus_handle, cx);
+        });
+        right_editor.update(cx, |v, cx| {
+            v.selection = Some(Selection::caret(DisplayPoint::new(2, 5)));
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // Typing in Center immediately propagates the live diff and text into Right editor,
+    // while remapping Right editor's cursor to keep pointing at line 2 ("fn second() {}").
+    cx.simulate_keystrokes("space / /");
+    cx.run_until_parked();
+
+    right_editor.read_with(cx, |v, _| {
+        assert_eq!(
+            v.display_map
+                .multi_buffer
+                .buffer_for_path("shared.rs")
+                .and_then(|b| b.line(0)),
+            Some("fn first() {} //")
+        );
+        assert!(v.display_map.multi_buffer.excerpts[0].hunk.is_some());
+        let right_row = v.selection.map(|s| s.head.row).expect("right selection");
+        assert_eq!(v.code_line_text(right_row), Some("fn second() {}"));
+    });
+
+    // Undo in Center also clears hunk in Right editor.
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    right_editor.read_with(cx, |v, _| {
+        assert!(v.display_map.multi_buffer.excerpts[0].hunk.is_none());
+        assert_eq!(
+            v.display_map
+                .multi_buffer
+                .buffer_for_path("shared.rs")
+                .and_then(|b| b.line(0)),
+            Some("fn first() {}")
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn branch_comparison_mode_blocks_editing_and_ignores_save(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, ComparisonTarget, PanelContent, PanelId, init};
+    use crate::files::load_clean_file_buffer;
+    use aera_multibuffer::{DisplayPoint, Selection};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-branch-ro-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("branch.rs");
+    std::fs::write(&file, "let stable = 1;\n").expect("write branch.rs");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        let (buf, ex) = load_clean_file_buffer(&file, "branch.rs").expect("load branch");
+        std::sync::Arc::make_mut(&mut app.multi_buffer).replace_file(
+            "branch.rs",
+            vec![buf],
+            vec![ex],
+        );
+        app.manually_opened_files.insert("branch.rs".to_string());
+        app.refresh_display_map(cx);
+        app.ensure_editor_panel_visible(cx);
+        app.comparison_target = ComparisonTarget::Branch("main".to_string());
+        app.sync_editor_editability(cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let editor = app.read_with(cx, |app, _| {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+            .and_then(|id| app.editor_panels[id.index()].clone())
+            .expect("editor panel")
+    });
+
+    assert!(app.read_with(cx, |app, _| !app.is_editing_allowed()));
+    assert!(editor.read_with(cx, |v, _| !v.is_editing_enabled()));
+
+    cx.update(|window, cx| {
+        editor.update(cx, |v, cx| {
+            v.selection = Some(Selection::caret(DisplayPoint::new(1, 5)));
+            window.focus(&v.focus_handle, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    cx.simulate_keystrokes("x backspace enter tab cmd-s");
+    cx.run_until_parked();
+
+    assert!(!app.read_with(cx, |app, _| app.multi_buffer.has_dirty_buffers()));
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("read branch.rs"),
+        "let stable = 1;\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+#[ignore = "reproduces edit latency on local /Users/max/dev/tmp/bun repo"]
+fn bun_repo_typing_at_first_file_latency_repro(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_multibuffer::{DisplayPoint, Selection};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    let bun_root = PathBuf::from("/Users/max/dev/tmp/bun");
+    assert!(
+        bun_root.exists(),
+        "expected local repo at {}",
+        bun_root.display()
+    );
+
+    cx.update(init);
+
+    let t_load = Instant::now();
+    let snapshot = crate::git::load_repo_snapshot(&bun_root);
+    let load_elapsed = t_load.elapsed();
+    let file_count = snapshot.files.len();
+    let excerpt_count = snapshot.multi_buffer.excerpts.len();
+    let buffer_count = snapshot.multi_buffer.buffers.len();
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(bun_root.clone(), window, cx);
+        app.apply_repo_snapshot(snapshot, cx);
+        app.ensure_editor_panel_visible(cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let editor = app.read_with(cx, |app, _| {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+            .and_then(|id| app.editor_panels[id.index()].clone())
+            .expect("editor panel")
+    });
+
+    let total_display_lines = editor.read_with(cx, |v, _| v.display_map.total_display_lines());
+    // Find an editable code row near the very top of the MultiBuffer (first non-deleted code line).
+    let (target_row, target_file, target_text) = editor.read_with(cx, |v, _| {
+        for r in 0..total_display_lines.min(200) {
+            if let Some(loc) = v.display_map.display_point_to_buffer(r, 0)
+                && !loc.is_deleted
+            {
+                let text = v.code_line_text(r).unwrap_or("").to_string();
+                return (r, loc.file_path, text);
+            }
+        }
+        panic!("expected editable code line near top of bun MultiBuffer");
+    });
+
+    let t_first_draw = Instant::now();
+    cx.update(|window, cx| {
+        editor.update(cx, |v, cx| {
+            v.selection = Some(Selection::caret(DisplayPoint::new(target_row, 0)));
+            window.focus(&v.focus_handle, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    let first_draw_elapsed = t_first_draw.elapsed();
+
+    eprintln!(
+        "[bun-repro] loaded files={file_count} buffers={buffer_count} excerpts={excerpt_count} display_lines={total_display_lines} in {load_elapsed:?}; first_draw={first_draw_elapsed:?}; editing row={target_row} file={target_file} ({target_text:?})",
+    );
+
+    let mut key_latencies = Vec::new();
+    for ch in ["a", "b", "c", "backspace", "enter", "d", "cmd-z"] {
+        let t_key = Instant::now();
+        cx.simulate_keystrokes(ch);
+        cx.run_until_parked();
+        let input_elapsed = t_key.elapsed();
+        let t_draw = Instant::now();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let draw_elapsed = t_draw.elapsed();
+        let elapsed = t_key.elapsed();
+        eprintln!(
+            "[bun-repro] keystroke {ch:?} -> total={elapsed:?} (input+state={input_elapsed:?}, draw={draw_elapsed:?})",
+        );
+        key_latencies.push((ch, elapsed));
+    }
+
+    // Verify edits ("abc" -> backspace -> enter -> "d" -> cmd-z) updated lines in memory.
+    assert_eq!(
+        editor.read_with(cx, |v, _| (
+            v.code_line_text(target_row).map(str::to_string),
+            v.code_line_text(target_row + 1).map(str::to_string),
+        )),
+        (Some("ab".to_string()), Some(target_text))
+    );
+
+    // Prevent autosave or quit_sub from mutating /Users/max/dev/tmp/bun on disk.
+    app.update(cx, |app, cx| {
+        app.autosave_task = None;
+        let mb = std::sync::Arc::make_mut(&mut app.multi_buffer);
+        while mb.undo().is_some() {}
+        mb.mark_all_clean();
+        app.refresh_display_map(cx);
+    });
+    cx.run_until_parked();
+
+    let (worst_key, max_key) = key_latencies
+        .iter()
+        .copied()
+        .max_by_key(|(_, d)| *d)
+        .unwrap_or(("", Duration::ZERO));
+    assert!(
+        max_key < Duration::from_millis(10),
+        "keystroke {worst_key:?} at start of bun MultiBuffer exceeded 10ms budget: {max_key:?} (note: run with --release for <10ms budget)"
+    );
+}
+
+#[gpui::test]
+fn two_editor_panels_sync_lazy_excerpt_expansion_across_panels(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_multibuffer::{Buffer, DiffHunk, DiffLine, DiffLineKind, Excerpt, FileDiffStatus};
+    use std::sync::Arc;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-expand-sync-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("lazy_sync.rs");
+    let content = (1..=20)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&file, content).expect("write lazy_sync.rs");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        let mb = Arc::make_mut(&mut app.multi_buffer);
+        mb.base_directory = Some(dir.clone());
+        let hunk = Arc::new(DiffHunk::new(
+            10..11,
+            10..11,
+            vec![DiffLine {
+                kind: DiffLineKind::Added,
+                text: "line 10".to_string(),
+                old_lineno: None,
+                new_lineno: Some(10),
+                word_diff_ranges: None,
+            }],
+        ));
+        let mut buf = Buffer::new_lazy_diff("lazy_sync.rs", 1, 1, 1, 0);
+        buf.is_full_file = false;
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "lazy_sync.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            Some(hunk),
+            true,
+        ));
+        app.refresh_display_map(cx);
+        app.workspace
+            .select_content(PanelId::Center, PanelContent::Editor);
+        app.workspace
+            .select_content(PanelId::Right, PanelContent::Editor);
+        if !app.workspace.panel(PanelId::Center).visible {
+            app.workspace.toggle(PanelId::Center);
+        }
+        if !app.workspace.panel(PanelId::Right).visible {
+            app.workspace.toggle(PanelId::Right);
+        }
+        let center_editor = app.create_editor_entity(cx);
+        let right_editor = app.create_editor_entity(cx);
+        app.editor_panels[PanelId::Center.index()] = Some(center_editor);
+        app.editor_panels[PanelId::Right.index()] = Some(right_editor);
+        app
+    });
+    cx.run_until_parked();
+
+    let (center_editor, right_editor) = app.read_with(cx, |app, _| {
+        (
+            app.editor_panels[PanelId::Center.index()]
+                .clone()
+                .expect("center"),
+            app.editor_panels[PanelId::Right.index()]
+                .clone()
+                .expect("right"),
+        )
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let expand_info = match center_editor.read(cx).display_map.resolve_display_line(2) {
+            Some(aera_multibuffer::ResolvedDisplayLine::Code {
+                expand_info: Some(info),
+                ..
+            }) => info,
+            other => panic!("expected UpAndDown expand_info on row 2, got {other:?}"),
+        };
+        assert!(center_editor.update(cx, |v, cx| {
+            v.expand_from_gutter(2, expand_info, true, false, cx)
+        }));
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.multi_buffer.excerpts[0].buffer_range, 4..10);
+        assert_eq!(app.display_map.excerpt_locations[0].top_hidden, 4);
+    });
+    right_editor.read_with(cx, |v, _| {
+        assert_eq!(v.display_map.multi_buffer.excerpts[0].buffer_range, 4..10);
+        assert_eq!(v.code_line_text(2), Some("line 5"));
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

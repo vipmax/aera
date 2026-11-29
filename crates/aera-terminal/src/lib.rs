@@ -1,4 +1,4 @@
-//! Integrated terminal component for Aera: MultiBuffer block mode and Interactive PTY mode.
+//! Integrated terminal component for Aera: `MultiBuffer` block mode and Interactive PTY mode.
 
 pub mod ansi;
 pub mod block_element;
@@ -18,25 +18,7 @@ pub use block_element::{
 pub use color::TerminalTheme;
 pub use panel::{TerminalDisplayMode, TerminalOptions, TerminalPanel, TerminalPanelEvent};
 
-pub(crate) fn clamp_finite_f64(value: f64, min: f64, max: f64) -> f64 {
-    let lo = if min.is_finite() { min } else { 0.0 };
-    let hi = if max.is_finite() { max.max(lo) } else { lo };
-    if value.is_finite() {
-        value.clamp(lo, hi)
-    } else {
-        lo
-    }
-}
-
-pub(crate) fn clamp_finite_f32(value: f32, min: f32, max: f32) -> f32 {
-    let lo = if min.is_finite() { min } else { 0.0 };
-    let hi = if max.is_finite() { max.max(lo) } else { lo };
-    if value.is_finite() {
-        value.clamp(lo, hi)
-    } else {
-        lo
-    }
-}
+pub(crate) use aera_text::{clamp_finite_f32, clamp_finite_f64};
 
 #[cfg(test)]
 mod scroll_clamp_tests {

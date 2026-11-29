@@ -70,12 +70,12 @@ pub fn initial_mock_notifications(session_id: &SessionId) -> Vec<SessionNotifica
             sid.clone(),
             SessionUpdate::AgentMessageChunk(text_chunk(
                 "a-1",
-                r#"### Limitations of the current approach
+                r"### Limitations of the current approach
 
 - **Memory is not reclaimed while scrolling**: there is no reuse pool (`prepareForReuse()` is unused in chat). Every `AgentMessageCell`, `orderedAssistantViews`, and created [`MultiBufferEditorView`](file:///src/detail_view.rs#L118) stays resident in RAM.
 - **Large markdown blocks are not split by line**: if an assistant emits a long wall of text in a single block without breaks, the entire container renders at once.
 - **Full pass on resize/update**: [`layoutContent(for:)`](file:///src/chat_list.rs#L42) scans `0..<orderedCells.count` on recomputation (only cached heights per width keep it fast).
-- **Minor extra churn**: `rebuildMarkdownViews` initially mounts blocks before the visibility pass detaches off-screen views."#,
+- **Minor extra churn**: `rebuildMarkdownViews` initially mounts blocks before the visibility pass detaches off-screen views.",
             )),
         ),
         user_notification(&sid, "u-2", "virtualization details?"),
@@ -137,7 +137,7 @@ pub fn initial_mock_notifications(session_id: &SessionId) -> Vec<SessionNotifica
             sid.clone(),
             SessionUpdate::AgentMessageChunk(text_chunk(
                 "a-2",
-                r#"In `perf/agent-scroll`, virtualization is **not classic cell recycling** (like `NSTableView` with a reuse pool and `prepareForReuse()`), but **3-level viewport culling** (`addSubview / removeFromSuperview` + lazy layout).
+                r"In `perf/agent-scroll`, virtualization is **not classic cell recycling** (like `NSTableView` with a reuse pool and `prepareForReuse()`), but **3-level viewport culling** (`addSubview / removeFromSuperview` + lazy layout).
 
 ### How it actually works
 
@@ -149,7 +149,7 @@ pub fn initial_mock_notifications(session_id: &SessionId) -> Vec<SessionNotifica
 list(self.list_state.clone(), move |ix, window, cx| {
     render_chat_block(ix, window, cx)
 })
-```"#,
+```",
             )),
         ),
         user_notification(
@@ -201,11 +201,11 @@ list(self.list_state.clone(), move |ix, window, cx| {
             sid.clone(),
             SessionUpdate::AgentMessageChunk(text_chunk(
                 "a-3",
-                r#"Consecutive tool calls in a single turn are automatically grouped into a collapsible header like `worked (9 shell)` or `worked (1 read, 1 edit, 1 shell)`:
+                r"Consecutive tool calls in a single turn are automatically grouped into a collapsible header like `worked (9 shell)` or `worked (1 read, 1 edit, 1 shell)`:
 
 - When **collapsing a group**, child `tool_call` rows are removed from `ListState` via `splice()`, leaving only the compact header `› worked (9 shell)`.
 - When **expanding a group**, each `tool_call` row is re-inserted via `splice()`, preserving full virtualization in `gpui::list`.
-- Clicking any individual tool row expands its output or diff."#,
+- Clicking any individual tool row expands its output or diff.",
             )),
         ),
     ];
@@ -271,10 +271,10 @@ pub fn stress_mock_notifications(
             SessionUpdate::AgentMessageChunk(text_chunk(
                 &a_id,
                 &format!(
-                    r#"### Step #{n} verification
+                    r"### Step #{n} verification
 
 - A sequence of 3 tool calls is grouped into `worked (2 shell, 1 edit)` — you can collapse the whole group or click any tool individually.
-- The sticky avatar stays pinned at the top edge on the GPUI Metal scene until the next turn boundary."#
+- The sticky avatar stays pinned at the top edge on the GPUI Metal scene until the next turn boundary."
                 ),
             )),
         ));
@@ -367,7 +367,7 @@ pub fn stress_tools_notifications(
 /// Scripted mock ACP `SessionNotification` stream steps with per-step delays.
 pub fn mock_stream_steps(
     session_id: SessionId,
-    prompt: String,
+    prompt: &str,
     turn_seq: u32,
 ) -> Vec<(Duration, SessionNotification)> {
     let thought_id = format!("thought-{turn_seq}");

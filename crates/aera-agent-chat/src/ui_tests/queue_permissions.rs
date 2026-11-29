@@ -1,0 +1,395 @@
+use gpui::{Focusable as _, TestAppContext, px};
+
+use crate::chat_view::{ChatView, bind_chat_keys};
+use crate::text_input;
+
+#[gpui::test]
+fn test_permission_card_layout_and_cancellation(cx: &mut TestAppContext) {
+    use crate::acp_client::{PermissionKind, PermissionOptionChoice};
+    use crate::chat_view::{
+        PendingPermission, primary_allow_option_index, should_stack_permission_options,
+    };
+
+    let compact_opts = vec![
+        PermissionOptionChoice {
+            option_id: "always".to_string(),
+            name: "Allow always".to_string(),
+            kind: PermissionKind::AllowAlways,
+        },
+        PermissionOptionChoice {
+            option_id: "once".to_string(),
+            name: "Allow once".to_string(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOptionChoice {
+            option_id: "reject".to_string(),
+            name: "Reject".to_string(),
+            kind: PermissionKind::RejectOnce,
+        },
+    ];
+    assert!(!should_stack_permission_options(&compact_opts));
+    assert_eq!(primary_allow_option_index(&compact_opts), Some(1));
+
+    let long_opts = vec![
+        PermissionOptionChoice {
+            option_id: "o1".to_string(),
+            name: "Commit everything in a single clean commit (without draft icons)".to_string(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOptionChoice {
+            option_id: "o2".to_string(),
+            name: "Split changes into 2-3 logical commits".to_string(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOptionChoice {
+            option_id: "o3".to_string(),
+            name: "Include all files including draft icons".to_string(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOptionChoice {
+            option_id: "o4".to_string(),
+            name: "No, I will commit manually".to_string(),
+            kind: PermissionKind::RejectOnce,
+        },
+    ];
+    assert!(should_stack_permission_options(&long_opts));
+    assert_eq!(primary_allow_option_index(&long_opts), Some(0));
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+    let (view, cx) = cx.add_window_view(ChatView::new);
+
+    let composer_ix = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        view.read(cx).model.items.len()
+    });
+    let base_composer_h = cx.update(|_, cx| {
+        view.read(cx)
+            .row_bounds(composer_ix)
+            .expect("base composer bounds")
+            .size
+            .height
+    });
+
+    let (tx1, rx1) = async_channel::bounded(1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.pending_permission = Some(PendingPermission {
+                title: "Run cargo test --workspace?".to_string(),
+                tool_kind: Some("Run".to_string()),
+                detail: Some("cargo test --workspace".to_string()),
+                options: compact_opts,
+                reply: tx1,
+            });
+            v.remeasure_composer_row();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        let with_perm_h = view
+            .read(cx)
+            .row_bounds(composer_ix)
+            .expect("composer bounds with permission")
+            .size
+            .height;
+        assert!(
+            with_perm_h > base_composer_h + px(60.),
+            "permission card should expand inline row above composer: base={base_composer_h:?}, with_perm={with_perm_h:?}"
+        );
+        view.update(cx, |v, cx| {
+            v.respond_permission(Some("once".to_string()), cx);
+        });
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).pending_permission.is_none());
+        let restored_h = view
+            .read(cx)
+            .row_bounds(composer_ix)
+            .expect("restored composer bounds")
+            .size
+            .height;
+        assert_eq!(restored_h, base_composer_h);
+    });
+    assert_eq!(rx1.try_recv().ok(), Some(Some("once".to_string())));
+
+    let (tx2, rx2) = async_channel::bounded(1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.pending_permission = Some(PendingPermission {
+                title: "Commit changes on main?".to_string(),
+                tool_kind: None,
+                detail: None,
+                options: long_opts,
+                reply: tx2,
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        view.update(cx, super::super::chat_view::ChatView::cancel_turn);
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).pending_permission.is_none());
+    });
+    assert_eq!(rx2.try_recv().ok(), Some(None));
+}
+
+#[gpui::test]
+fn test_message_queue_layout_reorder_edit_and_clear(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(ChatView::new);
+    let base_composer_ix = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        view.read(cx).model.items.len()
+    });
+    let base_composer_h = cx.update(|_, cx| {
+        view.read(cx)
+            .row_bounds(base_composer_ix)
+            .expect("base composer bounds")
+            .size
+            .height
+    });
+
+    // Start first streaming turn.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("turn one", cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.update(|_, cx| view.read(cx).model.is_streaming));
+
+    // Queue first follow-up (text + image) and second follow-up (text).
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 199, 153, 255]));
+    img.write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    )
+    .expect("encode test png");
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("queued one", cx);
+                input.insert_image_bytes(
+                    png_bytes,
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+            });
+            v.submit_input(cx);
+
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("queued two", cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert!(v.input_state.read(cx).parts().is_empty());
+        assert_eq!(v.queued_prompts.len(), 2);
+        let composer_ix = v.model.items.len();
+        let with_queue_h = v
+            .row_bounds(composer_ix)
+            .expect("composer bounds with queue")
+            .size
+            .height;
+        assert!(
+            with_queue_h > base_composer_h + px(50.),
+            "queue card should expand inline row above composer: base={base_composer_h:?}, with_queue={with_queue_h:?}"
+        );
+    });
+
+    // Reorder second queued item to top.
+    let second_id = cx.update(|_, cx| view.read(cx).queued_prompts[1].id);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.move_queued_prompt_up(second_id, cx));
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert_eq!(v.queued_prompts[0].id, second_id);
+        let (first_summary, _) =
+            crate::chat_view::summarize_queued_parts(&v.queued_prompts[0].parts);
+        let (second_summary, imgs) =
+            crate::chat_view::summarize_queued_parts(&v.queued_prompts[1].parts);
+        assert_eq!(first_summary.as_ref(), "queued two");
+        assert_eq!(second_summary.as_ref(), "queued one");
+        assert_eq!(imgs.len(), 1);
+    });
+
+    // Edit queued item containing text + image in main input while stashing existing draft.
+    let img_item_id = cx.update(|_, cx| view.read(cx).queued_prompts[1].id);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("draft tail", cx);
+            });
+            v.edit_queued_prompt(img_item_id, window, cx);
+        });
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert_eq!(v.queued_prompts.len(), 1);
+        assert!(v.stashed_input_draft.is_some());
+        let parts = v.input_state.read(cx).parts();
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(&parts[0], text_input::PromptPart::Text(t) if t == "queued one"));
+        assert!(matches!(&parts[1], text_input::PromptPart::Image(_)));
+        assert!(v.input_state.focus_handle(cx).is_focused(window));
+    });
+
+    // Finishing the edit and submitting re-queues the edited message and restores the stashed draft.
+    cx.simulate_keystrokes("space e d i t e d enter");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.stashed_input_draft.is_none());
+        assert_eq!(v.queued_prompts.len(), 2);
+        let (summary, imgs) = crate::chat_view::summarize_queued_parts(&v.queued_prompts[1].parts);
+        assert_eq!(summary.as_ref(), "queued one edited");
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(v.input_state.read(cx).value(), "draft tail");
+
+        // Editing another item and clicking Restore brings the draft back cleanly.
+        v.input_state.clone().update(cx, |_, _| {});
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.edit_queued_prompt(second_id, window, cx));
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).stashed_input_draft.is_some());
+
+        view.update(cx, |v, cx| v.restore_stashed_draft(window, cx));
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.stashed_input_draft.is_none());
+        assert_eq!(v.input_state.read(cx).value(), "draft tail");
+        let input_state = v.input_state.clone();
+        input_state.update(cx, |input, cx| input.set_value("", cx));
+        window.draw(cx).clear(cx);
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, super::super::chat_view::ChatView::clear_queued_prompts);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queued_prompts.is_empty());
+        let restored_h = v
+            .row_bounds(v.model.items.len())
+            .expect("restored composer bounds")
+            .size
+            .height;
+        assert_eq!(restored_h, base_composer_h);
+    });
+}
+
+#[gpui::test]
+fn test_message_queue_pause_on_cancel_and_auto_dispatch(cx: &mut TestAppContext) {
+    use crate::acp_client::{AcpCommand, AcpEvent};
+    use agent_client_protocol::v1::schema::ContentBlock;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp_cmd_tx = Some(cmd_tx);
+        v.is_acp_session = true;
+        v
+    });
+
+    // Submit initial turn over ACP channel.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("turn one", cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    let first_cmd = cmd_rx.try_recv().expect("first command sent");
+    assert!(matches!(first_cmd, AcpCommand::SendPrompt(_)));
+
+    // Queue two follow-up prompts while streaming.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("follow up A", cx);
+            });
+            v.submit_input(cx);
+
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("follow up B", cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).queued_prompts.len(), 2);
+    });
+
+    // Cancel turn -> queue must stay paused (not dropped and not auto-sent).
+    cx.update(|window, cx| {
+        view.update(cx, super::super::chat_view::ChatView::cancel_turn);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.model.is_streaming);
+        assert_eq!(v.queued_prompts.len(), 2);
+    });
+    assert!(matches!(cmd_rx.try_recv().ok(), Some(AcpCommand::Cancel)));
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "paused queue must not auto-dispatch on cancel"
+    );
+
+    // Manually resume next queued item ("Send next").
+    let first_queued_id = cx.update(|_, cx| view.read(cx).queued_prompts[0].id);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.send_queued_prompt_now(first_queued_id, cx));
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.model.is_streaming);
+        assert_eq!(v.queued_prompts.len(), 1);
+    });
+    match cmd_rx
+        .try_recv()
+        .expect("manual send_queued_prompt_now command")
+    {
+        AcpCommand::SendPrompt(blocks) => {
+            assert!(matches!(
+                blocks.first(),
+                Some(ContentBlock::Text(t)) if t.text == "follow up A"
+            ));
+        }
+        other => panic!("unexpected ACP command: {other:?}"),
+    }
+
+    // Natural turn completion must auto-dispatch the remaining queued item.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queued_prompts.is_empty());
+        assert!(v.model.is_streaming);
+    });
+    match cmd_rx.try_recv().expect("auto-dispatched queued prompt") {
+        AcpCommand::SendPrompt(blocks) => {
+            assert!(matches!(
+                blocks.first(),
+                Some(ContentBlock::Text(t)) if t.text == "follow up B"
+            ));
+        }
+        other => panic!("unexpected ACP command: {other:?}"),
+    }
+}

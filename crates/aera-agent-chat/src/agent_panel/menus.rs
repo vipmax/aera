@@ -687,8 +687,7 @@ impl AgentPanel {
                                 let current_name_rename = selected_profile_name.clone();
                                 let target_id_delete = selected_id.clone();
                                 let delete_label = SharedString::from(format!(
-                                    "Delete Profile \"{}\"…",
-                                    selected_profile_name
+                                    "Delete Profile \"{selected_profile_name}\"…"
                                 ));
 
                                 d.children(profile_rows)

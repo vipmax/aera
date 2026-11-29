@@ -113,6 +113,7 @@ pub struct InlineQuoteDraft {
     pub last_explicit_lines: usize,
     pub multibuffer: Option<MultibufferQuoteTarget>,
     pub terminal: Option<TerminalQuoteTarget>,
+    #[allow(clippy::pub_underscore_fields)]
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -622,7 +623,7 @@ mod tests {
             plan[1].text_range.clone().map(|r| &plain[r]),
             Some("Paragraph two.\nParagraph three.")
         );
-        assert!(plan[1].draft_ids_after.is_empty());
+        assert_eq!(plan[1].draft_ids_after, [] as [u64; 0]);
     }
 
     #[test]

@@ -341,9 +341,7 @@ impl AgentPanel {
                                     entry
                                         .name
                                         .chars()
-                                        .next()
-                                        .map(|c| c.to_uppercase().to_string())
-                                        .unwrap_or_else(|| "?".to_string()),
+                                        .next().map_or_else(|| "?".to_string(), |c| c.to_uppercase().to_string()),
                                 );
                                 let is_supported = entry.is_supported_on_current_platform();
                                 let dist_label = entry.distribution_label();

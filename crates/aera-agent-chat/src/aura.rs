@@ -187,7 +187,7 @@ pub fn render_agent_aura_with_fade(
             el.child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _| {
+                    move |bounds, (), window, _| {
                         let _ = window.paint_image(
                             bounds,
                             bounds,
@@ -212,7 +212,7 @@ pub fn render_agent_aura_with_fade(
             el.child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _| {
+                    move |bounds, (), window, _| {
                         let b = scaled_bounds(bounds, 0.98);
                         let _ =
                             window.paint_image(b, b, Corners::default(), img.clone(), frame, false);

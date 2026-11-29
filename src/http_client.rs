@@ -19,18 +19,6 @@ const DEFAULT_USER_AGENT: &str = "aera/0.1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
-fn tokio_runtime() -> &'static tokio::runtime::Runtime {
-    TOKIO_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("failed to initialize tokio runtime for HTTP client")
-    })
-}
-
 struct ClientPair {
     follow_redirects: reqwest::Client,
     no_redirect: reqwest::Client,
@@ -131,8 +119,10 @@ impl HttpClient for AeraHttpClient {
                 request_builder = request_builder.body(bytes);
             }
 
+            let rt =
+                aera_agent_chat::acp_registry::tokio_runtime().map_err(|err| anyhow!("{err}"))?;
             let (tx, rx) = async_channel::bounded(1);
-            tokio_runtime().spawn(async move {
+            rt.spawn(async move {
                 let result = execute_request(request_builder).await;
                 let _ = tx.send(result).await;
             });

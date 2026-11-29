@@ -306,7 +306,10 @@ fn completion_covers_history_and_filesystem_paths() {
 
     let (path_items, path_from) = complete("ls src/", Path::new("."), &[]);
     assert_eq!(path_from, 3);
-    assert!(!path_items.is_empty());
+    assert_ne!(
+        path_items,
+        [] as [aera_terminal::completion::CompletionItem; 0]
+    );
 }
 
 #[test]
@@ -636,7 +639,10 @@ fn terminal_search_finds_navigates_and_skips_collapsed() {
 
     state.close_search();
     assert!(!state.search_open);
-    assert!(state.search_matches.is_empty());
+    assert_eq!(
+        state.search_matches,
+        [] as [aera_terminal::block_element::TerminalSearchMatch; 0]
+    );
 }
 
 #[test]
@@ -1124,7 +1130,7 @@ fn terminal_panel_inline_quote_lifecycle_and_removal_events(cx: &mut TestAppCont
 
     // Restarting active tab removes slot & emits InlineQuoteSlotsRemoved
     cx.update(|cx| {
-        panel.update(cx, |p, cx| p.restart_active(cx));
+        panel.update(cx, aera_terminal::TerminalPanel::restart_active);
         assert_eq!(panel.read(cx).inline_quote_slot_height(77), None);
     });
     assert_eq!(*removed_ids.borrow(), vec![77]);

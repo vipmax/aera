@@ -129,7 +129,7 @@ pub struct ImageViewerModal {
     copied_seq: u64,
     needs_initial_focus: bool,
     pub previous_focus: Option<FocusHandle>,
-    _copied_task: Option<Task<()>>,
+    copied_task: Option<Task<()>>,
 }
 
 impl std::fmt::Debug for ImageViewerModal {
@@ -174,7 +174,7 @@ impl ImageViewerModal {
             copied_seq: 0,
             needs_initial_focus: true,
             previous_focus: None,
-            _copied_task: None,
+            copied_task: None,
         }
     }
 
@@ -320,7 +320,7 @@ impl ImageViewerModal {
         self.copied = true;
         self.copied_seq = self.copied_seq.wrapping_add(1);
         let seq = self.copied_seq;
-        self._copied_task = Some(cx.spawn(async move |this, cx| {
+        self.copied_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COPIED_BADGE_DURATION).await;
             let _ = this.update(cx, |viewer, cx| {
                 if viewer.copied_seq == seq {
@@ -535,7 +535,7 @@ impl Render for ImageViewerModal {
                     });
                 }
             },
-            |_, _, _, _| {},
+            |_, (), _, _| {},
         )
         .absolute()
         .inset_0();

@@ -203,3 +203,74 @@ pub fn normalize_rel_path(raw: &str, working_dir: Option<&Path>) -> String {
     }
     trimmed.to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_file_item_extracts_filename_and_directory() {
+        let nested = EditedFileItem {
+            path: "src/app/editor.rs".to_string(),
+            additions: 4,
+            deletions: 1,
+        };
+        assert_eq!(nested.filename(), "editor.rs");
+        assert_eq!(nested.directory(), "src/app/");
+
+        let root = EditedFileItem {
+            path: "Cargo.toml".to_string(),
+            additions: 1,
+            deletions: 0,
+        };
+        assert_eq!(root.filename(), "Cargo.toml");
+        assert_eq!(root.directory(), "");
+    }
+
+    #[test]
+    fn edited_files_summary_aggregates_and_formats_titles() {
+        let diffs = vec![
+            ToolDiff::new(
+                "/repo/src/a.rs",
+                Some("old\n".to_string()),
+                "new1\nnew2\n".to_string(),
+            ),
+            ToolDiff::new("/repo/src/a.rs", Some("x\n".to_string()), "y\n".to_string()),
+            ToolDiff::new("/repo/README.md", None, "hello\n".to_string()),
+        ];
+        let mut summary =
+            EditedFilesSummary::from_tool_diffs(&diffs, Some(Path::new("/repo"))).expect("summary");
+        assert_eq!(summary.files.len(), 2);
+        assert_eq!(summary.files[0].path, "README.md");
+        assert_eq!(summary.files[1].path, "src/a.rs");
+        assert_eq!(summary.total_additions(), 4);
+        assert_eq!(summary.total_deletions(), 2);
+        assert_eq!(summary.display_title(), "Edited 2 files");
+        assert!(summary.can_undo_or_redo());
+
+        summary.is_reverted = true;
+        assert_eq!(summary.display_title(), "2 files (Reverted)");
+        summary.checkpoint_reverted = true;
+        assert!(!summary.can_undo_or_redo());
+    }
+
+    #[test]
+    fn turn_diff_snapshot_downcasts_by_type() {
+        let snap = TurnDiffSnapshot::new(42u32);
+        assert_eq!(snap.downcast_ref::<u32>(), Some(&42));
+        assert_eq!(snap.downcast_ref::<String>(), None);
+    }
+
+    #[test]
+    fn normalize_rel_path_strips_working_dir_and_handles_empty() {
+        assert_eq!(normalize_rel_path("   ", Some(Path::new("/repo"))), "");
+        assert_eq!(
+            normalize_rel_path("/repo/src/lib.rs", Some(Path::new("/repo"))),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            normalize_rel_path("relative/file.rs", Some(Path::new("/repo"))),
+            "relative/file.rs"
+        );
+    }
+}

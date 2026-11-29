@@ -302,14 +302,6 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Splits `text` into word, whitespace, and punctuation tokens with UTF-8 byte ranges
-/// and 32-bit FNV-1a hashes.
-pub fn tokenize(text: &str) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    tokenize_into(text, &mut tokens);
-    tokens
-}
-
 fn tokenize_into(text: &str, tokens: &mut Vec<Token>) {
     tokens.clear();
     if text.is_empty() {
@@ -353,6 +345,7 @@ fn tokenize_into(text: &str, tokens: &mut Vec<Token>) {
     }
 }
 
+#[allow(clippy::many_single_char_names)]
 fn compute_lcs_into(a: &[Token], b: &[Token], dp: &mut Vec<u8>, lcs: &mut Vec<u32>) {
     lcs.clear();
     let n = a.len().min(MAX_LCS_TOKENS);

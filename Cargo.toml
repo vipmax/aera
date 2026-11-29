@@ -15,11 +15,50 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d31d1074
 ] }
 agent-client-protocol = { version = "5.5.1", features = ["process"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+async-channel = "2.5"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 aera-agent-chat = { path = "crates/aera-agent-chat" }
 aera-file-icons = { path = "crates/aera-file-icons" }
 aera-markdown-preview = { path = "crates/aera-markdown-preview" }
 aera-multibuffer = { path = "crates/aera-multibuffer" }
+aera-syntax = { path = "crates/aera-syntax" }
 aera-terminal = { path = "crates/aera-terminal" }
+aera-text = { path = "crates/aera-text" }
+aera-ui = { path = "crates/aera-ui" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+# Pedantic lints that are pure noise for UI/GPUI code.
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+type_complexity = "allow"
+struct_field_names = "allow"
+unreadable_literal = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+similar_names = "allow"
+return_self_not_must_use = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 
 [package]
 name = "aera"
@@ -33,21 +72,25 @@ publish = false
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 rusqlite = { workspace = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-flate2 = "1"
-sha2 = "0.10"
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde-saphyr = { version = "2.2", default-features = false, features = ["serialize", "deserialize"] }
+flate2 = { workspace = true }
+sha2 = { workspace = true }
 aera-agent-chat = { workspace = true }
 aera-file-icons = { workspace = true }
 aera-markdown-preview = { workspace = true }
 aera-multibuffer = { workspace = true }
+aera-syntax = { workspace = true }
 aera-terminal = { workspace = true }
+aera-text = { workspace = true }
+aera-ui = { workspace = true }
 notify = "8"
-async-channel = "2.5"
+async-channel = { workspace = true }
 anyhow = "1"
-futures = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+futures = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

@@ -303,11 +303,7 @@ pub fn cached_registry_icon_paths(
             continue;
         }
         let path = icons_dir.join(format!("{}.svg", sanitize_segment(&entry.id)));
-        if path
-            .metadata()
-            .ok()
-            .is_some_and(|m| m.is_file() && m.len() > 0)
-        {
+        if path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             map.insert(entry.id.clone(), path);
         }
     }
@@ -420,31 +416,37 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static TOKIO_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
 
-pub fn tokio_runtime() -> &'static tokio::runtime::Runtime {
-    TOKIO_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("tokio runtime")
-    })
+pub fn tokio_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    TOKIO_RT
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|err| format!("Failed to initialize Tokio runtime: {err}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// Runs a future on the shared Tokio runtime and bridges the result back via `async_channel`
 /// so GPUI's executor can `.await` it directly.
-pub async fn run_on_tokio<F, T>(fut: F) -> T
+pub async fn run_on_tokio<F, T>(fut: F) -> Result<T, String>
 where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
+    let rt = tokio_runtime()?;
     let (tx, rx) = async_channel::bounded(1);
-    tokio_runtime().spawn(async move {
+    rt.spawn(async move {
         let res = fut.await;
         let _ = tx.send(res).await;
     });
-    rx.recv().await.expect("tokio task dropped before sending")
+    rx.recv()
+        .await
+        .map_err(|_| "Tokio worker task exited before sending result".to_string())
 }
 
 fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
@@ -458,8 +460,7 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
 pub fn is_cache_fresh(fetched_at_secs: u64) -> bool {
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     now.saturating_sub(fetched_at_secs) < REFRESH_THROTTLE.as_secs()
 }
 
@@ -487,7 +488,7 @@ pub async fn fetch_registry(
         .get(registry_url)
         .send()
         .await
-        .and_then(|r| r.error_for_status())
+        .and_then(reqwest::Response::error_for_status)
     {
         Ok(response) => {
             let bytes = response
@@ -562,7 +563,7 @@ pub async fn install_binary(
         .get(&target.archive)
         .send()
         .await
-        .and_then(|r| r.error_for_status())
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("Download failed: {e}"))?;
 
     {
@@ -583,12 +584,11 @@ pub async fn install_binary(
             }
             downloaded += chunk.len() as u64;
             if let Some(tx) = &progress_tx {
-                let raw = match total_bytes {
-                    Some(total) => (downloaded as f64 / total as f64).min(1.0),
-                    None => {
-                        let mb = downloaded as f64 / 1_048_576.0;
-                        (1.0 - (-mb / 15.0).exp()).min(0.90)
-                    }
+                let raw = if let Some(total) = total_bytes {
+                    (downloaded as f64 / total as f64).min(1.0)
+                } else {
+                    let mb = downloaded as f64 / 1_048_576.0;
+                    (1.0 - (-mb / 15.0).exp()).min(0.90)
                 };
                 let scaled = (raw as f32) * 0.88;
                 if scaled - last_reported >= 0.005 || raw >= 0.99 {
@@ -620,6 +620,7 @@ pub async fn install_binary(
         }
 
         let lower = target_clone.archive.to_ascii_lowercase();
+        #[allow(clippy::case_sensitive_file_extension_comparisons)]
         if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
             let file = fs::File::open(&temp_for_extract)
                 .map_err(|e| format!("Failed to open tar.gz archive: {e}"))?;
@@ -628,7 +629,10 @@ pub async fn install_binary(
             archive
                 .unpack(&target_dir_clone)
                 .map_err(|e| format!("Failed to extract tar.gz: {e}"))?;
-        } else if lower.ends_with(".zip") {
+        } else if std::path::Path::new(&lower)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        {
             let file = fs::File::open(&temp_for_extract)
                 .map_err(|e| format!("Failed to open zip archive: {e}"))?;
             let mut archive =
@@ -668,7 +672,7 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let mut file =
         fs::File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file
             .read(&mut buf)
@@ -679,7 +683,14 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
         hasher.update(&buf[..n]);
     }
     let digest = hasher.finalize();
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    {
+        use std::fmt::Write as _;
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok(hex)
+    }
 }
 
 fn find_executable(dir: &Path, cmd: &str) -> Option<PathBuf> {

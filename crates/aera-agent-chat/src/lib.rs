@@ -4,26 +4,26 @@
 //! used by the chat view and its text input, then create a [`ChatView`] entity
 //! inside any window.
 
-pub mod acp_client;
-pub mod acp_mock;
-pub mod acp_profiles;
+mod acp_client;
+mod acp_mock;
+mod acp_profiles;
 pub mod acp_registry;
-pub mod agent_panel;
-pub mod aura;
+mod agent_panel;
+mod aura;
 pub mod avatar_settings;
-pub mod blocks_ui;
-pub mod chat_list;
-pub mod chat_search;
-pub mod chat_selection;
-pub mod chat_view;
-pub mod image_viewer;
-pub mod markdown;
+mod blocks_ui;
+mod chat_list;
+mod chat_search;
+mod chat_selection;
+mod chat_view;
+mod image_viewer;
+mod markdown;
 pub mod model;
-pub mod quote;
-pub mod selection;
+mod quote;
+mod selection;
 pub mod text_input;
-pub mod theme;
-pub mod theme_vesper;
+mod theme;
+mod theme_vesper;
 pub mod turn_diff;
 #[cfg(test)]
 mod ui_tests;
@@ -31,7 +31,7 @@ mod ui_tests;
 use gpui::App;
 
 pub use agent_panel::{
-    AgentPanel, AgentSessionStore, SavedAgentSession, SessionPersistenceCallbacks,
+    AgentPanel, AgentSessionStore, SavedAgentSession, SessionPersistenceCallbacks, WorktreeOption,
 };
 pub use blocks_ui::build_review_display_map;
 pub use chat_view::{
@@ -96,7 +96,7 @@ mod tests {
                 .read_from_clipboard()
                 .and_then(|c| c.text())
                 .expect("clipboard should contain text copied via crate::init bindings");
-            assert!(!clip.is_empty());
+            assert_ne!(clip, "");
         });
 
         cx.simulate_keystrokes("cmd-f");

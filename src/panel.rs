@@ -5,9 +5,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, RenderOnce, SharedString,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, canvas, div, prelude::*,
-    px, uniform_list,
+    MouseDownEvent, ParentElement, Pixels, Point, RenderOnce, SharedString, Styled, Window, canvas,
+    div, prelude::*, px,
 };
 
 use crate::content::PanelContent;
@@ -18,10 +17,7 @@ use crate::theme::Theme;
 use crate::widgets::IconButton;
 use crate::workspace::{Occupancy, PanelState};
 
-/// Number of demo rows in a content view (`0..=1000`).
-const DEMO_ROW_COUNT: usize = 1001;
 const HEADER_HEIGHT: f32 = 28.0;
-const ROW_HEIGHT: f32 = 28.0;
 
 /// Something the user did inside a panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,10 +32,6 @@ pub enum PanelEvent {
         panel: PanelId,
         anchor: Point<Pixels>,
     },
-    SelectItem {
-        panel: PanelId,
-        index: usize,
-    },
 }
 
 /// Receives [`PanelEvent`]s; shared by every element of a panel.
@@ -51,8 +43,6 @@ pub struct PanelView {
     frame: Frame,
     theme: &'static Theme,
     content: Option<PanelContent>,
-    selected: Option<usize>,
-    scroll_handle: UniformListScrollHandle,
     header_title_bounds: Rc<Cell<Bounds<Pixels>>>,
     occupancy: Occupancy,
     on_event: EventHandler,
@@ -77,8 +67,6 @@ impl PanelView {
             frame,
             theme,
             content: state.content,
-            selected: state.selected_index,
-            scroll_handle: state.scroll_handle.clone(),
             header_title_bounds: Rc::clone(&state.header_title_bounds),
             occupancy,
             on_event,
@@ -228,60 +216,6 @@ impl PanelView {
             })
             .when_some(header_extra, gpui::ParentElement::child)
     }
-
-    fn render_list(&self) -> impl IntoElement {
-        let theme = self.theme;
-        let id = self.id;
-        let selected = self.selected;
-        let on_event = Rc::clone(&self.on_event);
-
-        uniform_list("list", DEMO_ROW_COUNT, move |range, _window, _cx| {
-            range
-                .map(|index| {
-                    let is_selected = selected == Some(index);
-                    let background = if is_selected {
-                        theme.row_selected_bg()
-                    } else if index % 2 == 1 {
-                        theme.row_alt_bg()
-                    } else {
-                        theme.panel_bg()
-                    };
-                    let text_color = if is_selected {
-                        theme.foreground
-                    } else {
-                        theme.foreground.alpha(0.82)
-                    };
-                    let hover_bg = theme.row_hover_bg();
-                    let hover_text = theme.foreground;
-                    let on_event = Rc::clone(&on_event);
-
-                    div()
-                        .id(("row", index))
-                        .h(px(ROW_HEIGHT))
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .bg(background)
-                        .text_sm()
-                        .text_color(text_color)
-                        .cursor(CursorStyle::PointingHand)
-                        .hover(move |style| style.bg(hover_bg).text_color(hover_text))
-                        .child(index.to_string())
-                        .when(is_selected, |row| {
-                            row.child(div().text_xs().text_color(theme.accent).child("selected"))
-                        })
-                        .on_click(move |_, window, cx| {
-                            on_event(&PanelEvent::SelectItem { panel: id, index }, window, cx);
-                        })
-                })
-                .collect()
-        })
-        .h_full()
-        .w_full()
-        .track_scroll(&self.scroll_handle)
-    }
 }
 
 impl RenderOnce for PanelView {
@@ -313,10 +247,9 @@ impl RenderOnce for PanelView {
         };
 
         let header = self.render_header(content);
-        let body = match self.custom_body {
-            Some(body) => body,
-            None => self.render_list().into_any_element(),
-        };
+        let body = self
+            .custom_body
+            .unwrap_or_else(|| div().size_full().into_any_element());
 
         container.child(header).child(
             div()

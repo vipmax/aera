@@ -10,7 +10,7 @@ use gpui::{
 };
 use image::imageops::FilterType;
 
-use crate::chat_view::{ChatView, ConfigOptionSelected};
+use crate::chat_view::{AvatarSettingsChanged, ChatView};
 
 pub const DEFAULT_AVATAR_SIZE: f32 = 46.0;
 pub const MIN_AVATAR_SIZE: f32 = 24.0;
@@ -264,6 +264,7 @@ impl ChatView {
         cx.notify();
     }
 
+    #[allow(clippy::unused_self)]
     fn choose_avatar_image(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -309,20 +310,14 @@ impl ChatView {
             .clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
         self.avatar_size = size_rounded;
         self.sync_composer_top_padding(cx);
-        cx.emit(ConfigOptionSelected {
-            option_id: "__avatar_size__".to_string(),
-            value: format!("{}", size_rounded as u32),
-        });
+        cx.emit(AvatarSettingsChanged::Size(size_rounded));
 
         // 2. Save user avatar if modified
         if pop.user_draft.reset_to_default {
             let default_bytes = Self::default_user_avatar_bytes().to_vec();
             self.user_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, default_bytes.clone()));
             self.user_avatar_bytes = Arc::new(default_bytes);
-            cx.emit(ConfigOptionSelected {
-                option_id: "__avatar_user_path__".to_string(),
-                value: String::new(),
-            });
+            cx.emit(AvatarSettingsChanged::UserPath(String::new()));
         } else if pop.user_draft.dirty
             && let Ok(png) = render_cropped_png(&pop.user_draft)
             && let Some(dir) = default_avatars_dir()
@@ -332,10 +327,9 @@ impl ChatView {
             if fs::write(&path, &png).is_ok() {
                 self.user_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
                 self.user_avatar_bytes = Arc::new(png);
-                cx.emit(ConfigOptionSelected {
-                    option_id: "__avatar_user_path__".to_string(),
-                    value: path.to_string_lossy().into_owned(),
-                });
+                cx.emit(AvatarSettingsChanged::UserPath(
+                    path.to_string_lossy().into_owned(),
+                ));
             }
         }
 
@@ -348,9 +342,9 @@ impl ChatView {
                     Arc::new(Image::from_bytes(ImageFormat::Png, default_bytes.clone()));
                 self.agent_avatar_bytes = Arc::new(default_bytes);
             }
-            cx.emit(ConfigOptionSelected {
-                option_id: format!("__avatar_agent_path__:{target_agent_id}"),
-                value: String::new(),
+            cx.emit(AvatarSettingsChanged::AgentPath {
+                agent_id: target_agent_id,
+                path: String::new(),
             });
         } else if pop.agent_draft.dirty
             && let Ok(png) = render_cropped_png(&pop.agent_draft)
@@ -363,9 +357,9 @@ impl ChatView {
                     self.agent_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
                     self.agent_avatar_bytes = Arc::new(png);
                 }
-                cx.emit(ConfigOptionSelected {
-                    option_id: format!("__avatar_agent_path__:{target_agent_id}"),
-                    value: path.to_string_lossy().into_owned(),
+                cx.emit(AvatarSettingsChanged::AgentPath {
+                    agent_id: target_agent_id,
+                    path: path.to_string_lossy().into_owned(),
                 });
             }
         }
@@ -616,8 +610,7 @@ impl ChatView {
             .available_agent_profiles
             .iter()
             .find(|(id, _)| id == &pop.selected_agent_id)
-            .map(|(_, label)| label.clone())
-            .unwrap_or_else(|| self.agent_label.clone());
+            .map_or_else(|| self.agent_label.clone(), |(_, label)| label.clone());
 
         div()
             .w_full()
@@ -702,15 +695,18 @@ impl ChatView {
                                                 .get(&pid_click)
                                                 .cloned();
                                             if let Some(p) = &mut this.avatar_popover {
-                                                p.selected_agent_id = pid_click.clone();
+                                                p.selected_agent_id.clone_from(&pid_click);
                                                 p.show_profile_menu = false;
                                                 let bytes = path
                                                     .as_deref()
                                                     .and_then(load_avatar_image_from_path)
-                                                    .map(|(b, _)| b)
-                                                    .unwrap_or_else(|| {
-                                                        Self::default_agent_avatar_bytes().to_vec()
-                                                    });
+                                                    .map_or_else(
+                                                        || {
+                                                            Self::default_agent_avatar_bytes()
+                                                                .to_vec()
+                                                        },
+                                                        |(b, _)| b,
+                                                    );
                                                 p.agent_draft = AvatarEditDraft::from_bytes(bytes);
                                                 cx.notify();
                                             }
@@ -827,7 +823,7 @@ impl ChatView {
                             .child(
                                 canvas(
                                     move |bounds, _, _| zoom_bounds_canvas.set(bounds),
-                                    |_, _, _, _| {},
+                                    |_, (), _, _| {},
                                 )
                                 .absolute()
                                 .inset_0(),
@@ -1120,7 +1116,7 @@ impl ChatView {
                             .child(
                                 canvas(
                                     move |bounds, _, _| size_bounds_canvas.set(bounds),
-                                    |_, _, _, _| {},
+                                    |_, (), _, _| {},
                                 )
                                 .absolute()
                                 .inset_0(),

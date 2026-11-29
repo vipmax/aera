@@ -1,0 +1,579 @@
+use super::turn_diff::GitTurnState;
+use super::*;
+
+#[test]
+fn parses_unified_diff_into_multibuffer_and_files() {
+    let diff = b"\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1234567..89abcdef 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,4 @@
+ fn hello() {
+-    println!(\"old\");
++    println!(\"new\");
++    println!(\"extra\");
+ }
+";
+    let (mb, files) = parse_diff_bytes(diff, &HashSet::new(), false);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/lib.rs");
+    assert_eq!(files[0].additions, 2);
+    assert_eq!(files[0].deletions, 1);
+    assert_eq!(mb.excerpts.len(), 1);
+    assert_eq!(mb.total_lines(), 5);
+    let hunk = mb.excerpts[0].hunk.as_ref().expect("hunk exists");
+    assert_eq!(hunk.old_range, 1..4);
+    assert_eq!(hunk.new_range, 1..5);
+    let buf = mb.buffer(mb.excerpts[0].buffer_id).expect("buf exists");
+    assert!(!buf.is_full_file);
+}
+
+#[test]
+fn parses_single_line_replacement_with_word_diff() {
+    let diff = b"\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1234567..89abcdef 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ fn hello() {
+-    let count = 1;
++    let total = 1;
+ }
+";
+    let (mb, _) = parse_diff_bytes(diff, &HashSet::new(), false);
+    let hunk = mb.excerpts[0].hunk.as_ref().expect("hunk exists");
+    let del = hunk.line(1).expect("del line");
+    let add = hunk.line(2).expect("add line");
+    assert_eq!(del.word_diff_ranges.len(), 1);
+    assert_eq!(add.word_diff_ranges.len(), 1);
+    assert_eq!(&del.text[del.word_diff_ranges[0].clone()], "count");
+    assert_eq!(&add.text[add.word_diff_ranges[0].clone()], "total");
+}
+
+#[test]
+fn parses_diff_paths_with_spaces() {
+    let diff = b"\
+diff --git a/docs/my notes b/draft.txt b/docs/my notes b/draft.txt
+index 1234567..89abcdef 100644
+--- a/docs/my notes b/draft.txt
++++ b/docs/my notes b/draft.txt
+@@ -1,1 +1,2 @@
+ hello
++world
+";
+    let (mb, files) = parse_diff_bytes(diff, &HashSet::new(), false);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "docs/my notes b/draft.txt");
+    assert_eq!(
+        mb.excerpts[0].file_path.as_ref(),
+        "docs/my notes b/draft.txt"
+    );
+}
+
+#[test]
+fn parses_hunk_lines_starting_with_triple_plus_or_minus() {
+    let diff = b"\
+diff --git a/README.md b/README.md
+index 1234567..89abcdef 100644
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,2 @@
+--- old heading
++++ b/nested/diff
+ context
+";
+    let (mb, files) = parse_diff_bytes(diff, &HashSet::new(), false);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].additions, 1);
+    assert_eq!(files[0].deletions, 1);
+    let hunk = mb.excerpts[0].hunk.as_ref().expect("hunk exists");
+    assert_eq!(hunk.line_count(), 3);
+    assert_eq!(hunk.line(0).expect("l0").kind, DiffLineKind::Deleted);
+    assert_eq!(hunk.line(0).expect("l0").text, "-- old heading");
+    assert_eq!(hunk.line(1).expect("l1").kind, DiffLineKind::Added);
+    assert_eq!(hunk.line(1).expect("l1").text, "++ b/nested/diff");
+}
+
+#[test]
+fn turn_summary_tracks_modified_created_deleted_and_undo_redo() {
+    use aera_agent_chat::TurnDiffBackend as _;
+
+    let repo = std::env::temp_dir().join(format!(
+        "aera-turn-diff-undo-redo-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(repo.join("sub")).expect("mkdir sub");
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run(&["init"]);
+    std::fs::write(repo.join("tracked.txt"), "line1\nline2\n").expect("write");
+    std::fs::write(repo.join("sub/del.txt"), "bye\n").expect("write");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    std::fs::write(repo.join("tracked.txt"), "line1\npre-turn-dirty\n").expect("write dirty");
+    std::fs::write(repo.join("pre_untracked.txt"), "before\n").expect("write untracked");
+
+    let backend = GitTurnDiffBackend;
+    let snapshot = backend.capture_snapshot(&repo).expect("git snapshot");
+
+    std::fs::write(
+        repo.join("tracked.txt"),
+        "line1\npre-turn-dirty\nturn-added\n",
+    )
+    .expect("modify tracked");
+    std::fs::write(repo.join("pre_untracked.txt"), "before\nafter\n").expect("modify untracked");
+    std::fs::create_dir_all(repo.join("nested/dir")).expect("mkdir nested");
+    std::fs::write(repo.join("nested/dir/created.rs"), "fn main() {}\n").expect("create file");
+    std::fs::remove_file(repo.join("sub/del.txt")).expect("delete tracked");
+
+    let mut summary = backend.compute_summary(&repo, &snapshot).expect("summary");
+    let paths: Vec<&str> = summary.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&"tracked.txt"));
+    assert!(paths.contains(&"pre_untracked.txt"));
+    assert!(paths.contains(&"nested/dir/created.rs"));
+    assert!(paths.contains(&"sub/del.txt"));
+
+    let raw_diff = summary.raw_diff.as_deref().expect("raw_diff");
+    let (mb, files) = parse_diff_bytes(raw_diff.as_bytes(), &HashSet::new(), false);
+    assert_eq!(files.len(), 4);
+    assert!(!mb.excerpts.is_empty());
+
+    assert!(backend.revert_turn(Some(&repo), &mut summary));
+    assert!(summary.is_reverted);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).expect("read"),
+        "line1\npre-turn-dirty\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("pre_untracked.txt")).expect("read"),
+        "before\n"
+    );
+    assert!(!repo.join("nested/dir/created.rs").exists());
+    assert!(!repo.join("nested").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("sub/del.txt")).expect("read"),
+        "bye\n"
+    );
+
+    assert!(backend.restore_turn(Some(&repo), &mut summary));
+    assert!(!summary.is_reverted);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).expect("read"),
+        "line1\npre-turn-dirty\nturn-added\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("pre_untracked.txt")).expect("read"),
+        "before\nafter\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("nested/dir/created.rs")).expect("read"),
+        "fn main() {}\n"
+    );
+    assert!(!repo.join("sub/del.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn turn_summary_preserves_index_handles_staged_untracked_rename_and_raw_diff_fallback() {
+    use aera_agent_chat::TurnDiffBackend as _;
+
+    let repo = std::env::temp_dir().join(format!(
+        "aera-turn-diff-edge-cases-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    let run = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init"]);
+    std::fs::write(repo.join("tracked.txt"), "base\n").expect("write");
+    std::fs::write(repo.join("rename_old.txt"), "rename body\n").expect("write");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    // Pre-turn: tracked.txt has unstaged edits, and staged_untracked.txt is untracked.
+    std::fs::write(repo.join("tracked.txt"), "base\npre-turn-unstaged\n").expect("dirty");
+    std::fs::write(repo.join("staged_untracked.txt"), "pre-untracked\n").expect("untracked");
+
+    let backend = GitTurnDiffBackend;
+    let snapshot = backend.capture_snapshot(&repo).expect("snapshot");
+
+    // Turn:
+    // 1. Modifies dirty tracked.txt (unstaged).
+    // 2. Modifies staged_untracked.txt AND stages it (`git add`).
+    // 3. Creates created_staged.txt AND stages it (`git add`).
+    // 4. Renames rename_old.txt -> rename_new.txt via `git mv`.
+    std::fs::write(
+        repo.join("tracked.txt"),
+        "base\npre-turn-unstaged\nturn-edit\n",
+    )
+    .expect("modify tracked");
+    std::fs::write(
+        repo.join("staged_untracked.txt"),
+        "pre-untracked\nturn-untracked-edit\n",
+    )
+    .expect("modify untracked");
+    std::fs::write(repo.join("created_staged.txt"), "brand new\n").expect("create");
+    run(&["add", "staged_untracked.txt", "created_staged.txt"]);
+    run(&["mv", "rename_old.txt", "rename_new.txt"]);
+
+    let mut summary = backend.compute_summary(&repo, &snapshot).expect("summary");
+    let paths: Vec<&str> = summary.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&"tracked.txt"));
+    assert!(paths.contains(&"staged_untracked.txt"));
+    assert!(paths.contains(&"created_staged.txt"));
+    assert!(paths.contains(&"rename_old.txt"));
+    assert!(paths.contains(&"rename_new.txt"));
+
+    // Ensure staged_untracked.txt diff only contains the turn line, not pre-turn content.
+    let raw_diff = summary.raw_diff.as_deref().expect("raw_diff");
+    assert!(raw_diff.contains("+turn-untracked-edit"));
+    assert!(!raw_diff.contains("+pre-untracked"));
+
+    // Undo must restore all files on disk AND keep pre-turn index state (nothing newly staged).
+    assert!(backend.revert_turn(Some(&repo), &mut summary));
+    assert!(summary.is_reverted);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).expect("read"),
+        "base\npre-turn-unstaged\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("staged_untracked.txt")).expect("read"),
+        "pre-untracked\n"
+    );
+    assert!(!repo.join("created_staged.txt").exists());
+    assert!(!repo.join("rename_new.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("rename_old.txt")).expect("read"),
+        "rename body\n"
+    );
+    assert_eq!(run(&["diff", "--cached", "--name-only"]).trim(), "");
+
+    // Redo restores turn changes and preserves unstaged status for tracked.txt.
+    assert!(backend.restore_turn(Some(&repo), &mut summary));
+    assert!(!summary.is_reverted);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).expect("read"),
+        "base\npre-turn-unstaged\nturn-edit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("staged_untracked.txt")).expect("read"),
+        "pre-untracked\nturn-untracked-edit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("created_staged.txt")).expect("read"),
+        "brand new\n"
+    );
+    assert!(!repo.join("rename_old.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("rename_new.txt")).expect("read"),
+        "rename body\n"
+    );
+    let staged_after_redo = run(&["diff", "--cached", "--name-only"]);
+    assert!(!staged_after_redo.contains("tracked.txt"));
+
+    // Undo again, then simulate pruned post_turn_commit_hash -> must fall back to raw_diff.
+    assert!(backend.revert_turn(Some(&repo), &mut summary));
+    let mut state = GitTurnState::from_summary(&summary);
+    state.post_turn_commit_hash = Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+    state.save_into(&mut summary);
+    assert!(backend.restore_turn(Some(&repo), &mut summary));
+    assert!(!summary.is_reverted);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).expect("read"),
+        "base\npre-turn-unstaged\nturn-edit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("created_staged.txt")).expect("read"),
+        "brand new\n"
+    );
+
+    // If neither post_turn_commit_hash nor raw_diff is usable, restore_turn must fail cleanly.
+    assert!(backend.revert_turn(Some(&repo), &mut summary));
+    let mut broken = summary.clone();
+    let mut broken_state = GitTurnState::from_summary(&broken);
+    broken_state.post_turn_commit_hash =
+        Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+    broken_state.save_into(&mut broken);
+    broken.raw_diff = None;
+    assert!(!backend.restore_turn(Some(&repo), &mut broken));
+    assert!(broken.is_reverted);
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn checkpoint_restores_full_working_tree_index_untracked_and_undo_restore() {
+    use aera_agent_chat::TurnDiffBackend as _;
+
+    let repo = std::env::temp_dir().join(format!(
+        "aera-checkpoint-restore-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    let run = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init"]);
+    std::fs::write(repo.join("committed.txt"), "v1\n").expect("write");
+    std::fs::write(repo.join("staged_file.txt"), "s1\n").expect("write");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    // Pre-checkpoint state:
+    // - committed.txt has unstaged edit
+    // - staged_file.txt has staged edit
+    // - note.txt is untracked
+    std::fs::write(repo.join("committed.txt"), "v1\ndirty-at-cp\n").expect("dirty");
+    std::fs::write(repo.join("staged_file.txt"), "s1\nstaged-at-cp\n").expect("staged");
+    run(&["add", "staged_file.txt"]);
+    std::fs::write(repo.join("note.txt"), "untracked-at-cp\n").expect("untracked");
+
+    let backend = GitTurnDiffBackend;
+    let cp_snap = backend.capture_snapshot(&repo).expect("cp snapshot");
+    let cp_json = backend
+        .snapshot_to_checkpoint(&cp_snap)
+        .expect("serialize cp");
+
+    // Later turns + manual terminal edits mutate everything:
+    std::fs::write(repo.join("committed.txt"), "v1\nlater-change\n").expect("modify");
+    std::fs::write(repo.join("staged_file.txt"), "completely-overwritten\n").expect("modify");
+    run(&["add", "committed.txt"]);
+    std::fs::remove_file(repo.join("note.txt")).expect("delete untracked");
+    std::fs::create_dir_all(repo.join("extra/sub")).expect("mkdir");
+    std::fs::write(repo.join("extra/sub/temp.rs"), "pub fn tmp() {}\n").expect("create");
+
+    // Capture pre-restore snapshot (for Undo Restore), then restore checkpoint.
+    let pre_restore_snap = backend.capture_snapshot(&repo).expect("pre-restore");
+    let pre_restore_json = backend
+        .snapshot_to_checkpoint(&pre_restore_snap)
+        .expect("pre-restore json");
+
+    assert!(backend.restore_checkpoint(&repo, &cp_json));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("committed.txt")).expect("read"),
+        "v1\ndirty-at-cp\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("staged_file.txt")).expect("read"),
+        "s1\nstaged-at-cp\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("note.txt")).expect("read"),
+        "untracked-at-cp\n"
+    );
+    assert!(!repo.join("extra/sub/temp.rs").exists());
+    assert!(!repo.join("extra").exists());
+    // Exact staging area must also match checkpoint (staged_file.txt staged, committed.txt unstaged).
+    assert_eq!(
+        run(&["diff", "--cached", "--name-only"]).trim(),
+        "staged_file.txt"
+    );
+
+    // Undo Restore must bring back the post-turn state cleanly.
+    assert!(backend.restore_checkpoint(&repo, &pre_restore_json));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("committed.txt")).expect("read"),
+        "v1\nlater-change\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("staged_file.txt")).expect("read"),
+        "completely-overwritten\n"
+    );
+    assert!(!repo.join("note.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("extra/sub/temp.rs")).expect("read"),
+        "pub fn tmp() {}\n"
+    );
+    assert_eq!(
+        run(&["diff", "--cached", "--name-only"]).trim(),
+        "committed.txt
+staged_file.txt"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn turn_diff_and_checkpoint_work_when_working_dir_is_repo_subdirectory() {
+    use aera_agent_chat::TurnDiffBackend as _;
+
+    let repo = std::env::temp_dir().join(format!(
+        "aera-subdir-turn-diff-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    let subdir = repo.join("packages/app");
+    std::fs::create_dir_all(&subdir).expect("mkdir subdir");
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run(&["init"]);
+    std::fs::write(subdir.join("main.rs"), "fn a() {}\n").expect("write");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    let backend = GitTurnDiffBackend;
+    let snapshot = backend.capture_snapshot(&subdir).expect("snapshot");
+    let cp = backend.snapshot_to_checkpoint(&snapshot).expect("cp");
+
+    std::fs::write(subdir.join("main.rs"), "fn a() {}\nfn b() {}\n").expect("modify");
+    std::fs::write(subdir.join("extra.rs"), "pub fn x() {}\n").expect("create");
+
+    let mut summary = backend
+        .compute_summary(&subdir, &snapshot)
+        .expect("summary");
+    let paths: Vec<&str> = summary.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&"packages/app/main.rs"));
+    assert!(paths.contains(&"packages/app/extra.rs"));
+
+    assert!(backend.revert_turn(Some(&subdir), &mut summary));
+    assert!(summary.is_reverted);
+    assert_eq!(
+        std::fs::read_to_string(subdir.join("main.rs")).expect("read main.rs"),
+        "fn a() {}\n"
+    );
+    assert!(!subdir.join("extra.rs").exists());
+
+    assert!(backend.restore_turn(Some(&subdir), &mut summary));
+    assert!(!summary.is_reverted);
+    assert_eq!(
+        std::fs::read_to_string(subdir.join("main.rs")).expect("read main.rs"),
+        "fn a() {}\nfn b() {}\n"
+    );
+    assert!(subdir.join("extra.rs").exists());
+
+    assert!(backend.restore_checkpoint(&subdir, &cp));
+    assert_eq!(
+        std::fs::read_to_string(subdir.join("main.rs")).expect("read main.rs"),
+        "fn a() {}\n"
+    );
+    assert!(!subdir.join("extra.rs").exists());
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn revert_aborts_atomically_on_missing_base_ref_and_restore_handles_binary_with_pruned_post_hash() {
+    use aera_agent_chat::TurnDiffBackend as _;
+
+    let repo = std::env::temp_dir().join(format!(
+        "aera-atomic-binary-turn-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run(&["init"]);
+    std::fs::write(repo.join("tracked.txt"), "hello\n").expect("write");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    let backend = GitTurnDiffBackend;
+    let snapshot = backend.capture_snapshot(&repo).expect("snapshot");
+
+    std::fs::write(repo.join("tracked.txt"), "hello\nworld\n").expect("modify");
+    let bin_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x00, 0x01, 0x02, 0xff];
+    std::fs::write(repo.join("image.bin"), bin_bytes).expect("write binary");
+
+    let mut summary = backend.compute_summary(&repo, &snapshot).expect("summary");
+
+    // Corrupt base_commit_hash before revert: must fail cleanly without deleting image.bin.
+    let mut broken = summary.clone();
+    let mut broken_state = GitTurnState::from_summary(&broken);
+    broken_state.base_commit_hash = Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+    broken_state.save_into(&mut broken);
+    assert!(!backend.revert_turn(Some(&repo), &mut broken));
+    assert!(!broken.is_reverted);
+    assert!(repo.join("image.bin").exists());
+
+    // Normal revert, then simulate pruned post_turn_commit_hash -> restore must recover both
+    // tracked.txt (via raw_diff section) and binary image.bin (via saved_created_files).
+    assert!(backend.revert_turn(Some(&repo), &mut summary));
+    assert!(!repo.join("image.bin").exists());
+    let mut state = GitTurnState::from_summary(&summary);
+    state.post_turn_commit_hash = Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+    state.save_into(&mut summary);
+    assert!(backend.restore_turn(Some(&repo), &mut summary));
+    assert!(!summary.is_reverted);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).expect("read tracked.txt"),
+        "hello\nworld\n"
+    );
+    assert_eq!(
+        std::fs::read(repo.join("image.bin")).expect("read image.bin"),
+        bin_bytes
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}

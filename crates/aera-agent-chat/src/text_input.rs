@@ -364,7 +364,7 @@ pub(crate) fn build_inline_image_container(
     let container = container.child(
         gpui::canvas(
             |_, _, _| {},
-            |bounds, _, _, _| {
+            |bounds, (), _, _| {
                 TEST_RECORDED_IMAGE_BOUNDS.with(|b| b.borrow_mut().push(bounds));
             },
         )
@@ -508,7 +508,8 @@ pub struct PromptInput {
     compact: bool,
     inline_line_height: Option<f32>,
     top_padding: Option<f32>,
-    _blink_task: gpui::Task<()>,
+    #[expect(dead_code, reason = "kept alive for caret blink timer")]
+    blink_task: gpui::Task<()>,
 }
 
 impl std::fmt::Debug for PromptInput {
@@ -532,7 +533,7 @@ impl Focusable for PromptInput {
 
 impl PromptInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
-        let _blink_task = cx.spawn(async move |this, cx| {
+        let blink_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(530))
@@ -578,7 +579,7 @@ impl PromptInput {
             compact: false,
             inline_line_height: None,
             top_padding: None,
-            _blink_task,
+            blink_task,
         }
     }
 
@@ -1483,6 +1484,7 @@ impl PromptInput {
         }
     }
 
+    #[allow(clippy::unused_self)]
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(SubmitPrompt);
     }
@@ -1619,20 +1621,17 @@ fn normalize_inline_image_with_limit(
         });
     }
 
-    let decoded = match image::load_from_memory(&bytes) {
-        Ok(img) => img,
-        Err(_) => {
-            if bytes.len() <= max_bytes && matches!(format, ImageFormat::Gif | ImageFormat::Svg) {
-                return Some(NormalizedInlineImage {
-                    bytes,
-                    mime_type: canonical_mime_for_format(format, mime_type),
-                    format,
-                    width: INLINE_IMAGE_FALLBACK_SIZE.0,
-                    height: INLINE_IMAGE_FALLBACK_SIZE.1,
-                });
-            }
-            return None;
+    let Ok(decoded) = image::load_from_memory(&bytes) else {
+        if bytes.len() <= max_bytes && matches!(format, ImageFormat::Gif | ImageFormat::Svg) {
+            return Some(NormalizedInlineImage {
+                bytes,
+                mime_type: canonical_mime_for_format(format, mime_type),
+                format,
+                width: INLINE_IMAGE_FALLBACK_SIZE.0,
+                height: INLINE_IMAGE_FALLBACK_SIZE.1,
+            });
         }
+        return None;
     };
 
     let mut processed = if decoded.width() > max_dim || decoded.height() > max_dim {
@@ -1782,16 +1781,18 @@ impl EntityInputHandler for PromptInput {
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
-        if !new_text.is_empty() {
-            self.marked_range = Some(range.start..range.start + new_text.len());
-        } else {
+        if new_text.is_empty() {
             self.marked_range = None;
+        } else {
+            self.marked_range = Some(range.start..range.start + new_text.len());
         }
         self.selected_range = new_selected_range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
-            .map(|r| r.start + range.start..r.end + range.end)
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+            .map_or_else(
+                || range.start + new_text.len()..range.start + new_text.len(),
+                |r| r.start + range.start..r.end + range.end,
+            );
         self.layout_revision = self.layout_revision.wrapping_add(1);
         self.reset_cursor_blink();
         cx.notify();
@@ -2330,7 +2331,7 @@ impl Render for PromptInput {
                                     .text_size(px(11.))
                                     .text_color(rgb(0xFFFFFF))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
+                                        cx.stop_propagation();
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
@@ -2435,7 +2436,7 @@ impl Render for PromptInput {
                             viewport_width.set(w);
                         }
                     },
-                    |_, _, _, _| {},
+                    |_, (), _, _| {},
                 )
                 .absolute()
                 .inset_0(),
@@ -2458,6 +2459,7 @@ mod tests {
         point, px,
     };
 
+    #[allow(clippy::many_single_char_names)]
     fn encode_test_png(w: u32, h: u32, noisy: bool) -> Vec<u8> {
         let img = image::RgbaImage::from_fn(w, h, |x, y| {
             if noisy {

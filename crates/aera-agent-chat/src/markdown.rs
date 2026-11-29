@@ -165,9 +165,8 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
                 i += 1;
             }
             let raw_md = lines[table_start..i].join("\n");
-            let raw_text = parse_table_block(&raw_md)
-                .map(|t| t.to_raw_tsv())
-                .unwrap_or_else(|| raw_md.clone());
+            let raw_text =
+                parse_table_block(&raw_md).map_or_else(|| raw_md.clone(), |t| t.to_raw_tsv());
             blocks.push(ParsedBlock {
                 kind: ParsedBlockKind::Table,
                 markdown: raw_md,
@@ -430,7 +429,7 @@ fn strip_list_prefix(line: &str) -> Option<(String, &str)> {
     if let Some(rest) = line.strip_prefix("• ") {
         return Some(("•".to_string(), rest.trim()));
     }
-    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
     if digits > 0 {
         let after = &line[digits..];
         if let Some(rest) = after.strip_prefix(". ") {

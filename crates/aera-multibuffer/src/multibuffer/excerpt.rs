@@ -536,3 +536,56 @@ impl Excerpt {
         self.buffer_range = 0..buffer_total_rows;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lineno_encoding_preserves_none_and_regular_values() {
+        assert_eq!(decode_lineno(encode_lineno(None)), None);
+        assert_eq!(decode_lineno(encode_lineno(Some(1))), Some(1));
+        assert_eq!(decode_lineno(encode_lineno(Some(123_456))), Some(123_456));
+    }
+
+    #[test]
+    fn diff_hunk_from_lines_roundtrips_text_and_counts() {
+        let lines = vec![
+            DiffLine {
+                kind: DiffLineKind::Unchanged,
+                text: "ctx".to_string(),
+                old_lineno: Some(1),
+                new_lineno: Some(1),
+                word_diff_ranges: None,
+            },
+            DiffLine {
+                kind: DiffLineKind::Deleted,
+                text: "old".to_string(),
+                old_lineno: Some(2),
+                new_lineno: None,
+                word_diff_ranges: None,
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                text: "new".to_string(),
+                old_lineno: None,
+                new_lineno: Some(2),
+                word_diff_ranges: None,
+            },
+        ];
+        let hunk = DiffHunk::new(1..3, 1..3, lines);
+        assert_eq!(hunk.line_count(), 3);
+        let collected: Vec<(&str, DiffLineKind, Option<usize>, Option<usize>)> = hunk
+            .lines()
+            .map(|l| (l.text, l.kind, l.old_lineno, l.new_lineno))
+            .collect();
+        assert_eq!(
+            collected,
+            vec![
+                ("ctx", DiffLineKind::Unchanged, Some(1), Some(1)),
+                ("old", DiffLineKind::Deleted, Some(2), None),
+                ("new", DiffLineKind::Added, None, Some(2)),
+            ]
+        );
+    }
+}

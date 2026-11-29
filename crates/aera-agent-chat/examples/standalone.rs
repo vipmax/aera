@@ -6,13 +6,21 @@ use gpui_platform::application;
 
 use aera_agent_chat::ChatView;
 
-actions!(aera_agent_chat_example, [Quit]);
+actions!(aera_agent_chat_example, [Quit, CloseWindow]);
 
 fn main() {
     application().run(|cx: &mut App| {
         aera_agent_chat::init(cx);
-        cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
+        cx.bind_keys([
+            gpui::KeyBinding::new("cmd-q", Quit, None),
+            gpui::KeyBinding::new("cmd-w", CloseWindow, None),
+        ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &CloseWindow, cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

@@ -1,0 +1,826 @@
+use super::*;
+
+impl ChatView {
+    pub(crate) fn remeasure_composer_row(&self) {
+        let idx = self.model.items.len();
+        if idx < self.list_state.item_count() {
+            self.apply_ops(vec![ListOp::Remeasure(idx..idx + 1)]);
+        }
+    }
+
+    pub(super) fn start_aura_fade_if_needed(
+        &mut self,
+        prev_active_turn: Option<i32>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(turn_id) = prev_active_turn else {
+            return;
+        };
+        if self.model.active_streaming_turn_id().is_some() {
+            return;
+        }
+        self.fading_aura_turn = Some(turn_id);
+        self.fading_aura_seq = self.fading_aura_seq.wrapping_add(1);
+        let seq = self.fading_aura_seq;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(460))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.fading_aura_seq == seq {
+                    this.fading_aura_turn = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn flash_scrollbar(&mut self, cx: &mut Context<Self>) {
+        self.scrollbar_visible = true;
+        self.scrollbar_seq = self.scrollbar_seq.wrapping_add(1);
+        let seq = self.scrollbar_seq;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.scrollbar_seq == seq {
+                    this.scrollbar_visible = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn attach_scroll_handler(&mut self, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        self.list_state.set_scroll_handler(move |_, _, cx| {
+            let _ = weak.update(cx, super::ChatView::flash_scrollbar);
+        });
+        self.scroll_handler_attached = true;
+    }
+
+    pub fn sync_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
+        if !self.scroll_handler_attached {
+            self.attach_scroll_handler(cx);
+        }
+        if self.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
+            let total = self.model.items.len() + 1;
+            let prev_top = self.list_state.logical_scroll_top();
+            let inline_quote_active = self.pending_reveal_inline_quote.is_some()
+                || (!self.inline_quote_drafts.is_empty() && !self.pending_reveal_composer);
+            let follow_tail =
+                !inline_quote_active && (self.model.is_streaming || self.follow_tail_on_overflow);
+            self.follow_tail_on_overflow = false;
+            let bottom_state = ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
+                .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
+            self.list_state = bottom_state;
+            self.is_top_aligned = false;
+            self.attach_scroll_handler(cx);
+            if follow_tail {
+                self.scroll_to_end();
+                self.pending_reveal_inline_quote = None;
+                self.pending_reveal_composer = false;
+            } else {
+                self.list_state.scroll_to(prev_top);
+            }
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+            return;
+        }
+        if !self.is_top_aligned
+            && self.list_state.viewport_bounds().size.height > px(1.)
+            && self.list_state.max_offset_for_scrollbar().y <= px(0.)
+        {
+            let total = self.model.items.len() + 1;
+            self.list_state = ChatListState::new(total, ListAlignment::Top, CHAT_LIST_OVERDRAW)
+                .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
+            self.is_top_aligned = true;
+            self.follow_tail_on_overflow = false;
+            self.attach_scroll_handler(cx);
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+            return;
+        }
+        self.follow_tail_on_overflow = false;
+        let had_reveal_inline = self.pending_reveal_inline_quote.is_some();
+        let mut adjusted_reveal = false;
+        if let Some((reveal_item_id, draft_id)) = self.pending_reveal_inline_quote.take()
+            && let Some(ix) = self.model.items.iter().position(|b| b.id == reveal_item_id)
+        {
+            let vp = self.list_state.viewport_bounds();
+            if vp.size.height > px(1.) {
+                if let Some(card) = self.inline_quote_bounds(draft_id) {
+                    if card.top() < vp.top() {
+                        self.list_state.scroll_by(card.top() - vp.top() - px(8.));
+                        adjusted_reveal = true;
+                    } else if card.bottom() > vp.bottom() {
+                        let max_delta = (card.top() - vp.top()).max(px(0.));
+                        let needed = (card.bottom() - vp.bottom() + px(8.)).min(max_delta);
+                        if needed > px(0.5) {
+                            self.list_state.scroll_by(needed);
+                            adjusted_reveal = true;
+                        }
+                    }
+                } else if let Some(row) = self.row_bounds(ix) {
+                    if row.top() < vp.top() {
+                        self.list_state.scroll_to(ListOffset {
+                            item_ix: ix,
+                            offset_in_item: px(0.),
+                        });
+                        adjusted_reveal = true;
+                    } else if row.bottom() > vp.bottom() {
+                        let max_delta = (row.top() - vp.top()).max(px(0.));
+                        let needed = (row.bottom() - vp.bottom() + px(8.)).min(max_delta);
+                        if needed > px(0.5) {
+                            self.list_state.scroll_by(needed);
+                            adjusted_reveal = true;
+                        }
+                    }
+                } else {
+                    self.list_state.scroll_to_reveal_item(ix);
+                    adjusted_reveal = true;
+                }
+            }
+        }
+        if self.pending_reveal_composer {
+            self.pending_reveal_composer = false;
+            let vp = self.list_state.viewport_bounds();
+            if vp.size.height > px(1.) {
+                let composer_ix = self.model.items.len();
+                if let Some(row) = self.row_bounds(composer_ix) {
+                    if row.bottom() > vp.bottom() {
+                        let max_delta = (row.top() - vp.top()).max(px(0.));
+                        let needed = (row.bottom() - vp.bottom()).min(max_delta);
+                        if needed > px(0.5) {
+                            self.list_state.scroll_by(needed);
+                            adjusted_reveal = true;
+                        }
+                    } else if row.top() < vp.top() {
+                        self.scroll_to_end();
+                        adjusted_reveal = true;
+                    }
+                } else {
+                    self.scroll_to_end();
+                    adjusted_reveal = true;
+                }
+            }
+        }
+        if let Some(m) = self.search.pending_reveal_match.take() {
+            let retries = self.search.pending_reveal_retries;
+            self.search.pending_reveal_retries = 0;
+            let vp = self.list_state.viewport_bounds();
+            if vp.size.height <= px(1.) {
+                if retries > 0 {
+                    self.search.pending_reveal_match = Some(m);
+                    self.search.pending_reveal_retries = retries - 1;
+                    adjusted_reveal = true;
+                }
+            } else if let Some((m_top, m_bottom)) = self.search_match_y_range(m) {
+                let top_pad = if vp.size.height > px(140.) {
+                    px(52.)
+                } else {
+                    px(8.)
+                };
+                let bot_pad = if vp.size.height > px(140.) {
+                    px(24.)
+                } else {
+                    px(8.)
+                };
+                let prev_top = self.list_state.logical_scroll_top();
+                let mut scrolled = false;
+                if m_top < vp.top() + top_pad - px(0.5) {
+                    self.list_state.scroll_by(m_top - (vp.top() + top_pad));
+                    scrolled = self.list_state.logical_scroll_top() != prev_top;
+                } else if m_bottom > vp.bottom() - bot_pad + px(0.5) {
+                    let max_delta = (m_top - (vp.top() + top_pad)).max(px(0.));
+                    let needed = (m_bottom - (vp.bottom() - bot_pad)).min(max_delta);
+                    if needed > px(0.5) {
+                        self.list_state.scroll_by(needed);
+                        scrolled = self.list_state.logical_scroll_top() != prev_top;
+                    }
+                }
+                if scrolled {
+                    adjusted_reveal = true;
+                    if retries > 0 {
+                        self.search.pending_reveal_match = Some(m);
+                        self.search.pending_reveal_retries = retries - 1;
+                    }
+                }
+            } else if retries > 0 {
+                self.list_state.scroll_to_reveal_item(m.item_idx);
+                self.search.pending_reveal_match = Some(m);
+                self.search.pending_reveal_retries = retries - 1;
+                adjusted_reveal = true;
+            }
+        }
+        if adjusted_reveal {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+        }
+        if self.restore_tail_on_inline_quote_dismiss
+            && !self.inline_quote_drafts.is_empty()
+            && !self.is_top_aligned
+            && !had_reveal_inline
+            && self.row_bounds(self.model.items.len()).is_none()
+            && !self.is_at_bottom()
+        {
+            self.restore_tail_on_inline_quote_dismiss = false;
+        }
+        let sticky = self.compute_sticky_avatar();
+        let scrolled_up = !self.is_at_bottom();
+
+        if sticky != self.last_render_sticky || scrolled_up != self.last_render_scrolled_up {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+        }
+    }
+
+    pub fn apply_ops_raw(&self, ops: Vec<ListOp>) {
+        if self.search.open && !ops.is_empty() {
+            self.search.dirty.set(true);
+        }
+        for op in ops {
+            match op {
+                ListOp::Splice { range, count } => self.list_state.splice(range, count),
+                ListOp::Remeasure(range) => {
+                    self.list_state.remeasure_items(range);
+                }
+                ListOp::Reset(count) => {
+                    self.text_render_cache.borrow_mut().clear();
+                    self.code_render_cache.borrow_mut().clear();
+                    self.table_render_cache.borrow_mut().clear();
+                    self.list_state.reset(count + 1);
+                }
+            }
+        }
+    }
+
+    pub fn apply_ops(&self, ops: Vec<ListOp>) {
+        self.apply_ops_raw(ops);
+    }
+
+    pub fn current_scroll_y(&self) -> Pixels {
+        let count = self.model.items.len() + 1;
+        let raw_max = self.list_state.max_offset_for_scrollbar().y;
+        let max_y = if f32::from(raw_max).is_finite() {
+            raw_max.max(px(0.))
+        } else {
+            px(0.)
+        };
+        if self.list_state.logical_scroll_top().item_ix >= count {
+            max_y
+        } else {
+            let raw_cur = -self.list_state.scroll_px_offset_for_scrollbar().y;
+            if f32::from(raw_cur).is_finite() {
+                raw_cur.clamp(px(0.), max_y)
+            } else {
+                px(0.)
+            }
+        }
+    }
+
+    pub fn scroll_to_end(&mut self) {
+        self.follow_tail_on_overflow = true;
+        self.restore_tail_on_inline_quote_dismiss = false;
+        let total = self.model.items.len() + 1;
+        if self.list_state.viewport_bounds().size.height > px(1.) {
+            // For `ListAlignment::Bottom`, setting scrollbar offset to bottom clears
+            // `logical_scroll_top` (`None`), enabling native single-frame tail following.
+            self.list_state
+                .set_offset_from_scrollbar(Point::new(px(0.), px(-1_000_000.)));
+        } else {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: total,
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toast_seq += 1;
+        let seq = self.toast_seq;
+        self.toast = Some(msg.into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast_seq == seq {
+                    view.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_expanded(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let old_list_count = self.model.items.len() + 1;
+        let top = self.list_state.logical_scroll_top();
+        let prev_max_y = self.list_state.max_offset_for_scrollbar().y;
+        let vp = self.list_state.viewport_bounds();
+        let was_expanded = self.model.items.get(idx).is_some_and(|b| b.expanded);
+        let idx_in_view = self
+            .rendered_row_bounds
+            .borrow()
+            .iter()
+            .any(|&(row_ix, _)| row_ix == idx);
+
+        let anchor = if top.item_ix >= old_list_count {
+            self.rendered_row_bounds
+                .borrow()
+                .iter()
+                .min_by_key(|(ix, _)| *ix)
+                .map(|&(first_ix, b)| ListOffset {
+                    item_ix: first_ix,
+                    offset_in_item: (vp.origin.y - b.origin.y).max(px(0.)),
+                })
+        } else {
+            None
+        };
+
+        // Estimate height removed when collapsing so we can switch from `ListAlignment::Bottom`
+        // to `ListAlignment::Top` synchronously before painting, avoiding a 1-frame top void.
+        let estimated_removed_h = if !self.is_top_aligned && was_expanded && vp.size.height > px(1.)
+        {
+            if self
+                .model
+                .items
+                .get(idx)
+                .is_some_and(|b| b.kind == crate::model::BlockKind::ToolGroup)
+            {
+                let gid = self.model.items[idx].group_id;
+                let mut end_ix = idx + 1;
+                while self.model.items.get(end_ix).is_some_and(|b| {
+                    b.kind == crate::model::BlockKind::ToolCall && b.group_id == gid
+                }) {
+                    end_ix += 1;
+                }
+                ((idx + 1)..end_ix)
+                    .map(|i| {
+                        self.list_state
+                            .bounds_for_item(i)
+                            .map_or(px(28.), |b| b.size.height)
+                    })
+                    .fold(px(0.), |a, b| a + b)
+            } else {
+                self.list_state
+                    .bounds_for_item(idx)
+                    .map_or(px(0.), |b| (b.size.height - px(28.)).max(px(0.)))
+            }
+        } else {
+            px(0.)
+        };
+
+        let ops = self.model.toggle_expanded(idx);
+        self.apply_ops(ops);
+        let new_list_count = self.model.items.len() + 1;
+
+        if !self.is_top_aligned && was_expanded && prev_max_y <= estimated_removed_h {
+            self.list_state =
+                ChatListState::new(new_list_count, ListAlignment::Top, CHAT_LIST_OVERDRAW)
+                    .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
+            self.is_top_aligned = true;
+            self.follow_tail_on_overflow = false;
+            self.scroll_handler_attached = false;
+            cx.notify();
+            return;
+        }
+
+        if let Some(mut offset) = anchor {
+            if !idx_in_view && idx < offset.item_ix {
+                self.scroll_to_end();
+                cx.notify();
+                return;
+            }
+            if new_list_count < old_list_count {
+                let removed = old_list_count - new_list_count;
+                if offset.item_ix > idx + removed {
+                    offset.item_ix -= removed;
+                } else if offset.item_ix > idx {
+                    offset.item_ix = idx;
+                    offset.offset_in_item = px(0.);
+                }
+            }
+            if offset.item_ix >= new_list_count {
+                offset.item_ix = new_list_count.saturating_sub(1);
+                offset.offset_in_item = px(0.);
+            }
+            self.list_state.scroll_to(offset);
+        }
+        cx.notify();
+    }
+
+    pub fn append_stress_history(&mut self, cx: &mut Context<Self>) {
+        if self.model.is_streaming {
+            return;
+        }
+        let ops = self.model.append_stress_history();
+        self.apply_ops(ops);
+        self.scroll_to_end();
+        cx.notify();
+    }
+
+    pub fn append_stress_tools(&mut self, tool_count: usize, cx: &mut Context<Self>) {
+        if self.model.is_streaming {
+            return;
+        }
+        let ops = self.model.append_stress_tools(tool_count);
+        self.apply_ops(ops);
+        self.scroll_to_end();
+        cx.notify();
+    }
+
+    pub fn reset_demo(&mut self, cx: &mut Context<Self>) {
+        if self.model.is_streaming {
+            return;
+        }
+        self.queued_prompts.clear();
+        self.stashed_input_draft = None;
+        self.inline_image_zooms.clear();
+        self.zoom_pill.clear();
+        self.clear_all_inline_quote_drafts(cx);
+        self.tool_multibuffers.borrow_mut().clear();
+        self.tool_multibuffer_subs.borrow_mut().clear();
+        let op = self.model.reset_demo();
+        self.apply_ops(vec![op]);
+        self.remeasure_composer_row();
+        self.sync_input_placeholder(cx);
+        self.scroll_to_end();
+        cx.notify();
+    }
+
+    pub(crate) fn pin_scroll_to_visual_top(&mut self) {
+        if self.is_top_aligned {
+            return;
+        }
+        let list_count = self.model.items.len() + 1;
+        if self.list_state.logical_scroll_top().item_ix < list_count {
+            return;
+        }
+        let vp = self.list_state.viewport_bounds();
+        if vp.size.height <= px(1.) {
+            return;
+        }
+        let anchor = self
+            .rendered_row_bounds
+            .borrow()
+            .iter()
+            .filter(|(_, b)| b.bottom() > vp.top() + px(0.5))
+            .min_by_key(|(ix, _)| *ix)
+            .map(|&(first_ix, b)| ListOffset {
+                item_ix: first_ix,
+                offset_in_item: (vp.top() - b.top()).max(px(0.)),
+            });
+        if let Some(offset) = anchor {
+            if !self.inline_quote_drafts.is_empty() {
+                self.restore_tail_on_inline_quote_dismiss = true;
+            }
+            self.list_state.scroll_to(offset);
+        }
+    }
+
+    pub(crate) fn remeasure_item_by_id(&self, item_id: u64) {
+        if let Some(idx) = self.model.items.iter().position(|b| b.id == item_id) {
+            self.apply_ops(vec![ListOp::Remeasure(idx..idx + 1)]);
+        }
+    }
+
+    pub(crate) fn compute_sticky_avatar(&self) -> StickyAvatarState {
+        let item_count = self.model.items.len();
+        let list_count = item_count + 1;
+        let sticky_top = px(8.);
+        let avatar_size = px(42.);
+        let push_gap = px(10.);
+
+        if item_count == 0 {
+            return StickyAvatarState {
+                active_turn_id: None,
+                active_role: AuthorRole::Agent,
+                is_sticking: false,
+                sticky_y: sticky_top,
+            };
+        }
+
+        let vp = self.list_state.viewport_bounds();
+        let top = self.list_state.logical_scroll_top();
+        let active_ix = if top.item_ix >= list_count {
+            // In `ListAlignment::Bottom` pinned mode (`logical_scroll_top == None`),
+            // `bounds_for_item` returns `None`; read the prepainted row bounds instead.
+            let mut best_le: Option<(usize, Bounds<Pixels>)> = None;
+            let mut min_row: Option<(usize, Bounds<Pixels>)> = None;
+            for &(ix, b) in self.rendered_row_bounds.borrow().iter() {
+                if min_row.is_none_or(|(min_ix, _)| ix < min_ix) {
+                    min_row = Some((ix, b));
+                }
+                if b.origin.y - vp.origin.y <= sticky_top
+                    && best_le.is_none_or(|(best_ix, _)| ix > best_ix)
+                {
+                    best_le = Some((ix, b));
+                }
+            }
+            match best_le.or(min_row) {
+                Some((ix, _)) => ix,
+                None => return self.last_render_sticky.clone(),
+            }
+        } else {
+            // Advance active_ix to the item actually crossing `y = sticky_top`, so a turn
+            // hands off cleanly to the next turn at `y == sticky_top` with zero jump.
+            let mut ix = top.item_ix;
+            while ix + 1 < list_count {
+                if let Some(next_b) = self.row_bounds(ix + 1)
+                    && next_b.origin.y - vp.origin.y <= sticky_top
+                {
+                    ix += 1;
+                    continue;
+                }
+                break;
+            }
+            ix
+        };
+
+        if active_ix >= item_count {
+            return StickyAvatarState {
+                active_turn_id: None,
+                active_role: AuthorRole::User,
+                is_sticking: false,
+                sticky_y: sticky_top,
+            };
+        }
+
+        let active_item = &self.model.items[active_ix];
+        let turn_id = active_item.turn_id;
+        let role = active_item.author.clone();
+
+        let is_sticking = if let Some(first_ix) = self.model.turn_first_index(turn_id) {
+            if first_ix < active_ix {
+                true
+            } else if let Some(b) = self.row_bounds(first_ix) {
+                let extra_top = if first_ix == 0 { px(14.) } else { px(0.) };
+                (b.origin.y - vp.origin.y) + extra_top < sticky_top
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !is_sticking {
+            return StickyAvatarState {
+                active_turn_id: Some(turn_id),
+                active_role: role,
+                is_sticking: false,
+                sticky_y: sticky_top,
+            };
+        }
+
+        let mut sticky_y = sticky_top;
+        // Include the bottom composer row (`item_count`) so the last turn's sticky avatar
+        // gets pushed upward cleanly when the composer avatar approaches from below.
+        let next_ix = self
+            .model
+            .next_turn_start_index(turn_id)
+            .unwrap_or(item_count);
+        if let Some(next_bounds) = self.row_bounds(next_ix) {
+            let next_rel_y = next_bounds.origin.y - vp.origin.y;
+            sticky_y = sticky_top.min(next_rel_y - avatar_size - push_gap);
+        }
+
+        StickyAvatarState {
+            active_turn_id: Some(turn_id),
+            active_role: role,
+            is_sticking: true,
+            sticky_y,
+        }
+    }
+
+    pub(super) fn render_titlebar(
+        &self,
+        block_count: usize,
+        is_streaming: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &self.theme;
+        let hover_bg = t.hover;
+        div()
+            .w_full()
+            .h(px(40.))
+            .pl(px(78.))
+            .pr(px(14.))
+            .bg(t.bg)
+            .border_b_1()
+            .border_color(t.border)
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                if ev.click_count == 2 {
+                    window.zoom_window();
+                }
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .h(px(28.))
+                    .px(px(12.))
+                    .rounded_full()
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.fg)
+                            .child("📁 aera"),
+                    )
+                    .child(div().w(px(1.)).h(px(14.)).bg(t.border))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(t.muted)
+                            .child("⑂ main"),
+                    )
+                    .child(div().w(px(1.)).h(px(14.)).bg(t.border))
+                    .child(
+                        div()
+                            .h(px(20.))
+                            .px(px(8.))
+                            .rounded_full()
+                            .bg(t.accent_tint_bg)
+                            .border_1()
+                            .border_color(t.accent_tint_border)
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent)
+                            .child("ACP Mock v1"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("add-turns-btn")
+                            .h(px(26.))
+                            .px(px(10.))
+                            .rounded_full()
+                            .bg(t.control)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
+                            .text_color(if is_streaming { t.dim } else { t.muted })
+                            .when(!is_streaming, |d| {
+                                d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                            })
+                            .child(format!("+3 turns ({block_count} blocks)"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.append_stress_history(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("add-1k-tools-btn")
+                            .h(px(26.))
+                            .px(px(10.))
+                            .rounded_full()
+                            .bg(t.control)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
+                            .text_color(if is_streaming { t.dim } else { t.muted })
+                            .when(!is_streaming, |d| {
+                                d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                            })
+                            .child("+1k tools")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.append_stress_tools(1000, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("reset-btn")
+                            .w(px(26.))
+                            .h(px(26.))
+                            .rounded_full()
+                            .bg(t.control)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.))
+                            .text_color(if is_streaming { t.dim } else { t.muted })
+                            .when(!is_streaming, |d| {
+                                d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                            })
+                            .child("↺")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_demo(cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_subheader(
+        &self,
+        is_streaming: bool,
+        status_text: SharedString,
+    ) -> AnyElement {
+        let t = &self.theme;
+        div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .h(px(36.))
+            .px(px(18.))
+            .bg(t.bg)
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(16.))
+                            .text_color(t.dim)
+                            .child("‹"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.fg)
+                            .child("Agent Client Protocol"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(t.muted)
+                            .child("Rust SDK v5 · GPUI"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .rounded_full()
+                            .bg(if is_streaming { t.accent } else { t.success }),
+                    )
+                    .child(
+                        div()
+                            .id("status-label")
+                            .text_size(px(12.))
+                            .text_color(t.muted)
+                            .child(status_text),
+                    ),
+            )
+            .into_any_element()
+    }
+}
