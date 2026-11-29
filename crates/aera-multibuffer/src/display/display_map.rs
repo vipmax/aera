@@ -1,9 +1,10 @@
 use super::display_line::{
-    CodeLineInfo, DisplayLine, ExcerptHeaderInfo, FoldGapInfo, InlineQuoteBlock, InlineQuoteInfo,
+    CodeLineInfo, DisplayLine, ExcerptHeaderInfo, ExpandDirection, ExpandInfo, FoldGapInfo,
+    InlineQuoteBlock, InlineQuoteInfo,
 };
 use crate::multibuffer::{
-    BufferId, BufferPoint, DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer, MultiBufferPoint,
-    MultiBufferRow,
+    Buffer, BufferId, BufferPoint, DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer,
+    MultiBufferPoint, MultiBufferRow,
 };
 use std::ops::Range;
 use std::sync::Arc;
@@ -26,6 +27,14 @@ pub struct BufferLocation {
     pub is_deleted: bool,
 }
 
+/// Logical file-and-line anchor invariant across lazy buffer promotion and excerpt merging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeLineAnchor {
+    pub file_path: Arc<str>,
+    pub is_deleted: bool,
+    pub line_number: usize,
+}
+
 /// Range index representing an excerpt inside the virtual display space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcerptSliceRange {
@@ -39,6 +48,9 @@ pub struct ExcerptSliceRange {
     pub has_header: bool,
     pub has_top_gap: bool,
     pub has_bottom_gap: bool,
+    pub bottom_is_count_known: bool,
+    pub can_expand_up: bool,
+    pub can_expand_down: bool,
     pub code_line_count: usize,
     pub inline_line_count: usize,
 }
@@ -61,7 +73,12 @@ pub enum ResolvedDisplayLine<'a> {
         is_dirty: bool,
     },
     FoldGap {
+        excerpt_index: usize,
         hidden_count: usize,
+        is_count_known: bool,
+        is_top: bool,
+        is_bottom: bool,
+        is_expandable: bool,
     },
     Code {
         diff_kind: DiffLineKind,
@@ -70,6 +87,7 @@ pub enum ResolvedDisplayLine<'a> {
         new_lineno: Option<usize>,
         word_diff_ranges: &'a [Range<usize>],
         language: &'static str,
+        expand_info: Option<ExpandInfo>,
     },
     InlineQuote {
         block_id: u64,
@@ -77,6 +95,128 @@ pub enum ResolvedDisplayLine<'a> {
         line_in_block: usize,
         total_lines: usize,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExcerptGapInfo {
+    top_hidden: usize,
+    bottom_hidden: usize,
+    has_top_gap: bool,
+    has_bottom_gap: bool,
+    bottom_is_count_known: bool,
+    can_expand_up: bool,
+    can_expand_down: bool,
+}
+
+fn excerpt_file_row_range(excerpt: &Excerpt, buffer: &Buffer) -> Range<usize> {
+    if buffer.is_full_file {
+        let base = buffer.start_line_number.saturating_sub(1);
+        (base + excerpt.buffer_range.start)..(base + excerpt.buffer_range.end)
+    } else if let Some(ref hunk) = excerpt.hunk {
+        let start = hunk.new_range.start.saturating_sub(1);
+        let end = start + hunk.editable_line_count();
+        start..end
+    } else {
+        let base = buffer.start_line_number.saturating_sub(1);
+        (base + excerpt.buffer_range.start)..(base + excerpt.buffer_range.end)
+    }
+}
+
+fn compute_excerpt_gaps(
+    multi_buffer: &MultiBuffer,
+    excerpt: &Excerpt,
+    buffer: &Buffer,
+    prev_same_file: Option<(&Excerpt, &Buffer)>,
+    next_same_file: Option<(&Excerpt, &Buffer)>,
+) -> ExcerptGapInfo {
+    let row_range = excerpt_file_row_range(excerpt, buffer);
+    let is_expandable = excerpt.file_status != FileDiffStatus::Deleted
+        && (buffer.is_full_file
+            || buffer
+                .resolve_disk_path(multi_buffer.base_directory.as_deref())
+                .is_some());
+
+    let (top_hidden, has_top_gap, can_expand_up) = if let Some((prev_ex, prev_buf)) = prev_same_file
+    {
+        let prev_range = excerpt_file_row_range(prev_ex, prev_buf);
+        (0, false, is_expandable && row_range.start > prev_range.end)
+    } else {
+        let top = if is_expandable { row_range.start } else { 0 };
+        (
+            top,
+            !excerpt.is_collapsed && top > 0,
+            is_expandable && top > 0,
+        )
+    };
+
+    let (bottom_hidden, bottom_is_count_known, has_bottom_gap, can_expand_down) =
+        if let Some((next_ex, next_buf)) = next_same_file {
+            let next_range = excerpt_file_row_range(next_ex, next_buf);
+            let hidden = next_range.start.saturating_sub(row_range.end);
+            (
+                hidden,
+                true,
+                !excerpt.is_collapsed && hidden > 0,
+                is_expandable && hidden > 0,
+            )
+        } else if !is_expandable {
+            (0, true, false, false)
+        } else if buffer.is_full_file {
+            let total = buffer.start_line_number.saturating_sub(1) + buffer.line_count();
+            let hidden = total.saturating_sub(row_range.end);
+            (
+                hidden,
+                true,
+                !excerpt.is_collapsed && hidden > 0,
+                hidden > 0,
+            )
+        } else if let Some(total) = buffer.disk_file_line_count {
+            let hidden = total.saturating_sub(row_range.end);
+            (
+                hidden,
+                true,
+                !excerpt.is_collapsed && hidden > 0,
+                hidden > 0,
+            )
+        } else if excerpt.file_status == FileDiffStatus::Added {
+            (0, true, false, false)
+        } else {
+            (0, false, !excerpt.is_collapsed, true)
+        };
+
+    ExcerptGapInfo {
+        top_hidden,
+        bottom_hidden,
+        has_top_gap,
+        has_bottom_gap,
+        bottom_is_count_known,
+        can_expand_up,
+        can_expand_down,
+    }
+}
+
+fn expand_info_for_code_offset(loc: &ExcerptSliceRange, code_offset: usize) -> Option<ExpandInfo> {
+    if loc.code_line_count == 0 {
+        return None;
+    }
+    let direction = if loc.code_line_count == 1 {
+        match (loc.can_expand_up, loc.can_expand_down) {
+            (true, true) => Some(ExpandDirection::UpAndDown),
+            (true, false) => Some(ExpandDirection::Up),
+            (false, true) => Some(ExpandDirection::Down),
+            (false, false) => None,
+        }
+    } else if code_offset == 0 && loc.can_expand_up {
+        Some(ExpandDirection::Up)
+    } else if code_offset + 1 == loc.code_line_count && loc.can_expand_down {
+        Some(ExpandDirection::Down)
+    } else {
+        None
+    };
+    direction.map(|direction| ExpandInfo {
+        direction,
+        excerpt_index: loc.excerpt_index,
+    })
 }
 
 enum BodySlot {
@@ -154,6 +294,38 @@ impl DisplayMap {
             return Self::from_shared_with_options(multi_buffer, inline_blocks, self.show_headers);
         }
 
+        let gaps_for_pos = |pos: usize, loc: &ExcerptSliceRange| -> Option<ExcerptGapInfo> {
+            let excerpt = multi_buffer.excerpts.get(loc.excerpt_index)?;
+            let buffer = multi_buffer.buffer(excerpt.buffer_id)?;
+            let prev_same_file = if !loc.is_file_start && pos > 0 {
+                let prev_ex = multi_buffer
+                    .excerpts
+                    .get(self.excerpt_locations[pos - 1].excerpt_index)?;
+                let prev_buf = multi_buffer.buffer(prev_ex.buffer_id)?;
+                Some((prev_ex, prev_buf))
+            } else {
+                None
+            };
+            let next_same_file = if pos + 1 < self.excerpt_locations.len()
+                && !self.excerpt_locations[pos + 1].is_file_start
+            {
+                let next_ex = multi_buffer
+                    .excerpts
+                    .get(self.excerpt_locations[pos + 1].excerpt_index)?;
+                let next_buf = multi_buffer.buffer(next_ex.buffer_id)?;
+                Some((next_ex, next_buf))
+            } else {
+                None
+            };
+            Some(compute_excerpt_gaps(
+                &multi_buffer,
+                excerpt,
+                buffer,
+                prev_same_file,
+                next_same_file,
+            ))
+        };
+
         let mut any_geometry_change = false;
         for pos in 0..self.excerpt_locations.len() {
             let loc = &self.excerpt_locations[pos];
@@ -170,23 +342,23 @@ impl DisplayMap {
                     .excerpts
                     .get(self.excerpt_locations[pos + 1].excerpt_index)
                     .is_some_and(|next_ex| next_ex.buffer_id == edited_buffer_id);
-            if excerpt.buffer_id != edited_buffer_id && !prev_bottom_affected {
+            let next_top_affected = !loc.is_file_start
+                && pos > 0
+                && multi_buffer
+                    .excerpts
+                    .get(self.excerpt_locations[pos - 1].excerpt_index)
+                    .is_some_and(|prev_ex| prev_ex.buffer_id == edited_buffer_id);
+            if excerpt.buffer_id != edited_buffer_id && !prev_bottom_affected && !next_top_affected
+            {
                 continue;
             }
-            let is_last_excerpt_of_file = pos + 1 >= self.excerpt_locations.len()
-                || self.excerpt_locations[pos + 1].is_file_start;
-            let bottom_hidden = if is_last_excerpt_of_file {
-                0
-            } else {
-                let next_ex = &multi_buffer.excerpts[self.excerpt_locations[pos + 1].excerpt_index];
-                next_ex
-                    .buffer_range
-                    .start
-                    .saturating_sub(excerpt.buffer_range.end)
+            let Some(gaps) = gaps_for_pos(pos, loc) else {
+                return Self::from_shared_with_options(
+                    multi_buffer,
+                    inline_blocks,
+                    self.show_headers,
+                );
             };
-            let has_bottom_gap = !excerpt.is_collapsed
-                && !is_last_excerpt_of_file
-                && (excerpt.hunk.is_some() || bottom_hidden > 0);
             let code_count = if excerpt.is_collapsed {
                 0
             } else if let Some(ref hunk) = excerpt.hunk {
@@ -203,8 +375,13 @@ impl DisplayMap {
                     .map(|b| b.height_in_lines.max(1))
                     .sum()
             };
-            if bottom_hidden != loc.bottom_hidden
-                || has_bottom_gap != loc.has_bottom_gap
+            if gaps.top_hidden != loc.top_hidden
+                || gaps.has_top_gap != loc.has_top_gap
+                || gaps.bottom_hidden != loc.bottom_hidden
+                || gaps.has_bottom_gap != loc.has_bottom_gap
+                || gaps.bottom_is_count_known != loc.bottom_is_count_known
+                || gaps.can_expand_up != loc.can_expand_up
+                || gaps.can_expand_down != loc.can_expand_down
                 || excerpt.is_collapsed != loc.is_collapsed
                 || code_count != loc.code_line_count
                 || inline_line_count != loc.inline_line_count
@@ -256,28 +433,28 @@ impl DisplayMap {
                     .excerpts
                     .get(locations[pos + 1].excerpt_index)
                     .is_some_and(|next_ex| next_ex.buffer_id == edited_buffer_id);
+            let next_top_affected = !locations[pos].is_file_start
+                && pos > 0
+                && multi_buffer
+                    .excerpts
+                    .get(locations[pos - 1].excerpt_index)
+                    .is_some_and(|prev_ex| prev_ex.buffer_id == edited_buffer_id);
 
-            if excerpt.buffer_id != edited_buffer_id && !prev_bottom_affected {
+            if excerpt.buffer_id != edited_buffer_id && !prev_bottom_affected && !next_top_affected
+            {
                 continue;
             }
 
             let old_display_len = locations[pos].display_range.len();
             let old_code_len = locations[pos].code_line_count;
 
-            let is_last_excerpt_of_file =
-                pos + 1 >= locations.len() || locations[pos + 1].is_file_start;
-            let bottom_hidden = if is_last_excerpt_of_file {
-                0
-            } else {
-                let next_ex = &multi_buffer.excerpts[locations[pos + 1].excerpt_index];
-                next_ex
-                    .buffer_range
-                    .start
-                    .saturating_sub(excerpt.buffer_range.end)
+            let Some(gaps) = gaps_for_pos(pos, &self.excerpt_locations[pos]) else {
+                return Self::from_shared_with_options(
+                    multi_buffer,
+                    inline_blocks,
+                    self.show_headers,
+                );
             };
-            let has_bottom_gap = !excerpt.is_collapsed
-                && !is_last_excerpt_of_file
-                && (excerpt.hunk.is_some() || bottom_hidden > 0);
             let code_count = if excerpt.is_collapsed {
                 0
             } else if let Some(ref hunk) = excerpt.hunk {
@@ -295,10 +472,10 @@ impl DisplayMap {
                     .sum()
             };
             let total_display_count = usize::from(locations[pos].has_header)
-                + usize::from(locations[pos].has_top_gap)
+                + usize::from(gaps.has_top_gap)
                 + code_count
                 + inline_line_count
-                + usize::from(has_bottom_gap);
+                + usize::from(gaps.has_bottom_gap);
 
             let d_delta = total_display_count as isize - old_display_len as isize;
             let c_delta = code_count as isize - old_code_len as isize;
@@ -306,8 +483,13 @@ impl DisplayMap {
                 any_display_delta = true;
             }
 
-            locations[pos].bottom_hidden = bottom_hidden;
-            locations[pos].has_bottom_gap = has_bottom_gap;
+            locations[pos].top_hidden = gaps.top_hidden;
+            locations[pos].has_top_gap = gaps.has_top_gap;
+            locations[pos].bottom_hidden = gaps.bottom_hidden;
+            locations[pos].has_bottom_gap = gaps.has_bottom_gap;
+            locations[pos].bottom_is_count_known = gaps.bottom_is_count_known;
+            locations[pos].can_expand_up = gaps.can_expand_up;
+            locations[pos].can_expand_down = gaps.can_expand_down;
             locations[pos].is_collapsed = excerpt.is_collapsed;
             locations[pos].code_line_count = code_count;
             locations[pos].inline_line_count = inline_line_count;
@@ -643,6 +825,100 @@ impl DisplayMap {
         false
     }
 
+    /// Captures an invariant `(file_path, is_deleted, line_number)` anchor for a visual code row.
+    pub fn code_line_anchor(&self, display_row: usize) -> Option<CodeLineAnchor> {
+        let (excerpt_index, code_offset) = self.code_anchor_for_display_line(display_row)?;
+        let excerpt = self.multi_buffer.excerpts.get(excerpt_index)?;
+        let buffer = self.multi_buffer.buffer(excerpt.buffer_id)?;
+        if let Some(ref hunk) = excerpt.hunk {
+            let hl = hunk.line(code_offset)?;
+            if hl.kind == DiffLineKind::Deleted {
+                let line_number = hl.old_lineno?;
+                return Some(CodeLineAnchor {
+                    file_path: Arc::clone(&excerpt.file_path),
+                    is_deleted: true,
+                    line_number,
+                });
+            }
+            let fallback_num = buffer.start_line_number.saturating_sub(1)
+                + excerpt.buffer_range.start
+                + hunk.editable_lines_before(code_offset)
+                + 1;
+            let line_number = hl.new_lineno.or(hl.old_lineno).unwrap_or(fallback_num);
+            Some(CodeLineAnchor {
+                file_path: Arc::clone(&excerpt.file_path),
+                is_deleted: false,
+                line_number,
+            })
+        } else {
+            let line_number = buffer.start_line_number.saturating_sub(1)
+                + excerpt.buffer_range.start
+                + code_offset
+                + 1;
+            Some(CodeLineAnchor {
+                file_path: Arc::clone(&excerpt.file_path),
+                is_deleted: false,
+                line_number,
+            })
+        }
+    }
+
+    /// Resolves a [`CodeLineAnchor`] back to `(display_row, excerpt_index, code_offset)`.
+    pub fn resolve_code_line_anchor(
+        &self,
+        anchor: &CodeLineAnchor,
+    ) -> Option<(usize, usize, usize)> {
+        for loc in self.excerpt_locations.iter() {
+            if loc.is_collapsed || loc.code_line_count == 0 {
+                continue;
+            }
+            let excerpt = self.multi_buffer.excerpts.get(loc.excerpt_index)?;
+            if excerpt.file_path != anchor.file_path {
+                continue;
+            }
+            let buffer = self.multi_buffer.buffer(excerpt.buffer_id)?;
+            if let Some(ref hunk) = excerpt.hunk {
+                let in_range = if anchor.is_deleted {
+                    hunk.old_range.contains(&anchor.line_number)
+                } else {
+                    hunk.new_range.contains(&anchor.line_number)
+                };
+                if !in_range {
+                    continue;
+                }
+                let code_offset = hunk.meta().iter().position(|meta| {
+                    if anchor.is_deleted {
+                        meta.kind == DiffLineKind::Deleted
+                            && meta.old_lineno() == Some(anchor.line_number)
+                    } else {
+                        meta.kind != DiffLineKind::Deleted
+                            && meta.new_lineno() == Some(anchor.line_number)
+                    }
+                });
+                if let Some(offset) = code_offset
+                    && let Some(display_row) =
+                        self.display_line_for_code_anchor(loc.excerpt_index, offset)
+                {
+                    return Some((display_row, loc.excerpt_index, offset));
+                }
+            } else if !anchor.is_deleted {
+                let base = buffer.start_line_number.saturating_sub(1);
+                let Some(target_row) = anchor.line_number.checked_sub(base + 1) else {
+                    continue;
+                };
+                if excerpt.buffer_range.contains(&target_row) {
+                    let offset = target_row - excerpt.buffer_range.start;
+                    if let Some(display_row) =
+                        self.display_line_for_code_anchor(loc.excerpt_index, offset)
+                    {
+                        return Some((display_row, loc.excerpt_index, offset));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Rebuilds the prefix-sum virtual range index across excerpts in `O(Excerpts)`.
     pub fn build_locations(multi_buffer: &MultiBuffer) -> Vec<ExcerptSliceRange> {
         Self::build_locations_inner(multi_buffer, &[], true)
@@ -665,6 +941,9 @@ impl DisplayMap {
         let total_valid = valid_excerpts.len();
 
         for (pos, &(excerpt_idx, excerpt)) in valid_excerpts.iter().enumerate() {
+            let Some(buffer) = multi_buffer.buffer(excerpt.buffer_id) else {
+                continue;
+            };
             let is_first_excerpt_of_file = excerpt.is_file_start
                 || pos == 0
                 || valid_excerpts[pos - 1].1.file_path != excerpt.file_path;
@@ -672,23 +951,28 @@ impl DisplayMap {
             let is_last_excerpt_of_file = (pos + 1 == total_valid)
                 || valid_excerpts[pos + 1].1.file_path != excerpt.file_path;
 
-            let top_hidden = 0;
-
-            let bottom_hidden = if is_last_excerpt_of_file {
-                0
+            let prev_same_file = if !is_first_excerpt_of_file && pos > 0 {
+                let prev_ex = valid_excerpts[pos - 1].1;
+                multi_buffer.buffer(prev_ex.buffer_id).map(|b| (prev_ex, b))
             } else {
-                let next_excerpt = valid_excerpts[pos + 1].1;
-                next_excerpt
-                    .buffer_range
-                    .start
-                    .saturating_sub(excerpt.buffer_range.end)
+                None
+            };
+            let next_same_file = if !is_last_excerpt_of_file && pos + 1 < total_valid {
+                let next_ex = valid_excerpts[pos + 1].1;
+                multi_buffer.buffer(next_ex.buffer_id).map(|b| (next_ex, b))
+            } else {
+                None
             };
 
+            let gaps = compute_excerpt_gaps(
+                multi_buffer,
+                excerpt,
+                buffer,
+                prev_same_file,
+                next_same_file,
+            );
+
             let has_header = show_headers && is_first_excerpt_of_file;
-            let has_top_gap = false;
-            let has_bottom_gap = !excerpt.is_collapsed
-                && !is_last_excerpt_of_file
-                && (excerpt.hunk.is_some() || bottom_hidden > 0);
 
             let code_count = if excerpt.is_collapsed {
                 0
@@ -709,10 +993,10 @@ impl DisplayMap {
             };
 
             let total_display_count = usize::from(has_header)
-                + usize::from(has_top_gap)
+                + usize::from(gaps.has_top_gap)
                 + code_count
                 + inline_line_count
-                + usize::from(has_bottom_gap);
+                + usize::from(gaps.has_bottom_gap);
 
             let display_range = running_display_idx..(running_display_idx + total_display_count);
             let code_range = running_mb_row..(running_mb_row + code_count);
@@ -723,11 +1007,14 @@ impl DisplayMap {
                 excerpt_index: excerpt_idx,
                 is_file_start: is_first_excerpt_of_file,
                 is_collapsed: excerpt.is_collapsed,
-                top_hidden,
-                bottom_hidden,
+                top_hidden: gaps.top_hidden,
+                bottom_hidden: gaps.bottom_hidden,
                 has_header,
-                has_top_gap,
-                has_bottom_gap,
+                has_top_gap: gaps.has_top_gap,
+                has_bottom_gap: gaps.has_bottom_gap,
+                bottom_is_count_known: gaps.bottom_is_count_known,
+                can_expand_up: gaps.can_expand_up,
+                can_expand_down: gaps.can_expand_down,
                 code_line_count: code_count,
                 inline_line_count,
             });
@@ -867,7 +1154,12 @@ impl DisplayMap {
             if loc.has_top_gap {
                 if line_idx == cur {
                     return Some(ResolvedDisplayLine::FoldGap {
+                        excerpt_index: loc.excerpt_index,
                         hidden_count: loc.top_hidden,
+                        is_count_known: true,
+                        is_top: true,
+                        is_bottom: false,
+                        is_expandable: loc.can_expand_up,
                     });
                 }
                 cur += 1;
@@ -922,6 +1214,7 @@ impl DisplayMap {
                             new_lineno,
                             word_diff_ranges,
                             language: buffer.language,
+                            expand_info: expand_info_for_code_offset(loc, offset),
                         });
                     }
                 }
@@ -930,7 +1223,12 @@ impl DisplayMap {
 
             if loc.has_bottom_gap && line_idx == cur {
                 return Some(ResolvedDisplayLine::FoldGap {
+                    excerpt_index: loc.excerpt_index,
                     hidden_count: loc.bottom_hidden,
+                    is_count_known: loc.bottom_is_count_known,
+                    is_top: false,
+                    is_bottom: true,
+                    is_expandable: loc.can_expand_down,
                 });
             }
         }
@@ -1059,6 +1357,7 @@ impl DisplayMap {
                         line: DisplayLine::FoldGap(FoldGapInfo {
                             excerpt_index: loc.excerpt_index,
                             hidden_count: loc.top_hidden,
+                            is_count_known: true,
                             is_top: true,
                             is_bottom: false,
                         }),
@@ -1138,8 +1437,9 @@ impl DisplayMap {
                                     text,
                                     word_diff_ranges,
                                     language: buffer.language,
-                                    can_expand_up: loc.top_hidden > 0,
-                                    can_expand_down: loc.has_bottom_gap,
+                                    can_expand_up: loc.can_expand_up,
+                                    can_expand_down: loc.can_expand_down,
+                                    expand_info: expand_info_for_code_offset(loc, offset),
                                 }),
                             });
                         }
@@ -1155,6 +1455,7 @@ impl DisplayMap {
                     line: DisplayLine::FoldGap(FoldGapInfo {
                         excerpt_index: loc.excerpt_index,
                         hidden_count: loc.bottom_hidden,
+                        is_count_known: loc.bottom_is_count_known,
                         is_top: false,
                         is_bottom: true,
                     }),
@@ -1210,9 +1511,12 @@ mod tests {
         assert!(!loc1.has_header);
         assert!(!loc1.has_top_gap);
         assert_eq!(loc1.code_line_count, 2);
-        assert!(!loc1.has_bottom_gap);
+        assert!(loc1.can_expand_up);
+        assert!(loc1.has_bottom_gap);
+        assert_eq!(loc1.bottom_hidden, 2);
+        assert!(loc1.bottom_is_count_known);
 
-        assert_eq!(dm.total_display_lines(), 7);
+        assert_eq!(dm.total_display_lines(), 8);
         assert_eq!(dm.total_code_lines(), 5);
 
         assert!(matches!(
@@ -1462,5 +1766,264 @@ mod tests {
                 (7, "}".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn test_lazy_diff_gap_metadata_and_expand_info() {
+        let dir = std::env::temp_dir().join(format!(
+            "aera-dm-gaps-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("gaps.rs");
+        let content = (1..=20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&file, content).expect("write");
+
+        let mut mb = MultiBuffer::new();
+        mb.base_directory = Some(dir.clone());
+        let mut buf = Buffer::new_lazy_diff("gaps.rs", 2, 4, 1, 1);
+        buf.is_full_file = false;
+        let id = mb.add_buffer(buf);
+
+        // Single-line hunk at line 4 -> UpAndDown; multi-line hunk at lines 10..=12
+        let h1 = Arc::new(DiffHunk::new(
+            4..5,
+            4..5,
+            vec![DiffLine {
+                kind: DiffLineKind::Added,
+                text: "line 4".to_string(),
+                old_lineno: None,
+                new_lineno: Some(4),
+                word_diff_ranges: None,
+            }],
+        ));
+        let h2 = Arc::new(DiffHunk::new(
+            10..13,
+            10..13,
+            vec![
+                DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    text: "old 10".to_string(),
+                    old_lineno: Some(10),
+                    new_lineno: None,
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "line 10".to_string(),
+                    old_lineno: None,
+                    new_lineno: Some(10),
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Unchanged,
+                    text: "line 11".to_string(),
+                    old_lineno: Some(11),
+                    new_lineno: Some(11),
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Unchanged,
+                    text: "line 12".to_string(),
+                    old_lineno: Some(12),
+                    new_lineno: Some(12),
+                    word_diff_ranges: None,
+                },
+            ],
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "gaps.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            Some(h1),
+            true,
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "gaps.rs",
+            FileDiffStatus::Modified,
+            1..4,
+            Some(h2),
+            false,
+        ));
+
+        // Commit-style diff in a MultiBuffer without base_directory -> non-expandable
+        let mut commit_mb = MultiBuffer::new();
+        let commit_hunk = Arc::new(DiffHunk::new(
+            4..5,
+            4..5,
+            vec![DiffLine {
+                kind: DiffLineKind::Added,
+                text: "readonly".to_string(),
+                old_lineno: None,
+                new_lineno: Some(4),
+                word_diff_ranges: None,
+            }],
+        ));
+        let mut commit_buf = Buffer::new_lazy_diff("commit.rs", 1, 1, 1, 0);
+        commit_buf.is_full_file = false;
+        let commit_id = commit_mb.add_buffer(commit_buf);
+        commit_mb.add_excerpt(Excerpt::new(
+            commit_id,
+            "commit.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            Some(commit_hunk),
+            true,
+        ));
+        let commit_dm = DisplayMap::new(commit_mb);
+
+        let dm = DisplayMap::new(mb.clone());
+        let loc0 = &dm.excerpt_locations[0];
+        assert!(loc0.has_top_gap);
+        assert_eq!(loc0.top_hidden, 3);
+        assert!(loc0.has_bottom_gap);
+        assert_eq!(loc0.bottom_hidden, 5); // lines 5..=9
+        assert!(loc0.bottom_is_count_known);
+        assert!(loc0.can_expand_up);
+        assert!(loc0.can_expand_down);
+
+        let loc1 = &dm.excerpt_locations[1];
+        assert!(!loc1.has_top_gap);
+        assert!(loc1.can_expand_up);
+        assert!(loc1.has_bottom_gap);
+        assert!(!loc1.bottom_is_count_known);
+        assert!(loc1.can_expand_down);
+
+        let loc_commit = &commit_dm.excerpt_locations[0];
+        assert!(!loc_commit.has_top_gap);
+        assert!(!loc_commit.has_bottom_gap);
+        assert!(!loc_commit.can_expand_up);
+        assert!(!loc_commit.can_expand_down);
+
+        // Single-line hunk gets UpAndDown
+        assert!(matches!(
+            dm.resolve_display_line(2),
+            Some(ResolvedDisplayLine::Code {
+                expand_info: Some(ExpandInfo {
+                    direction: ExpandDirection::UpAndDown,
+                    excerpt_index: 0,
+                }),
+                ..
+            })
+        ));
+        // Bottom fold gap of loc0 is expandable & known
+        assert!(matches!(
+            dm.resolve_display_line(3),
+            Some(ResolvedDisplayLine::FoldGap {
+                excerpt_index: 0,
+                hidden_count: 5,
+                is_count_known: true,
+                is_expandable: true,
+                ..
+            })
+        ));
+        // Multi-line hunk 1: top row gets Up, middle gets None, last row gets Down
+        assert!(matches!(
+            dm.resolve_display_line(4),
+            Some(ResolvedDisplayLine::Code {
+                expand_info: Some(ExpandInfo {
+                    direction: ExpandDirection::Up,
+                    excerpt_index: 1,
+                }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            dm.resolve_display_line(5),
+            Some(ResolvedDisplayLine::Code {
+                expand_info: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            dm.resolve_display_line(7),
+            Some(ResolvedDisplayLine::Code {
+                expand_info: Some(ExpandInfo {
+                    direction: ExpandDirection::Down,
+                    excerpt_index: 1,
+                }),
+                ..
+            })
+        ));
+
+        // Anchor round-trip across lazy promotion & hunk merge!
+        let del_anchor = dm.code_line_anchor(4).expect("deleted anchor");
+        let add_anchor = dm.code_line_anchor(5).expect("added anchor");
+        assert!(del_anchor.is_deleted && del_anchor.line_number == 10);
+        assert!(!add_anchor.is_deleted && add_anchor.line_number == 10);
+
+        let mut expanded_mb = mb;
+        expanded_mb.expand_excerpt(0, 0, 5);
+        let expanded_dm = DisplayMap::new(expanded_mb);
+        let (del_row, _, _) = expanded_dm
+            .resolve_code_line_anchor(&del_anchor)
+            .expect("del anchor resolves after merge");
+        let (add_row, _, _) = expanded_dm
+            .resolve_code_line_anchor(&add_anchor)
+            .expect("add anchor resolves after merge");
+        assert!(matches!(
+            expanded_dm.resolve_display_line(del_row),
+            Some(ResolvedDisplayLine::Code {
+                text: "old 10",
+                diff_kind: DiffLineKind::Deleted,
+                ..
+            })
+        ));
+        assert!(matches!(
+            expanded_dm.resolve_display_line(add_row),
+            Some(ResolvedDisplayLine::Code {
+                text: "line 10",
+                diff_kind: DiffLineKind::Added,
+                ..
+            })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rebuild_for_edited_buffer_updates_gap_counts() {
+        let mut mb = MultiBuffer::new();
+        let buf = Buffer::from_disk_lines(
+            "edit_gaps.rs",
+            (1..=10).map(|i| format!("l{i}")).collect(),
+            true,
+            None,
+            None,
+        );
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "edit_gaps.rs",
+            FileDiffStatus::Modified,
+            3..6,
+            None,
+            true,
+        ));
+        let dm0 = DisplayMap::new(mb.clone());
+        assert_eq!(dm0.excerpt_locations[0].top_hidden, 3);
+        assert_eq!(dm0.excerpt_locations[0].bottom_hidden, 4);
+
+        let edit = mb
+            .replace_buffer_range(
+                id,
+                BufferPoint::new(4, 0),
+                BufferPoint::new(4, 2),
+                "l5a\nl5b",
+            )
+            .expect("insert line");
+        let _ = edit;
+        let dm1 = dm0.rebuild_for_edited_buffer(Arc::new(mb), id, Vec::new());
+        assert_eq!(dm1.excerpt_locations[0].top_hidden, 3);
+        assert_eq!(dm1.excerpt_locations[0].bottom_hidden, 4);
+        assert_eq!(dm1.excerpt_locations[0].code_line_count, 4);
     }
 }

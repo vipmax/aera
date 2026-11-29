@@ -899,9 +899,15 @@ impl MultiBuffer {
         let start_line_number = buf_arc.start_line_number;
         let has_trailing_nl_fallback = buf_arc.has_trailing_newline;
         let is_lazy_diff = buf_arc.is_lazy_diff();
-        let disk_content = resolved_path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok());
+        let disk_content = match resolved_path.as_deref() {
+            Some(p) => {
+                let Ok(content) = std::fs::read_to_string(p) else {
+                    return false;
+                };
+                Some(content)
+            }
+            None => None,
+        };
 
         let excerpt_indices: Vec<usize> = self
             .excerpts
@@ -1358,13 +1364,52 @@ impl MultiBuffer {
         }
 
         let buffer_id = self.excerpts[excerpt_idx].buffer_id;
-        if self.buffer(buffer_id).is_some_and(|b| !b.is_full_file) {
-            let _ = self.promote_buffer_to_full_file(buffer_id);
+        let base_dir = self.base_directory.as_deref();
+        let (was_full, has_disk_backing) = match self.buffer(buffer_id) {
+            Some(b) => (
+                b.is_full_file,
+                b.is_full_file || b.resolve_disk_path(base_dir).is_some(),
+            ),
+            None => return (0, 0),
+        };
+        if !has_disk_backing {
+            return (0, 0);
         }
+        if !was_full && !self.promote_buffer_to_full_file(buffer_id) {
+            return (0, 0);
+        }
+        let did_promote = !was_full;
+        let excerpts_before = self.excerpts.len();
         let Some(buf_arc) = self.buffers.get(&buffer_id) else {
             return (0, 0);
         };
         let buf_line_count = buf_arc.line_count();
+
+        let cur_range = self.excerpts[excerpt_idx].buffer_range.clone();
+        let cur_collapsed = self.excerpts[excerpt_idx].is_collapsed;
+        let cur_file_path = Arc::clone(&self.excerpts[excerpt_idx].file_path);
+        let min_row = excerpt_idx
+            .checked_sub(1)
+            .and_then(|pi| self.excerpts.get(pi))
+            .filter(|prev| {
+                prev.buffer_id == buffer_id
+                    && prev.file_path == cur_file_path
+                    && prev.is_collapsed == cur_collapsed
+                    && prev.buffer_range.end <= cur_range.start
+            })
+            .map_or(0, |prev| prev.buffer_range.end);
+        let max_row = self
+            .excerpts
+            .get(excerpt_idx + 1)
+            .filter(|next| {
+                next.buffer_id == buffer_id
+                    && next.file_path == cur_file_path
+                    && next.is_collapsed == cur_collapsed
+                    && next.buffer_range.start >= cur_range.end
+            })
+            .map_or(buf_line_count, |next| {
+                next.buffer_range.start.min(buf_line_count)
+            });
 
         let mut added_up = 0;
         let mut added_down = 0;
@@ -1374,7 +1419,7 @@ impl MultiBuffer {
         };
         if up > 0 {
             let old_lower = excerpt.buffer_range.start;
-            added_up = excerpt.expand_up(up, 0);
+            added_up = excerpt.expand_up(up, min_row);
             let new_lower = excerpt.buffer_range.start;
             if added_up > 0
                 && let Some(ref mut hunk_arc) = excerpt.hunk
@@ -1398,7 +1443,7 @@ impl MultiBuffer {
         }
         if down > 0 {
             let old_upper = excerpt.buffer_range.end;
-            added_down = excerpt.expand_down(down, buf_line_count);
+            added_down = excerpt.expand_down(down, max_row);
             let new_upper = excerpt.buffer_range.end;
             if added_down > 0
                 && let Some(ref mut hunk_arc) = excerpt.hunk
@@ -1422,24 +1467,84 @@ impl MultiBuffer {
         }
 
         self.merge_adjacent_excerpts();
-        self.version = self.version.wrapping_add(1);
+        let did_merge = self.excerpts.len() != excerpts_before;
+        if did_promote || added_up > 0 || added_down > 0 || did_merge {
+            self.version = self.version.wrapping_add(1);
+        }
         (added_up, added_down)
     }
 
-    /// Fully expands excerpt to cover the entire buffer.
+    /// Fully expands excerpt (and any sibling excerpts of the same file buffer) to cover the entire buffer.
     pub fn expand_excerpt_all(&mut self, excerpt_idx: usize) -> (usize, usize) {
         if excerpt_idx >= self.excerpts.len() {
             return (0, 0);
         }
 
         let buffer_id = self.excerpts[excerpt_idx].buffer_id;
-        if self.buffer(buffer_id).is_some_and(|b| !b.is_full_file) {
-            let _ = self.promote_buffer_to_full_file(buffer_id);
+        let is_collapsed = self.excerpts[excerpt_idx].is_collapsed;
+        let base_dir = self.base_directory.as_deref();
+        let (was_full, has_disk_backing) = match self.buffer(buffer_id) {
+            Some(b) => (
+                b.is_full_file,
+                b.is_full_file || b.resolve_disk_path(base_dir).is_some(),
+            ),
+            None => return (0, 0),
+        };
+        if !has_disk_backing {
+            return (0, 0);
+        }
+        let start_version = self.version;
+        if !was_full && !self.promote_buffer_to_full_file(buffer_id) {
+            return (0, 0);
+        }
+        let did_promote = !was_full;
+
+        let buf_line_count = self.buffer(buffer_id).map_or(0, Buffer::line_count);
+        if buf_line_count == 0 {
+            return (0, 0);
+        }
+
+        if !is_collapsed {
+            let mut total_up = 0usize;
+            let mut total_down = 0usize;
+            while let Some(first_pos) = self
+                .excerpts
+                .iter()
+                .position(|ex| ex.buffer_id == buffer_id && !ex.is_collapsed)
+            {
+                let next_start = self
+                    .excerpts
+                    .get(first_pos + 1)
+                    .filter(|ex| ex.buffer_id == buffer_id && !ex.is_collapsed)
+                    .map(|ex| ex.buffer_range.start);
+                if let Some(next_s) = next_start {
+                    let cur_end = self.excerpts[first_pos].buffer_range.end;
+                    if next_s > cur_end {
+                        let (_, d) = self.expand_excerpt(first_pos, 0, next_s - cur_end);
+                        total_down += d;
+                        continue;
+                    }
+                    let before = self.excerpts.len();
+                    self.merge_adjacent_excerpts();
+                    if self.excerpts.len() < before {
+                        continue;
+                    }
+                    break;
+                }
+                let up = self.excerpts[first_pos].buffer_range.start;
+                let down = buf_line_count.saturating_sub(self.excerpts[first_pos].buffer_range.end);
+                let (u, d) = self.expand_excerpt(first_pos, up, down);
+                total_up += u;
+                total_down += d;
+                break;
+            }
+            if did_promote && self.version == start_version {
+                self.version = self.version.wrapping_add(1);
+            }
+            return (total_up, total_down);
         }
 
         let excerpt = &self.excerpts[excerpt_idx];
-        let buf_line_count = self.buffer(excerpt.buffer_id).map_or(0, Buffer::line_count);
-
         let up = excerpt.buffer_range.start;
         let down = buf_line_count.saturating_sub(excerpt.buffer_range.end);
         self.expand_excerpt(excerpt_idx, up, down)
@@ -2239,5 +2344,261 @@ mod tests {
             elapsed < Duration::from_millis(50),
             "10k-excerpt CoW edit took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn expand_excerpt_clamps_sibling_boundary_and_merges_without_overlap() {
+        let mut mb = MultiBuffer::new();
+        let buf = Buffer::new(
+            "clamp.rs",
+            (1..=12).map(|i| format!("line {i}")).collect(),
+            1,
+            0,
+            0,
+        );
+        let id = mb.add_buffer(buf);
+        // Hunk 1 at lines 2..3 (0-based 1..2), Hunk 2 at lines 6..7 (0-based 5..6): gap = 3 lines (3,4,5)
+        let h1 = Arc::new(DiffHunk::new(
+            2..3,
+            2..3,
+            vec![DiffLine {
+                kind: DiffLineKind::Added,
+                text: "line 2".into(),
+                old_lineno: None,
+                new_lineno: Some(2),
+                word_diff_ranges: None,
+            }],
+        ));
+        let h2 = Arc::new(DiffHunk::new(
+            6..7,
+            6..7,
+            vec![DiffLine {
+                kind: DiffLineKind::Added,
+                text: "line 6".into(),
+                old_lineno: None,
+                new_lineno: Some(6),
+                word_diff_ranges: None,
+            }],
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "clamp.rs",
+            FileDiffStatus::Modified,
+            1..2,
+            Some(h1),
+            true,
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "clamp.rs",
+            FileDiffStatus::Modified,
+            5..6,
+            Some(h2),
+            false,
+        ));
+
+        // Request expanding down by 5 across a 3-line gap: must clamp to 3 and merge cleanly without overlap.
+        let (up, down) = mb.expand_excerpt(0, 0, 5);
+        assert_eq!((up, down), (0, 3));
+        assert_eq!(mb.excerpts.len(), 1);
+        assert_eq!(mb.excerpts[0].buffer_range, 1..6);
+        let hunk = mb.excerpts[0].hunk.as_ref().expect("merged hunk");
+        let texts: Vec<&str> = hunk.lines().map(|l| l.text).collect();
+        assert_eq!(
+            texts,
+            vec!["line 2", "line 3", "line 4", "line 5", "line 6"]
+        );
+    }
+
+    #[test]
+    fn expand_excerpt_all_collapses_three_hunks_to_full_buffer() {
+        let dir = std::env::temp_dir().join(format!(
+            "aera-expand-all-3hunks-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("three.rs");
+        let content = (1..=20)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&file, content).expect("write file");
+
+        let mut mb = MultiBuffer::new();
+        mb.base_directory = Some(dir.clone());
+        let mk_hunk = |line: usize| {
+            Arc::new(DiffHunk::new(
+                line..(line + 1),
+                line..(line + 1),
+                vec![
+                    DiffLine {
+                        kind: DiffLineKind::Deleted,
+                        text: format!("old {line}"),
+                        old_lineno: Some(line),
+                        new_lineno: None,
+                        word_diff_ranges: None,
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        text: format!("row {line}"),
+                        old_lineno: None,
+                        new_lineno: Some(line),
+                        word_diff_ranges: None,
+                    },
+                ],
+            ))
+        };
+        let mut buf = Buffer::new_lazy_diff("three.rs", 3, 6, 3, 3);
+        buf.is_full_file = false;
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "three.rs",
+            FileDiffStatus::Modified,
+            0..2,
+            Some(mk_hunk(3)),
+            true,
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "three.rs",
+            FileDiffStatus::Modified,
+            2..4,
+            Some(mk_hunk(9)),
+            false,
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "three.rs",
+            FileDiffStatus::Modified,
+            4..6,
+            Some(mk_hunk(17)),
+            false,
+        ));
+
+        mb.expand_excerpt_all(1);
+        assert_eq!(mb.excerpts.len(), 1);
+        assert_eq!(mb.excerpts[0].buffer_range, 0..20);
+        let merged = mb.excerpts[0].hunk.as_ref().expect("merged hunk");
+        assert_eq!(merged.editable_line_count(), 20);
+        assert_eq!(merged.line_count(), 23);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_excerpt_noop_on_unpromoted_buffer_without_disk_backing() {
+        let mut mb = MultiBuffer::new();
+        let hunk = Arc::new(DiffHunk::new(
+            5..6,
+            5..6,
+            vec![DiffLine {
+                kind: DiffLineKind::Unchanged,
+                text: "ctx".to_string(),
+                old_lineno: Some(5),
+                new_lineno: Some(5),
+                word_diff_ranges: None,
+            }],
+        ));
+        let buf = Buffer::new_lazy_diff("commit.rs", 1, 1, 0, 0);
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "commit.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            Some(hunk),
+            true,
+        ));
+        let v0 = mb.version;
+        assert_eq!(mb.expand_excerpt(0, 5, 5), (0, 0));
+        assert_eq!(mb.expand_excerpt_all(0), (0, 0));
+        assert_eq!(mb.version, v0);
+        assert!(!mb.buffer(id).expect("buf").is_full_file);
+    }
+
+    #[test]
+    fn failed_disk_read_during_promotion_preserves_lazy_hunks_and_fold_gaps() {
+        let dir = std::env::temp_dir().join(format!(
+            "aera-promote-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let non_utf8_path = dir.join("binary.rs");
+        std::fs::write(&non_utf8_path, [0xff_u8, 0xfe_u8, 0x00_u8]).expect("write bytes");
+
+        for rel_path in ["missing.rs", "binary.rs"] {
+            let mut mb = MultiBuffer::new();
+            mb.base_directory = Some(dir.clone());
+            let mut buf = Buffer::new_lazy_diff(rel_path, 1, 2, 0, 0);
+            buf.is_full_file = false;
+            buf.disk_file_line_count = Some(20);
+            let id = mb.add_buffer(buf);
+
+            let mk_hunk = |line: usize| {
+                Arc::new(DiffHunk::new(
+                    line..(line + 1),
+                    line..(line + 1),
+                    vec![DiffLine {
+                        kind: DiffLineKind::Unchanged,
+                        text: format!("line {line}"),
+                        old_lineno: Some(line),
+                        new_lineno: Some(line),
+                        word_diff_ranges: None,
+                    }],
+                ))
+            };
+
+            mb.add_excerpt(Excerpt::new(
+                id,
+                rel_path,
+                FileDiffStatus::Modified,
+                0..1,
+                Some(mk_hunk(1)),
+                false,
+            ));
+            mb.add_excerpt(Excerpt::new(
+                id,
+                rel_path,
+                FileDiffStatus::Modified,
+                1..2,
+                Some(mk_hunk(10)),
+                false,
+            ));
+
+            let v0 = mb.version;
+            assert!(!mb.promote_buffer_to_full_file(id));
+            assert_eq!(mb.expand_excerpt(0, 5, 5), (0, 0));
+            assert_eq!(mb.expand_excerpt_all(0), (0, 0));
+            assert_eq!(mb.version, v0);
+            assert!(!mb.buffer(id).expect("buf").is_full_file);
+            assert_eq!(mb.excerpts[0].buffer_range, 0..1);
+            assert_eq!(mb.excerpts[1].buffer_range, 1..2);
+
+            let dm = crate::display::DisplayMap::from_shared(Arc::new(mb));
+            let fold_gaps: Vec<_> = dm
+                .visible_lines(0..dm.total_display_lines())
+                .into_iter()
+                .filter_map(|item| match item.line {
+                    crate::display::DisplayLine::FoldGap(gap) => Some(gap),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                fold_gaps.iter().any(|g| g.excerpt_index == 0
+                    && !g.is_top
+                    && g.is_bottom
+                    && g.hidden_count == 8),
+                "expected inter-hunk fold gap to remain intact for {rel_path}: {fold_gaps:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

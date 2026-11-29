@@ -2444,6 +2444,7 @@ impl ChatView {
                     }
                     aera_multibuffer::MultiBufferEvent::CloseFileRequested(_)
                     | aera_multibuffer::MultiBufferEvent::Edited { .. }
+                    | aera_multibuffer::MultiBufferEvent::ExcerptExpanded
                     | aera_multibuffer::MultiBufferEvent::SaveRequested => {}
                     aera_multibuffer::MultiBufferEvent::PreviewMarkdownRequested(path) => {
                         cx.emit(crate::chat_view::PreviewMarkdownRequested { path: path.clone() });

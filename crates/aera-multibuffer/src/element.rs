@@ -1,4 +1,4 @@
-use crate::display::{DisplayMap, ResolvedDisplayLine};
+use crate::display::{DisplayMap, ExpandDirection, ExpandInfo, ResolvedDisplayLine};
 use crate::multibuffer::{DiffLineKind, FileDiffStatus};
 use crate::syntax::{SyntaxHighlighter, TokenType};
 use crate::theme::MultiBufferTheme;
@@ -145,6 +145,7 @@ pub enum CachedLine {
         indicator: Option<gpui::Hsla>,
         gutter: Option<ShapedLine>,
         text: ShapedLine,
+        expand_info: Option<ExpandInfo>,
     },
 }
 
@@ -435,10 +436,8 @@ impl Element for MultiBufferElement {
         let hitbox = &prepaint_state.hitbox;
         let line_height = self.theme.line_height;
         let total_lines = self.display_map.total_display_lines();
-        let total_content_h = self
-            .display_map
-            .total_height(line_height, HEADER_HEIGHT)
-            .max(1.0);
+        let exact_content_h = self.display_map.total_height(line_height, HEADER_HEIGHT);
+        let total_content_h = exact_content_h.max(1.0);
         let raw_viewport_h = f64::from(f32::from(bounds.size.height));
         let viewport_h = if raw_viewport_h.is_finite() {
             raw_viewport_h.max(0.0)
@@ -532,11 +531,8 @@ impl Element for MultiBufferElement {
 
             // Otherwise check regular visible line under cursor
             if rel_y >= 0.0 {
-                let line_idx = click_dm.line_at_y(
-                    current_scroll + f64::from(rel_y),
-                    line_height,
-                    HEADER_HEIGHT,
-                );
+                let abs_y = current_scroll + f64::from(rel_y);
+                let line_idx = click_dm.line_at_y(abs_y, line_height, HEADER_HEIGHT);
                 if let Some(loc_idx) = click_dm.excerpt_index_for_display_line(line_idx)
                     && let Some(loc) = click_dm.excerpt_locations.get(loc_idx)
                     && loc.has_header
@@ -559,6 +555,31 @@ impl Element for MultiBufferElement {
                     });
                     cx.stop_propagation();
                     return;
+                }
+
+                if abs_y < exact_content_h {
+                    let rel_x = f32::from(event.position.x - bounds.origin.x);
+                    let full_expand = event.modifiers.shift || event.modifiers.alt;
+                    if let Some(ResolvedDisplayLine::Code {
+                        expand_info: Some(expand_info),
+                        ..
+                    }) = click_dm.resolve_display_line(line_idx)
+                        && (0.0..=24.0).contains(&rel_x)
+                    {
+                        let line_top = click_dm.y_for_line(line_idx, line_height, HEADER_HEIGHT);
+                        let is_up_half = (abs_y - line_top) < f64::from(line_height) * 0.5;
+                        view_click.update(cx, |this, cx| {
+                            this.expand_from_gutter(
+                                line_idx,
+                                expand_info,
+                                is_up_half,
+                                full_expand,
+                                cx,
+                            );
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
             }
 
@@ -768,13 +789,31 @@ impl Element for MultiBufferElement {
 
         let view_header_hover = self.view.clone();
         let hover_dm = self.display_map.clone();
+        let slot_bounds_for_hover: Vec<Bounds<Pixels>> =
+            prepaint_state.slots.iter().map(|s| s.bounds).collect();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
             if phase != DispatchPhase::Bubble {
                 return;
             }
-            let (hovered_close, hovered_preview) = if bounds.contains(&event.position) {
-                let current_scroll = view_header_hover.read(cx).current_scroll_y;
-                match hit_test_header_action_button(
+            let (current_scroll, is_selecting, is_dragging_sb) = {
+                let v = view_header_hover.read(cx);
+                (v.current_scroll_y, v.is_selecting, v.is_dragging_scrollbar)
+            };
+            let scrollbar_x =
+                bounds.origin.x + bounds.size.width - px(SCROLLBAR_WIDTH + SCROLLBAR_PADDING_RIGHT);
+            let in_scrollbar = total_content_h > viewport_h && event.position.x >= scrollbar_x;
+            let in_slot = slot_bounds_for_hover
+                .iter()
+                .any(|b| b.contains(&event.position));
+
+            let (hovered_close, hovered_preview, hovered_expand) = if bounds
+                .contains(&event.position)
+                && !is_selecting
+                && !is_dragging_sb
+                && !in_scrollbar
+                && !in_slot
+            {
+                let (hc, hp) = match hit_test_header_action_button(
                     event.position,
                     bounds,
                     current_scroll,
@@ -784,18 +823,54 @@ impl Element for MultiBufferElement {
                     Some((HeaderAction::Close, file)) => (Some(file), None),
                     Some((HeaderAction::Preview, file)) => (None, Some(file)),
                     None => (None, None),
+                };
+                if hc.is_some() || hp.is_some() {
+                    (hc, hp, None)
+                } else {
+                    let rel_y = f32::from(event.position.y - bounds.origin.y);
+                    let rel_x = f32::from(event.position.x - bounds.origin.x);
+                    let in_sticky = sticky_header_state(&hover_dm, current_scroll, line_height)
+                        .is_some_and(|(_, sticky_offset_y)| {
+                            rel_y >= sticky_offset_y && rel_y < sticky_offset_y + HEADER_HEIGHT
+                        });
+                    let abs_y = current_scroll + f64::from(rel_y);
+                    if !in_sticky && rel_y >= 0.0 && abs_y < exact_content_h {
+                        let line_idx = hover_dm.line_at_y(abs_y, line_height, HEADER_HEIGHT);
+                        if matches!(
+                            hover_dm.resolve_display_line(line_idx),
+                            Some(ResolvedDisplayLine::Code {
+                                expand_info: Some(_),
+                                ..
+                            })
+                        ) && (0.0..=24.0).contains(&rel_x)
+                        {
+                            (None, None, Some(line_idx))
+                        } else {
+                            (None, None, None)
+                        }
+                    } else {
+                        (None, None, None)
+                    }
                 }
             } else {
-                (None, None)
+                (None, None, None)
             };
-            let (prev_close, prev_preview) = {
+            let (prev_close, prev_preview, prev_expand) = {
                 let v = view_header_hover.read(cx);
-                (v.hovered_close_file.clone(), v.hovered_preview_file.clone())
+                (
+                    v.hovered_close_file.clone(),
+                    v.hovered_preview_file.clone(),
+                    v.hovered_expand_line,
+                )
             };
-            if prev_close != hovered_close || prev_preview != hovered_preview {
+            if prev_close != hovered_close
+                || prev_preview != hovered_preview
+                || prev_expand != hovered_expand
+            {
                 view_header_hover.update(cx, |this, cx| {
                     this.hovered_close_file = hovered_close;
                     this.hovered_preview_file = hovered_preview;
+                    this.hovered_expand_line = hovered_expand;
                     cx.notify();
                 });
             }
@@ -1099,6 +1174,7 @@ impl Element for MultiBufferElement {
             cursor_visible,
             hovered_close_file,
             hovered_preview_file,
+            hovered_expand_line,
             search_matches,
             current_match,
             quote_highlights,
@@ -1123,6 +1199,7 @@ impl Element for MultiBufferElement {
                 v.cursor_visible,
                 v.hovered_close_file.clone(),
                 v.hovered_preview_file.clone(),
+                v.hovered_expand_line,
                 matches,
                 current,
                 qh,
@@ -1241,6 +1318,7 @@ impl Element for MultiBufferElement {
                         new_lineno,
                         word_diff_ranges,
                         language,
+                        expand_info,
                     } => {
                         let bg = match diff_kind {
                             DiffLineKind::Added => Some(theme.bg_line_added.into()),
@@ -1317,6 +1395,7 @@ impl Element for MultiBufferElement {
                             indicator,
                             gutter: Some(gutter_shaped),
                             text: text_shaped,
+                            expand_info,
                         }
                     }
                 };
@@ -1401,6 +1480,7 @@ impl Element for MultiBufferElement {
                         indicator,
                         gutter,
                         text,
+                        expand_info,
                     } => {
                         max_visible_code_w =
                             max_visible_code_w.max(f64::from(f32::from(text.width)));
@@ -1599,9 +1679,39 @@ impl Element for MultiBufferElement {
                             );
                             window.paint_quad(fill(ind_bounds, *ind_color));
                         }
+                        if let Some(exp) = expand_info {
+                            let is_hovered = hovered_expand_line == Some(line_idx);
+                            let pill_size = px(16.0);
+                            let pill_x = row_bounds.origin.x + px(3.5);
+                            if is_hovered {
+                                let pill_y = exact_top + (line_h - pill_size) * 0.5;
+                                let mut pill_bg: gpui::Hsla = theme.fg_muted.into();
+                                pill_bg.a = 0.14;
+                                let mut pill_border: gpui::Hsla = theme.fg_muted.into();
+                                pill_border.a = 0.25;
+                                let mut pill = fill(
+                                    Bounds::new(point(pill_x, pill_y), size(pill_size, pill_size)),
+                                    pill_bg,
+                                );
+                                pill.corner_radii = (4.0).into();
+                                pill.border_widths = gpui::Edges::all(px(0.5));
+                                pill.border_color = pill_border;
+                                window.paint_quad(pill);
+                            }
+                            let icon_color: gpui::Hsla = if is_hovered {
+                                theme.fg_primary.into()
+                            } else {
+                                let mut c: gpui::Hsla = theme.fg_muted.into();
+                                c.a *= 0.78;
+                                c
+                            };
+                            let icon_center =
+                                point(pill_x + pill_size * 0.5, exact_top + line_h * 0.5);
+                            paint_expand_icon(icon_center, exp.direction, icon_color, window);
+                        }
                         if let Some(gutter_shaped) = gutter {
                             let _ = gutter_shaped.paint(
-                                point(row_bounds.origin.x + px(18.0), exact_top),
+                                point(row_bounds.origin.x + px(20.0), exact_top),
                                 line_h,
                                 TextAlign::Left,
                                 None,
@@ -2397,6 +2507,46 @@ fn paint_chevron(
     }
 }
 
+fn paint_expand_icon(
+    center: Point<Pixels>,
+    direction: ExpandDirection,
+    color: gpui::Hsla,
+    window: &mut Window,
+) {
+    let mut builder = PathBuilder::stroke(px(1.35));
+    match direction {
+        ExpandDirection::Up => {
+            builder.move_to(point(center.x - px(4.0), center.y - px(5.0)));
+            builder.line_to(point(center.x + px(4.0), center.y - px(5.0)));
+            builder.move_to(point(center.x, center.y + px(4.6)));
+            builder.line_to(point(center.x, center.y - px(2.2)));
+            builder.move_to(point(center.x - px(3.5), center.y + px(1.3)));
+            builder.line_to(point(center.x, center.y - px(2.2)));
+            builder.line_to(point(center.x + px(3.5), center.y + px(1.3)));
+        }
+        ExpandDirection::Down => {
+            builder.move_to(point(center.x - px(4.0), center.y + px(5.0)));
+            builder.line_to(point(center.x + px(4.0), center.y + px(5.0)));
+            builder.move_to(point(center.x, center.y - px(4.6)));
+            builder.line_to(point(center.x, center.y + px(2.2)));
+            builder.move_to(point(center.x - px(3.5), center.y - px(1.3)));
+            builder.line_to(point(center.x, center.y + px(2.2)));
+            builder.line_to(point(center.x + px(3.5), center.y - px(1.3)));
+        }
+        ExpandDirection::UpAndDown => {
+            builder.move_to(point(center.x - px(3.5), center.y - px(1.6)));
+            builder.line_to(point(center.x, center.y - px(5.1)));
+            builder.line_to(point(center.x + px(3.5), center.y - px(1.6)));
+            builder.move_to(point(center.x - px(3.5), center.y + px(1.6)));
+            builder.line_to(point(center.x, center.y + px(5.1)));
+            builder.line_to(point(center.x + px(3.5), center.y + px(1.6)));
+        }
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hit_test_code_position(
     pos: Point<Pixels>,
@@ -2531,7 +2681,7 @@ fn shape_code_text(
     )
 }
 
-fn clamp_finite_f64(value: f64, min: f64, max: f64) -> f64 {
+pub(crate) fn clamp_finite_f64(value: f64, min: f64, max: f64) -> f64 {
     let lo = if min.is_finite() { min } else { 0.0 };
     let hi = if max.is_finite() { max.max(lo) } else { lo };
     if value.is_finite() {

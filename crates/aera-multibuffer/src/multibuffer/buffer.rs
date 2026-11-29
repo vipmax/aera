@@ -868,6 +868,7 @@ pub struct Buffer {
     pub has_trailing_newline: bool,
     pub full_disk_path: Option<PathBuf>,
     pub last_saved_line_count: usize,
+    pub disk_file_line_count: Option<usize>,
     pub saved_disk_state: Option<FileDiskState>,
 }
 
@@ -899,6 +900,7 @@ impl Buffer {
             has_trailing_newline: false,
             full_disk_path: None,
             last_saved_line_count: line_count,
+            disk_file_line_count: None,
             saved_disk_state: None,
         }
     }
@@ -928,6 +930,7 @@ impl Buffer {
             has_trailing_newline: false,
             full_disk_path: None,
             last_saved_line_count: line_count,
+            disk_file_line_count: None,
             saved_disk_state: None,
         }
     }
@@ -976,6 +979,7 @@ impl Buffer {
             has_trailing_newline,
             full_disk_path,
             last_saved_line_count: line_count,
+            disk_file_line_count: Some(line_count),
             saved_disk_state,
         }
     }
@@ -1002,6 +1006,7 @@ impl Buffer {
             has_trailing_newline,
             full_disk_path: None,
             last_saved_line_count: line_count,
+            disk_file_line_count: None,
             saved_disk_state: None,
         }
     }
@@ -1232,6 +1237,9 @@ impl Buffer {
             BufferStorage::Chunked(chunks) => chunks.replace_range(s, e, &normalized_rep),
         };
         self.is_dirty = true;
+        if self.disk_file_line_count.is_some() {
+            self.disk_file_line_count = Some(self.line_count());
+        }
         self.version = self.version.wrapping_add(1);
         result
     }
@@ -1251,6 +1259,7 @@ impl Buffer {
         self.has_trailing_newline = has_trailing_newline;
         self.start_line_number = 1;
         self.last_saved_line_count = count;
+        self.disk_file_line_count = Some(count);
         if full_disk_path.is_some() {
             self.full_disk_path = full_disk_path;
         }
@@ -1280,6 +1289,9 @@ impl Buffer {
     pub fn mark_saved(&mut self, disk_state: Option<FileDiskState>) {
         self.is_dirty = false;
         self.last_saved_line_count = self.line_count();
+        if self.is_full_file {
+            self.disk_file_line_count = Some(self.last_saved_line_count);
+        }
         self.saved_disk_state = disk_state;
         self.version = self.version.wrapping_add(1);
     }

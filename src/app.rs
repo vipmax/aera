@@ -1361,6 +1361,29 @@ impl AeraApp {
         cx.notify();
     }
 
+    fn handle_editor_expanded(
+        &mut self,
+        source_editor: &Entity<MultiBufferView>,
+        cx: &mut Context<Self>,
+    ) {
+        let source_dm = source_editor.read(cx).display_map.clone();
+        self.multi_buffer = source_dm.multi_buffer.clone();
+        self.display_map = if source_dm.inline_blocks.is_empty() && source_dm.show_headers {
+            source_dm
+        } else {
+            Arc::new(source_dm.with_inline_blocks(Vec::new()))
+        };
+        for editor in self.editor_panels.iter().flatten() {
+            if editor != source_editor {
+                let dm = self.display_map.clone();
+                editor.update(cx, |view, cx| {
+                    view.update_display_map_preserving_state(dm, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
     fn apply_repo_snapshot(
         &mut self,
         snapshot: crate::git::GitRepoSnapshot,
@@ -1709,6 +1732,9 @@ impl AeraApp {
                 }
                 MultiBufferEvent::Edited { edited_paths, .. } => {
                     this.handle_editor_edited(&mb_ent, edited_paths, cx);
+                }
+                MultiBufferEvent::ExcerptExpanded => {
+                    this.handle_editor_expanded(&mb_ent, cx);
                 }
                 MultiBufferEvent::SaveRequested => {
                     this.flush_dirty_saves(cx);
@@ -4113,6 +4139,7 @@ impl AeraApp {
                 }
                 MultiBufferEvent::CloseFileRequested(_)
                 | MultiBufferEvent::Edited { .. }
+                | MultiBufferEvent::ExcerptExpanded
                 | MultiBufferEvent::SaveRequested => {}
             })
             .detach();
@@ -5446,6 +5473,7 @@ impl AeraApp {
                     }
                     MultiBufferEvent::CloseFileRequested(_)
                     | MultiBufferEvent::Edited { .. }
+                    | MultiBufferEvent::ExcerptExpanded
                     | MultiBufferEvent::SaveRequested => {}
                 })
                 .detach();
@@ -8890,5 +8918,111 @@ mod tests {
             max_key < Duration::from_millis(10),
             "keystroke {worst_key:?} at start of bun MultiBuffer exceeded 10ms budget: {max_key:?} (note: run with --release for <10ms budget)"
         );
+    }
+
+    #[gpui::test]
+    fn two_editor_panels_sync_lazy_excerpt_expansion_across_panels(cx: &mut gpui::TestAppContext) {
+        use super::{AeraApp, PanelContent, PanelId, init};
+        use aera_multibuffer::{Buffer, DiffHunk, DiffLine, DiffLineKind, Excerpt, FileDiffStatus};
+        use std::sync::Arc;
+
+        cx.update(init);
+
+        let dir = std::env::temp_dir().join(format!(
+            "aera-app-expand-sync-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("lazy_sync.rs");
+        let content = (1..=20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&file, content).expect("write lazy_sync.rs");
+
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+            let mb = Arc::make_mut(&mut app.multi_buffer);
+            mb.base_directory = Some(dir.clone());
+            let hunk = Arc::new(DiffHunk::new(
+                10..11,
+                10..11,
+                vec![DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "line 10".to_string(),
+                    old_lineno: None,
+                    new_lineno: Some(10),
+                    word_diff_ranges: None,
+                }],
+            ));
+            let mut buf = Buffer::new_lazy_diff("lazy_sync.rs", 1, 1, 1, 0);
+            buf.is_full_file = false;
+            let id = mb.add_buffer(buf);
+            mb.add_excerpt(Excerpt::new(
+                id,
+                "lazy_sync.rs",
+                FileDiffStatus::Modified,
+                0..1,
+                Some(hunk),
+                true,
+            ));
+            app.refresh_display_map(cx);
+            app.workspace
+                .select_content(PanelId::Center, PanelContent::Editor);
+            app.workspace
+                .select_content(PanelId::Right, PanelContent::Editor);
+            if !app.workspace.panel(PanelId::Center).visible {
+                app.workspace.toggle(PanelId::Center);
+            }
+            if !app.workspace.panel(PanelId::Right).visible {
+                app.workspace.toggle(PanelId::Right);
+            }
+            let center_editor = app.create_editor_entity(cx);
+            let right_editor = app.create_editor_entity(cx);
+            app.editor_panels[PanelId::Center.index()] = Some(center_editor);
+            app.editor_panels[PanelId::Right.index()] = Some(right_editor);
+            app
+        });
+        cx.run_until_parked();
+
+        let (center_editor, right_editor) = app.read_with(cx, |app, _| {
+            (
+                app.editor_panels[PanelId::Center.index()]
+                    .clone()
+                    .expect("center"),
+                app.editor_panels[PanelId::Right.index()]
+                    .clone()
+                    .expect("right"),
+            )
+        });
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let expand_info = match center_editor.read(cx).display_map.resolve_display_line(2) {
+                Some(aera_multibuffer::ResolvedDisplayLine::Code {
+                    expand_info: Some(info),
+                    ..
+                }) => info,
+                other => panic!("expected UpAndDown expand_info on row 2, got {other:?}"),
+            };
+            assert!(center_editor.update(cx, |v, cx| {
+                v.expand_from_gutter(2, expand_info, true, false, cx)
+            }));
+        });
+        cx.run_until_parked();
+
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.multi_buffer.excerpts[0].buffer_range, 4..10);
+            assert_eq!(app.display_map.excerpt_locations[0].top_hidden, 4);
+        });
+        right_editor.read_with(cx, |v, _| {
+            assert_eq!(v.display_map.multi_buffer.excerpts[0].buffer_range, 4..10);
+            assert_eq!(v.code_line_text(2), Some("line 5"));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

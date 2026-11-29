@@ -1,5 +1,7 @@
-use crate::display::{DisplayMap, InlineQuoteBlock, ResolvedDisplayLine};
-use crate::element::{HEADER_HEIGHT, MultiBufferElement, ShapeCache};
+use crate::display::{
+    CodeLineAnchor, DisplayMap, ExpandDirection, ExpandInfo, InlineQuoteBlock, ResolvedDisplayLine,
+};
+use crate::element::{HEADER_HEIGHT, MultiBufferElement, ShapeCache, clamp_finite_f64};
 use crate::multibuffer::{BufferPoint, EditTransaction, MultiBuffer};
 use crate::search::{
     SearchCommand, SearchMatch, SearchMoveUnit, SearchResults, SearchState,
@@ -253,6 +255,7 @@ pub enum MultiBufferEvent {
         dirty_files: Vec<String>,
         edited_paths: Vec<String>,
     },
+    ExcerptExpanded,
     SaveRequested,
 }
 
@@ -280,6 +283,7 @@ pub struct MultiBufferView {
     pub last_scroll_x_activity: Option<Instant>,
     pub hovered_close_file: Option<String>,
     pub hovered_preview_file: Option<String>,
+    pub hovered_expand_line: Option<usize>,
 
     pub selection: Option<Selection>,
     pub is_selecting: bool,
@@ -371,6 +375,7 @@ impl MultiBufferView {
             last_scroll_x_activity: None,
             hovered_close_file: None,
             hovered_preview_file: None,
+            hovered_expand_line: None,
             selection: None,
             is_selecting: false,
             selection_mode: SelectionMode::Char,
@@ -659,6 +664,7 @@ impl MultiBufferView {
         self.max_code_width = 0.0;
         self.hovered_close_file = None;
         self.hovered_preview_file = None;
+        self.hovered_expand_line = None;
         self.selection = None;
         self.is_selecting = false;
         self.goal_char_col = None;
@@ -750,13 +756,41 @@ impl MultiBufferView {
             self.display_map
                 .display_point_to_buffer(sel.anchor.row, sel.anchor.col)
                 .filter(|loc| !loc.is_deleted)
-                .map(|loc| (loc.buffer_id, loc.point))
+                .map(|loc| {
+                    let was_full = self
+                        .display_map
+                        .multi_buffer
+                        .buffer(loc.buffer_id)
+                        .is_some_and(|b| b.is_full_file);
+                    let code_anchor = self.display_map.code_line_anchor(sel.anchor.row);
+                    (
+                        loc.buffer_id,
+                        loc.point,
+                        was_full,
+                        code_anchor,
+                        sel.anchor.col,
+                    )
+                })
         });
         let old_head_buf = self.selection.and_then(|sel| {
             self.display_map
                 .display_point_to_buffer(sel.head.row, sel.head.col)
                 .filter(|loc| !loc.is_deleted)
-                .map(|loc| (loc.buffer_id, loc.point))
+                .map(|loc| {
+                    let was_full = self
+                        .display_map
+                        .multi_buffer
+                        .buffer(loc.buffer_id)
+                        .is_some_and(|b| b.is_full_file);
+                    let code_anchor = self.display_map.code_line_anchor(sel.head.row);
+                    (
+                        loc.buffer_id,
+                        loc.point,
+                        was_full,
+                        code_anchor,
+                        sel.head.col,
+                    )
+                })
         });
 
         let blocks: Vec<InlineQuoteBlock> = self
@@ -770,13 +804,35 @@ impl MultiBufferView {
             Arc::new(display_map.with_inline_blocks(blocks))
         };
         self.cache.borrow_mut().clear();
+        self.hovered_expand_line = None;
         if let Some(sel) = self.selection {
-            let remapped_anchor = old_anchor_buf
-                .and_then(|(bid, pt)| self.display_map.buffer_point_to_display(bid, pt))
-                .map(|(r, c)| DisplayPoint::new(r, c));
-            let remapped_head = old_head_buf
-                .and_then(|(bid, pt)| self.display_map.buffer_point_to_display(bid, pt))
-                .map(|(r, c)| DisplayPoint::new(r, c));
+            let remap_saved = |saved: Option<(
+                crate::multibuffer::BufferId,
+                BufferPoint,
+                bool,
+                Option<CodeLineAnchor>,
+                usize,
+            )>| {
+                let (bid, pt, was_full, code_anchor, col) = saved?;
+                let now_full = self
+                    .display_map
+                    .multi_buffer
+                    .buffer(bid)
+                    .is_some_and(|b| b.is_full_file);
+                if !was_full
+                    && now_full
+                    && let Some(anchor) = code_anchor
+                    && let Some((row, _, _)) = self.display_map.resolve_code_line_anchor(&anchor)
+                {
+                    let len = self.code_line_text(row).map_or(0, str::len);
+                    return Some(DisplayPoint::new(row, col.min(len)));
+                }
+                self.display_map
+                    .buffer_point_to_display(bid, pt)
+                    .map(|(r, c)| DisplayPoint::new(r, c))
+            };
+            let remapped_anchor = remap_saved(old_anchor_buf);
+            let remapped_head = remap_saved(old_head_buf);
 
             self.selection = if let (Some(a), Some(h)) = (remapped_anchor, remapped_head) {
                 Some(Selection { anchor: a, head: h })
@@ -826,6 +882,7 @@ impl MultiBufferView {
         self.max_code_width = 0.0;
         self.hovered_close_file = None;
         self.hovered_preview_file = None;
+        self.hovered_expand_line = None;
         self.selection = None;
         self.is_selecting = false;
         self.goal_char_col = None;
@@ -833,6 +890,243 @@ impl MultiBufferView {
             self.recompute_search_matches(false);
         }
         cx.notify();
+    }
+
+    /// Expands an excerpt via clicking a gutter expand button on `line_idx`.
+    pub fn expand_from_gutter(
+        &mut self,
+        line_idx: usize,
+        expand_info: ExpandInfo,
+        is_up_half: bool,
+        full_expand: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if line_idx >= self.display_map.total_display_lines() {
+            return false;
+        }
+        let scroll_anchor = self.display_map.code_line_anchor(line_idx);
+        let original_screen_y =
+            self.display_map
+                .y_for_line(line_idx, self.theme.line_height, HEADER_HEIGHT)
+                - self.current_scroll_y;
+
+        self.apply_expand(
+            scroll_anchor,
+            original_screen_y,
+            move |mb| {
+                if full_expand {
+                    mb.expand_excerpt_all(expand_info.excerpt_index);
+                } else {
+                    match expand_info.direction {
+                        ExpandDirection::Up => {
+                            mb.expand_excerpt(expand_info.excerpt_index, 5, 0);
+                        }
+                        ExpandDirection::Down => {
+                            mb.expand_excerpt(expand_info.excerpt_index, 0, 5);
+                        }
+                        ExpandDirection::UpAndDown => {
+                            if is_up_half {
+                                mb.expand_excerpt(expand_info.excerpt_index, 5, 0);
+                            } else {
+                                mb.expand_excerpt(expand_info.excerpt_index, 0, 5);
+                            }
+                        }
+                    }
+                }
+            },
+            cx,
+        )
+    }
+
+    fn apply_expand(
+        &mut self,
+        scroll_anchor: Option<CodeLineAnchor>,
+        original_screen_y: f64,
+        mutate_mb: impl FnOnce(&mut MultiBuffer),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let saved_anchor = self.selection.and_then(|sel| {
+            self.display_map
+                .code_line_anchor(sel.anchor.row)
+                .map(|code| (code, sel.anchor.col))
+        });
+        let saved_head = self.selection.and_then(|sel| {
+            self.display_map
+                .code_line_anchor(sel.head.row)
+                .map(|code| (code, sel.head.col))
+        });
+
+        struct SavedQuoteAnchors {
+            block_anchor: Option<CodeLineAnchor>,
+            start_anchor: Option<CodeLineAnchor>,
+            end_anchor: Option<CodeLineAnchor>,
+        }
+        let old_dm = self.display_map.clone();
+        let saved_quotes: Vec<SavedQuoteAnchors> = self
+            .inline_quote_slots
+            .iter()
+            .map(|slot| {
+                let anchor_for = |ex_idx: usize, off: usize| {
+                    old_dm
+                        .display_line_for_code_anchor(ex_idx, off)
+                        .and_then(|r| old_dm.code_line_anchor(r))
+                };
+                SavedQuoteAnchors {
+                    block_anchor: anchor_for(
+                        slot.block.excerpt_index,
+                        slot.block.after_code_offset,
+                    ),
+                    start_anchor: anchor_for(
+                        slot.highlight.start_excerpt_index,
+                        slot.highlight.start_code_offset,
+                    ),
+                    end_anchor: anchor_for(
+                        slot.highlight.end_excerpt_index,
+                        slot.highlight.end_code_offset,
+                    ),
+                }
+            })
+            .collect();
+
+        let old_version = self.display_map.multi_buffer.version;
+        let mut mb = (*self.display_map.multi_buffer).clone();
+        mutate_mb(&mut mb);
+        if mb.version == old_version {
+            return false;
+        }
+
+        let show_headers = self.display_map.show_headers;
+        let base_dm = DisplayMap::from_shared_with_options(Arc::new(mb), Vec::new(), show_headers);
+
+        let mut remapped_quotes = Vec::new();
+        if !self.inline_quote_slots.is_empty() {
+            for (slot, anchors) in self.inline_quote_slots.iter_mut().zip(saved_quotes) {
+                let mut changed = false;
+                if let Some(ref b_anchor) = anchors.block_anchor
+                    && let Some((_, b_ex, b_off)) = base_dm.resolve_code_line_anchor(b_anchor)
+                    && (slot.block.excerpt_index != b_ex || slot.block.after_code_offset != b_off)
+                {
+                    slot.block.excerpt_index = b_ex;
+                    slot.block.after_code_offset = b_off;
+                    changed = true;
+                }
+                if let Some(ref s_anchor) = anchors.start_anchor
+                    && let Some((_, s_ex, s_off)) = base_dm.resolve_code_line_anchor(s_anchor)
+                {
+                    let max_col = base_dm
+                        .code_text_for_anchor(s_ex, s_off)
+                        .map_or(0, str::len);
+                    let next_col = slot.highlight.start_col.min(max_col);
+                    if slot.highlight.start_excerpt_index != s_ex
+                        || slot.highlight.start_code_offset != s_off
+                        || slot.highlight.start_col != next_col
+                    {
+                        slot.highlight.start_excerpt_index = s_ex;
+                        slot.highlight.start_code_offset = s_off;
+                        slot.highlight.start_col = next_col;
+                        changed = true;
+                    }
+                }
+                if let Some(ref e_anchor) = anchors.end_anchor
+                    && let Some((_, e_ex, e_off)) = base_dm.resolve_code_line_anchor(e_anchor)
+                {
+                    let max_col = base_dm
+                        .code_text_for_anchor(e_ex, e_off)
+                        .map_or(0, str::len);
+                    let next_col = slot.highlight.end_col.min(max_col);
+                    if slot.highlight.end_excerpt_index != e_ex
+                        || slot.highlight.end_code_offset != e_off
+                        || slot.highlight.end_col != next_col
+                    {
+                        slot.highlight.end_excerpt_index = e_ex;
+                        slot.highlight.end_code_offset = e_off;
+                        slot.highlight.end_col = next_col;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    remapped_quotes.push(RemappedInlineQuoteSlot {
+                        block_id: slot.block.id,
+                        start_excerpt_index: slot.highlight.start_excerpt_index,
+                        start_code_offset: slot.highlight.start_code_offset,
+                        start_col: slot.highlight.start_col,
+                        end_excerpt_index: slot.highlight.end_excerpt_index,
+                        end_code_offset: slot.highlight.end_code_offset,
+                        end_col: slot.highlight.end_col,
+                        start_lineno: base_dm.line_number_for_code_anchor(
+                            slot.highlight.start_excerpt_index,
+                            slot.highlight.start_code_offset,
+                        ),
+                        end_lineno: base_dm.line_number_for_code_anchor(
+                            slot.highlight.end_excerpt_index,
+                            slot.highlight.end_code_offset,
+                        ),
+                    });
+                }
+            }
+        }
+
+        let blocks: Vec<InlineQuoteBlock> = self
+            .inline_quote_slots
+            .iter()
+            .map(|s| s.block.clone())
+            .collect();
+        self.display_map = if blocks.is_empty() {
+            Arc::new(base_dm)
+        } else {
+            Arc::new(base_dm.with_inline_blocks(blocks))
+        };
+        self.cache.borrow_mut().clear();
+        self.hovered_expand_line = None;
+
+        if self.selection.is_some() {
+            let resolve_pt = |saved: Option<(CodeLineAnchor, usize)>| {
+                let (anchor, col) = saved?;
+                let (row, _, _) = self.display_map.resolve_code_line_anchor(&anchor)?;
+                let text = self.code_line_text(row).unwrap_or("");
+                Some(DisplayPoint::new(row, clamp_char_boundary(text, col)))
+            };
+            self.selection = match (resolve_pt(saved_anchor), resolve_pt(saved_head)) {
+                (Some(a), Some(h)) => Some(Selection { anchor: a, head: h }),
+                (_, Some(h)) => Some(Selection::caret(h)),
+                (Some(a), _) => Some(Selection::caret(a)),
+                (None, None) => None,
+            };
+        }
+
+        if let Some(code_anchor) = scroll_anchor {
+            let new_abs_y =
+                self.display_map
+                    .resolve_code_line_anchor(&code_anchor)
+                    .map(|(row, _, _)| {
+                        self.display_map
+                            .y_for_line(row, self.theme.line_height, HEADER_HEIGHT)
+                    });
+            if let Some(abs_y) = new_abs_y {
+                let total_h = self
+                    .display_map
+                    .total_height(self.theme.line_height, HEADER_HEIGHT);
+                let max_scroll = if self.last_viewport_height > 0.0 {
+                    (total_h - self.last_viewport_height).max(0.0)
+                } else {
+                    total_h.max(0.0)
+                };
+                let next_scroll = clamp_finite_f64(abs_y - original_screen_y, 0.0, max_scroll);
+                self.current_scroll_y = next_scroll;
+                self.target_scroll_y = next_scroll;
+                self.last_frame_time = None;
+            }
+        }
+
+        if self.search.open && self.search.show_bar {
+            self.recompute_search_matches(false);
+        }
+        if !remapped_quotes.is_empty() {
+            cx.emit(MultiBufferEvent::InlineQuoteSlotsRemapped(remapped_quotes));
+        }
+        cx.emit(MultiBufferEvent::ExcerptExpanded);
+        cx.notify();
+        true
     }
 
     pub fn set_theme(&mut self, theme: Arc<MultiBufferTheme>, cx: &mut Context<Self>) {
@@ -2544,7 +2838,9 @@ impl Render for MultiBufferView {
                     .track_focus(&self.focus_handle)
                     .key_context("MultiBuffer")
                     .cursor(
-                        if self.hovered_close_file.is_some() || self.hovered_preview_file.is_some()
+                        if self.hovered_close_file.is_some()
+                            || self.hovered_preview_file.is_some()
+                            || self.hovered_expand_line.is_some()
                         {
                             CursorStyle::PointingHand
                         } else {
@@ -4012,5 +4308,381 @@ mod tests {
             max_key < budget,
             "1M-line MultiBuffer keystroke latency {max_key:?} exceeded budget {budget:?}"
         );
+    }
+
+    #[gpui::test]
+    fn test_gutter_expand_preserves_cursor_quotes_scroll_and_fold_gap_is_non_interactive(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::multibuffer::{
+            Buffer, DiffHunk, DiffLine, DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer,
+        };
+        use std::cell::RefCell;
+
+        cx.update(crate::init);
+
+        let dir = std::env::temp_dir().join(format!(
+            "aera-view-expand-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("expand.rs");
+        let content = (1..=110)
+            .map(|i| format!("let line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&file, content).expect("write file");
+
+        let mut mb = MultiBuffer::new();
+        mb.base_directory = Some(dir.clone());
+        let h1 = Arc::new(DiffHunk::new(
+            10..11,
+            10..11,
+            vec![DiffLine {
+                kind: DiffLineKind::Added,
+                text: "let line_10 = 10;".to_string(),
+                old_lineno: None,
+                new_lineno: Some(10),
+                word_diff_ranges: None,
+            }],
+        ));
+        let mut h2_lines = Vec::new();
+        for i in 20..=90usize {
+            h2_lines.push(DiffLine {
+                kind: if i == 20 {
+                    DiffLineKind::Added
+                } else {
+                    DiffLineKind::Unchanged
+                },
+                text: format!("let line_{i} = {i};"),
+                old_lineno: (i != 20).then_some(i),
+                new_lineno: Some(i),
+                word_diff_ranges: None,
+            });
+        }
+        let h2 = Arc::new(DiffHunk::new(20..91, 20..91, h2_lines));
+        let mut buf = Buffer::new_lazy_diff("expand.rs", 2, 72, 2, 0);
+        buf.is_full_file = false;
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "expand.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            Some(h1),
+            true,
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "expand.rs",
+            FileDiffStatus::Modified,
+            1..72,
+            Some(h2),
+            false,
+        ));
+
+        let dm = Arc::new(DisplayMap::new(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+
+        let expanded_events: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        let remapped_events: Rc<RefCell<Vec<RemappedInlineQuoteSlot>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let exp_counter = expanded_events.clone();
+        let remap_log = remapped_events.clone();
+
+        let fold_gap_pt = cx.update(|window, cx| {
+            cx.subscribe(&view, move |_, ev: &MultiBufferEvent, _| match ev {
+                MultiBufferEvent::ExcerptExpanded => *exp_counter.borrow_mut() += 1,
+                MultiBufferEvent::InlineQuoteSlotsRemapped(items) => {
+                    remap_log.borrow_mut().extend(items.iter().cloned());
+                }
+                _ => {}
+            })
+            .detach();
+            window.draw(cx).clear(cx);
+            gpui::point(gpui::px(24.0), gpui::px(HEADER_HEIGHT + 8.0))
+        });
+
+        // Verify FoldGap row is strictly non-interactive: hovering or clicking it does nothing.
+        cx.simulate_mouse_move(fold_gap_pt, None, gpui::Modifiers::default());
+        view.read_with(cx, |v, _| assert_eq!(v.hovered_expand_line, None));
+        cx.simulate_mouse_down(
+            fold_gap_pt,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            fold_gap_pt,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        assert_eq!(*expanded_events.borrow(), 0);
+
+        // Insert inline quote, selection and scroll offset, then expand UP via gutter on row 2 (line_10).
+        let line_2_screen_y = cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                // Row layout before expand:
+                // 0: Header, 1: FoldGap(top 9), 2: line_10 (UpAndDown), 3: FoldGap(mid 9), 4: line_20, 5: InlineQuote, 6: line_21, ...
+                v.insert_inline_quote_slot(
+                    InlineQuoteSlot {
+                        block: InlineQuoteBlock {
+                            id: 77,
+                            excerpt_index: 1,
+                            after_code_offset: 0,
+                            height_in_lines: 1,
+                        },
+                        highlight: QuoteHighlightRange {
+                            block_id: 77,
+                            start_excerpt_index: 1,
+                            start_code_offset: 0,
+                            start_col: 4,
+                            end_excerpt_index: 1,
+                            end_code_offset: 0,
+                            end_col: 11,
+                        },
+                        render: Arc::new(|_, _| gpui::Empty.into_any_element()),
+                    },
+                    cx,
+                );
+                v.selection = Some(Selection {
+                    anchor: DisplayPoint::new(4, 4),
+                    head: DisplayPoint::new(6, 8),
+                });
+                v.current_scroll_y = 60.0;
+                v.target_scroll_y = 60.0;
+            });
+            window.draw(cx).clear(cx);
+            view.read_with(cx, |v, _| {
+                v.display_map
+                    .y_for_line(2, v.theme.line_height, HEADER_HEIGHT)
+                    - v.current_scroll_y
+            })
+        });
+
+        cx.update(|window, cx| {
+            let expand_info = match view.read(cx).display_map.resolve_display_line(2) {
+                Some(ResolvedDisplayLine::Code {
+                    expand_info: Some(info),
+                    ..
+                }) => info,
+                other => panic!("expected expandable code line, got {other:?}"),
+            };
+            let ok = view.update(cx, |v, cx| {
+                v.expand_from_gutter(2, expand_info, true, false, cx)
+            });
+            assert!(ok);
+            window.draw(cx).clear(cx);
+        });
+
+        view.read_with(cx, |v, _| {
+            assert_eq!(*expanded_events.borrow(), 1);
+            // Expanding excerpt 0 up did not change excerpt 1's (excerpt_index, code_offset).
+            assert!(remapped_events.borrow().is_empty());
+            let sel = v.selection.expect("selection preserved");
+            assert_eq!(v.code_line_text(sel.anchor.row), Some("let line_20 = 20;"));
+            assert_eq!(v.code_line_text(sel.head.row), Some("let line_21 = 21;"));
+            assert_eq!(sel.anchor.col, 4);
+            assert_eq!(sel.head.col, 8);
+
+            // Row 2 (line_10) moved down to row 7; pixel scroll anchor kept it at line_2_screen_y!
+            assert_eq!(v.code_line_text(7), Some("let line_10 = 10;"));
+            let new_line_10_screen_y =
+                v.display_map
+                    .y_for_line(7, v.theme.line_height, HEADER_HEIGHT)
+                    - v.current_scroll_y;
+            assert!((new_line_10_screen_y - line_2_screen_y).abs() < 0.01);
+            assert!((v.target_scroll_y - v.current_scroll_y).abs() < 0.01);
+            // Bottom fold gap now knows exact remaining count (20 lines: 91..=110)
+            assert!(v.display_map.excerpt_locations[1].bottom_is_count_known);
+            assert_eq!(v.display_map.excerpt_locations[1].bottom_hidden, 20);
+        });
+
+        // Now expand DOWN from excerpt 0's bottom code line twice (5 + 5 lines across the 9-line gap),
+        // merging excerpt 0 + excerpt 1 and remapping the inline quote slot from excerpt 1 to excerpt 0!
+        let (line_10_row, line_10_screen_y) = view.read_with(cx, |v, _| {
+            let r = v.display_map.excerpt_locations[0].display_range.end - 2;
+            let sy = v
+                .display_map
+                .y_for_line(r, v.theme.line_height, HEADER_HEIGHT)
+                - v.current_scroll_y;
+            (r, sy)
+        });
+        cx.update(|window, cx| {
+            let info1 = match view.read(cx).display_map.resolve_display_line(line_10_row) {
+                Some(ResolvedDisplayLine::Code {
+                    expand_info: Some(info),
+                    ..
+                }) => info,
+                other => panic!("expected expandable bottom code line, got {other:?}"),
+            };
+            assert!(view.update(cx, |v, cx| v.expand_from_gutter(
+                line_10_row,
+                info1,
+                false,
+                false,
+                cx
+            )));
+            window.draw(cx).clear(cx);
+
+            let bottom_row_2 = view.read(cx).display_map.excerpt_locations[0]
+                .display_range
+                .end
+                - 2;
+            let info2 = match view.read(cx).display_map.resolve_display_line(bottom_row_2) {
+                Some(ResolvedDisplayLine::Code {
+                    expand_info: Some(info),
+                    ..
+                }) => info,
+                other => {
+                    panic!("expected expandable bottom code line after first step, got {other:?}")
+                }
+            };
+            assert!(view.update(cx, |v, cx| v.expand_from_gutter(
+                bottom_row_2,
+                info2,
+                false,
+                false,
+                cx
+            )));
+            window.draw(cx).clear(cx);
+        });
+
+        view.read_with(cx, |v, _| {
+            assert_eq!(*expanded_events.borrow(), 3);
+            assert_eq!(v.display_map.excerpt_locations.len(), 1);
+            assert!(!remapped_events.borrow().is_empty());
+
+            let slot = &v.inline_quote_slots[0];
+            assert_eq!(slot.highlight.start_excerpt_index, 0);
+            assert_eq!(
+                v.display_map.code_text_for_anchor(
+                    slot.highlight.start_excerpt_index,
+                    slot.highlight.start_code_offset,
+                ),
+                Some("let line_20 = 20;")
+            );
+
+            let sel = v.selection.expect("selection preserved across merge");
+            assert_eq!(v.code_line_text(sel.anchor.row), Some("let line_20 = 20;"));
+            assert_eq!(v.code_line_text(sel.head.row), Some("let line_21 = 21;"));
+            assert_eq!(v.code_line_text(line_10_row), Some("let line_10 = 10;"));
+            let merged_line_10_screen_y =
+                v.display_map
+                    .y_for_line(line_10_row, v.theme.line_height, HEADER_HEIGHT)
+                    - v.current_scroll_y;
+            assert!((merged_line_10_screen_y - line_10_screen_y).abs() < 0.01);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn test_shift_click_expand_all_and_one_line_hunk_split_hit_test(cx: &mut gpui::TestAppContext) {
+        use crate::multibuffer::{
+            Buffer, DiffHunk, DiffLine, DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer,
+        };
+
+        cx.update(crate::init);
+
+        let dir = std::env::temp_dir().join(format!(
+            "aera-view-click-expand-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("split.rs");
+        let content = (1..=30)
+            .map(|i| format!("row_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&file, content).expect("write file");
+
+        let mut mb = MultiBuffer::new();
+        mb.base_directory = Some(dir.clone());
+        let h1 = Arc::new(DiffHunk::new(
+            15..16,
+            15..16,
+            vec![DiffLine {
+                kind: DiffLineKind::Added,
+                text: "row_15".to_string(),
+                old_lineno: None,
+                new_lineno: Some(15),
+                word_diff_ranges: None,
+            }],
+        ));
+        let mut buf = Buffer::new_lazy_diff("split.rs", 1, 1, 1, 0);
+        buf.is_full_file = false;
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "split.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            Some(h1),
+            true,
+        ));
+
+        let dm = Arc::new(DisplayMap::new(mb));
+        let theme = Arc::new(MultiBufferTheme::default());
+        let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+
+        // 1-line hunk at display row 2 (Header=0, TopGap=1, row_15=2, BottomGap=3).
+        // Simulate mouse move + top-half gutter click -> expands UP by 5 lines (rows 10..=15).
+        let click_top = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let y2 = view.read_with(cx, |v, _| {
+                (v.display_map
+                    .y_for_line(2, v.theme.line_height, HEADER_HEIGHT)
+                    - v.current_scroll_y) as f32
+            });
+            gpui::point(gpui::px(12.0), gpui::px(y2 + 4.0))
+        });
+        cx.simulate_mouse_move(click_top, None, gpui::Modifiers::default());
+        view.read_with(cx, |v, _| assert_eq!(v.hovered_expand_line, Some(2)));
+        cx.simulate_mouse_down(
+            click_top,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            click_top,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.display_map.multi_buffer.excerpts[0].buffer_range, 9..15);
+            assert_eq!(v.code_line_text(2), Some("row_10"));
+            assert_eq!(v.code_line_text(7), Some("row_15"));
+        });
+
+        // Now bottom line (row 7, "row_15") has ExpandDirection::Down; Shift+Click expands full file!
+        let shift_pt = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let y7 = view.read_with(cx, |v, _| {
+                (v.display_map
+                    .y_for_line(7, v.theme.line_height, HEADER_HEIGHT)
+                    - v.current_scroll_y) as f32
+            });
+            gpui::point(gpui::px(12.0), gpui::px(y7 + 12.0))
+        });
+        let shift_mods = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        cx.simulate_mouse_down(shift_pt, gpui::MouseButton::Left, shift_mods);
+        cx.simulate_mouse_up(shift_pt, gpui::MouseButton::Left, shift_mods);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.display_map.multi_buffer.excerpts[0].buffer_range, 0..30);
+            assert!(!v.display_map.excerpt_locations[0].has_top_gap);
+            assert!(!v.display_map.excerpt_locations[0].has_bottom_gap);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

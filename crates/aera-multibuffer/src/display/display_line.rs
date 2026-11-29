@@ -2,6 +2,19 @@ use crate::multibuffer::{DiffLineKind, FileDiffStatus, MultiBufferRow};
 use std::ops::Range;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpandDirection {
+    Up,
+    Down,
+    UpAndDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpandInfo {
+    pub direction: ExpandDirection,
+    pub excerpt_index: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineQuoteBlock {
     pub id: u64,
@@ -35,6 +48,7 @@ pub struct ExcerptHeaderInfo {
 pub struct FoldGapInfo {
     pub excerpt_index: usize,
     pub hidden_count: usize,
+    pub is_count_known: bool,
     pub is_top: bool,
     pub is_bottom: bool,
 }
@@ -53,6 +67,7 @@ pub struct CodeLineInfo {
     pub language: &'static str,
     pub can_expand_up: bool,
     pub can_expand_down: bool,
+    pub expand_info: Option<ExpandInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

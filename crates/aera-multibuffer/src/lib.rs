@@ -19,8 +19,9 @@ pub mod word_diff;
 use gpui::App;
 
 pub use display::{
-    BufferLocation, CodeLineInfo, DisplayLine, DisplayLineItem, DisplayMap, ExcerptHeaderInfo,
-    ExcerptSliceRange, FoldGapInfo, InlineQuoteBlock, InlineQuoteInfo, ResolvedDisplayLine,
+    BufferLocation, CodeLineAnchor, CodeLineInfo, DisplayLine, DisplayLineItem, DisplayMap,
+    ExcerptHeaderInfo, ExcerptSliceRange, ExpandDirection, ExpandInfo, FoldGapInfo,
+    InlineQuoteBlock, InlineQuoteInfo, ResolvedDisplayLine,
 };
 pub use multibuffer::{
     BaselineLines, Buffer, BufferId, BufferLineIter, BufferMap, BufferPoint, BufferStorage,
