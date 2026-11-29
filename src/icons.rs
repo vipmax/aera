@@ -25,10 +25,9 @@ pub enum Icon {
     GitBranch,
     GitGraph,
     Info,
-    Lock,
-    LockOpen,
     Pencil,
     Plus,
+    Quote,
     Refresh,
     Reset,
     Search,
@@ -66,10 +65,9 @@ impl Icon {
             Self::GitBranch => include_bytes!("../assets/icons/git_branch.svg"),
             Self::GitGraph => include_bytes!("../assets/icons/git_graph.svg"),
             Self::Info => include_bytes!("../assets/icons/info.svg"),
-            Self::Lock => include_bytes!("../assets/icons/lock.svg"),
-            Self::LockOpen => include_bytes!("../assets/icons/lock_open.svg"),
             Self::Pencil => include_bytes!("../assets/icons/pencil.svg"),
             Self::Plus => include_bytes!("../assets/icons/plus.svg"),
+            Self::Quote => include_bytes!("../assets/icons/quote.svg"),
             Self::Refresh => include_bytes!("../assets/icons/refresh.svg"),
             Self::Reset => include_bytes!("../assets/icons/reset.svg"),
             Self::Search => include_bytes!("../assets/icons/search.svg"),
@@ -97,7 +95,7 @@ pub fn render_icon(icon: Icon, size: f32, color: Rgba) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 35] = [
+    const ALL: [Icon; 34] = [
         Icon::Changes,
         Icon::Files,
         Icon::History,
@@ -119,10 +117,9 @@ mod tests {
         Icon::GitBranch,
         Icon::GitGraph,
         Icon::Info,
-        Icon::Lock,
-        Icon::LockOpen,
         Icon::Pencil,
         Icon::Plus,
+        Icon::Quote,
         Icon::Refresh,
         Icon::Reset,
         Icon::Search,

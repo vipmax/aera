@@ -53,6 +53,16 @@ impl ChatSessionModel {
         self.next_item_id = max_id + 1;
         self.next_turn_id = max_turn + 1;
         self.next_group_id = max_group + 1;
+        self.next_thought_seq = self
+            .items
+            .iter()
+            .filter_map(|i| {
+                i.tool_id
+                    .strip_prefix("__aera_thought_")
+                    .and_then(|s| s.parse::<u64>().ok())
+            })
+            .max()
+            .unwrap_or(0);
         self.is_streaming = false;
         self.loading_placeholder_idx = None;
         ListOp::Reset(self.items.len())

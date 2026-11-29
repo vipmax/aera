@@ -38,12 +38,13 @@ use crate::quote::{
     slice_links_for_segment, slice_range_for_segment,
 };
 use crate::selection::{ResolvedSelection, SelectableText};
-use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
+use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, COPY_SVG, ChatTheme};
 
 pub(super) const READ_PILL_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9 2.5 V5.5 H12 M6.2 8.2 H10.2 M6.2 10.8 H9.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 pub(super) const SEARCH_PILL_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.2 10.2 L13.2 13.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>"#;
 pub(super) const EDIT_PILL_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M10.8 2.8 L13.2 5.2 L5.8 12.6 L2.8 13.2 L3.4 10.2 Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 pub(super) const RUN_PILL_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M4.8 6.5 L7.2 8.3 L4.8 10.1 M8.4 10.2 H11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
+pub(super) const THINK_PILL_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M6 11.2 V12.4 H10 V11.2 C11.5 10.3 12.5 8.7 12.5 6.8 A4.5 4.5 0 1 0 3.5 6.8 C3.5 8.7 4.5 10.3 6 11.2 Z M6.2 14.1 H9.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 
 pub(super) fn token_highlight_style(
     token: aera_syntax::TokenType,
@@ -240,9 +241,13 @@ impl ChatView {
             && next_item.is_some_and(|next| {
                 matches!(next.kind, BlockKind::ToolCall | BlockKind::ToolGroup)
             });
-        let enforce_avatar_min_h = item.is_first_in_turn && !next_is_same_turn;
+        let followed_by_permission = next_item.is_none()
+            && self.queue.pending_permission.is_some()
+            && item.author == AuthorRole::Agent;
+        let enforce_avatar_min_h =
+            item.is_first_in_turn && !next_is_same_turn && !followed_by_permission;
 
-        let bottom_pad = if item.is_last_in_turn {
+        let bottom_pad = if item.is_last_in_turn && !followed_by_permission {
             px(16.)
         } else {
             match item.kind {
@@ -762,6 +767,7 @@ impl ChatView {
     ) -> AnyElement {
         let t = &self.theme;
         let accent = t.accent;
+        let hover_bg = t.hover;
         let (raw, lang, base_hl) = self.cached_code_render(item);
         let raw_for_copy = raw.clone();
         let drafts = self.inline_drafts_for_item(item.id);
@@ -785,8 +791,6 @@ impl ChatView {
             .w_full()
             .rounded(px(10.))
             .bg(t.surface)
-            .border_1()
-            .border_color(t.border)
             .p(px(10.))
             .flex()
             .flex_col()
@@ -801,11 +805,15 @@ impl ChatView {
                     .child(
                         div()
                             .id(("copy-code", item.id))
-                            .text_xs()
+                            .p(px(4.))
+                            .rounded(px(5.))
                             .text_color(t.muted)
-                            .hover(move |s| s.text_color(accent))
+                            .hover(move |s| s.bg(hover_bg).text_color(accent))
                             .cursor_pointer()
-                            .child("Copy")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg().data(COPY_SVG).size(px(13.)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })

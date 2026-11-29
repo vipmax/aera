@@ -76,6 +76,7 @@ impl ChatView {
             "Read" => (t.success_bg, t.success),
             "Search" => (t.info_bg, t.info),
             "Edit" => (t.accent_tint_bg, t.accent),
+            "Think" => (t.control, t.muted),
             _ => (t.purple_bg, t.purple),
         };
         let hover_bg = t.hover;
@@ -232,9 +233,25 @@ impl ChatView {
                             ),
                     )
                     .when(expanded && has_body, |d| {
-                        d.child(self.render_tool_multibuffer(item, cx))
+                        if item.code_lang == "Think" && !has_diffs {
+                            d.child(self.render_thought_detail(&item.tool_detail))
+                        } else {
+                            d.child(self.render_tool_multibuffer(item, cx))
+                        }
                     }),
             )
+            .into_any_element()
+    }
+
+    fn render_thought_detail(&self, detail: &str) -> AnyElement {
+        div()
+            .w_full()
+            .px(px(2.))
+            .py(px(4.))
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(self.theme.muted)
+            .child(detail.to_string())
             .into_any_element()
     }
 
@@ -245,69 +262,79 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = &self.theme;
-        let surface = t.surface;
         let expanded = item.expanded;
+        let has_body = !item.tool_detail.is_empty();
+        let header_title = if item.tool_title == "Thought Process" && has_body {
+            single_line_header(&item.tool_detail)
+        } else {
+            single_line_header(&item.tool_title)
+        };
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(3.))
             .child(
                 div()
                     .id(("th-hdr", item.id))
                     .w_full()
                     .rounded(px(6.))
                     .px(px(2.))
-                    .py(px(2.))
-                    .hover(move |s| s.bg(surface))
+                    .py(px(1.))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_expanded(idx, cx);
                     }))
                     .child(
                         div()
-                            .h(px(20.))
-                            .px(px(7.))
+                            .w(px(68.))
+                            .h(px(19.))
+                            .px(px(6.))
+                            .flex_shrink_0()
                             .rounded(px(5.))
                             .bg(t.control)
                             .flex()
                             .items_center()
+                            .gap(px(4.))
+                            .child(
+                                svg()
+                                    .data(THINK_PILL_ICON_SVG)
+                                    .size(px(11.))
+                                    .flex_shrink_0()
+                                    .text_color(t.muted),
+                            )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.muted)
-                                    .child("Thought"),
+                                    .truncate()
+                                    .child("Think"),
                             ),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .font(aera_ui::monospace_font())
                             .text_size(px(12.))
                             .text_color(t.muted)
                             .whitespace_nowrap()
                             .truncate()
-                            .child(single_line_header(&item.tool_title)),
+                            .child(header_title),
                     )
-                    .child(self.render_chevron(expanded)),
+                    .when(has_body, |d| d.child(self.render_chevron(expanded))),
             )
-            .when(expanded && !item.tool_detail.is_empty(), |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .rounded(px(7.))
-                        .bg(t.surface)
-                        .border_1()
-                        .border_color(t.border)
-                        .p(px(8.))
-                        .text_size(px(12.))
-                        .text_color(t.muted)
-                        .child(item.tool_detail.clone()),
-                )
+            .when(expanded && has_body, |d| {
+                d.child(self.render_thought_detail(&item.tool_detail))
             })
             .into_any_element()
     }
@@ -333,10 +360,8 @@ impl ChatView {
         let show_header_stats = !is_reverted && (total_additions > 0 || total_deletions > 0);
 
         let card_bg = t.bg.blend(t.accent.alpha(0.06));
-        let card_border = t.bg.blend(t.accent.alpha(0.24));
         let btn_bg = t.bg.blend(t.fg.alpha(0.06));
         let btn_hover = t.bg.blend(t.fg.alpha(0.12));
-        let btn_border = t.fg.alpha(0.08);
         let row_hover = t.fg.alpha(0.05);
         let divider_bg = t.fg.alpha(0.08);
 
@@ -365,8 +390,6 @@ impl ChatView {
             .id(("edited-files-card", item_id))
             .w_full()
             .rounded(px(10.))
-            .border_1()
-            .border_color(card_border)
             .bg(card_bg)
             .overflow_hidden()
             .flex()
@@ -403,8 +426,6 @@ impl ChatView {
                                         .px(px(10.))
                                         .rounded(px(6.))
                                         .bg(btn_bg)
-                                        .border_1()
-                                        .border_color(btn_border)
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -435,8 +456,6 @@ impl ChatView {
                                         .px(px(10.))
                                         .rounded(px(6.))
                                         .bg(btn_bg)
-                                        .border_1()
-                                        .border_color(btn_border)
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -650,6 +669,7 @@ pub(super) fn tool_pill_icon_svg(kind: &str) -> &'static [u8] {
         "Read" => READ_PILL_ICON_SVG,
         "Search" => SEARCH_PILL_ICON_SVG,
         "Edit" => EDIT_PILL_ICON_SVG,
+        "Think" => THINK_PILL_ICON_SVG,
         _ => RUN_PILL_ICON_SVG,
     }
 }
@@ -680,77 +700,71 @@ impl ChatView {
             AuthorRole::Agent => "Agent image",
         };
 
-        build_inline_image_container(
-            image.clone(),
-            disp_w,
-            disp_h,
-            self.theme.border,
-            self.theme.surface,
-        )
-        .id(("chat-img", item_id))
-        .on_pinch(cx.listener(move |this, ev: &gpui::PinchEvent, _, cx| {
-            if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
-                cx.stop_propagation();
-                this.zoom_inline_image_by(item_id, factor, INLINE_ZOOM_SNAP_GESTURE, cx);
-            }
-        }))
-        .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
-            if let Some(factor) = inline_zoom_factor_from_scroll(ev) {
-                cx.stop_propagation();
-                this.zoom_inline_image_by(item_id, factor, INLINE_ZOOM_SNAP_GESTURE, cx);
-            }
-        }))
-        .child(
-            div()
-                .id(("chat-img-open", item_id))
-                .absolute()
-                .inset_0()
-                .cursor(CursorStyle::PointingHand)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_image_viewer(
-                        OpenImageViewerRequested {
-                            image: click_img.clone(),
-                            width: raw_w,
-                            height: raw_h,
-                            title: Some(title.to_string()),
-                        },
-                        Some(window),
-                        cx,
-                    );
-                })),
-        )
-        .when(disp_w >= 84.0, |d| {
-            d.child(render_inline_image_zoom_pill(
-                "chat-img-zoom-pill",
-                item_id,
-                show_pill,
-                zoom,
-                can_zoom_out,
-                can_zoom_in,
-                &self.theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.zoom_inline_image_by(
-                        item_id,
-                        1.0 / INLINE_ZOOM_STEP,
-                        INLINE_ZOOM_SNAP_CLICK,
-                        cx,
-                    );
-                }),
-                cx.listener(move |this, _, _, cx| {
-                    this.reset_inline_image_zoom(item_id, cx);
-                }),
-                cx.listener(move |this, _, _, cx| {
-                    this.zoom_inline_image_by(
-                        item_id,
-                        INLINE_ZOOM_STEP,
-                        INLINE_ZOOM_SNAP_CLICK,
-                        cx,
-                    );
-                }),
-            ))
-        })
-        .into_any_element()
+        build_inline_image_container(image.clone(), disp_w, disp_h)
+            .id(("chat-img", item_id))
+            .on_pinch(cx.listener(move |this, ev: &gpui::PinchEvent, _, cx| {
+                if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
+                    cx.stop_propagation();
+                    this.zoom_inline_image_by(item_id, factor, INLINE_ZOOM_SNAP_GESTURE, cx);
+                }
+            }))
+            .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
+                if let Some(factor) = inline_zoom_factor_from_scroll(ev) {
+                    cx.stop_propagation();
+                    this.zoom_inline_image_by(item_id, factor, INLINE_ZOOM_SNAP_GESTURE, cx);
+                }
+            }))
+            .child(
+                div()
+                    .id(("chat-img-open", item_id))
+                    .absolute()
+                    .inset_0()
+                    .cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_image_viewer(
+                            OpenImageViewerRequested {
+                                image: click_img.clone(),
+                                width: raw_w,
+                                height: raw_h,
+                                title: Some(title.to_string()),
+                            },
+                            Some(window),
+                            cx,
+                        );
+                    })),
+            )
+            .when(disp_w >= 84.0, |d| {
+                d.child(render_inline_image_zoom_pill(
+                    "chat-img-zoom-pill",
+                    item_id,
+                    show_pill,
+                    zoom,
+                    can_zoom_out,
+                    can_zoom_in,
+                    &self.theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.zoom_inline_image_by(
+                            item_id,
+                            1.0 / INLINE_ZOOM_STEP,
+                            INLINE_ZOOM_SNAP_CLICK,
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        this.reset_inline_image_zoom(item_id, cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        this.zoom_inline_image_by(
+                            item_id,
+                            INLINE_ZOOM_STEP,
+                            INLINE_ZOOM_SNAP_CLICK,
+                            cx,
+                        );
+                    }),
+                ))
+            })
+            .into_any_element()
     }
 
     pub(super) fn render_plan_block(&self, item: &ChatBlockItem) -> AnyElement {
@@ -762,8 +776,6 @@ impl ChatView {
             .overflow_hidden()
             .rounded(px(10.))
             .bg(t.surface)
-            .border_1()
-            .border_color(if done { t.success_border } else { t.border })
             .p(px(10.))
             .flex()
             .flex_col()
@@ -1093,6 +1105,9 @@ pub fn build_review_display_map(
 }
 
 pub(super) fn extract_file_label(tool_title: &str, code_lang: &str) -> String {
+    if code_lang == "Think" {
+        return "thought.txt".to_string();
+    }
     let trimmed = tool_title.trim();
     for token in trimmed.split_whitespace().rev() {
         let clean = token.trim_matches(|c| c == '`' || c == '\'' || c == '"' || c == ',');

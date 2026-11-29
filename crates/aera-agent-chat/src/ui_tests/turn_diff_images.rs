@@ -1260,6 +1260,11 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
         assert_eq!(m.zoom_mode(), ZoomMode::Fit);
         assert!(m.current_scale() < 1.0);
     });
+    let toolbar_width_fit = cx
+        .debug_bounds("image-viewer-toolbar-pill")
+        .expect("toolbar pill bounds")
+        .size
+        .width;
 
     // 3. Keyboard zoom: +, -, 1 (1:1), 0 (Fit), and Cmd+C copy.
     cx.simulate_keystrokes("=");
@@ -1267,9 +1272,21 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
         assert!(matches!(m.zoom_mode(), ZoomMode::Custom(_)));
     });
     cx.simulate_keystrokes("1");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
     viewer.read_with(cx, |m, _| {
         assert_eq!(m.zoom_mode(), ZoomMode::Custom(1.0));
     });
+    let toolbar_width_1to1 = cx
+        .debug_bounds("image-viewer-toolbar-pill")
+        .expect("toolbar pill bounds at 1:1")
+        .size
+        .width;
+    assert!(
+        (f32::from(toolbar_width_1to1) - f32::from(toolbar_width_fit)).abs() < 0.5,
+        "toolbar width must stay constant between Fit ({toolbar_width_fit:?}) and 1:1 ({toolbar_width_1to1:?})"
+    );
 
     // Drag to pan while at 1:1 (1200x900 > default test window stage).
     let drag_start = gpui::point(px(300.), px(300.));
@@ -1314,9 +1331,21 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
 
     // Copy image to clipboard.
     cx.simulate_keystrokes("cmd-c");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
     viewer.read_with(cx, |m, _| {
         assert!(m.is_copied());
     });
+    let toolbar_width_copied = cx
+        .debug_bounds("image-viewer-toolbar-pill")
+        .expect("toolbar pill bounds while Copied")
+        .size
+        .width;
+    assert!(
+        (f32::from(toolbar_width_copied) - f32::from(toolbar_width_fit)).abs() < 0.5,
+        "toolbar width must stay constant when Copy changes to Copied ({toolbar_width_fit:?} vs {toolbar_width_copied:?})"
+    );
     let clip = cx
         .update(|_, cx| cx.read_from_clipboard())
         .expect("clipboard item");
@@ -1426,6 +1455,124 @@ fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppC
     let events = captured.lock().expect("lock");
     assert_eq!(events.len(), 1);
     assert_eq!((events[0].width, events[0].height), (800, 600));
+}
+
+#[gpui::test]
+fn test_double_clicking_inline_image_keeps_viewer_open(cx: &mut TestAppContext) {
+    use crate::image_viewer::ZoomMode;
+    use std::io::Cursor;
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+    let (view, cx) = cx.add_window_view(ChatView::new);
+
+    let img = image::RgbaImage::from_pixel(1600, 1200, image::Rgba([80, 150, 220, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+
+    let (chat_img_bounds, stage_center) = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+            });
+            v.submit_input(cx);
+        });
+        crate::inline_image::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let bounds = crate::inline_image::take_recorded_image_bounds();
+        assert_eq!(bounds.len(), 1);
+        let vp = window.viewport_size();
+        (bounds[0], gpui::point(vp.width * 0.5, vp.height * 0.5))
+    });
+
+    // 1. Click 1 opens the viewer; Click 2 (click_count: 2) arrives over the newly mounted modal.
+    // Even if Click 2 hits the backdrop (e.g. thumbnail outside centered image) or the image itself,
+    // the modal must stay open at Fit zoom.
+    cx.simulate_click(chat_img_bounds.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: gpui::point(px(16.), px(120.)),
+        modifiers: gpui::Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: gpui::point(px(16.), px(120.)),
+        modifiers: gpui::Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+    });
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: stage_center,
+        modifiers: gpui::Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: stage_center,
+        modifiers: gpui::Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+    });
+    cx.run_until_parked();
+
+    let viewer = view.read_with(cx, |v, cx| {
+        let modal = v
+            .overlays
+            .image_viewer
+            .as_ref()
+            .expect("double-clicking thumbnail must keep viewer open")
+            .clone();
+        assert_eq!(
+            modal.read(cx).zoom_mode(),
+            ZoomMode::Fit,
+            "opening double-click must not toggle zoom on newly opened modal"
+        );
+        modal
+    });
+
+    // 2. An intentional double-click inside the open viewer (1st click + 2nd click) toggles 1:1/Fit zoom.
+    cx.simulate_click(stage_center, gpui::Modifiers::default());
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: stage_center,
+        modifiers: gpui::Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: stage_center,
+        modifiers: gpui::Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+    });
+    viewer.read_with(cx, |m, _| {
+        assert!(
+            matches!(m.zoom_mode(), ZoomMode::Custom(_)),
+            "intentional double-click on modal image should zoom"
+        );
+    });
+
+    // 3. Single-click on backdrop still closes the viewer.
+    cx.simulate_click(gpui::point(px(16.), px(120.)), gpui::Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.overlays.image_viewer.is_none(),
+            "single-click on backdrop should still close viewer"
+        );
+    });
 }
 
 #[gpui::test]

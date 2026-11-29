@@ -680,4 +680,18 @@ mod tests {
             "> Terminal: `$ ls -la`\n> src\n> Cargo.toml\n\nExplain"
         );
     }
+
+    #[test]
+    fn format_code_quote_prompt_handles_empty_line_with_location() {
+        let formatted = format_code_quote_prompt(
+            "src/demo.rs",
+            None,
+            Some(42),
+            Some(42),
+            "",
+            "",
+            "Add comment here",
+        );
+        assert_eq!(formatted, "> `src/demo.rs:42`\n\nAdd comment here");
+    }
 }

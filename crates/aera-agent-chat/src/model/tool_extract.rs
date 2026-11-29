@@ -504,6 +504,7 @@ pub(super) fn tool_kind_group_label(kind: ToolKind) -> &'static str {
         ToolKind::Read => "read",
         ToolKind::Edit => "edit",
         ToolKind::Search => "search",
+        ToolKind::Think => "think",
         ToolKind::Fetch => "fetch",
         _ => "tool",
     }

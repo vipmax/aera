@@ -104,8 +104,7 @@ pub struct PendingPermission {
 pub struct QueuedPrompt {
     pub id: u64,
     pub input: Entity<PromptInput>,
-    pub(crate) focus_subs_attached: bool,
-    pub(crate) subscriptions: Vec<Subscription>,
+    pub(crate) _subscriptions: Vec<Subscription>,
 }
 
 impl QueuedPrompt {
@@ -414,6 +413,7 @@ pub(crate) use queue::{primary_allow_option_index, should_stack_permission_optio
 impl ChatView {
     pub fn can_send(&self, cx: &App) -> bool {
         !self.model.is_streaming
+            && !self.turn_diff.finalizing
             && (!self.acp.is_acp || self.acp.cmd_tx.is_some())
             && (!self.input_state.read(cx).parts().is_empty()
                 || self.has_sendable_inline_quotes(cx))
@@ -421,7 +421,9 @@ impl ChatView {
 
     fn sync_input_placeholder(&self, cx: &mut Context<Self>) {
         let placeholder = if self.model.is_streaming
+            || self.turn_diff.finalizing
             || self.acp.is_connecting
+            || self.acp.pending_replay_clear
             || self.queue.pending_permission.is_some()
         {
             "Queue a follow-up… (Enter)"
@@ -922,16 +924,6 @@ impl Render for ChatView {
         } else if let Some(focus) = self.scroll.pending_focus_handle.take() {
             window.focus(&focus, cx);
         }
-        for item in &mut self.queue.queued_prompts {
-            if !item.focus_subs_attached {
-                item.focus_subs_attached = true;
-                let focus = item.input.focus_handle(cx);
-                let sub_focus = cx.on_focus(&focus, window, |_, _, cx| cx.notify());
-                let sub_blur = cx.on_blur(&focus, window, |_, _, cx| cx.notify());
-                item.subscriptions.push(sub_focus);
-                item.subscriptions.push(sub_blur);
-            }
-        }
         if self.search.open && self.search.dirty.replace(false) {
             self.recompute_search_matches(false, cx);
         }
@@ -949,10 +941,10 @@ impl Render for ChatView {
 
         let entity = cx.entity().clone();
         let sticky_for_list = sticky.clone();
-        let chat_list = chat_list(self.list_state.clone(), move |idx, window, cx| {
+        let chat_list = chat_list(self.list_state.clone(), move |idx, _window, cx| {
             entity.update(cx, |this, cx| {
                 if idx == this.model.items.len() {
-                    this.render_composer_row(window, cx)
+                    this.render_composer_row(cx)
                 } else if let Some(item) = this.model.items.get(idx) {
                     this.render_row(idx, item, &sticky_for_list, resolved_sel, cx)
                 } else {
@@ -1095,8 +1087,6 @@ impl Render for ChatView {
                                         .py(px(5.))
                                         .rounded_full()
                                         .bg(self.theme.hover)
-                                        .border_1()
-                                        .border_color(self.theme.border)
                                         .text_xs()
                                         .text_color(self.theme.fg)
                                         .child(msg),
@@ -1114,8 +1104,6 @@ impl Render for ChatView {
                                 .h(px(34.))
                                 .rounded_full()
                                 .bg(self.theme.control)
-                                .border_1()
-                                .border_color(self.theme.border)
                                 .flex()
                                 .items_center()
                                 .justify_center()

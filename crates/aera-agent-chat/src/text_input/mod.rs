@@ -1024,8 +1024,6 @@ impl Render for PromptInput {
                                 inline_img.gpui_image.clone(),
                                 disp_w,
                                 disp_h,
-                                theme.border,
-                                theme.surface,
                             )
                             .id(("prompt-img", img_id))
                             .on_pinch(cx.listener(move |this, ev: &PinchEvent, _, cx| {

@@ -38,7 +38,17 @@ impl ChatSessionModel {
 
     pub fn turn_has_tool_calls(&self, turn_id: i32) -> bool {
         self.items.iter().any(|b| {
-            b.turn_id == turn_id && matches!(b.kind, BlockKind::ToolCall | BlockKind::ToolGroup)
+            if b.turn_id != turn_id {
+                return false;
+            }
+            match b.kind {
+                BlockKind::ToolCall => b.code_lang != "Think",
+                BlockKind::ToolGroup => self
+                    .collapsed_groups
+                    .get(&b.group_id)
+                    .is_some_and(|children| children.iter().any(|c| c.code_lang != "Think")),
+                _ => false,
+            }
         })
     }
 
@@ -322,8 +332,101 @@ impl ChatSessionModel {
         self.active_group_counts.clear();
     }
 
+    pub(super) fn finish_active_thought(&mut self, ops: &mut Vec<ListOp>) {
+        let Some(thought_id) = self.active_thought_id.take() else {
+            self.active_thought_msg_key = None;
+            self.active_thought_buf.clear();
+            return;
+        };
+        self.active_thought_msg_key = None;
+        self.active_thought_buf.clear();
+
+        if let Some(&idx) = self.tool_index_by_id.get(&thought_id)
+            && let Some(item) = self.items.get_mut(idx)
+        {
+            if item.tool_status != "completed" {
+                item.tool_status = "completed".to_string();
+                ops.push(ListOp::Remeasure(idx..idx + 1));
+            }
+            return;
+        }
+        for children in self.collapsed_groups.values_mut() {
+            if let Some(item) = children.iter_mut().find(|c| c.tool_id == thought_id) {
+                item.tool_status = "completed".to_string();
+                break;
+            }
+        }
+    }
+
+    pub(super) fn push_item_into_active_tool_group(
+        &mut self,
+        cat: &str,
+        mut new_item: ChatBlockItem,
+        ops: &mut Vec<ListOp>,
+    ) {
+        let tool_id = new_item.tool_id.clone();
+        if let Some(gid) = self.active_group_id {
+            new_item.group_id = gid;
+            self.bump_group_count(cat);
+            let updated_title = self.format_group_title();
+
+            if let Some(header_idx) = self.active_group_header_idx
+                && let Some(header) = self.items.get_mut(header_idx)
+            {
+                header.tool_title = updated_title;
+                ops.push(ListOp::Remeasure(header_idx..header_idx + 1));
+            }
+
+            if let Some(collapsed) = self.collapsed_groups.get_mut(&gid) {
+                collapsed.push(new_item);
+            } else {
+                let idx = self.push_block(new_item, ops);
+                self.tool_index_by_id.insert(tool_id, idx);
+            }
+        } else {
+            let gid = self.next_group_id;
+            self.next_group_id += 1;
+            self.active_group_id = Some(gid);
+            self.active_group_counts.clear();
+            self.bump_group_count(cat);
+            let group_title = self.format_group_title();
+
+            let header_id = self.alloc_id();
+            let header = ChatBlockItem {
+                id: header_id,
+                kind: BlockKind::ToolGroup,
+                turn_id: self.current_turn_id,
+                group_id: gid,
+                author: AuthorRole::Agent,
+                is_first_in_turn: false,
+                is_last_in_turn: false,
+                markdown: String::new(),
+                raw_text: group_title.clone(),
+                code_lang: String::new(),
+                tool_id: String::new(),
+                tool_title: group_title,
+                tool_status: String::new(),
+                tool_detail: String::new(),
+                tool_diffs: Vec::new(),
+                plan_lines: Vec::new(),
+                image: None,
+                image_size: None,
+                image_data: None,
+                edited_files: None,
+                checkpoint: None,
+                expanded: false,
+            };
+            let header_idx = self.push_block(header, ops);
+            self.active_group_header_idx = Some(header_idx);
+
+            new_item.group_id = gid;
+            self.collapsed_groups.insert(gid, vec![new_item]);
+        }
+    }
+
     pub fn finish_acp_turn(&mut self, status_text: impl Into<String>) -> Vec<ListOp> {
         let mut ops = Vec::new();
+        self.finish_active_thought(&mut ops);
         self.loading_placeholder_idx = None;
         while let Some(loading_idx) = self
             .items
@@ -356,7 +459,8 @@ impl ChatSessionModel {
         self.active_msg_start_idx = None;
         self.active_msg_len = 0;
         self.active_markdown_buf.clear();
-        self.active_thought_idx = None;
+        self.active_thought_id = None;
+        self.active_thought_msg_key = None;
         self.active_thought_buf.clear();
         self.active_plan_idx = None;
         self.loading_placeholder_idx = None;
@@ -584,6 +688,7 @@ impl ChatSessionModel {
         let mut ops = Vec::new();
         match notif.update {
             SessionUpdate::UserMessageChunk(chunk) => {
+                self.finish_active_thought(&mut ops);
                 self.begin_turn(AuthorRole::User);
                 self.clear_active_tool_group();
                 if let ContentBlock::Image(img) = &chunk.content {
@@ -599,32 +704,72 @@ impl ChatSessionModel {
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 self.begin_turn(AuthorRole::Agent);
-                self.clear_active_tool_group();
+                self.active_msg_key = None;
+                self.active_msg_start_idx = None;
+                self.active_msg_len = 0;
+                self.active_markdown_buf.clear();
+
+                let next_msg_key = chunk.message_id.as_ref().map(|id| id.0.to_string());
+                if let (Some(prev), Some(next)) = (
+                    self.active_thought_msg_key.as_deref(),
+                    next_msg_key.as_deref(),
+                ) && prev != next
+                {
+                    self.finish_active_thought(&mut ops);
+                }
+                if self.active_thought_msg_key.is_none() {
+                    self.active_thought_msg_key = next_msg_key;
+                }
+
                 let text = extract_text_from_block(&chunk.content);
                 self.active_thought_buf.push_str(&text);
-                if let Some(idx) = self.active_thought_idx {
-                    if let Some(item) = self.items.get_mut(idx) {
-                        item.tool_detail.clone_from(&self.active_thought_buf);
-                        item.raw_text.clone_from(&self.active_thought_buf);
+                if self.active_thought_id.is_none() && self.active_thought_buf.trim().is_empty() {
+                    return ops;
+                }
+
+                let title = thought_title_from_buf(&self.active_thought_buf);
+                let detail = self.active_thought_buf.trim().to_string();
+                let raw_text = format!("Think — {title}\n{detail}");
+
+                if let Some(thought_id) = self.active_thought_id.clone() {
+                    if let Some(&idx) = self.tool_index_by_id.get(&thought_id)
+                        && let Some(item) = self.items.get_mut(idx)
+                    {
+                        item.tool_title = title;
+                        item.tool_detail = detail;
+                        item.raw_text = raw_text;
                         ops.push(ListOp::Remeasure(idx..idx + 1));
+                    } else {
+                        for children in self.collapsed_groups.values_mut() {
+                            if let Some(item) =
+                                children.iter_mut().find(|c| c.tool_id == thought_id)
+                            {
+                                item.tool_title = title;
+                                item.tool_detail = detail;
+                                item.raw_text = raw_text;
+                                break;
+                            }
+                        }
                     }
                 } else {
+                    self.next_thought_seq += 1;
+                    let thought_id = format!("__aera_thought_{}", self.next_thought_seq);
                     let id = self.alloc_id();
-                    let item = ChatBlockItem {
+                    let new_item = ChatBlockItem {
                         id,
-                        kind: BlockKind::Thought,
+                        kind: BlockKind::ToolCall,
                         turn_id: self.current_turn_id,
                         group_id: 0,
                         author: AuthorRole::Agent,
                         is_first_in_turn: false,
                         is_last_in_turn: true,
                         markdown: String::new(),
-                        raw_text: self.active_thought_buf.clone(),
-                        code_lang: "Thought".to_string(),
-                        tool_id: String::new(),
-                        tool_title: "Thought Process".to_string(),
-                        tool_status: "completed".to_string(),
-                        tool_detail: self.active_thought_buf.clone(),
+                        raw_text,
+                        code_lang: "Think".to_string(),
+                        tool_id: thought_id.clone(),
+                        tool_title: title,
+                        tool_status: "in_progress".to_string(),
+                        tool_detail: detail,
                         tool_diffs: Vec::new(),
                         plan_lines: Vec::new(),
                         image: None,
@@ -634,11 +779,12 @@ impl ChatSessionModel {
                         checkpoint: None,
                         expanded: false,
                     };
-                    let idx = self.push_block(item, &mut ops);
-                    self.active_thought_idx = Some(idx);
+                    self.push_item_into_active_tool_group("think", new_item, &mut ops);
+                    self.active_thought_id = Some(thought_id);
                 }
             }
             SessionUpdate::AgentMessageChunk(chunk) => {
+                self.finish_active_thought(&mut ops);
                 self.begin_turn(AuthorRole::Agent);
                 self.clear_active_tool_group();
                 if let ContentBlock::Image(img) = &chunk.content {
@@ -704,6 +850,7 @@ impl ChatSessionModel {
                 self.active_msg_len = parsed.len();
             }
             SessionUpdate::ToolCall(tc) => {
+                self.finish_active_thought(&mut ops);
                 self.begin_turn(AuthorRole::Agent);
                 self.active_msg_key = None;
                 self.active_msg_start_idx = None;
@@ -761,7 +908,7 @@ impl ChatSessionModel {
                 }
                 let id = self.alloc_id();
 
-                let mut new_item = ChatBlockItem {
+                let new_item = ChatBlockItem {
                     id,
                     kind: BlockKind::ToolCall,
                     turn_id: self.current_turn_id,
@@ -772,7 +919,7 @@ impl ChatSessionModel {
                     markdown: String::new(),
                     raw_text: format!("{badge} — {resolved_title}\n{detail}"),
                     code_lang: badge,
-                    tool_id: tool_id.clone(),
+                    tool_id,
                     tool_title: resolved_title,
                     tool_status: status,
                     tool_detail: detail,
@@ -786,63 +933,7 @@ impl ChatSessionModel {
                     expanded: false,
                 };
 
-                if let Some(gid) = self.active_group_id {
-                    new_item.group_id = gid;
-                    self.bump_group_count(&cat);
-                    let updated_title = self.format_group_title();
-
-                    if let Some(header_idx) = self.active_group_header_idx
-                        && let Some(header) = self.items.get_mut(header_idx)
-                    {
-                        header.tool_title = updated_title;
-                        ops.push(ListOp::Remeasure(header_idx..header_idx + 1));
-                    }
-
-                    if let Some(collapsed) = self.collapsed_groups.get_mut(&gid) {
-                        collapsed.push(new_item);
-                    } else {
-                        let idx = self.push_block(new_item, &mut ops);
-                        self.tool_index_by_id.insert(tool_id, idx);
-                    }
-                } else {
-                    let gid = self.next_group_id;
-                    self.next_group_id += 1;
-                    self.active_group_id = Some(gid);
-                    self.active_group_counts.clear();
-                    self.bump_group_count(&cat);
-                    let group_title = self.format_group_title();
-
-                    let header_id = self.alloc_id();
-                    let header = ChatBlockItem {
-                        id: header_id,
-                        kind: BlockKind::ToolGroup,
-                        turn_id: self.current_turn_id,
-                        group_id: gid,
-                        author: AuthorRole::Agent,
-                        is_first_in_turn: false,
-                        is_last_in_turn: false,
-                        markdown: String::new(),
-                        raw_text: group_title.clone(),
-                        code_lang: String::new(),
-                        tool_id: String::new(),
-                        tool_title: group_title,
-                        tool_status: String::new(),
-                        tool_detail: String::new(),
-                        tool_diffs: Vec::new(),
-                        plan_lines: Vec::new(),
-                        image: None,
-                        image_size: None,
-                        image_data: None,
-                        edited_files: None,
-                        checkpoint: None,
-                        expanded: false,
-                    };
-                    let header_idx = self.push_block(header, &mut ops);
-                    self.active_group_header_idx = Some(header_idx);
-
-                    new_item.group_id = gid;
-                    self.collapsed_groups.insert(gid, vec![new_item]);
-                }
+                self.push_item_into_active_tool_group(&cat, new_item, &mut ops);
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 let tool_id = update.tool_call_id.0.to_string();
@@ -888,6 +979,7 @@ impl ChatSessionModel {
                 }
             }
             SessionUpdate::Plan(plan) => {
+                self.finish_active_thought(&mut ops);
                 self.begin_turn(AuthorRole::Agent);
                 self.clear_active_tool_group();
                 self.active_msg_key = None;
@@ -973,4 +1065,23 @@ impl ChatSessionModel {
         }
         ops
     }
+}
+
+fn thought_title_from_buf(buf: &str) -> String {
+    let trimmed = buf.trim();
+    let first_line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return "Thought Process".to_string();
+    }
+    first_line
+        .strip_prefix("**")
+        .and_then(|s| s.strip_suffix("**"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(first_line)
+        .to_string()
 }

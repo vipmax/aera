@@ -295,6 +295,131 @@ fn test_inline_quote_from_collapsed_cursor_quotes_whole_line(cx: &mut gpui::Test
 }
 
 #[gpui::test]
+fn test_inline_quote_on_empty_and_whitespace_lines_emits_request(cx: &mut gpui::TestAppContext) {
+    use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+    use std::cell::RefCell;
+
+    cx.update(crate::init);
+
+    let mut mb = MultiBuffer::new();
+    let buf = Buffer::new(
+        "src/demo.rs",
+        vec![
+            "fn first() {".into(),
+            String::new(),
+            "    ".into(),
+            "}".into(),
+        ],
+        1,
+        0,
+        0,
+    );
+    let id = mb.add_buffer(buf);
+    mb.add_excerpt(Excerpt::new(
+        id,
+        "src/demo.rs",
+        FileDiffStatus::Modified,
+        0..4,
+        None,
+        true,
+    ));
+    let dm = Arc::new(DisplayMap::new_headless(mb));
+    let theme = Arc::new(MultiBufferTheme::default());
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true)
+    });
+
+    let events: Rc<RefCell<Vec<MultiBufferEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let events_sub = events.clone();
+    cx.update(|window, cx| {
+        cx.subscribe(&view, move |_, ev: &MultiBufferEvent, _| {
+            events_sub.borrow_mut().push(ev.clone());
+        })
+        .detach();
+        view.update(cx, |v, cx| {
+            // Collapsed cursor on empty row 1.
+            v.selection = Some(Selection::caret(DisplayPoint::new(1, 0)));
+            window.focus(&v.focus_handle, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    cx.simulate_keystrokes("a");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let evs = events.borrow();
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            MultiBufferEvent::InlineQuoteRequested {
+                start_code_offset,
+                start_col,
+                end_code_offset,
+                end_col,
+                selected_text,
+                context_text,
+                start_lineno,
+                end_lineno,
+                initial_char,
+                ..
+            } => {
+                assert_eq!(*start_code_offset, 1);
+                assert_eq!(*end_code_offset, 1);
+                assert_eq!(*start_col, 0);
+                assert_eq!(*end_col, 0);
+                assert_eq!(selected_text, "");
+                assert_eq!(context_text, "");
+                assert_eq!(*start_lineno, Some(2));
+                assert_eq!(*end_lineno, Some(2));
+                assert_eq!(initial_char, "a");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    });
+
+    // Also verify whitespace-only row 2 with collapsed cursor.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection = Some(Selection::caret(DisplayPoint::new(2, 2)));
+            window.focus(&v.focus_handle, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("b");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let evs = events.borrow();
+        assert_eq!(evs.len(), 2);
+        match &evs[1] {
+            MultiBufferEvent::InlineQuoteRequested {
+                start_code_offset,
+                start_col,
+                end_code_offset,
+                end_col,
+                selected_text,
+                context_text,
+                start_lineno,
+                end_lineno,
+                initial_char,
+                ..
+            } => {
+                assert_eq!(*start_code_offset, 2);
+                assert_eq!(*end_code_offset, 2);
+                assert_eq!(*start_col, 0);
+                assert_eq!(*end_col, 4);
+                assert_eq!(selected_text, "    ");
+                assert_eq!(context_text, "    ");
+                assert_eq!(*start_lineno, Some(3));
+                assert_eq!(*end_lineno, Some(3));
+                assert_eq!(initial_char, "b");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    });
+}
+
+#[gpui::test]
 fn test_set_display_map_preserves_and_remaps_inline_quote_slots(cx: &mut gpui::TestAppContext) {
     use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
     use std::cell::RefCell;

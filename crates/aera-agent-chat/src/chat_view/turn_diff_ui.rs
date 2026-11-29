@@ -125,6 +125,7 @@ impl ChatView {
                         {
                             view.remeasure_composer_row();
                         }
+                        view.sync_input_placeholder(cx);
                         cx.notify();
                     });
                 }));

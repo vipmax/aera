@@ -334,7 +334,9 @@ pub struct ChatSessionModel {
     active_msg_start_idx: Option<usize>,
     active_msg_len: usize,
     active_markdown_buf: String,
-    active_thought_idx: Option<usize>,
+    next_thought_seq: u64,
+    active_thought_id: Option<String>,
+    active_thought_msg_key: Option<String>,
     active_thought_buf: String,
     active_plan_idx: Option<usize>,
     loading_placeholder_idx: Option<usize>,
@@ -371,7 +373,9 @@ impl Default for ChatSessionModel {
             active_msg_start_idx: None,
             active_msg_len: 0,
             active_markdown_buf: String::new(),
-            active_thought_idx: None,
+            next_thought_seq: 0,
+            active_thought_id: None,
+            active_thought_msg_key: None,
             active_thought_buf: String::new(),
             active_plan_idx: None,
             loading_placeholder_idx: None,
@@ -463,6 +467,7 @@ impl ChatSessionModel {
         self.items.clear();
         self.next_item_id = 1;
         self.next_turn_id = 1;
+        self.next_thought_seq = 0;
         self.current_turn_id = 0;
         self.current_turn_role = None;
         self.reset_turn_streaming_state();
@@ -479,6 +484,7 @@ impl ChatSessionModel {
     pub fn reset_demo(&mut self) -> ListOp {
         self.items.clear();
         self.next_turn_id = 1;
+        self.next_thought_seq = 0;
         self.current_turn_id = 0;
         self.current_turn_role = None;
         self.reset_turn_streaming_state();
@@ -529,6 +535,7 @@ impl ChatSessionModel {
 
     pub fn push_system_error(&mut self, message: &str) -> Vec<ListOp> {
         let mut ops = Vec::new();
+        self.finish_active_thought(&mut ops);
         self.begin_turn(AuthorRole::Agent);
         self.clear_active_tool_group();
         for block in split_markdown_blocks(&format!("**Error:** {message}")) {

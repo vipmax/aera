@@ -953,9 +953,6 @@ impl MultiBufferView {
         } else {
             self.selected_text()
         };
-        if selected_text.trim().is_empty() {
-            return;
-        }
         let Some((start_excerpt_index, start_code_offset)) = self
             .display_map
             .code_anchor_for_display_line(*first_code_row)

@@ -364,7 +364,7 @@ impl ChatView {
                     self.scroll.follow_tail_on_overflow = true;
                 }
                 self.sync_input_placeholder(cx);
-                self.remeasure_composer_row();
+                self.remeasure_permission_rows();
             }
             AcpEvent::ConfigOptionsUpdated(opts) => {
                 self.model.config_options = opts;
@@ -374,8 +374,8 @@ impl ChatView {
                 let ops = self.model.finish_acp_turn(format!("Ready · {stop_reason}"));
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
-                self.sync_input_placeholder(cx);
                 self.finalize_turn_diff(prev_turn, true, cx);
+                self.sync_input_placeholder(cx);
             }
             AcpEvent::Error(err) => {
                 let prev_turn = self.model.active_streaming_turn_id();
@@ -383,8 +383,8 @@ impl ChatView {
                 let ops = self.model.push_system_error(&err);
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
-                self.sync_input_placeholder(cx);
                 self.finalize_turn_diff(prev_turn, false, cx);
+                self.sync_input_placeholder(cx);
                 if !self.queue.queued_prompts.is_empty() {
                     self.remeasure_composer_row();
                 }
@@ -396,11 +396,12 @@ impl ChatView {
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
                 self.acp.cmd_tx = None;
-                self.sync_input_placeholder(cx);
                 self.finalize_turn_diff(prev_turn, false, cx);
-                if self.queue.pending_permission.take().is_some()
-                    || !self.queue.queued_prompts.is_empty()
-                {
+                self.sync_input_placeholder(cx);
+                let had_perm = self.queue.pending_permission.take().is_some();
+                if had_perm {
+                    self.remeasure_permission_rows();
+                } else if !self.queue.queued_prompts.is_empty() {
                     self.remeasure_composer_row();
                 }
             }
@@ -430,7 +431,9 @@ impl ChatView {
             self.finalize_turn_diff(prev_turn, false, cx);
         }
         self.sync_input_placeholder(cx);
-        if had_perm || (was_streaming && !self.queue.queued_prompts.is_empty()) {
+        if had_perm {
+            self.remeasure_permission_rows();
+        } else if was_streaming && !self.queue.queued_prompts.is_empty() {
             self.remeasure_composer_row();
         }
         if had_perm || was_streaming {

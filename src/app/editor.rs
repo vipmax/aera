@@ -1083,22 +1083,18 @@ impl AeraApp {
             ComparisonTarget::WorkingTree
         );
         let is_locked = self.is_editing_locked || is_branch_target;
-        let lock_icon = if is_locked {
-            Icon::Lock
-        } else {
-            Icon::LockOpen
-        };
-        let lock_color = if self.is_editing_locked {
+        let quote_icon = Icon::Quote;
+        let quote_color = if is_locked {
             theme.accent
         } else {
             theme.gutter_foreground
         };
-        let lock_tooltip = if is_branch_target {
-            "Read-only in branch comparison mode"
+        let quote_tooltip = if is_branch_target {
+            "Quote mode (read-only in branch comparison)"
         } else if self.is_editing_locked {
-            "Editing locked (⇧⌘L to unlock)"
+            "Quote mode active (⇧⌘L to enable editing)"
         } else {
-            "Editing unlocked (⇧⌘L to lock read-only)"
+            "Editing enabled (⇧⌘L for quote mode)"
         };
 
         div()
@@ -1126,8 +1122,8 @@ impl AeraApp {
                     .child(
                         IconButton::new(
                             ("editor-lock-toggle", panel_id.index()),
-                            lock_icon,
-                            lock_color,
+                            quote_icon,
+                            quote_color,
                             theme,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -1141,7 +1137,7 @@ impl AeraApp {
                         )
                         .icon_size(12.5)
                         .frame(22.0, 22.0, 5.0)
-                        .tooltip(lock_tooltip, theme),
+                        .tooltip(quote_tooltip, theme),
                     )
                     .child(
                         IconButton::new(

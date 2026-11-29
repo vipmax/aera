@@ -198,6 +198,7 @@ fn tool_group_title_pluralizes_categories_by_count() {
     push_tool(&mut model, "s1", ToolKind::Execute);
     push_tool(&mut model, "e1", ToolKind::Edit);
     push_tool(&mut model, "q1", ToolKind::Search);
+    push_tool(&mut model, "t1", ToolKind::Think);
     push_tool(&mut model, "f1", ToolKind::Fetch);
     push_tool(&mut model, "o1", ToolKind::Other);
 
@@ -210,13 +211,14 @@ fn tool_group_title_pluralizes_categories_by_count() {
         .clone();
     assert_eq!(
         group_title,
-        "worked (1 read, 1 shell, 1 edit, 1 search, 1 fetch, 1 tool)"
+        "worked (1 read, 1 shell, 1 edit, 1 search, 1 think, 1 fetch, 1 tool)"
     );
 
     push_tool(&mut model, "r2", ToolKind::Read);
     push_tool(&mut model, "s2", ToolKind::Execute);
     push_tool(&mut model, "e2", ToolKind::Edit);
     push_tool(&mut model, "q2", ToolKind::Search);
+    push_tool(&mut model, "t2", ToolKind::Think);
     push_tool(&mut model, "f2", ToolKind::Fetch);
     push_tool(&mut model, "o2", ToolKind::Other);
 
@@ -229,8 +231,88 @@ fn tool_group_title_pluralizes_categories_by_count() {
         .clone();
     assert_eq!(
         group_title,
-        "worked (2 reads, 2 shells, 2 edits, 2 searches, 2 fetches, 2 tools)"
+        "worked (2 reads, 2 shells, 2 edits, 2 searches, 2 thinks, 2 fetches, 2 tools)"
     );
+}
+
+#[test]
+fn thought_chunks_group_inside_worked_and_stream_across_expand_collapse() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, TextContent, ToolCall, ToolCallStatus, ToolKind,
+    };
+
+    let mut model = ChatSessionModel::default();
+    let sid = SessionId::new("s-think");
+    model.begin_user_and_agent_turn("check thought grouping");
+    let turn_id = model.active_streaming_turn_id().expect("streaming turn");
+
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentThoughtChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new("**Inspecting**")))
+                .message_id("th-1"),
+        ),
+    ));
+
+    // Pure thought turn should not count as having edited/external tool calls yet.
+    assert!(!model.turn_has_tool_calls(turn_id));
+
+    let group_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind == BlockKind::ToolGroup)
+        .expect("tool group created for thought");
+    let gid = model.items[group_idx].group_id;
+    assert_eq!(model.items[group_idx].tool_title, "worked (1 think)");
+    assert!(model.is_tool_group_active(gid));
+
+    // Expand group while thought is still streaming, then stream more chunks.
+    model.toggle_expanded(group_idx);
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentThoughtChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new(
+                "\nChecking src/model.rs next.",
+            )))
+            .message_id("th-1"),
+        ),
+    ));
+
+    let think_idx = group_idx + 1;
+    assert_eq!(model.items[think_idx].kind, BlockKind::ToolCall);
+    assert_eq!(model.items[think_idx].code_lang, "Think");
+    assert_eq!(model.items[think_idx].group_id, gid);
+    assert_eq!(model.items[think_idx].tool_title, "Inspecting");
+    assert_eq!(
+        model.items[think_idx].tool_detail,
+        "**Inspecting**\nChecking src/model.rs next."
+    );
+    assert_eq!(model.items[think_idx].tool_status, "in_progress");
+
+    // Subsequent ToolCall finishes the active thought and joins the same group.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("search-1", "rg foo src/")
+                .kind(ToolKind::Search)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+    assert_eq!(model.items[think_idx].tool_status, "completed");
+    assert_eq!(
+        model.items[group_idx].tool_title,
+        "worked (1 think, 1 search)"
+    );
+    assert!(model.turn_has_tool_calls(turn_id));
+
+    // Agent text closes the active group.
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "All good.",
+        )))),
+    ));
+    assert!(!model.is_tool_group_active(gid));
 }
 
 fn tiny_png_bytes() -> Vec<u8> {

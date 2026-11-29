@@ -8,6 +8,14 @@ impl ChatView {
         }
     }
 
+    pub(crate) fn remeasure_permission_rows(&self) {
+        let idx = self.model.items.len();
+        if idx < self.list_state.item_count() {
+            let start = idx.saturating_sub(1);
+            self.apply_ops(vec![ListOp::Remeasure(start..idx + 1)]);
+        }
+    }
+
     pub(super) fn start_aura_fade_if_needed(
         &mut self,
         prev_active_turn: Option<i32>,
@@ -224,11 +232,31 @@ impl ChatView {
         }
         for op in ops {
             match op {
-                ListOp::Splice { range, count } => self.list_state.splice(range, count),
+                ListOp::Splice { range, count } => {
+                    let old_len = range.end.saturating_sub(range.start);
+                    self.selection_state
+                        .rendered_row_bounds
+                        .borrow_mut()
+                        .retain_mut(|(ix, _)| {
+                            if *ix < range.start {
+                                true
+                            } else if *ix < range.end {
+                                false
+                            } else {
+                                *ix = ix.saturating_sub(old_len).saturating_add(count);
+                                true
+                            }
+                        });
+                    self.list_state.splice(range, count);
+                }
                 ListOp::Remeasure(range) => {
                     self.list_state.remeasure_items(range);
                 }
                 ListOp::Reset(count) => {
+                    self.selection_state
+                        .rendered_row_bounds
+                        .borrow_mut()
+                        .clear();
                     self.render_cache.text.borrow_mut().clear();
                     self.render_cache.code.borrow_mut().clear();
                     self.render_cache.table.borrow_mut().clear();
@@ -505,11 +533,33 @@ impl ChatView {
                     best_le = Some((ix, b));
                 }
             }
-            match best_le.or(min_row) {
-                Some((ix, _)) => ix,
-                None => return self.scroll.last_render_sticky.clone(),
-            }
+            let Some((ix, _)) = best_le.or(min_row) else {
+                let cached = self.scroll.last_render_sticky.clone();
+                if cached
+                    .active_turn_id
+                    .is_none_or(|tid| self.model.turn_first_index(tid).is_some())
+                {
+                    return cached;
+                }
+                return StickyAvatarState {
+                    active_turn_id: None,
+                    active_role: AuthorRole::User,
+                    is_sticking: false,
+                    sticky_y: sticky_top,
+                };
+            };
+            ix
         } else {
+            if let Some(composer_b) = self.row_bounds(item_count)
+                && composer_b.origin.y - vp.origin.y <= sticky_top
+            {
+                return StickyAvatarState {
+                    active_turn_id: None,
+                    active_role: AuthorRole::User,
+                    is_sticking: false,
+                    sticky_y: sticky_top,
+                };
+            }
             // Advance active_ix to the item actually crossing `y = sticky_top`, so a turn
             // hands off cleanly to the next turn at `y == sticky_top` with zero jump.
             let mut ix = top.item_ix;

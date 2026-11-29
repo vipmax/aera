@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, FontWeight,
-    Image, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, PinchEvent,
-    Pixels, Point, ScrollDelta, ScrollEvent, Task, Window, canvas, div, img, prelude::*, px, rgb,
-    rgba,
+    Image, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, Task, Window, canvas, div, img,
+    prelude::*, px, rgba,
 };
 
 use crate::inline_image::INLINE_IMAGE_FALLBACK_SIZE;
@@ -125,6 +125,7 @@ pub struct ImageViewerModal {
     drag_last: Option<Point<Pixels>>,
     drag_moved: bool,
     drag_started_on_image: bool,
+    seen_single_mouse_down: bool,
     copied: bool,
     copied_seq: u64,
     needs_initial_focus: bool,
@@ -170,6 +171,7 @@ impl ImageViewerModal {
             drag_last: None,
             drag_moved: false,
             drag_started_on_image: false,
+            seen_single_mouse_down: false,
             copied: false,
             copied_seq: 0,
             needs_initial_focus: true,
@@ -442,6 +444,7 @@ impl ImageViewerModal {
         &self,
         id: &'static str,
         label: impl Into<gpui::SharedString>,
+        width: Pixels,
         active: bool,
         on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -454,12 +457,13 @@ impl ImageViewerModal {
         };
         div()
             .id(id)
+            .w(width)
             .h(px(26.))
-            .px(px(9.))
             .rounded(px(6.))
             .flex()
             .items_center()
             .justify_center()
+            .whitespace_nowrap()
             .text_size(px(12.))
             .font_weight(if active {
                 FontWeight::SEMIBOLD
@@ -467,12 +471,6 @@ impl ImageViewerModal {
                 FontWeight::MEDIUM
             })
             .bg(if active { t.accent_tint_bg } else { t.control })
-            .border_1()
-            .border_color(if active {
-                t.accent_tint_border
-            } else {
-                t.border
-            })
             .text_color(if active { t.accent } else { t.fg })
             .cursor(CursorStyle::PointingHand)
             .hover(move |s| s.bg(hover_bg))
@@ -551,10 +549,6 @@ impl Render for ImageViewerModal {
                 .h(px(disp_h.max(1.0)))
                 .rounded(px(6.))
                 .overflow_hidden()
-                .bg(t.surface)
-                .border_1()
-                .border_color(rgba(0xFFFFFF1F))
-                .shadow_lg()
                 .cursor(if can_pan {
                     if self.drag_last.is_some() {
                         CursorStyle::ClosedHand
@@ -598,51 +592,50 @@ impl Render for ImageViewerModal {
             .pb(px(10.))
             .flex()
             .items_center()
-            .justify_between()
+            .justify_end()
             .gap(px(12.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .px(px(12.))
-                    .h(px(34.))
-                    .rounded(px(9.))
-                    .bg(t.surface_elevated)
-                    .border_1()
-                    .border_color(t.border_strong)
-                    .shadow_md()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.fg)
-                            .child(title_label),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(t.muted)
-                            .child(dims_label),
-                    ),
-            )
-            .child(
-                div()
+                    .id("image-viewer-toolbar-pill")
+                    .debug_selector(|| "image-viewer-toolbar-pill".to_string())
                     .px(px(6.))
                     .h(px(34.))
                     .rounded(px(9.))
                     .bg(t.surface_elevated)
-                    .border_1()
-                    .border_color(t.border_strong)
                     .shadow_md()
                     .flex()
                     .items_center()
                     .gap(px(4.))
+                    .child(
+                        div()
+                            .pl(px(6.))
+                            .pr(px(2.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.fg)
+                                    .child(title_label),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5))
+                                    .text_color(t.muted)
+                                    .child(dims_label),
+                            ),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(t.border))
                     .child(self.toolbar_btn(
                         "image-viewer-zoom-out",
                         "−",
+                        px(26.),
                         false,
                         |this, _, _, cx| this.zoom_out(cx),
                         cx,
@@ -650,11 +643,11 @@ impl Render for ImageViewerModal {
                     .child(
                         div()
                             .id("image-viewer-zoom-pct")
-                            .min_w(px(48.))
-                            .px(px(6.))
+                            .w(px(48.))
                             .flex()
                             .items_center()
                             .justify_center()
+                            .whitespace_nowrap()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text)
@@ -663,6 +656,7 @@ impl Render for ImageViewerModal {
                     .child(self.toolbar_btn(
                         "image-viewer-zoom-in",
                         "+",
+                        px(26.),
                         false,
                         |this, _, _, cx| this.zoom_in(cx),
                         cx,
@@ -671,6 +665,7 @@ impl Render for ImageViewerModal {
                     .child(self.toolbar_btn(
                         "image-viewer-fit",
                         "Fit",
+                        px(38.),
                         is_fit,
                         |this, _, _, cx| this.set_fit(cx),
                         cx,
@@ -678,6 +673,7 @@ impl Render for ImageViewerModal {
                     .child(self.toolbar_btn(
                         "image-viewer-1to1",
                         "1:1",
+                        px(38.),
                         is_actual,
                         |this, _, _, cx| this.set_actual_size(cx),
                         cx,
@@ -686,21 +682,16 @@ impl Render for ImageViewerModal {
                     .child(
                         div()
                             .id("image-viewer-copy")
+                            .w(px(76.))
                             .h(px(26.))
-                            .px(px(10.))
                             .rounded(px(6.))
                             .flex()
                             .items_center()
                             .justify_center()
+                            .whitespace_nowrap()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .bg(if self.copied { t.success_bg } else { t.control })
-                            .border_1()
-                            .border_color(if self.copied {
-                                t.success_border
-                            } else {
-                                t.border
-                            })
                             .text_color(if self.copied { t.success } else { t.fg })
                             .cursor(CursorStyle::PointingHand)
                             .hover({
@@ -779,14 +770,17 @@ impl Render for ImageViewerModal {
                             let on_image = this
                                 .current_image_rect()
                                 .is_some_and(|rect| rect.contains(&ev.position));
-                            if ev.click_count >= 2 && on_image {
+                            if ev.click_count >= 2 {
                                 this.drag_start = None;
                                 this.drag_last = None;
                                 this.drag_moved = false;
                                 this.drag_started_on_image = false;
-                                this.toggle_double_click_zoom(ev.position, cx);
+                                if on_image && this.seen_single_mouse_down {
+                                    this.toggle_double_click_zoom(ev.position, cx);
+                                }
                                 return;
                             }
+                            this.seen_single_mouse_down = true;
                             this.drag_start = Some(ev.position);
                             this.drag_last = Some(ev.position);
                             this.drag_moved = false;
@@ -816,15 +810,16 @@ impl Render for ImageViewerModal {
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
                             cx.stop_propagation();
+                            let had_drag_start = this.drag_start.is_some();
                             let moved = this.drag_moved;
                             let on_image = this.drag_started_on_image;
                             this.drag_start = None;
                             this.drag_last = None;
                             this.drag_moved = false;
                             this.drag_started_on_image = false;
-                            if !moved && !on_image {
+                            if had_drag_start && ev.click_count <= 1 && !moved && !on_image {
                                 this.close(Some(window), cx);
                             } else {
                                 cx.notify();
@@ -843,24 +838,6 @@ impl Render for ImageViewerModal {
                     )
                     .child(measure_canvas)
                     .child(image_surface),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .pb(px(10.))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .py(px(3.))
-                            .rounded(px(6.))
-                            .bg(rgba(0x00000066))
-                            .text_size(px(11.))
-                            .text_color(rgb(0xA8A8B2))
-                            .child("Scroll or pinch to zoom · Drag to pan · Double-click 1:1/Fit · Esc to close"),
-                    ),
             )
     }
 }

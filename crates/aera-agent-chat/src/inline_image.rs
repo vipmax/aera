@@ -231,8 +231,6 @@ pub(crate) fn render_inline_image_zoom_pill(
         .px(px(2.))
         .rounded(px(6.))
         .bg(theme.overlay_scrim)
-        .border_1()
-        .border_color(rgba(0xFFFFFF29))
         .items_center()
         .gap(px(1.))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -333,8 +331,6 @@ pub(crate) fn build_inline_image_container(
     image: Arc<Image>,
     disp_w: f32,
     disp_h: f32,
-    border: gpui::Hsla,
-    surface: gpui::Hsla,
 ) -> gpui::Div {
     let aspect = (disp_w / disp_h.max(1.0)).max(0.01);
     let container = div()
@@ -344,16 +340,7 @@ pub(crate) fn build_inline_image_container(
         .aspect_ratio(aspect)
         .rounded(px(8.))
         .overflow_hidden()
-        .bg(surface)
-        .child(img(image).size_full().object_fit(gpui::ObjectFit::Contain))
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(border),
-        );
+        .child(img(image).size_full().object_fit(gpui::ObjectFit::Contain));
     #[cfg(test)]
     let container = container.child(
         gpui::canvas(

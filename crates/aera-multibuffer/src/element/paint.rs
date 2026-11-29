@@ -422,16 +422,22 @@ impl MultiBufferElement {
                 if !after_start || !before_end {
                     continue;
                 }
-                let sx = if ex_idx == qh.start_excerpt_index && code_off == qh.start_code_offset {
+                let is_start_line =
+                    ex_idx == qh.start_excerpt_index && code_off == qh.start_code_offset;
+                let is_end_line = ex_idx == qh.end_excerpt_index && code_off == qh.end_code_offset;
+                let sx = if is_start_line {
                     text_origin_x + text.x_for_index(qh.start_col)
                 } else {
                     text_origin_x
                 };
-                let ex = if ex_idx == qh.end_excerpt_index && code_off == qh.end_code_offset {
+                let mut ex = if is_end_line {
                     text_origin_x + text.x_for_index(qh.end_col)
                 } else {
                     text_origin_x + text.width + px(6.0)
                 };
+                if text.width <= px(0.0) && (is_start_line || is_end_line) && ex <= sx {
+                    ex = sx + px(6.0);
+                }
                 let cs = sx.max(gutter_edge_x).min(max_x);
                 let ce = ex.max(gutter_edge_x).min(max_x);
                 if ce > cs {

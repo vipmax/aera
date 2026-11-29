@@ -361,8 +361,8 @@ fn test_sticky_avatar_survives_toggle_expanded_at_bottom(cx: &mut TestAppContext
             .model
             .items
             .iter()
-            .rposition(|b| b.kind == BlockKind::Thought)
-            .expect("expected a Thought block near the bottom")
+            .rposition(|b| b.kind == BlockKind::ToolGroup && b.tool_title == "worked (1 think)")
+            .expect("expected a ToolGroup containing the thought near the bottom")
     });
 
     cx.update(|window, cx| {
@@ -370,7 +370,19 @@ fn test_sticky_avatar_survives_toggle_expanded_at_bottom(cx: &mut TestAppContext
         window.draw(cx).clear(cx);
         assert!(
             view.read(cx).scroll.last_render_sticky.is_sticking,
-            "sticky avatar must not disappear on frame 1 right after toggle_expanded"
+            "sticky avatar must not disappear on frame 1 right after expanding ToolGroup"
+        );
+        let think_call_ix = thought_ix + 1;
+        assert_eq!(
+            view.read(cx).model.items[think_call_ix].code_lang,
+            "Think",
+            "expanded group should reveal the Think tool call"
+        );
+        view.update(cx, |v, cx| v.toggle_expanded(think_call_ix, cx));
+        window.draw(cx).clear(cx);
+        assert!(
+            view.read(cx).scroll.last_render_sticky.is_sticking,
+            "sticky avatar must not disappear on frame 1 right after toggling Think tool call"
         );
     });
     cx.run_until_parked();
@@ -379,7 +391,7 @@ fn test_sticky_avatar_survives_toggle_expanded_at_bottom(cx: &mut TestAppContext
         let sticky = view.read(cx).compute_sticky_avatar();
         assert!(
             sticky.is_sticking,
-            "sticky avatar must remain active after toggling Thought near bottom"
+            "sticky avatar must remain active after toggling Think near bottom"
         );
         assert_eq!(view.read(cx).scroll.last_render_sticky, sticky);
     });
@@ -655,6 +667,220 @@ fn test_multiline_run_command_renders_as_single_line_row(cx: &mut TestAppContext
         assert_eq!(
             ml_h, sl_h,
             "multiline tool command header height {ml_h:?} should match single-line {sl_h:?}"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_sticky_avatar_does_not_flash_over_tall_queued_composer_on_agent_splice(
+    cx: &mut TestAppContext,
+) {
+    use crate::acp_client::AcpEvent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, SessionNotification, SessionUpdate, TextContent, ToolCall, ToolCallStatus,
+        ToolKind,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    // Start streaming turn and add a tool call + 20 queued prompts so composer exceeds viewport height.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("turn one", cx);
+            });
+            v.submit_input(cx);
+            let sid = v.model.session_id.clone();
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::ToolCall(
+                        ToolCall::new("tc-1", "read file")
+                            .kind(ToolKind::Read)
+                            .status(ToolCallStatus::InProgress),
+                    ),
+                )),
+                cx,
+            );
+            for i in 0..20 {
+                v.input_state.update(cx, |input, cx| {
+                    input.set_value(format!("queued {i}"), cx);
+                });
+                v.submit_input(cx);
+            }
+        });
+        window.draw(cx).clear(cx);
+        // Second draw lets ListAlignment::Bottom transition settle.
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        let composer_ix = v.model.items.len();
+        let vp = v.list_state.viewport_bounds();
+        let composer_b = v.row_bounds(composer_ix).expect("composer bounds");
+        assert!(
+            composer_b.origin.y < vp.origin.y,
+            "tall queued composer must extend above viewport top: composer={:?}, vp={:?}",
+            composer_b.origin.y,
+            vp.origin.y
+        );
+        assert!(
+            !v.compute_sticky_avatar().is_sticking,
+            "sticky avatar must be inactive while composer covers sticky_top"
+        );
+    });
+
+    // Append a new Agent text block (splice before composer_row): sticky must NOT flash before or after draw.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(
+                        agent_client_protocol::v1::schema::ContentChunk::new(ContentBlock::Text(
+                            TextContent::new("streamed reply chunk"),
+                        )),
+                    ),
+                )),
+                cx,
+            );
+        });
+        assert!(
+            !view.read(cx).compute_sticky_avatar().is_sticking,
+            "sticky avatar must not flash on frame 1 immediately after splicing an Agent block"
+        );
+        window.draw(cx).clear(cx);
+        assert!(
+            !view.read(cx).scroll.last_render_sticky.is_sticking,
+            "last_render_sticky must remain inactive during draw"
+        );
+        assert!(
+            !view.read(cx).compute_sticky_avatar().is_sticking,
+            "sticky avatar must remain inactive after draw"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_queue_auto_dispatch_preserves_scrolled_up_position(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpEvent;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    // Start a streaming turn and enqueue 12 follow-up prompts while at the bottom.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("turn one", cx);
+            });
+            v.submit_input(cx);
+            for i in 0..12 {
+                v.input_state.update(cx, |input, cx| {
+                    input.set_value(format!("queued {i}"), cx);
+                });
+                v.submit_input(cx);
+            }
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).is_at_bottom());
+        assert_eq!(view.read(cx).queue.queued_prompts.len(), 12);
+    });
+
+    // Scroll up into earlier chat history.
+    let (saved_top, saved_scroll_y) = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to(ListOffset {
+                item_ix: 4,
+                offset_in_item: px(12.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            !v.is_at_bottom(),
+            "user scrolled up into history must leave bottom"
+        );
+        (v.list_state.logical_scroll_top(), v.current_scroll_y())
+    });
+
+    // Active turn finishes -> auto-dispatches first queued prompt.
+    // Viewport must stay at the user's scrolled-up history position instead of jumping to bottom.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert_eq!(v.queue.queued_prompts.len(), 11);
+        assert!(v.model.is_streaming);
+        assert!(
+            !v.is_at_bottom(),
+            "auto-dispatching queued prompt must not yank scrolled-up user to bottom"
+        );
+        assert_eq!(
+            v.list_state.logical_scroll_top(),
+            saved_top,
+            "logical scroll top must stay on the history item user was reading"
+        );
+        assert!(
+            (v.current_scroll_y() - saved_scroll_y).abs() <= px(1.),
+            "scroll_y shifted on auto-dispatch: before={saved_scroll_y:?}, after={:?}",
+            v.current_scroll_y()
+        );
+    });
+
+    // When the user IS pinned at the bottom, auto-dispatch continues following the bottom.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.scroll_to_end();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).is_at_bottom());
+
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert_eq!(v.queue.queued_prompts.len(), 10);
+        assert!(
+            v.is_at_bottom(),
+            "auto-dispatch while already at bottom must stay pinned to bottom"
         );
     });
 }

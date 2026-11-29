@@ -191,7 +191,7 @@ impl ChatView {
         .into_any_element()
     }
 
-    pub fn render_composer_row(&self, window: &gpui::Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_composer_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let row_idx = self.model.items.len();
         let av = self.avatars.size;
         let text_pl = av + 14.0;
@@ -264,7 +264,6 @@ impl ChatView {
                         .w_full()
                         .pl(px(text_pl))
                         .pr(px(12.))
-                        .pt(px(4.))
                         .pb(if self.queue.queued_prompts.is_empty() {
                             px(14.)
                         } else {
@@ -284,7 +283,7 @@ impl ChatView {
                     div()
                         .w_full()
                         .pb(px(12.))
-                        .child(self.render_queued_prompts(window, cx)),
+                        .child(self.render_queued_prompts(cx)),
                 )
             })
             .child(
@@ -347,11 +346,12 @@ impl ChatView {
         } else {
             draft.selected_text.as_str()
         };
-        let snippet: SharedString = snippet_raw
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .into();
+        let snippet_joined = snippet_raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet: SharedString = if snippet_joined.is_empty() {
+            "(empty line)".into()
+        } else {
+            snippet_joined.into()
+        };
         let composer_input = draft.composer_input.clone();
         let group_name: SharedString = format!("composer-iq-badge-grp-{draft_id}").into();
 

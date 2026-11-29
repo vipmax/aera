@@ -297,8 +297,6 @@ impl ChatView {
             .py(px(5.))
             .rounded(px(8.))
             .bg(t.surface)
-            .border_1()
-            .border_color(t.border)
             .shadow_md()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .capture_action(cx.listener(|this, _: &ClearSelection, window, cx| {
