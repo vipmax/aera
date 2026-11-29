@@ -470,493 +470,71 @@ fn allocate_slug(
     slug
 }
 
-/// Parses CommonMark/GFM source into blocks ready for GPUI preview rendering.
-pub fn parse_markdown(src: &str) -> ParsedDocument {
-    let parser = Parser::new_ext(src, PARSE_OPTIONS).into_offset_iter();
-    let mut stack = vec![Container::Document { blocks: Vec::new() }];
-    let mut footnotes = Vec::new();
-    let mut slug_counts: HashMap<String, usize> = HashMap::new();
-    let mut heading_slugs: HashSet<String> = HashSet::new();
+struct ParseState {
+    stack: Vec<Container>,
+    footnotes: Vec<MdBlock>,
+    slug_counts: HashMap<String, usize>,
+    heading_slugs: HashSet<String>,
+}
 
-    for (event, range) in parser {
+impl ParseState {
+    fn new() -> Self {
+        Self {
+            stack: vec![Container::Document { blocks: Vec::new() }],
+            footnotes: Vec::new(),
+            slug_counts: HashMap::new(),
+            heading_slugs: HashSet::new(),
+        }
+    }
+
+    fn flush_list_item_inline(&mut self, end_offset: usize) {
+        flush_list_item_inline(&mut self.stack, end_offset);
+    }
+
+    fn push_block(&mut self, block: MdBlock) {
+        push_block_to_parent(&mut self.stack, block);
+    }
+
+    fn push_style(&mut self, offset: usize, frame: StyleFrame) {
+        if let Some(rt) = current_rich_text_mut(&mut self.stack, offset) {
+            rt.stack.push(frame);
+        }
+    }
+
+    fn handle_event(&mut self, event: Event<'_>, range: Range<usize>) {
         match event {
-            Event::Start(tag) => match tag {
-                Tag::Heading { level, id, .. } => {
-                    flush_list_item_inline(&mut stack, range.start);
-                    stack.push(Container::Heading {
-                        level: heading_level_num(level),
-                        explicit_id: id.map(CowStr::into_string),
-                        text: RichTextBuilder::default(),
-                        start: range.start,
-                    });
-                }
-                Tag::Paragraph => {
-                    flush_list_item_inline(&mut stack, range.start);
-                    stack.push(Container::Paragraph {
-                        text: RichTextBuilder::default(),
-                        start: range.start,
-                    });
-                }
-                Tag::BlockQuote(kind) => {
-                    flush_list_item_inline(&mut stack, range.start);
-                    stack.push(Container::BlockQuote {
-                        alert: kind.map(MdAlertKind::from),
-                        blocks: Vec::new(),
-                        start: range.start,
-                    });
-                }
-                Tag::List(start_num) => {
-                    flush_list_item_inline(&mut stack, range.start);
-                    stack.push(Container::List {
-                        ordered: start_num.is_some(),
-                        start_num: start_num.unwrap_or(1),
-                        items: Vec::new(),
-                        start: range.start,
-                    });
-                }
-                Tag::Item => {
-                    stack.push(Container::ListItem {
-                        checked: None,
-                        blocks: Vec::new(),
-                        pending_inline: None,
-                    });
-                }
-                Tag::CodeBlock(kind) => {
-                    flush_list_item_inline(&mut stack, range.start);
-                    let language = match kind {
-                        CodeBlockKind::Indented => String::new(),
-                        CodeBlockKind::Fenced(info) => {
-                            info.split_whitespace().next().unwrap_or("").to_string()
-                        }
-                    };
-                    stack.push(Container::CodeBlock {
-                        language,
-                        code: String::new(),
-                        start: range.start,
-                    });
-                }
-                Tag::Table(alignments) => {
-                    flush_list_item_inline(&mut stack, range.start);
-                    stack.push(Container::Table {
-                        alignments: alignments.into_iter().map(MdAlignment::from).collect(),
-                        headers: Vec::new(),
-                        rows: Vec::new(),
-                        in_head: false,
-                        current_row: Vec::new(),
-                        start: range.start,
-                    });
-                }
-                Tag::TableHead => {
-                    if let Some(Container::Table { in_head, .. }) = stack.last_mut() {
-                        *in_head = true;
-                    }
-                }
-                Tag::TableRow => {
-                    if let Some(Container::Table { current_row, .. }) = stack.last_mut() {
-                        current_row.clear();
-                    }
-                }
-                Tag::TableCell => {
-                    stack.push(Container::TableCell {
-                        text: RichTextBuilder::default(),
-                    });
-                }
-                Tag::MetadataBlock(kind) => {
-                    flush_list_item_inline(&mut stack, range.start);
-                    let delimiter = match kind {
-                        MetadataBlockKind::YamlStyle => "---",
-                        MetadataBlockKind::PlusesStyle => "+++",
-                    };
-                    stack.push(Container::MetadataBlock {
-                        delimiter,
-                        content: String::new(),
-                        start: range.start,
-                    });
-                }
-                Tag::HtmlBlock => {
-                    flush_list_item_inline(&mut stack, range.start);
-                    stack.push(Container::HtmlBlock {
-                        raw: String::new(),
-                        start: range.start,
-                    });
-                }
-                Tag::FootnoteDefinition(label) => {
-                    flush_list_item_inline(&mut stack, range.start);
-                    stack.push(Container::FootnoteDefinition {
-                        label: label.into_string(),
-                        blocks: Vec::new(),
-                        start: range.start,
-                    });
-                }
-                Tag::Image {
-                    dest_url, title, ..
-                } => {
-                    stack.push(Container::Image {
-                        url: dest_url.into_string(),
-                        title: title.into_string(),
-                        alt: String::new(),
-                    });
-                }
-                Tag::Strong => {
-                    if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
-                        rt.stack.push(StyleFrame {
-                            bold: true,
-                            ..Default::default()
-                        });
-                    }
-                }
-                Tag::Emphasis => {
-                    if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
-                        rt.stack.push(StyleFrame {
-                            italic: true,
-                            ..Default::default()
-                        });
-                    }
-                }
-                Tag::Strikethrough => {
-                    if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
-                        rt.stack.push(StyleFrame {
-                            strikethrough: true,
-                            ..Default::default()
-                        });
-                    }
-                }
-                Tag::Superscript => {
-                    if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
-                        rt.stack.push(StyleFrame {
-                            superscript: true,
-                            ..Default::default()
-                        });
-                    }
-                }
-                Tag::Subscript => {
-                    if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
-                        rt.stack.push(StyleFrame {
-                            subscript: true,
-                            ..Default::default()
-                        });
-                    }
-                }
-                Tag::Link { dest_url, .. } => {
-                    if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
-                        rt.stack.push(StyleFrame {
-                            link_url: Some(dest_url.into_string()),
-                            ..Default::default()
-                        });
-                    }
-                }
-                Tag::DefinitionList | Tag::DefinitionListTitle | Tag::DefinitionListDefinition => {}
-            },
-            Event::End(tag_end) => match tag_end {
-                TagEnd::Heading(_) => {
-                    if let Some(Container::Heading {
-                        level,
-                        explicit_id,
-                        text,
-                        start,
-                    }) = stack.pop()
-                    {
-                        let rt = text.finish();
-                        let base_slug = explicit_id
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| generate_heading_slug(&rt.plain));
-                        let slug = allocate_slug(&base_slug, &mut slug_counts, &mut heading_slugs);
-                        push_block_to_parent(
-                            &mut stack,
-                            MdBlock::Heading {
-                                level,
-                                slug,
-                                text: rt,
-                                source_range: start..range.end,
-                            },
-                        );
-                    }
-                }
-                TagEnd::Paragraph => {
-                    if let Some(Container::Paragraph { text, start }) = stack.pop() {
-                        emit_inline_blocks(&mut stack, text, start..range.end);
-                    }
-                }
-                TagEnd::BlockQuote(_) => {
-                    if let Some(Container::BlockQuote {
-                        alert,
-                        blocks,
-                        start,
-                    }) = stack.pop()
-                    {
-                        push_block_to_parent(
-                            &mut stack,
-                            MdBlock::BlockQuote {
-                                alert,
-                                blocks,
-                                source_range: start..range.end,
-                            },
-                        );
-                    }
-                }
-                TagEnd::List(_) => {
-                    if let Some(Container::List {
-                        ordered,
-                        start_num,
-                        items,
-                        start,
-                    }) = stack.pop()
-                    {
-                        push_block_to_parent(
-                            &mut stack,
-                            MdBlock::List {
-                                ordered,
-                                start: start_num,
-                                items,
-                                source_range: start..range.end,
-                            },
-                        );
-                    }
-                }
-                TagEnd::Item => {
-                    flush_list_item_inline(&mut stack, range.end);
-                    if let Some(Container::ListItem {
-                        checked, blocks, ..
-                    }) = stack.pop()
-                        && let Some(Container::List { items, .. }) = stack.last_mut()
-                    {
-                        items.push(MdListItem { checked, blocks });
-                    }
-                }
-                TagEnd::CodeBlock => {
-                    if let Some(Container::CodeBlock {
-                        language,
-                        mut code,
-                        start,
-                    }) = stack.pop()
-                    {
-                        while code.ends_with('\n') || code.ends_with('\r') {
-                            code.pop();
-                        }
-                        push_block_to_parent(
-                            &mut stack,
-                            MdBlock::CodeBlock {
-                                language,
-                                code,
-                                source_range: start..range.end,
-                            },
-                        );
-                    }
-                }
-                TagEnd::Table => {
-                    if let Some(Container::Table {
-                        alignments,
-                        headers,
-                        rows,
-                        start,
-                        ..
-                    }) = stack.pop()
-                    {
-                        push_block_to_parent(
-                            &mut stack,
-                            MdBlock::Table {
-                                alignments,
-                                headers,
-                                rows,
-                                source_range: start..range.end,
-                            },
-                        );
-                    }
-                }
-                TagEnd::TableHead => {
-                    if let Some(Container::Table {
-                        in_head,
-                        headers,
-                        current_row,
-                        ..
-                    }) = stack.last_mut()
-                    {
-                        *in_head = false;
-                        if !current_row.is_empty() {
-                            *headers = std::mem::take(current_row);
-                        }
-                    }
-                }
-                TagEnd::TableRow => {
-                    if let Some(Container::Table {
-                        in_head,
-                        headers,
-                        rows,
-                        current_row,
-                        ..
-                    }) = stack.last_mut()
-                    {
-                        let row = std::mem::take(current_row);
-                        if *in_head && headers.is_empty() {
-                            *headers = row;
-                        } else if !row.is_empty() {
-                            rows.push(row);
-                        }
-                    }
-                }
-                TagEnd::TableCell => {
-                    if let Some(Container::TableCell { text }) = stack.pop()
-                        && let Some(Container::Table {
-                            in_head,
-                            headers,
-                            current_row,
-                            ..
-                        }) = stack.last_mut()
-                    {
-                        if *in_head {
-                            headers.push(text.finish());
-                        } else {
-                            current_row.push(text.finish());
-                        }
-                    }
-                }
-                TagEnd::MetadataBlock(_) => {
-                    if let Some(Container::MetadataBlock {
-                        delimiter,
-                        content,
-                        start,
-                    }) = stack.pop()
-                    {
-                        let trimmed = content.trim().to_string();
-                        if !trimmed.is_empty() {
-                            push_block_to_parent(
-                                &mut stack,
-                                MdBlock::MetadataBlock {
-                                    delimiter,
-                                    content: trimmed,
-                                    source_range: start..range.end,
-                                },
-                            );
-                        }
-                    }
-                }
-                TagEnd::HtmlBlock => {
-                    if let Some(Container::HtmlBlock { raw, start }) = stack.pop() {
-                        let trimmed = raw.trim().to_string();
-                        if !trimmed.is_empty() {
-                            push_block_to_parent(
-                                &mut stack,
-                                MdBlock::HtmlBlock {
-                                    raw: trimmed,
-                                    source_range: start..range.end,
-                                },
-                            );
-                        }
-                    }
-                }
-                TagEnd::FootnoteDefinition => {
-                    if let Some(Container::FootnoteDefinition {
-                        label,
-                        blocks,
-                        start,
-                    }) = stack.pop()
-                    {
-                        footnotes.push(MdBlock::FootnoteDefinition {
-                            label,
-                            blocks,
-                            source_range: start..range.end,
-                        });
-                    }
-                }
-                TagEnd::Image => {
-                    if let Some(Container::Image { url, title, alt }) = stack.pop() {
-                        let is_paragraph_or_item = matches!(
-                            stack.last(),
-                            Some(Container::Paragraph { .. } | Container::ListItem { .. })
-                        );
-                        if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
-                            if is_paragraph_or_item {
-                                rt.pending_images.push(MdImage { alt, url, title });
-                            } else {
-                                let label = if alt.is_empty() { url.clone() } else { alt };
-                                rt.stack.push(StyleFrame {
-                                    link_url: Some(url),
-                                    ..Default::default()
-                                });
-                                rt.push_text(&label, false, false);
-                                rt.stack.pop();
-                            }
-                        } else {
-                            push_block_to_parent(
-                                &mut stack,
-                                MdBlock::Images {
-                                    images: vec![MdImage { alt, url, title }],
-                                    source_range: range.clone(),
-                                },
-                            );
-                        }
-                    }
-                }
-                TagEnd::Strong
-                | TagEnd::Emphasis
-                | TagEnd::Strikethrough
-                | TagEnd::Superscript
-                | TagEnd::Subscript
-                | TagEnd::Link => {
-                    if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
-                        rt.stack.pop();
-                    }
-                }
-                TagEnd::DefinitionList
-                | TagEnd::DefinitionListTitle
-                | TagEnd::DefinitionListDefinition => {}
-            },
-            Event::Text(text) => {
-                if let Some(Container::Image { alt, .. }) = stack.last_mut() {
-                    alt.push_str(&text);
-                } else if let Some(Container::CodeBlock { code, .. }) = stack.last_mut() {
-                    code.push_str(&text);
-                } else if let Some(Container::MetadataBlock { content, .. }) = stack.last_mut() {
-                    content.push_str(&text);
-                } else if let Some(Container::HtmlBlock { raw, .. }) = stack.last_mut() {
-                    raw.push_str(&text);
-                } else if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
-                    rt.push_text(&text, false, false);
-                }
-            }
+            Event::Start(tag) => self.handle_start(tag, range),
+            Event::End(tag_end) => self.handle_end(tag_end, range),
+            Event::Text(text) => self.handle_text(&text, range.start),
             Event::Code(code) => {
-                if let Some(Container::Image { alt, .. }) = stack.last_mut() {
+                if let Some(Container::Image { alt, .. }) = self.stack.last_mut() {
                     alt.push_str(&code);
-                } else if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
+                } else if let Some(rt) = current_rich_text_mut(&mut self.stack, range.start) {
                     rt.push_text(&code, true, false);
                 }
             }
-            Event::InlineHtml(html) => {
-                let trimmed = html.trim();
-                if trimmed.eq_ignore_ascii_case("<br>")
-                    || trimmed.eq_ignore_ascii_case("<br/>")
-                    || trimmed.eq_ignore_ascii_case("<br />")
-                {
-                    if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
-                        rt.push_text("\n", false, false);
-                    }
-                } else if let Some(rt) = current_rich_text_mut(&mut stack, range.start)
-                    && !trimmed.starts_with('<')
-                {
-                    rt.push_text(trimmed, false, false);
-                }
-            }
+            Event::InlineHtml(html) => self.handle_inline_html(&html, range.start),
             Event::Html(html) => {
-                if let Some(Container::HtmlBlock { raw, .. }) = stack.last_mut() {
+                if let Some(Container::HtmlBlock { raw, .. }) = self.stack.last_mut() {
                     raw.push_str(&html);
                 }
             }
             Event::SoftBreak => {
-                if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
+                if let Some(rt) = current_rich_text_mut(&mut self.stack, range.start) {
                     rt.push_text(" ", false, false);
                 }
             }
             Event::HardBreak => {
-                if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
+                if let Some(rt) = current_rich_text_mut(&mut self.stack, range.start) {
                     rt.push_text("\n", false, false);
                 }
             }
             Event::Rule => {
-                flush_list_item_inline(&mut stack, range.start);
-                push_block_to_parent(&mut stack, MdBlock::ThematicBreak);
+                self.flush_list_item_inline(range.start);
+                self.push_block(MdBlock::ThematicBreak);
             }
             Event::TaskListMarker(checked) => {
-                for frame in stack.iter_mut().rev() {
+                for frame in self.stack.iter_mut().rev() {
                     if let Container::ListItem {
                         checked: item_checked,
                         ..
@@ -968,28 +546,466 @@ pub fn parse_markdown(src: &str) -> ParsedDocument {
                 }
             }
             Event::FootnoteReference(label) => {
-                if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
+                if let Some(rt) = current_rich_text_mut(&mut self.stack, range.start) {
                     rt.push_text(&format!("[{label}]"), false, true);
                 }
             }
             Event::InlineMath(math) | Event::DisplayMath(math) => {
-                if let Some(rt) = current_rich_text_mut(&mut stack, range.start) {
+                if let Some(rt) = current_rich_text_mut(&mut self.stack, range.start) {
                     rt.push_text(&math, true, false);
                 }
             }
         }
     }
 
-    let blocks = match stack.pop() {
-        Some(Container::Document { blocks }) => blocks,
-        _ => Vec::new(),
-    };
-
-    ParsedDocument {
-        blocks,
-        footnotes,
-        heading_slugs,
+    fn handle_start(&mut self, tag: Tag<'_>, range: Range<usize>) {
+        match tag {
+            Tag::Heading { level, id, .. } => {
+                self.flush_list_item_inline(range.start);
+                self.stack.push(Container::Heading {
+                    level: heading_level_num(level),
+                    explicit_id: id.map(CowStr::into_string),
+                    text: RichTextBuilder::default(),
+                    start: range.start,
+                });
+            }
+            Tag::Paragraph => {
+                self.flush_list_item_inline(range.start);
+                self.stack.push(Container::Paragraph {
+                    text: RichTextBuilder::default(),
+                    start: range.start,
+                });
+            }
+            Tag::BlockQuote(kind) => {
+                self.flush_list_item_inline(range.start);
+                self.stack.push(Container::BlockQuote {
+                    alert: kind.map(MdAlertKind::from),
+                    blocks: Vec::new(),
+                    start: range.start,
+                });
+            }
+            Tag::List(start_num) => {
+                self.flush_list_item_inline(range.start);
+                self.stack.push(Container::List {
+                    ordered: start_num.is_some(),
+                    start_num: start_num.unwrap_or(1),
+                    items: Vec::new(),
+                    start: range.start,
+                });
+            }
+            Tag::Item => {
+                self.stack.push(Container::ListItem {
+                    checked: None,
+                    blocks: Vec::new(),
+                    pending_inline: None,
+                });
+            }
+            Tag::CodeBlock(kind) => {
+                self.flush_list_item_inline(range.start);
+                let language = match kind {
+                    CodeBlockKind::Indented => String::new(),
+                    CodeBlockKind::Fenced(info) => {
+                        info.split_whitespace().next().unwrap_or("").to_string()
+                    }
+                };
+                self.stack.push(Container::CodeBlock {
+                    language,
+                    code: String::new(),
+                    start: range.start,
+                });
+            }
+            Tag::Table(alignments) => {
+                self.flush_list_item_inline(range.start);
+                self.stack.push(Container::Table {
+                    alignments: alignments.into_iter().map(MdAlignment::from).collect(),
+                    headers: Vec::new(),
+                    rows: Vec::new(),
+                    in_head: false,
+                    current_row: Vec::new(),
+                    start: range.start,
+                });
+            }
+            Tag::TableHead => {
+                if let Some(Container::Table { in_head, .. }) = self.stack.last_mut() {
+                    *in_head = true;
+                }
+            }
+            Tag::TableRow => {
+                if let Some(Container::Table { current_row, .. }) = self.stack.last_mut() {
+                    current_row.clear();
+                }
+            }
+            Tag::TableCell => {
+                self.stack.push(Container::TableCell {
+                    text: RichTextBuilder::default(),
+                });
+            }
+            Tag::MetadataBlock(kind) => {
+                self.flush_list_item_inline(range.start);
+                let delimiter = match kind {
+                    MetadataBlockKind::YamlStyle => "---",
+                    MetadataBlockKind::PlusesStyle => "+++",
+                };
+                self.stack.push(Container::MetadataBlock {
+                    delimiter,
+                    content: String::new(),
+                    start: range.start,
+                });
+            }
+            Tag::HtmlBlock => {
+                self.flush_list_item_inline(range.start);
+                self.stack.push(Container::HtmlBlock {
+                    raw: String::new(),
+                    start: range.start,
+                });
+            }
+            Tag::FootnoteDefinition(label) => {
+                self.flush_list_item_inline(range.start);
+                self.stack.push(Container::FootnoteDefinition {
+                    label: label.into_string(),
+                    blocks: Vec::new(),
+                    start: range.start,
+                });
+            }
+            Tag::Image {
+                dest_url, title, ..
+            } => {
+                self.stack.push(Container::Image {
+                    url: dest_url.into_string(),
+                    title: title.into_string(),
+                    alt: String::new(),
+                });
+            }
+            Tag::Strong => self.push_style(
+                range.start,
+                StyleFrame {
+                    bold: true,
+                    ..Default::default()
+                },
+            ),
+            Tag::Emphasis => self.push_style(
+                range.start,
+                StyleFrame {
+                    italic: true,
+                    ..Default::default()
+                },
+            ),
+            Tag::Strikethrough => self.push_style(
+                range.start,
+                StyleFrame {
+                    strikethrough: true,
+                    ..Default::default()
+                },
+            ),
+            Tag::Superscript => self.push_style(
+                range.start,
+                StyleFrame {
+                    superscript: true,
+                    ..Default::default()
+                },
+            ),
+            Tag::Subscript => self.push_style(
+                range.start,
+                StyleFrame {
+                    subscript: true,
+                    ..Default::default()
+                },
+            ),
+            Tag::Link { dest_url, .. } => self.push_style(
+                range.start,
+                StyleFrame {
+                    link_url: Some(dest_url.into_string()),
+                    ..Default::default()
+                },
+            ),
+            Tag::DefinitionList | Tag::DefinitionListTitle | Tag::DefinitionListDefinition => {}
+        }
     }
+
+    fn handle_end(&mut self, tag_end: TagEnd, range: Range<usize>) {
+        match tag_end {
+            TagEnd::Heading(_) => {
+                if let Some(Container::Heading {
+                    level,
+                    explicit_id,
+                    text,
+                    start,
+                }) = self.stack.pop()
+                {
+                    let rt = text.finish();
+                    let base_slug = explicit_id
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| generate_heading_slug(&rt.plain));
+                    let slug =
+                        allocate_slug(&base_slug, &mut self.slug_counts, &mut self.heading_slugs);
+                    self.push_block(MdBlock::Heading {
+                        level,
+                        slug,
+                        text: rt,
+                        source_range: start..range.end,
+                    });
+                }
+            }
+            TagEnd::Paragraph => {
+                if let Some(Container::Paragraph { text, start }) = self.stack.pop() {
+                    emit_inline_blocks(&mut self.stack, text, start..range.end);
+                }
+            }
+            TagEnd::BlockQuote(_) => {
+                if let Some(Container::BlockQuote {
+                    alert,
+                    blocks,
+                    start,
+                }) = self.stack.pop()
+                {
+                    self.push_block(MdBlock::BlockQuote {
+                        alert,
+                        blocks,
+                        source_range: start..range.end,
+                    });
+                }
+            }
+            TagEnd::List(_) => {
+                if let Some(Container::List {
+                    ordered,
+                    start_num,
+                    items,
+                    start,
+                }) = self.stack.pop()
+                {
+                    self.push_block(MdBlock::List {
+                        ordered,
+                        start: start_num,
+                        items,
+                        source_range: start..range.end,
+                    });
+                }
+            }
+            TagEnd::Item => {
+                self.flush_list_item_inline(range.end);
+                if let Some(Container::ListItem {
+                    checked, blocks, ..
+                }) = self.stack.pop()
+                    && let Some(Container::List { items, .. }) = self.stack.last_mut()
+                {
+                    items.push(MdListItem { checked, blocks });
+                }
+            }
+            TagEnd::CodeBlock => {
+                if let Some(Container::CodeBlock {
+                    language,
+                    mut code,
+                    start,
+                }) = self.stack.pop()
+                {
+                    while code.ends_with('\n') || code.ends_with('\r') {
+                        code.pop();
+                    }
+                    self.push_block(MdBlock::CodeBlock {
+                        language,
+                        code,
+                        source_range: start..range.end,
+                    });
+                }
+            }
+            TagEnd::Table => {
+                if let Some(Container::Table {
+                    alignments,
+                    headers,
+                    rows,
+                    start,
+                    ..
+                }) = self.stack.pop()
+                {
+                    self.push_block(MdBlock::Table {
+                        alignments,
+                        headers,
+                        rows,
+                        source_range: start..range.end,
+                    });
+                }
+            }
+            TagEnd::TableHead => {
+                if let Some(Container::Table {
+                    in_head,
+                    headers,
+                    current_row,
+                    ..
+                }) = self.stack.last_mut()
+                {
+                    *in_head = false;
+                    if !current_row.is_empty() {
+                        *headers = std::mem::take(current_row);
+                    }
+                }
+            }
+            TagEnd::TableRow => {
+                if let Some(Container::Table {
+                    in_head,
+                    headers,
+                    rows,
+                    current_row,
+                    ..
+                }) = self.stack.last_mut()
+                {
+                    let row = std::mem::take(current_row);
+                    if *in_head && headers.is_empty() {
+                        *headers = row;
+                    } else if !row.is_empty() {
+                        rows.push(row);
+                    }
+                }
+            }
+            TagEnd::TableCell => {
+                if let Some(Container::TableCell { text }) = self.stack.pop()
+                    && let Some(Container::Table {
+                        in_head,
+                        headers,
+                        current_row,
+                        ..
+                    }) = self.stack.last_mut()
+                {
+                    if *in_head {
+                        headers.push(text.finish());
+                    } else {
+                        current_row.push(text.finish());
+                    }
+                }
+            }
+            TagEnd::MetadataBlock(_) => {
+                if let Some(Container::MetadataBlock {
+                    delimiter,
+                    content,
+                    start,
+                }) = self.stack.pop()
+                {
+                    let trimmed = content.trim().to_string();
+                    if !trimmed.is_empty() {
+                        self.push_block(MdBlock::MetadataBlock {
+                            delimiter,
+                            content: trimmed,
+                            source_range: start..range.end,
+                        });
+                    }
+                }
+            }
+            TagEnd::HtmlBlock => {
+                if let Some(Container::HtmlBlock { raw, start }) = self.stack.pop() {
+                    let trimmed = raw.trim().to_string();
+                    if !trimmed.is_empty() {
+                        self.push_block(MdBlock::HtmlBlock {
+                            raw: trimmed,
+                            source_range: start..range.end,
+                        });
+                    }
+                }
+            }
+            TagEnd::FootnoteDefinition => {
+                if let Some(Container::FootnoteDefinition {
+                    label,
+                    blocks,
+                    start,
+                }) = self.stack.pop()
+                {
+                    self.footnotes.push(MdBlock::FootnoteDefinition {
+                        label,
+                        blocks,
+                        source_range: start..range.end,
+                    });
+                }
+            }
+            TagEnd::Image => {
+                if let Some(Container::Image { url, title, alt }) = self.stack.pop() {
+                    let is_paragraph_or_item = matches!(
+                        self.stack.last(),
+                        Some(Container::Paragraph { .. } | Container::ListItem { .. })
+                    );
+                    if let Some(rt) = current_rich_text_mut(&mut self.stack, range.start) {
+                        if is_paragraph_or_item {
+                            rt.pending_images.push(MdImage { alt, url, title });
+                        } else {
+                            let label = if alt.is_empty() { url.clone() } else { alt };
+                            rt.stack.push(StyleFrame {
+                                link_url: Some(url),
+                                ..Default::default()
+                            });
+                            rt.push_text(&label, false, false);
+                            rt.stack.pop();
+                        }
+                    } else {
+                        self.push_block(MdBlock::Images {
+                            images: vec![MdImage { alt, url, title }],
+                            source_range: range,
+                        });
+                    }
+                }
+            }
+            TagEnd::Strong
+            | TagEnd::Emphasis
+            | TagEnd::Strikethrough
+            | TagEnd::Superscript
+            | TagEnd::Subscript
+            | TagEnd::Link => {
+                if let Some(rt) = current_rich_text_mut(&mut self.stack, range.start) {
+                    rt.stack.pop();
+                }
+            }
+            TagEnd::DefinitionList
+            | TagEnd::DefinitionListTitle
+            | TagEnd::DefinitionListDefinition => {}
+        }
+    }
+
+    fn handle_text(&mut self, text: &str, offset: usize) {
+        if let Some(Container::Image { alt, .. }) = self.stack.last_mut() {
+            alt.push_str(text);
+        } else if let Some(Container::CodeBlock { code, .. }) = self.stack.last_mut() {
+            code.push_str(text);
+        } else if let Some(Container::MetadataBlock { content, .. }) = self.stack.last_mut() {
+            content.push_str(text);
+        } else if let Some(Container::HtmlBlock { raw, .. }) = self.stack.last_mut() {
+            raw.push_str(text);
+        } else if let Some(rt) = current_rich_text_mut(&mut self.stack, offset) {
+            rt.push_text(text, false, false);
+        }
+    }
+
+    fn handle_inline_html(&mut self, html: &str, offset: usize) {
+        let trimmed = html.trim();
+        if trimmed.eq_ignore_ascii_case("<br>")
+            || trimmed.eq_ignore_ascii_case("<br/>")
+            || trimmed.eq_ignore_ascii_case("<br />")
+        {
+            if let Some(rt) = current_rich_text_mut(&mut self.stack, offset) {
+                rt.push_text("\n", false, false);
+            }
+        } else if let Some(rt) = current_rich_text_mut(&mut self.stack, offset)
+            && !trimmed.starts_with('<')
+        {
+            rt.push_text(trimmed, false, false);
+        }
+    }
+
+    fn finish(mut self) -> ParsedDocument {
+        let blocks = match self.stack.pop() {
+            Some(Container::Document { blocks }) => blocks,
+            _ => Vec::new(),
+        };
+        ParsedDocument {
+            blocks,
+            footnotes: self.footnotes,
+            heading_slugs: self.heading_slugs,
+        }
+    }
+}
+
+/// Parses CommonMark/GFM source into blocks ready for GPUI preview rendering.
+pub fn parse_markdown(src: &str) -> ParsedDocument {
+    let mut state = ParseState::new();
+    for (event, range) in Parser::new_ext(src, PARSE_OPTIONS).into_offset_iter() {
+        state.handle_event(event, range);
+    }
+    state.finish()
 }
 
 #[cfg(test)]

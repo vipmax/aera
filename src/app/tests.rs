@@ -232,20 +232,14 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
             app.files.manually_opened.insert(name.to_string());
         }
         app.refresh_display_map(cx);
-        app.workspace
-            .select_content(PanelId::Center, PanelContent::Editor);
-        app.workspace
-            .select_content(PanelId::Right, PanelContent::Editor);
+        app.select_panel_content(PanelId::Center, PanelContent::Editor, cx);
+        app.select_panel_content(PanelId::Right, PanelContent::Editor, cx);
         if !app.workspace.panel(PanelId::Center).visible {
             app.workspace.toggle(PanelId::Center);
         }
         if !app.workspace.panel(PanelId::Right).visible {
             app.workspace.toggle(PanelId::Right);
         }
-        let center_editor = app.create_editor_entity(cx);
-        let right_editor = app.create_editor_entity(cx);
-        app.slots[PanelId::Center.index()].editor = Some(center_editor);
-        app.slots[PanelId::Right.index()].editor = Some(right_editor);
         app
     });
 
@@ -375,10 +369,8 @@ fn files_tree_eye_button_opens_markdown_preview(cx: &mut gpui::TestAppContext) {
         let root_gen = app.files.tree.root_generation();
         let loaded = load_directories_batch(vec![dir.clone()], Some(&dir));
         app.files.tree.apply_loaded_dirs(root_gen, loaded);
-        app.workspace
-            .select_content(PanelId::Left, PanelContent::Files);
-        app.workspace
-            .select_content(PanelId::Center, PanelContent::Editor);
+        app.select_panel_content(PanelId::Left, PanelContent::Files, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Editor, cx);
         if !app.workspace.panel(PanelId::Left).visible {
             app.workspace.toggle(PanelId::Left);
         }
@@ -1040,8 +1032,7 @@ fn autosave_timer_flushes_dirty_buffer_after_600ms_and_updates_markdown_preview(
 
     // Open Markdown Preview in Right panel side-by-side while editing README.md in Center.
     app.update(cx, |app, cx| {
-        app.workspace
-            .select_content(PanelId::Right, PanelContent::Editor);
+        app.select_panel_content(PanelId::Right, PanelContent::Editor, cx);
         if !app.workspace.panel(PanelId::Right).visible {
             app.workspace.toggle(PanelId::Right);
         }
@@ -1142,20 +1133,14 @@ fn two_editor_panels_sync_edits_undo_and_selection_across_panels(cx: &mut gpui::
         );
         app.files.manually_opened.insert("shared.rs".to_string());
         app.refresh_display_map(cx);
-        app.workspace
-            .select_content(PanelId::Center, PanelContent::Editor);
-        app.workspace
-            .select_content(PanelId::Right, PanelContent::Editor);
+        app.select_panel_content(PanelId::Center, PanelContent::Editor, cx);
+        app.select_panel_content(PanelId::Right, PanelContent::Editor, cx);
         if !app.workspace.panel(PanelId::Center).visible {
             app.workspace.toggle(PanelId::Center);
         }
         if !app.workspace.panel(PanelId::Right).visible {
             app.workspace.toggle(PanelId::Right);
         }
-        let center_editor = app.create_editor_entity(cx);
-        let right_editor = app.create_editor_entity(cx);
-        app.slots[PanelId::Center.index()].editor = Some(center_editor);
-        app.slots[PanelId::Right.index()].editor = Some(right_editor);
         app
     });
     cx.run_until_parked();
@@ -1453,20 +1438,14 @@ fn two_editor_panels_sync_lazy_excerpt_expansion_across_panels(cx: &mut gpui::Te
             true,
         ));
         app.refresh_display_map(cx);
-        app.workspace
-            .select_content(PanelId::Center, PanelContent::Editor);
-        app.workspace
-            .select_content(PanelId::Right, PanelContent::Editor);
+        app.select_panel_content(PanelId::Center, PanelContent::Editor, cx);
+        app.select_panel_content(PanelId::Right, PanelContent::Editor, cx);
         if !app.workspace.panel(PanelId::Center).visible {
             app.workspace.toggle(PanelId::Center);
         }
         if !app.workspace.panel(PanelId::Right).visible {
             app.workspace.toggle(PanelId::Right);
         }
-        let center_editor = app.create_editor_entity(cx);
-        let right_editor = app.create_editor_entity(cx);
-        app.slots[PanelId::Center.index()].editor = Some(center_editor);
-        app.slots[PanelId::Right.index()].editor = Some(right_editor);
         app
     });
     cx.run_until_parked();

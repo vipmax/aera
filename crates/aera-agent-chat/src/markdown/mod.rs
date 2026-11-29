@@ -1,3 +1,6 @@
+pub mod inline;
+pub use inline::*;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableAlign {
     None,

@@ -165,7 +165,7 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 #### 2.1 Разделение `src/app.rs` на директорию `src/app/`
 - [x] Разнести `src/app.rs` (9 028 LOC) на 12 тематических модулей: `src/app/{mod,branch_popover,changes_panel,editor,files_panel,history_panel,markdown,project_popover,review,settings_panel,toolbar,tests}.rs`.
 - [x] **Убрать 6 параллельных массивов `[Option<...>; 3]` и сгруппировать поля `AeraApp`**: введены `PanelSlots` (`[PanelSlot; 3]`), `SettingsUiState`, `ProjectPopoverState`, `BranchPopoverState`, `ChangesPanelState`, `FilesPanelState` (66 → 30 полей `AeraApp`), создание панелей вынесено в `sync_panel_entities`.
-- [ ] Окончательно убрать вызов `sync_panel_entities` из `Render::render` (после перевода всех мест/тестов с прямого `workspace.select_content`) и ввести `EditorMode` внутри `PanelSlot`.
+- [x] Убран вызов `sync_panel_entities` из `Render::render` (вызовы `workspace.select_content` переведены на `AeraApp::select_panel_content`, добавлена инициализация в `new`/`new_for_test`) и введён `EditorMode` внутри `PanelSlot`.
 
 #### 2.2 Рефакторинг `src/git.rs`, `src/storage.rs`, `src/settings.rs`
 - [x] **Разделить `src/git.rs` (2 653 LOC)** на `src/git/{mod,diff,worktree,turn_diff,tests}.rs`.
@@ -185,7 +185,7 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 
 #### 3.2 `text_input.rs` (2 629 LOC) и `selection.rs` (1 778 LOC)
 - [x] Разделить `text_input.rs` на `inline_image.rs` (математика, зум, нормализация PNG, zoom pill) и `text_input/{mod,element}.rs`.
-- [ ] Из `selection.rs` перенести inline-парсер Markdown и раскладку таблиц (476 LOC) в `markdown/{mod,inline,table}.rs`, а GPUI-элементы трекинга в `chat_view/tracking.rs`.
+- [x] Из `selection.rs` перенесены inline-парсер Markdown и раскладка таблиц в `markdown/{mod,inline}.rs`, а GPUI-элементы трекинга (`PrepaintReset`, `PostListSync`, `TrackRowBounds`, `TrackQuoteBounds`) — в `chat_view/tracking.rs`.
 
 #### 3.3 `chat_view.rs` (5 998 LOC) + `blocks_ui.rs` (2 620 LOC) → `chat_view/` и `blocks_ui/`
 - [x] Разбить `chat_view.rs` на `chat_view/{mod,acp,inline_quotes,popovers,queue,scroll,search,turn_diff_ui}.rs`.
@@ -206,7 +206,8 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 #### 4.1 `crates/aera-multibuffer` (17 448 LOC)
 - [x] `view.rs` (4 688 LOC) → `view/{mod,editing,navigation,inline_quotes,search_bar,tests}.rs`.
 - [x] `element.rs` (2 767 LOC) → `element/{mod,helpers,scroll_clamp_tests}.rs`.
-- [ ] Разбить 1 500-строчный `Element::paint`, обернуть `CachedLine::Header` в `Box`, и разбить `multibuffer/mod.rs` / `multibuffer/buffer.rs` / `display/display_map.rs`.
+- [x] Разбит 1 500-строчный `Element::paint` на `element/{mod,events,paint}.rs`, а `CachedLine::Header` обёрнут в `Box<CachedHeader>` (убран `#[allow(clippy::large_enum_variant)]`).
+- [ ] Разбить `multibuffer/mod.rs` / `multibuffer/buffer.rs` / `display/display_map.rs`.
 
 #### 4.2 `crates/aera-terminal` (11 001 LOC)
 - [x] `block_element.rs` (2 974 LOC) → `block_element/{mod,scroll_state,layout,helpers}.rs`.
@@ -216,7 +217,7 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 
 #### 4.3 `crates/aera-markdown-preview` (4 793 LOC)
 - [x] `view.rs` (2 805 LOC) → `view/{mod,image_element,links,tests}.rs`.
-- [ ] В `parser.rs` (1 143 LOC) разбить 520-строчный цикл `parse_markdown` на методы `ParseState`.
+- [x] В `parser.rs` (1 134 LOC) разбит 520-строчный цикл `parse_markdown` на методы `ParseState`.
 
 ---
 

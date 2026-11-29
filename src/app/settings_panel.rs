@@ -54,7 +54,7 @@ impl AeraApp {
                     && ret_id == id
                 {
                     match prev_content {
-                        Some(prev) => self.workspace.select_content(id, prev),
+                        Some(prev) => self.select_panel_content(id, prev, cx),
                         None => self.workspace.clear_content(id),
                     }
                     if self.workspace.panel(id).visible != prev_visible {
@@ -100,7 +100,7 @@ impl AeraApp {
 
         let prev_panel = self.workspace.panel(slot);
         self.settings_ui.return_state = Some((slot, prev_panel.content, prev_panel.visible));
-        self.workspace.select_content(slot, PanelContent::Settings);
+        self.select_panel_content(slot, PanelContent::Settings, cx);
         if !self.workspace.panel(slot).visible {
             self.workspace.toggle(slot);
         }

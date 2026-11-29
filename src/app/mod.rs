@@ -194,6 +194,13 @@ pub(crate) struct SettingsStatusMessage {
     pub(crate) is_error: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditorMode {
+    Code,
+    GlobalSearch,
+    MarkdownPreview,
+}
+
 #[derive(Default)]
 pub(crate) struct PanelSlot {
     pub(crate) agent: Option<Entity<AgentPanel>>,
@@ -205,6 +212,16 @@ pub(crate) struct PanelSlot {
 }
 
 impl PanelSlot {
+    pub(crate) fn editor_mode(&self) -> EditorMode {
+        if self.global_search.as_ref().is_some_and(|gs| gs.active) {
+            EditorMode::GlobalSearch
+        } else if self.markdown_preview.is_some() {
+            EditorMode::MarkdownPreview
+        } else {
+            EditorMode::Code
+        }
+    }
+
     pub(crate) fn clear_markdown_preview(&mut self) -> Option<ActiveMarkdownPreview> {
         self.markdown_preview_generation = self.markdown_preview_generation.wrapping_add(1);
         self.markdown_preview.take()
@@ -746,6 +763,7 @@ impl AeraApp {
         if app.repo_root.is_some() {
             app.load_history_commits(true, cx);
         }
+        app.sync_panel_entities(cx);
         app
     }
 
@@ -807,7 +825,7 @@ impl AeraApp {
         let mut history = HistoryState::new(history_search_input);
         history.graph_visible = settings.history_show_graph;
 
-        Self {
+        let app = Self {
             focus_handle: cx.focus_handle(),
             db: None,
             workspace: Workspace::default(),
@@ -880,7 +898,10 @@ impl AeraApp {
             window_bounds_sub: cx.observe_window_bounds(window, |_, _, _| {}),
             window_bounds_task: None,
             quit_sub: cx.on_app_quit(|_, _| async {}),
-        }
+        };
+        let mut app = app;
+        app.sync_panel_entities(cx);
+        app
     }
 
     pub(crate) fn save_settings(&self) {
@@ -906,9 +927,8 @@ impl AeraApp {
                         self.last_focused_editor_panel = None;
                     }
                 }
-                self.workspace.select_content(panel, content);
+                self.select_panel_content(panel, content, cx);
                 self.workspace.save();
-                self.sync_panel_entities(cx);
             }
             PanelEvent::ClearContent(panel) => {
                 if self
@@ -943,20 +963,40 @@ impl AeraApp {
         cx.notify();
     }
 
-    fn sync_panel_entities(&mut self, cx: &mut Context<Self>) {
-        for id in PanelId::ALL {
-            let content = self.workspace.panel(id).content;
-            if content == Some(PanelContent::Agent) && self.slots[id].agent.is_none() {
+    pub(crate) fn select_panel_content(
+        &mut self,
+        id: PanelId,
+        content: PanelContent,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.select_content(id, content);
+        self.ensure_panel_entity(id, content, cx);
+    }
+
+    fn ensure_panel_entity(&mut self, id: PanelId, content: PanelContent, cx: &mut Context<Self>) {
+        match content {
+            PanelContent::Agent if self.slots[id].agent.is_none() => {
                 let store = self.agent_store.clone();
                 let entity = cx.new(|cx| AgentPanel::new(store, cx));
                 cx.observe(&entity, |_, _, cx| cx.notify()).detach();
                 self.slots[id].agent = Some(entity);
-            } else if content == Some(PanelContent::Editor) && self.slots[id].editor.is_none() {
+            }
+            PanelContent::Editor if self.slots[id].editor.is_none() => {
                 let entity = self.create_editor_entity(cx);
                 self.slots[id].editor = Some(entity);
-            } else if content == Some(PanelContent::Terminal) && self.slots[id].terminal.is_none() {
+            }
+            PanelContent::Terminal if self.slots[id].terminal.is_none() => {
                 let entity = self.create_terminal_entity(cx);
                 self.slots[id].terminal = Some(entity);
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_panel_entities(&mut self, cx: &mut Context<Self>) {
+        for id in PanelId::ALL {
+            if let Some(content) = self.workspace.panel(id).content {
+                self.ensure_panel_entity(id, content, cx);
             }
         }
     }
@@ -973,7 +1013,6 @@ impl Render for AeraApp {
         if let Some(focus) = self.pending_focus.take() {
             window.focus(&focus, cx);
         }
-        self.sync_panel_entities(cx);
         for id in PanelId::ALL {
             if self.workspace.panel(id).visible
                 && self.workspace.panel(id).content == Some(PanelContent::Editor)

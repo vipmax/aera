@@ -1,5 +1,6 @@
+use crate::markdown::parse_markdown_inline_with_links;
 use crate::model::{BlockKind, ChatBlockItem};
-use crate::selection::{parse_markdown_inline_with_links, plain_text_for_item};
+use crate::selection::plain_text_for_item;
 use aera_ui::TextInput;
 use gpui::Entity;
 use std::cell::Cell;

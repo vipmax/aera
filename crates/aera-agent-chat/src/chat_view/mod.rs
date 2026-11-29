@@ -39,6 +39,7 @@ use crate::inline_image::{
     INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER, InlineImage, ZoomPillTimer,
     fit_inline_image_size, step_inline_zoom,
 };
+use crate::markdown::MarkdownLink;
 use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp};
 use crate::quote::{
     InlineQuoteDraft, MultibufferQuoteTarget, OpenedTerminalInlineQuote,
@@ -48,14 +49,16 @@ use crate::quote::{
     terminal_source_label,
 };
 use crate::selection::{
-    ChatSelection, MarkdownLink, PostListSync, PrepaintReset, QuoteBoundsRegistry,
-    RenderedTextBlock, clamp_char_boundary, plain_text_for_item,
+    ChatSelection, RenderedTextBlock, clamp_char_boundary, plain_text_for_item,
 };
 use crate::text_input::{
     Down, Newline, OpenImageRequested, PromptInput, PromptPart, Submit, SubmitPrompt, Up,
 };
 use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 use crate::turn_diff::{EditedFilesSummary, TurnCheckpoint, TurnDiffBackend, TurnDiffSnapshot};
+pub(crate) use tracking::{
+    PostListSync, PrepaintReset, QuoteBoundsRegistry, TrackQuoteBounds, TrackRowBounds,
+};
 
 actions!(
     chat_view,
@@ -386,6 +389,7 @@ mod popovers;
 mod queue;
 mod scroll;
 mod search;
+mod tracking;
 mod turn_diff_ui;
 
 #[cfg(test)]

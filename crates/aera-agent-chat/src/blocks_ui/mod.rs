@@ -19,7 +19,7 @@ pub enum AuraState {
 use crate::avatar_settings::AvatarPopoverTab;
 use crate::chat_view::{
     CachedCodeBlock, CachedTableBlock, CachedTableCell, CachedTextBlock, ChatView, ClearSelection,
-    ReviewDiffsRequested, StickyAvatarState,
+    ReviewDiffsRequested, StickyAvatarState, TrackQuoteBounds, TrackRowBounds,
 };
 use crate::image_viewer::OpenImageViewerRequested;
 use crate::inline_image::{
@@ -28,15 +28,16 @@ use crate::inline_image::{
     inline_zoom_factor_from_pinch, inline_zoom_factor_from_scroll, render_inline_image_zoom_pill,
     scaled_inline_image_size,
 };
+use crate::markdown::{
+    MarkdownLink, TableCellLayout, build_table_layout,
+    parse_markdown_inline_with_links_streaming_themed,
+};
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
 use crate::quote::{
     InlineQuoteDraft, compute_text_split_plan, extract_focused_quote, slice_highlights_for_segment,
     slice_links_for_segment, slice_range_for_segment,
 };
-use crate::selection::{
-    ResolvedSelection, SelectableText, TrackQuoteBounds, TrackRowBounds,
-    parse_markdown_inline_with_links_streaming_themed,
-};
+use crate::selection::{ResolvedSelection, SelectableText};
 use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 
 pub(super) const READ_PILL_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9 2.5 V5.5 H12 M6.2 8.2 H10.2 M6.2 10.8 H9.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
@@ -119,7 +120,7 @@ pub(super) fn highlight_code_block(
 type CachedTextRender = (
     SharedString,
     Vec<(std::ops::Range<usize>, HighlightStyle)>,
-    Vec<crate::selection::MarkdownLink>,
+    Vec<MarkdownLink>,
 );
 
 mod composer;
@@ -484,7 +485,7 @@ impl ChatView {
             }
         }
 
-        let layout = crate::selection::build_table_layout(
+        let layout = build_table_layout(
             &item.markdown,
             header_color,
             body_color,
@@ -495,7 +496,7 @@ impl ChatView {
             allow_incomplete_links,
         )?;
 
-        let to_cached = |cells: Vec<crate::selection::TableCellLayout>| -> Vec<CachedTableCell> {
+        let to_cached = |cells: Vec<TableCellLayout>| -> Vec<CachedTableCell> {
             cells
                 .into_iter()
                 .map(|c| CachedTableCell {

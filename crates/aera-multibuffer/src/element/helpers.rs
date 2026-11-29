@@ -646,8 +646,8 @@ pub(super) fn hit_test_code_position(
     .max(px(0.0));
     let version = display_map.multi_buffer.version;
 
-    let col = if let Some(CachedLine::Code { text: shaped, .. }) = cache.get(code_row, version) {
-        shaped.closest_index_for_x(rel_x)
+    let col = if let Some(CachedLine::Code(code)) = cache.get(code_row, version) {
+        code.text.closest_index_for_x(rel_x)
     } else {
         let code_font = font(CODE_FONT);
         let (shaped, _) = shape_code_text(

@@ -59,16 +59,11 @@ impl AeraApp {
         let idx = panel_id.index();
         self.last_focused_editor_panel = Some(panel_id);
         if self.workspace.panel(panel_id).content != Some(PanelContent::Editor) {
-            self.workspace
-                .select_content(panel_id, PanelContent::Editor);
+            self.select_panel_content(panel_id, PanelContent::Editor, cx);
         }
         if !self.workspace.panel(panel_id).visible {
             self.workspace.toggle(panel_id);
             self.workspace.save();
-        }
-        if self.slots[idx].editor.is_none() {
-            let entity = self.create_editor_entity(cx);
-            self.slots[idx].editor = Some(entity);
         }
         if let Some(gs) = self.slots[idx].global_search.as_mut() {
             gs.active = false;

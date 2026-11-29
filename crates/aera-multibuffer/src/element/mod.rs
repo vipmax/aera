@@ -7,16 +7,14 @@ use crate::view::{
     SelectionMode, clamp_char_boundary, is_markdown_file, prev_char_boundary, word_range_at,
 };
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Element, Entity,
-    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, TextAlign, TextRun, TouchPhase, Window, fill, font,
-    point, px, size,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, Entity, GlobalElementId, Hitbox,
+    HitboxBehavior, InspectorElementId, LayoutId, PathBuilder, Pixels, Point, ShapedLine,
+    SharedString, TextAlign, TextRun, Window, fill, font, point, px, size,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aera_ui::{MONOSPACE_FONT as CODE_FONT, paint_chevron};
 
@@ -110,46 +108,63 @@ impl std::fmt::Debug for HeaderStats {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+pub struct CachedHeader {
+    pub file_path: String,
+    pub bg: gpui::Hsla,
+    pub border: gpui::Hsla,
+    pub is_collapsed: bool,
+    pub is_dirty: bool,
+    pub can_close: bool,
+    pub can_preview: bool,
+    pub chevron_color: gpui::Hsla,
+    pub title: HeaderTitle,
+    pub stats: Option<HeaderStats>,
+}
+
+impl std::fmt::Debug for CachedHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedHeader")
+            .field("file_path", &self.file_path)
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct CachedCode {
+    pub bg: Option<gpui::Hsla>,
+    pub word_diff_bg: Option<gpui::Hsla>,
+    pub word_diff_rects: Option<Box<[(Pixels, Pixels)]>>,
+    pub indicator: Option<gpui::Hsla>,
+    pub gutter: Option<ShapedLine>,
+    pub text: ShapedLine,
+    pub expand_info: Option<ExpandInfo>,
+    pub start_lex_state: aera_syntax::LexerState,
+    pub end_lex_state: aera_syntax::LexerState,
+}
+
+impl std::fmt::Debug for CachedCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedCode").finish_non_exhaustive()
+    }
+}
+
 pub enum CachedLine {
-    Header {
-        file_path: String,
-        bg: gpui::Hsla,
-        border: gpui::Hsla,
-        is_collapsed: bool,
-        is_dirty: bool,
-        can_close: bool,
-        can_preview: bool,
-        chevron_color: gpui::Hsla,
-        title: HeaderTitle,
-        stats: Option<HeaderStats>,
-    },
+    Header(Box<CachedHeader>),
     FoldGap {
         border: gpui::Hsla,
     },
     InlineQuote {
-        gutter_icon: Option<(ShapedLine, Pixels)>,
+        gutter_icon: Option<Box<(ShapedLine, Pixels)>>,
     },
-    Code {
-        bg: Option<gpui::Hsla>,
-        word_diff_bg: Option<gpui::Hsla>,
-        word_diff_rects: Option<Box<[(Pixels, Pixels)]>>,
-        indicator: Option<gpui::Hsla>,
-        gutter: Option<ShapedLine>,
-        text: ShapedLine,
-        expand_info: Option<ExpandInfo>,
-        start_lex_state: aera_syntax::LexerState,
-        end_lex_state: aera_syntax::LexerState,
-    },
+    Code(Box<CachedCode>),
 }
 
 impl std::fmt::Debug for CachedLine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Header { .. } => f.debug_struct("Header").finish_non_exhaustive(),
+            Self::Header(_) => f.debug_struct("Header").finish_non_exhaustive(),
             Self::FoldGap { .. } => f.debug_struct("FoldGap").finish_non_exhaustive(),
             Self::InlineQuote { .. } => f.debug_struct("InlineQuote").finish_non_exhaustive(),
-            Self::Code { .. } => f.debug_struct("Code").finish_non_exhaustive(),
+            Self::Code(_) => f.debug_struct("Code").finish_non_exhaustive(),
         }
     }
 }
@@ -427,7 +442,6 @@ impl Element for MultiBufferElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let hitbox = &prepaint_state.hitbox;
         let line_height = self.theme.line_height;
         let total_lines = self.display_map.total_display_lines();
         let exact_content_h = self.display_map.total_height(line_height, HEADER_HEIGHT);
@@ -465,690 +479,40 @@ impl Element for MultiBufferElement {
             max_x
         });
 
-        // 0. Header click -> header buttons / toggle collapse (normal headers & sticky header),
-        //    and code click -> place cursor / start selection
-        let view_click = self.view.clone();
-        let click_dm = self.display_map.clone();
-        let click_theme = self.theme.clone();
-        let click_cache = self.cache.clone();
-        let click_hitbox = hitbox.clone();
-        let slot_bounds_for_click: Vec<Bounds<Pixels>> =
-            prepaint_state.slots.iter().map(|s| s.bounds).collect();
-        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble
-                || event.button != MouseButton::Left
-                || !click_hitbox.is_hovered(window)
-            {
-                return;
-            }
-            if slot_bounds_for_click
-                .iter()
-                .any(|b| b.contains(&event.position))
-            {
-                return;
-            }
+        self.register_mouse_down_handler(
+            bounds,
+            prepaint_state,
+            exact_content_h,
+            viewport_h,
+            total_content_h,
+            window,
+        );
+        self.register_selection_drag_handlers(bounds, max_scroll, max_scroll_x, window);
+        self.register_hover_handler(
+            bounds,
+            prepaint_state,
+            exact_content_h,
+            viewport_h,
+            total_content_h,
+            window,
+        );
+        self.register_scroll_handler(&prepaint_state.hitbox, max_scroll, max_scroll_x, window);
+        self.register_scrollbar_handlers(bounds, max_scroll, viewport_h, total_content_h, window);
 
-            let scrollbar_x =
-                bounds.origin.x + bounds.size.width - px(SCROLLBAR_WIDTH + SCROLLBAR_PADDING_RIGHT);
-            if total_content_h > viewport_h && event.position.x >= scrollbar_x {
-                return;
-            }
-
-            let (current_scroll, current_scroll_x) = {
-                let v = view_click.read(cx);
-                (v.current_scroll_y, v.current_scroll_x)
-            };
-            let rel_y = f32::from(event.position.y - bounds.origin.y);
-            let rel_right = f32::from((bounds.origin.x + bounds.size.width) - event.position.x);
-
-            // Check sticky header first (it overlays the top of the viewport)
-            if let Some((target_excerpt, sticky_offset_y)) =
-                sticky_header_state(&click_dm, current_scroll, line_height)
-                && rel_y >= sticky_offset_y
-                && rel_y < sticky_offset_y + HEADER_HEIGHT
-            {
-                let excerpt = &click_dm.multi_buffer.excerpts[target_excerpt];
-                let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
-                let can_preview = can_preview_excerpt(&excerpt.file_path, excerpt.file_status);
-                let action = hit_test_header_action_x(rel_right, can_close, can_preview);
-                let file_path = excerpt.file_path.clone();
-                view_click.update(cx, |this, cx| match action {
-                    Some(HeaderAction::Close) => this.request_close_file(file_path.to_string(), cx),
-                    Some(HeaderAction::Preview) => {
-                        this.request_preview_markdown(file_path.to_string(), cx);
-                    }
-                    None => this.toggle_collapse(target_excerpt, cx),
-                });
-                cx.stop_propagation();
-                return;
-            }
-
-            // Otherwise check regular visible line under cursor
-            if rel_y >= 0.0 {
-                let abs_y = current_scroll + f64::from(rel_y);
-                let line_idx = click_dm.line_at_y(abs_y, line_height, HEADER_HEIGHT);
-                if let Some(loc_idx) = click_dm.excerpt_index_for_display_line(line_idx)
-                    && let Some(loc) = click_dm.excerpt_locations.get(loc_idx)
-                    && loc.has_header
-                    && line_idx == loc.display_range.start
-                {
-                    let target_excerpt = loc.excerpt_index;
-                    let excerpt = &click_dm.multi_buffer.excerpts[target_excerpt];
-                    let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
-                    let can_preview = can_preview_excerpt(&excerpt.file_path, excerpt.file_status);
-                    let action = hit_test_header_action_x(rel_right, can_close, can_preview);
-                    let file_path = excerpt.file_path.clone();
-                    view_click.update(cx, |this, cx| match action {
-                        Some(HeaderAction::Close) => {
-                            this.request_close_file(file_path.to_string(), cx);
-                        }
-                        Some(HeaderAction::Preview) => {
-                            this.request_preview_markdown(file_path.to_string(), cx);
-                        }
-                        None => this.toggle_collapse(target_excerpt, cx),
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-
-                if abs_y < exact_content_h {
-                    let rel_x = f32::from(event.position.x - bounds.origin.x);
-                    let full_expand = event.modifiers.shift || event.modifiers.alt;
-                    if let Some(ResolvedDisplayLine::Code {
-                        expand_info: Some(expand_info),
-                        ..
-                    }) = click_dm.resolve_display_line(line_idx)
-                        && (0.0..=24.0).contains(&rel_x)
-                    {
-                        let line_top = click_dm.y_for_line(line_idx, line_height, HEADER_HEIGHT);
-                        let is_up_half = (abs_y - line_top) < f64::from(line_height) * 0.5;
-                        view_click.update(cx, |this, cx| {
-                            this.expand_from_gutter(
-                                line_idx,
-                                expand_info,
-                                is_up_half,
-                                full_expand,
-                                cx,
-                            );
-                        });
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-            }
-
-            // Not a header: focus and place cursor / start selection on nearest code line
-            let pt = {
-                let mut cache_ref = click_cache.borrow_mut();
-                hit_test_code_position(
-                    event.position,
-                    bounds,
-                    current_scroll,
-                    current_scroll_x,
-                    &click_dm,
-                    &mut cache_ref,
-                    &click_theme,
-                    window,
-                    true,
-                )
-            };
-
-            view_click.update(cx, |this, cx| {
-                window.focus(&this.focus_handle, cx);
-                this.goal_char_col = None;
-                this.reset_cursor_blink();
-
-                if let Some(pt) = pt {
-                    let line_text = this.code_line_text(pt.row).unwrap_or("");
-                    if event.modifiers.shift {
-                        let anchor = this.selection.map_or(pt, |s| s.anchor);
-                        this.selection = Some(Selection { anchor, head: pt });
-                        this.selection_mode = SelectionMode::Char;
-                    } else if event.click_count >= 3 {
-                        this.selection = Some(Selection {
-                            anchor: DisplayPoint::new(pt.row, 0),
-                            head: DisplayPoint::new(pt.row, line_text.len()),
-                        });
-                        this.selection_mode = SelectionMode::Line { base_row: pt.row };
-                    } else if event.click_count == 2 {
-                        let word = word_range_at(line_text, pt.col);
-                        let base_start = DisplayPoint::new(pt.row, word.start);
-                        let base_end = DisplayPoint::new(pt.row, word.end);
-                        this.selection = Some(Selection {
-                            anchor: base_start,
-                            head: base_end,
-                        });
-                        this.selection_mode = SelectionMode::Word {
-                            base_start,
-                            base_end,
-                        };
-                    } else {
-                        this.selection = Some(Selection::caret(pt));
-                        this.selection_mode = SelectionMode::Char;
-                    }
-                    this.is_selecting = true;
-                }
-                cx.notify();
-                cx.stop_propagation();
-            });
-        });
-
-        // 0b. Selection drag (MouseMove) & release (MouseUp)
-        let view_sel_move = self.view.clone();
-        let move_dm = self.display_map.clone();
-        let move_theme = self.theme.clone();
-        let move_cache = self.cache.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
-            let (is_selecting, current_scroll, current_scroll_x, anchor_row, mode) = {
-                let v = view_sel_move.read(cx);
-                (
-                    v.is_selecting,
-                    v.current_scroll_y,
-                    v.current_scroll_x,
-                    v.selection.map_or(0, |s| s.anchor.row),
-                    v.selection_mode,
-                )
-            };
-            if !is_selecting {
-                return;
-            }
-            if !event.dragging() {
-                view_sel_move.update(cx, |this, cx| {
-                    this.is_selecting = false;
-                    cx.notify();
-                });
-                return;
-            }
-
-            let rel_y = f32::from(event.position.y - bounds.origin.y);
-            let raw_line = move_dm.line_at_y(
-                current_scroll + f64::from(rel_y),
-                line_height,
-                HEADER_HEIGHT,
-            );
-            let prefer_down = raw_line >= anchor_row;
-
-            let pt = {
-                let mut cache_ref = move_cache.borrow_mut();
-                hit_test_code_position(
-                    event.position,
-                    bounds,
-                    current_scroll,
-                    current_scroll_x,
-                    &move_dm,
-                    &mut cache_ref,
-                    &move_theme,
-                    window,
-                    prefer_down,
-                )
-            };
-
-            if let Some(pt) = pt {
-                view_sel_move.update(cx, |this, cx| {
-                    let line_text = this.code_line_text(pt.row).unwrap_or("");
-                    let next_sel = match mode {
-                        SelectionMode::Char => Selection {
-                            anchor: this.selection.map_or(pt, |s| s.anchor),
-                            head: pt,
-                        },
-                        SelectionMode::Word {
-                            base_start,
-                            base_end,
-                        } => {
-                            let word = word_range_at(line_text, pt.col);
-                            let w_start = DisplayPoint::new(pt.row, word.start);
-                            let w_end = DisplayPoint::new(pt.row, word.end);
-                            if pt < base_start {
-                                Selection {
-                                    anchor: base_end,
-                                    head: w_start,
-                                }
-                            } else {
-                                Selection {
-                                    anchor: base_start,
-                                    head: w_end,
-                                }
-                            }
-                        }
-                        SelectionMode::Line { base_row } => {
-                            let base_len = this.code_line_text(base_row).map_or(0, str::len);
-                            if pt.row < base_row {
-                                Selection {
-                                    anchor: DisplayPoint::new(base_row, base_len),
-                                    head: DisplayPoint::new(pt.row, 0),
-                                }
-                            } else {
-                                Selection {
-                                    anchor: DisplayPoint::new(base_row, 0),
-                                    head: DisplayPoint::new(pt.row, line_text.len()),
-                                }
-                            }
-                        }
-                    };
-                    this.selection = Some(next_sel);
-                    this.goal_char_col = None;
-
-                    // Gentle auto-scroll when dragging above or below viewport
-                    if event.position.y < bounds.origin.y {
-                        let overscroll = f64::from(f32::from(bounds.origin.y - event.position.y));
-                        let next_scroll = (this.current_scroll_y - overscroll.min(24.0)).max(0.0);
-                        this.current_scroll_y = next_scroll;
-                        this.target_scroll_y = next_scroll;
-                    } else if event.position.y > bounds.origin.y + bounds.size.height {
-                        let overscroll = f64::from(f32::from(
-                            event.position.y - (bounds.origin.y + bounds.size.height),
-                        ));
-                        let next_scroll =
-                            (this.current_scroll_y + overscroll.min(24.0)).min(max_scroll);
-                        this.current_scroll_y = next_scroll;
-                        this.target_scroll_y = next_scroll;
-                    }
-
-                    let code_left = bounds.origin.x + px(GUTTER_WIDTH + CODE_LEFT_PADDING);
-                    if event.position.x < code_left {
-                        let overscroll = f64::from(f32::from(code_left - event.position.x));
-                        let next_x = (this.current_scroll_x - overscroll.min(24.0)).max(0.0);
-                        this.current_scroll_x = next_x;
-                        this.target_scroll_x = next_x;
-                    } else if event.position.x > bounds.origin.x + bounds.size.width {
-                        let overscroll = f64::from(f32::from(
-                            event.position.x - (bounds.origin.x + bounds.size.width),
-                        ));
-                        let next_x =
-                            (this.current_scroll_x + overscroll.min(24.0)).min(max_scroll_x);
-                        this.current_scroll_x = next_x;
-                        this.target_scroll_x = next_x;
-                    }
-
-                    cx.notify();
-                    cx.stop_propagation();
-                });
-            }
-        });
-
-        let view_sel_up = self.view.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
-            if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                view_sel_up.update(cx, |this, cx| {
-                    if this.is_selecting {
-                        this.is_selecting = false;
-                        cx.notify();
-                    }
-                });
-            }
-        });
-
-        let view_header_hover = self.view.clone();
-        let hover_dm = self.display_map.clone();
-        let slot_bounds_for_hover: Vec<Bounds<Pixels>> =
-            prepaint_state.slots.iter().map(|s| s.bounds).collect();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
-            let (current_scroll, is_selecting, is_dragging_sb) = {
-                let v = view_header_hover.read(cx);
-                (v.current_scroll_y, v.is_selecting, v.is_dragging_scrollbar)
-            };
-            let scrollbar_x =
-                bounds.origin.x + bounds.size.width - px(SCROLLBAR_WIDTH + SCROLLBAR_PADDING_RIGHT);
-            let in_scrollbar = total_content_h > viewport_h && event.position.x >= scrollbar_x;
-            let in_slot = slot_bounds_for_hover
-                .iter()
-                .any(|b| b.contains(&event.position));
-
-            let (hovered_close, hovered_preview, hovered_expand) = if bounds
-                .contains(&event.position)
-                && !is_selecting
-                && !is_dragging_sb
-                && !in_scrollbar
-                && !in_slot
-            {
-                let (hc, hp) = match hit_test_header_action_button(
-                    event.position,
-                    bounds,
-                    current_scroll,
-                    line_height,
-                    &hover_dm,
-                ) {
-                    Some((HeaderAction::Close, file)) => (Some(file), None),
-                    Some((HeaderAction::Preview, file)) => (None, Some(file)),
-                    None => (None, None),
-                };
-                if hc.is_some() || hp.is_some() {
-                    (hc, hp, None)
-                } else {
-                    let rel_y = f32::from(event.position.y - bounds.origin.y);
-                    let rel_x = f32::from(event.position.x - bounds.origin.x);
-                    let in_sticky = sticky_header_state(&hover_dm, current_scroll, line_height)
-                        .is_some_and(|(_, sticky_offset_y)| {
-                            rel_y >= sticky_offset_y && rel_y < sticky_offset_y + HEADER_HEIGHT
-                        });
-                    let abs_y = current_scroll + f64::from(rel_y);
-                    if !in_sticky && rel_y >= 0.0 && abs_y < exact_content_h {
-                        let line_idx = hover_dm.line_at_y(abs_y, line_height, HEADER_HEIGHT);
-                        if matches!(
-                            hover_dm.resolve_display_line(line_idx),
-                            Some(ResolvedDisplayLine::Code {
-                                expand_info: Some(_),
-                                ..
-                            })
-                        ) && (0.0..=24.0).contains(&rel_x)
-                        {
-                            (None, None, Some(line_idx))
-                        } else {
-                            (None, None, None)
-                        }
-                    } else {
-                        (None, None, None)
-                    }
-                }
-            } else {
-                (None, None, None)
-            };
-            let (prev_close, prev_preview, prev_expand) = {
-                let v = view_header_hover.read(cx);
-                (
-                    v.hovered_close_file.clone(),
-                    v.hovered_preview_file.clone(),
-                    v.hovered_expand_line,
-                )
-            };
-            if prev_close != hovered_close
-                || prev_preview != hovered_preview
-                || prev_expand != hovered_expand
-            {
-                view_header_hover.update(cx, |this, cx| {
-                    this.hovered_close_file = hovered_close;
-                    this.hovered_preview_file = hovered_preview;
-                    this.hovered_expand_line = hovered_expand;
-                    cx.notify();
-                });
-            }
-        });
-
-        // 1. Scroll event listener
-        let view_handle = self.view.clone();
-        let event_hitbox = hitbox.clone();
-        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && event_hitbox.should_handle_scroll(window) {
-                let is_pixel_delta = matches!(event.delta, ScrollDelta::Pixels(_));
-                let (mut delta_x, mut delta_y) = match event.delta {
-                    ScrollDelta::Pixels(pt) => {
-                        (f64::from(f32::from(pt.x)), f64::from(f32::from(pt.y)))
-                    }
-                    ScrollDelta::Lines(pt) => (
-                        f64::from(pt.x * line_height * 3.0),
-                        f64::from(pt.y * line_height * 3.0),
-                    ),
-                };
-
-                if !delta_x.is_finite() {
-                    delta_x = 0.0;
-                }
-                if !delta_y.is_finite() {
-                    delta_y = 0.0;
-                }
-
-                if event.modifiers.shift && delta_x == 0.0 && delta_y != 0.0 {
-                    delta_x = delta_y;
-                    delta_y = 0.0;
-                }
-
-                let is_started = matches!(event.touch_phase, TouchPhase::Started);
-                let is_ended = matches!(event.touch_phase, TouchPhase::Ended);
-
-                if delta_x != 0.0 || delta_y != 0.0 || is_started || is_ended {
-                    view_handle.update(cx, |this, cx| {
-                        let now = Instant::now();
-                        if is_started
-                            || this
-                                .last_event_time
-                                .is_none_or(|t| now.duration_since(t) > GESTURE_ACTIVE_TIMEOUT)
-                        {
-                            this.locked_scroll_axis = None;
-                        }
-
-                        if delta_x != 0.0 || delta_y != 0.0 {
-                            let axis = *this.locked_scroll_axis.get_or_insert_with(|| {
-                                if delta_x.abs() > delta_y.abs() * 1.2 {
-                                    ScrollAxis::Horizontal
-                                } else {
-                                    ScrollAxis::Vertical
-                                }
-                            });
-                            match axis {
-                                ScrollAxis::Horizontal => delta_y = 0.0,
-                                ScrollAxis::Vertical => delta_x = 0.0,
-                            }
-                        }
-
-                        if is_ended {
-                            this.locked_scroll_axis = None;
-                        }
-
-                        let can_scroll_y = delta_y != 0.0 && max_scroll > 0.0;
-                        let can_scroll_x = delta_x != 0.0 && max_scroll_x > 0.0;
-                        if !can_scroll_y && !can_scroll_x {
-                            return;
-                        }
-
-                        this.last_event_time = Some(now);
-                        if can_scroll_y {
-                            this.last_scroll_activity = Some(now);
-                        }
-                        if can_scroll_x {
-                            this.last_scroll_x_activity = Some(now);
-                        }
-
-                        let next_target_y =
-                            clamp_finite_f64(this.target_scroll_y - delta_y, 0.0, max_scroll);
-                        this.target_scroll_y = next_target_y;
-
-                        let next_target_x =
-                            clamp_finite_f64(this.target_scroll_x - delta_x, 0.0, max_scroll_x);
-                        this.target_scroll_x = next_target_x;
-
-                        if is_pixel_delta {
-                            this.current_scroll_y = next_target_y;
-                            this.current_scroll_x = next_target_x;
-                        }
-
-                        cx.notify();
-                        cx.stop_propagation();
-                    });
-                }
-            }
-        });
-
-        // 2. Scrollbar dragging & click jump
-        if total_content_h.is_finite() && viewport_h > 0.0 && total_content_h > viewport_h {
-            let min_thumb_h = f64::from(MIN_THUMB_HEIGHT).min(viewport_h);
-            let thumb_h = clamp_finite_f64(
-                (viewport_h / total_content_h) * viewport_h,
-                min_thumb_h,
-                viewport_h,
-            );
-            let track_travel = (viewport_h - thumb_h).max(1.0);
-            let max_scroll_f = max_scroll.max(1.0);
-
-            let track_x =
-                bounds.origin.x + bounds.size.width - px(SCROLLBAR_WIDTH + SCROLLBAR_PADDING_RIGHT);
-            let track_bounds = Bounds::new(
-                point(track_x, bounds.origin.y),
-                size(px(SCROLLBAR_WIDTH), bounds.size.height),
-            );
-
-            let view_down = self.view.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
-                if phase == DispatchPhase::Bubble
-                    && event.button == MouseButton::Left
-                    && track_bounds.contains(&event.position)
-                {
-                    let ev_y = f64::from(f32::from(event.position.y));
-                    view_down.update(cx, |this, cx| {
-                        this.last_scroll_activity = Some(Instant::now());
-                        let progress =
-                            clamp_finite_f64(this.current_scroll_y / max_scroll_f, 0.0, 1.0);
-                        let thumb_top =
-                            f64::from(f32::from(bounds.origin.y)) + progress * track_travel;
-                        let thumb_bounds = Bounds::new(
-                            point(track_x, px(thumb_top as f32)),
-                            size(px(SCROLLBAR_WIDTH), px(thumb_h as f32)),
-                        );
-
-                        if thumb_bounds.contains(&event.position) {
-                            this.is_dragging_scrollbar = true;
-                            this.scrollbar_drag_offset_y = ev_y - thumb_top;
-                        } else {
-                            let click_y =
-                                ev_y - f64::from(f32::from(bounds.origin.y)) - thumb_h / 2.0;
-                            let ratio = clamp_finite_f64(click_y / track_travel, 0.0, 1.0);
-                            let next_pos = ratio * max_scroll_f;
-                            this.target_scroll_y = next_pos;
-                            this.current_scroll_y = next_pos;
-                            this.is_dragging_scrollbar = true;
-                            this.scrollbar_drag_offset_y = thumb_h / 2.0;
-                            this.last_frame_time = None;
-                        }
-                        cx.notify();
-                        cx.stop_propagation();
-                    });
-                }
-            });
-
-            let view_move = self.view.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
-                if phase == DispatchPhase::Bubble {
-                    let is_over = track_bounds.contains(&event.position);
-                    view_move.update(cx, |this, cx| {
-                        if this.is_hovering_scrollbar != is_over {
-                            this.is_hovering_scrollbar = is_over;
-                            if is_over {
-                                this.last_scroll_activity = Some(Instant::now());
-                            }
-                            cx.notify();
-                        }
-
-                        if this.is_dragging_scrollbar {
-                            if !event.dragging() {
-                                this.is_dragging_scrollbar = false;
-                                this.last_scroll_activity = Some(Instant::now());
-                                cx.notify();
-                                return;
-                            }
-                            this.last_scroll_activity = Some(Instant::now());
-                            let ev_y = f64::from(f32::from(event.position.y));
-                            let desired_thumb_top = ev_y
-                                - f64::from(f32::from(bounds.origin.y))
-                                - this.scrollbar_drag_offset_y;
-                            let ratio =
-                                clamp_finite_f64(desired_thumb_top / track_travel, 0.0, 1.0);
-                            let next_pos = ratio * max_scroll_f;
-                            this.target_scroll_y = next_pos;
-                            this.current_scroll_y = next_pos;
-                            this.last_frame_time = None;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    });
-                }
-            });
-
-            let view_up = self.view.clone();
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
-                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                    view_up.update(cx, |this, cx| {
-                        if this.is_dragging_scrollbar {
-                            this.is_dragging_scrollbar = false;
-                            this.last_scroll_activity = Some(Instant::now());
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    });
-                }
-            });
-        }
-
-        // 3. Smooth animation calculations
         let (
             current_scroll,
             current_scroll_x,
             is_animating,
             scrollbar_opacity,
             scrollbar_x_opacity,
-        ) = self.view.update(cx, |this, _cx| {
-            let now = Instant::now();
-            let dt = clamp_finite_f64(
-                this.last_frame_time
-                    .map_or(1.0 / 120.0, |t| now.duration_since(t).as_secs_f64()),
-                0.001,
-                0.050,
-            );
-            this.last_frame_time = Some(now);
-
-            let time_since_event = this
-                .last_event_time
-                .map_or(Duration::from_secs(10), |t| now.duration_since(t));
-
-            let is_gesture_active = time_since_event < GESTURE_ACTIVE_TIMEOUT;
-            let diff_y = this.target_scroll_y - this.current_scroll_y;
-            let diff_x = this.target_scroll_x - this.current_scroll_x;
-            let alpha = 1.0 - (-f64::from(DECAY_RATE) * dt).exp();
-
-            if diff_y.abs() > 0.05 {
-                this.current_scroll_y += diff_y * alpha;
-            } else if !is_gesture_active {
-                this.current_scroll_y = this.target_scroll_y;
-            }
-
-            if diff_x.abs() > 0.05 {
-                this.current_scroll_x += diff_x * alpha;
-            } else if !is_gesture_active {
-                this.current_scroll_x = this.target_scroll_x;
-            }
-
-            let remaining = (this.target_scroll_y - this.current_scroll_y)
-                .abs()
-                .max((this.target_scroll_x - this.current_scroll_x).abs());
-            let calc_opacity = |last_activity: Option<Instant>, active: bool| -> f32 {
-                let elapsed =
-                    last_activity.map_or(Duration::from_secs(10), |t| now.duration_since(t));
-                if active || elapsed < SCROLLBAR_IDLE_TIMEOUT {
-                    1.0_f32
-                } else {
-                    let fade_elapsed = elapsed.saturating_sub(SCROLLBAR_IDLE_TIMEOUT).as_secs_f32();
-                    clamp_finite_f32(1.0 - fade_elapsed / SCROLLBAR_FADE_DURATION, 0.0, 1.0)
-                }
-            };
-            let opacity = calc_opacity(
-                this.last_scroll_activity,
-                this.is_dragging_scrollbar || this.is_hovering_scrollbar,
-            );
-            let opacity_x = calc_opacity(this.last_scroll_x_activity, false);
-
-            let is_fading =
-                (opacity > 0.0 && opacity < 1.0) || (opacity_x > 0.0 && opacity_x < 1.0);
-            let keep_animating = is_gesture_active || remaining > 0.05 || is_fading;
-            (
-                this.current_scroll_y,
-                this.current_scroll_x,
-                keep_animating,
-                opacity,
-                opacity_x,
-            )
-        });
+        ) = self.advance_scroll_animation(cx);
 
         if is_animating {
             window.request_animation_frame();
         }
 
-        let theme = &self.theme;
         if total_lines == 0 {
-            window.paint_quad(fill(bounds, theme.bg_editor));
+            window.paint_quad(fill(bounds, self.theme.bg_editor));
             return;
         }
 
@@ -1157,8 +521,7 @@ impl Element for MultiBufferElement {
             .display_map
             .line_at_y(current_scroll, line_height, HEADER_HEIGHT);
 
-        // 4. Fill editor canvas background
-        window.paint_quad(fill(bounds, theme.bg_editor));
+        window.paint_quad(fill(bounds, self.theme.bg_editor));
 
         let code_font = font(CODE_FONT);
         let version = self.display_map.multi_buffer.version;
@@ -1200,13 +563,29 @@ impl Element for MultiBufferElement {
                 v.file_icon_painter.clone(),
             )
         };
+
+        let frame_ctx = paint::PaintFrameContext {
+            bounds,
+            line_h,
+            scroll_x_px: px(current_scroll_x as f32),
+            selection,
+            is_focused,
+            cursor_visible,
+            hovered_close_file: hovered_close_file.as_deref(),
+            hovered_preview_file: hovered_preview_file.as_deref(),
+            hovered_expand_line,
+            search_matches: search_matches.as_deref(),
+            current_match,
+            quote_highlights: &quote_highlights,
+            file_icon_painter: file_icon_painter.as_ref(),
+            code_font: &code_font,
+        };
+
         let mut cache_ref = self.cache.borrow_mut();
         let mut max_visible_code_w: f64 = 0.0;
-        let scroll_x_px = px(current_scroll_x as f32);
         let viewport_h_f64 = f64::from(f32::from(bounds.size.height));
-
-        // 5. Render visible lines with cache lookup
         let mut lex_state = initial_lexer_state_for_row(&self.display_map, first_visible);
+
         for line_idx in first_visible..total_lines {
             let line_y = self
                 .display_map
@@ -1219,567 +598,44 @@ impl Element for MultiBufferElement {
                 .display_map
                 .height_for_line(line_idx, line_height, HEADER_HEIGHT));
             let exact_top = bounds.origin.y + px(line_y as f32);
-            let row_bounds = Bounds::new(
-                point(bounds.origin.x, exact_top),
-                size(bounds.size.width, row_h),
-            );
 
             let cache_valid = match cache_ref.get(line_idx, version) {
-                Some(CachedLine::Code {
-                    start_lex_state,
-                    end_lex_state,
-                    ..
-                }) if *start_lex_state == lex_state => {
-                    lex_state = *end_lex_state;
+                Some(CachedLine::Code(code)) if code.start_lex_state == lex_state => {
+                    lex_state = code.end_lex_state;
                     true
                 }
-                Some(CachedLine::Header { .. } | CachedLine::FoldGap { .. }) => {
+                Some(CachedLine::Header(_) | CachedLine::FoldGap { .. }) => {
                     lex_state = aera_syntax::LexerState::Normal;
                     true
                 }
                 Some(CachedLine::InlineQuote { .. }) => true,
                 _ => false,
             };
-            if !cache_valid && let Some(resolved) = self.display_map.resolve_display_line(line_idx)
+            if !cache_valid
+                && let Some(cached) =
+                    self.build_cached_line(line_idx, &mut lex_state, &code_font, window)
             {
-                let cached = match resolved {
-                    ResolvedDisplayLine::Header {
-                        file_path,
-                        file_status,
-                        additions,
-                        deletions,
-                        is_collapsed,
-                        is_dirty,
-                    } => {
-                        let (title, stats) = shape_header_lines(
-                            file_path,
-                            file_status,
-                            additions,
-                            deletions,
-                            &code_font,
-                            theme,
-                            window,
-                        );
-
-                        lex_state = aera_syntax::LexerState::Normal;
-                        CachedLine::Header {
-                            file_path: file_path.to_string(),
-                            bg: theme.bg_file_header.into(),
-                            border: theme.border.into(),
-                            is_collapsed,
-                            is_dirty,
-                            can_close: file_status == FileDiffStatus::Unmodified,
-                            can_preview: can_preview_excerpt(file_path, file_status),
-                            chevron_color: theme.fg_secondary.into(),
-                            title,
-                            stats,
-                        }
-                    }
-
-                    ResolvedDisplayLine::FoldGap { .. } => {
-                        lex_state = aera_syntax::LexerState::Normal;
-                        CachedLine::FoldGap {
-                            border: theme.border.into(),
-                        }
-                    }
-
-                    ResolvedDisplayLine::InlineQuote { line_in_block, .. } => {
-                        let gutter_icon = if line_in_block == 0 {
-                            let digits_run = TextRun {
-                                len: 4,
-                                font: code_font.clone(),
-                                color: gpui::Hsla::from(theme.fg_muted),
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            let digits_ref = window.text_system().shape_line(
-                                SharedString::from("0000"),
-                                px(theme.gutter_font_size),
-                                &[digits_run],
-                                None,
-                            );
-                            let glyph = "❝";
-                            let mut icon_font = window.text_style().font();
-                            icon_font.weight = gpui::FontWeight::SEMIBOLD;
-                            let icon_run = TextRun {
-                                len: glyph.len(),
-                                font: icon_font,
-                                color: gpui::rgba(0xffc799ff).into(),
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            let icon_shaped = window.text_system().shape_line(
-                                SharedString::from(glyph),
-                                px(theme.gutter_font_size),
-                                &[icon_run],
-                                None,
-                            );
-                            let offset_x =
-                                (px(18.0) + digits_ref.width - icon_shaped.width).max(px(4.0));
-                            Some((icon_shaped, offset_x))
-                        } else {
-                            None
-                        };
-                        CachedLine::InlineQuote { gutter_icon }
-                    }
-
-                    ResolvedDisplayLine::Code {
-                        diff_kind,
-                        text,
-                        old_lineno,
-                        new_lineno,
-                        word_diff_ranges,
-                        language,
-                        expand_info,
-                    } => {
-                        let bg = match diff_kind {
-                            DiffLineKind::Added => Some(theme.bg_line_added.into()),
-                            DiffLineKind::Deleted => Some(theme.bg_line_deleted.into()),
-                            _ => None,
-                        };
-                        let word_diff_bg = match diff_kind {
-                            DiffLineKind::Added => Some(theme.bg_word_added.into()),
-                            DiffLineKind::Deleted => Some(theme.bg_word_deleted.into()),
-                            _ => None,
-                        };
-                        let indicator = match diff_kind {
-                            DiffLineKind::Added => Some(theme.fg_added.into()),
-                            DiffLineKind::Deleted => Some(theme.fg_deleted.into()),
-                            _ => None,
-                        };
-
-                        let lineno = match diff_kind {
-                            DiffLineKind::Added => new_lineno,
-                            DiffLineKind::Deleted => old_lineno,
-                            _ => new_lineno.or(old_lineno),
-                        };
-
-                        let gutter = if let Some(num) = lineno {
-                            format!("{num:>4} ")
-                        } else {
-                            "     ".to_string()
-                        };
-
-                        let gutter_color = match diff_kind {
-                            DiffLineKind::Added => theme.fg_added,
-                            DiffLineKind::Deleted => theme.fg_deleted,
-                            _ => theme.fg_muted,
-                        };
-
-                        let gutter_run = TextRun {
-                            len: gutter.len(),
-                            font: code_font.clone(),
-                            color: gutter_color.into(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let gutter_shaped = window.text_system().shape_line(
-                            SharedString::from(gutter),
-                            px(theme.gutter_font_size),
-                            &[gutter_run],
-                            None,
-                        );
-
-                        let start_lex_state = lex_state;
-                        let (text_shaped, next_lex_state) = shape_code_text(
-                            text,
-                            language,
-                            start_lex_state,
-                            &code_font,
-                            theme,
-                            window,
-                        );
-                        let end_lex_state = if matches!(diff_kind, DiffLineKind::Deleted) {
-                            start_lex_state
-                        } else {
-                            next_lex_state
-                        };
-                        lex_state = end_lex_state;
-                        let word_diff_rects =
-                            if word_diff_bg.is_some() && !word_diff_ranges.is_empty() {
-                                let rects: Box<[(Pixels, Pixels)]> = word_diff_ranges
-                                    .iter()
-                                    .filter(|r| r.start < r.end && r.end <= text.len())
-                                    .map(|r| {
-                                        (
-                                            text_shaped.x_for_index(r.start),
-                                            text_shaped.x_for_index(r.end),
-                                        )
-                                    })
-                                    .collect();
-                                if rects.is_empty() { None } else { Some(rects) }
-                            } else {
-                                None
-                            };
-
-                        CachedLine::Code {
-                            bg,
-                            word_diff_bg,
-                            word_diff_rects,
-                            indicator,
-                            gutter: Some(gutter_shaped),
-                            text: text_shaped,
-                            expand_info,
-                            start_lex_state,
-                            end_lex_state,
-                        }
-                    }
-                };
-
                 cache_ref.insert(line_idx, version, cached);
             }
 
             if let Some(cached) = cache_ref.get(line_idx, version) {
-                match cached {
-                    CachedLine::Header {
-                        file_path,
-                        bg,
-                        border: _,
-                        is_collapsed,
-                        is_dirty,
-                        can_close,
-                        can_preview,
-                        chevron_color,
-                        title,
-                        stats,
-                    } => {
-                        window.paint_quad(fill(row_bounds, *bg));
-                        let is_close_hovered =
-                            *can_close && hovered_close_file.as_deref() == Some(file_path.as_str());
-                        let is_preview_hovered = *can_preview
-                            && hovered_preview_file.as_deref() == Some(file_path.as_str());
-                        paint_header_contents(
-                            bounds.origin.x,
-                            exact_top,
-                            bounds.size.width,
-                            row_h,
-                            file_path,
-                            *is_collapsed,
-                            *is_dirty,
-                            *can_close,
-                            is_close_hovered,
-                            *can_preview,
-                            is_preview_hovered,
-                            *chevron_color,
-                            1.0,
-                            title,
-                            stats.as_ref(),
-                            &code_font,
-                            theme,
-                            file_icon_painter.as_ref(),
-                            window,
-                            cx,
-                        );
-                    }
-
-                    CachedLine::FoldGap { border } => {
-                        let sep_y = row_bounds.origin.y + (line_h * 0.5).floor();
-                        let sep_bounds = Bounds::new(
-                            point(row_bounds.origin.x, sep_y),
-                            size(row_bounds.size.width, px(1.0)),
-                        );
-                        window.paint_quad(fill(sep_bounds, *border));
-                    }
-
-                    CachedLine::InlineQuote { gutter_icon } => {
-                        let gutter_bounds = Bounds::new(
-                            point(row_bounds.origin.x, exact_top),
-                            size(px(GUTTER_WIDTH + 2.0), line_h),
-                        );
-                        window.paint_quad(fill(gutter_bounds, theme.bg_editor));
-                        if let Some((icon_shaped, offset_x)) = gutter_icon {
-                            let _ = icon_shaped.paint(
-                                point(row_bounds.origin.x + *offset_x, exact_top),
-                                line_h,
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-
-                    CachedLine::Code {
-                        bg,
-                        word_diff_bg,
-                        word_diff_rects,
-                        indicator,
-                        gutter,
-                        text,
-                        expand_info,
-                        ..
-                    } => {
-                        max_visible_code_w =
-                            max_visible_code_w.max(f64::from(f32::from(text.width)));
-
-                        if let Some(bg_color) = bg {
-                            window.paint_quad(fill(row_bounds, *bg_color));
-                        }
-                        let gutter_edge_x = row_bounds.origin.x + px(GUTTER_WIDTH + 2.0);
-                        let text_origin_x = row_bounds.origin.x
-                            + px(GUTTER_WIDTH + CODE_LEFT_PADDING)
-                            - scroll_x_px;
-                        if is_focused
-                            && let Some(sel) = selection
-                            && sel.is_empty()
-                            && sel.head.row == line_idx
-                        {
-                            let code_w = (row_bounds.origin.x + row_bounds.size.width
-                                - gutter_edge_x)
-                                .max(px(0.0));
-                            let cur_line_bounds =
-                                Bounds::new(point(gutter_edge_x, exact_top), size(code_w, line_h));
-                            window
-                                .paint_quad(fill(cur_line_bounds, gpui::hsla(0.0, 0.0, 1.0, 0.05)));
-                        }
-                        if let Some(word_bg) = word_diff_bg
-                            && let Some(rects) = word_diff_rects.as_deref()
-                        {
-                            let pad = px(2.0);
-                            let max_x = row_bounds.origin.x + row_bounds.size.width;
-                            let highlight_y = exact_top + px(2.0);
-                            let highlight_h = (line_h - px(4.0)).max(px(1.0));
-                            for &(start_x, end_x) in rects {
-                                let raw_start = text_origin_x + start_x - pad;
-                                let raw_end = text_origin_x + end_x + pad;
-                                let raw_end = raw_end.max(raw_start + px(4.0) + pad * 2.0);
-                                let clamped_start = raw_start.max(gutter_edge_x).min(max_x);
-                                let clamped_end = raw_end.max(gutter_edge_x).min(max_x);
-                                if clamped_end > clamped_start {
-                                    let mut quad = fill(
-                                        Bounds::new(
-                                            point(clamped_start, highlight_y),
-                                            size(clamped_end - clamped_start, highlight_h),
-                                        ),
-                                        *word_bg,
-                                    );
-                                    quad.corner_radii = (3.0).into();
-                                    window.paint_quad(quad);
-                                }
-                            }
-                        }
-                        if let Some(sel) = selection
-                            && !sel.is_empty()
-                        {
-                            let (start, end) = sel.range();
-                            if line_idx >= start.row && line_idx <= end.row {
-                                let x_start = if line_idx == start.row {
-                                    text_origin_x + text.x_for_index(start.col)
-                                } else {
-                                    text_origin_x
-                                };
-                                let x_end = if line_idx == end.row {
-                                    text_origin_x + text.x_for_index(end.col)
-                                } else {
-                                    text_origin_x + text.width + px(6.0)
-                                };
-                                let max_x = row_bounds.origin.x + row_bounds.size.width;
-                                let clamped_start = x_start.max(gutter_edge_x).min(max_x);
-                                let clamped_end = x_end.max(gutter_edge_x).min(max_x);
-                                if clamped_end > clamped_start {
-                                    let sel_bounds = Bounds::new(
-                                        point(clamped_start, exact_top),
-                                        size(clamped_end - clamped_start, line_h),
-                                    );
-                                    window.paint_quad(fill(sel_bounds, theme.selection_bg));
-                                }
-                            }
-                        }
-                        if !quote_highlights.is_empty()
-                            && let Some((ex_idx, code_off)) =
-                                self.display_map.code_anchor_for_display_line(line_idx)
-                        {
-                            let max_x = row_bounds.origin.x + row_bounds.size.width;
-                            for qh in &quote_highlights {
-                                let after_start = ex_idx > qh.start_excerpt_index
-                                    || (ex_idx == qh.start_excerpt_index
-                                        && code_off >= qh.start_code_offset);
-                                let before_end = ex_idx < qh.end_excerpt_index
-                                    || (ex_idx == qh.end_excerpt_index
-                                        && code_off <= qh.end_code_offset);
-                                if !after_start || !before_end {
-                                    continue;
-                                }
-                                let sx = if ex_idx == qh.start_excerpt_index
-                                    && code_off == qh.start_code_offset
-                                {
-                                    text_origin_x + text.x_for_index(qh.start_col)
-                                } else {
-                                    text_origin_x
-                                };
-                                let ex = if ex_idx == qh.end_excerpt_index
-                                    && code_off == qh.end_code_offset
-                                {
-                                    text_origin_x + text.x_for_index(qh.end_col)
-                                } else {
-                                    text_origin_x + text.width + px(6.0)
-                                };
-                                let cs = sx.max(gutter_edge_x).min(max_x);
-                                let ce = ex.max(gutter_edge_x).min(max_x);
-                                if ce > cs {
-                                    let q_bounds =
-                                        Bounds::new(point(cs, exact_top), size(ce - cs, line_h));
-                                    window.paint_quad(fill(q_bounds, gpui::rgba(0xffc79936)));
-                                    let ul_bounds = Bounds::new(
-                                        point(cs, exact_top + line_h - px(1.5)),
-                                        size(ce - cs, px(1.5)),
-                                    );
-                                    window.paint_quad(fill(ul_bounds, gpui::rgba(0xffc799b8)));
-                                }
-                            }
-                        }
-                        if let Some(ref matches) = search_matches {
-                            let start_m = matches.partition_point(|m| m.row < line_idx);
-                            let max_x = row_bounds.origin.x + row_bounds.size.width;
-                            for (offset, m) in matches[start_m..].iter().enumerate() {
-                                if m.row != line_idx {
-                                    break;
-                                }
-                                let is_cur = current_match == Some(start_m + offset);
-                                let sx = (text_origin_x + text.x_for_index(m.start_col))
-                                    .max(gutter_edge_x)
-                                    .min(max_x);
-                                let ex = (text_origin_x + text.x_for_index(m.end_col))
-                                    .max(gutter_edge_x)
-                                    .min(max_x);
-                                if ex > sx {
-                                    let bg = if is_cur {
-                                        gpui::hsla(0.08, 0.95, 0.65, 0.45)
-                                    } else {
-                                        gpui::hsla(0.12, 0.90, 0.60, 0.25)
-                                    };
-                                    let mut quad = fill(
-                                        Bounds::new(
-                                            point(sx - px(1.0), exact_top + px(1.0)),
-                                            size(
-                                                (ex - sx) + px(2.0),
-                                                (line_h - px(2.0)).max(px(1.0)),
-                                            ),
-                                        ),
-                                        bg,
-                                    );
-                                    quad.corner_radii = (3.0).into();
-                                    if is_cur {
-                                        quad.border_widths = gpui::Edges::all(px(1.0));
-                                        quad.border_color = gpui::hsla(0.08, 0.95, 0.72, 0.85);
-                                    }
-                                    window.paint_quad(quad);
-                                }
-                            }
-                        }
-                        let _ = text.paint(
-                            point(text_origin_x, exact_top),
-                            line_h,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                        if is_focused
-                            && cursor_visible
-                            && let Some(sel) = selection
-                            && sel.head.row == line_idx
-                        {
-                            let cursor_x = text_origin_x + text.x_for_index(sel.head.col);
-                            if cursor_x >= gutter_edge_x {
-                                let cursor_bounds = Bounds::new(
-                                    point(cursor_x, exact_top + px(2.0)),
-                                    size(px(2.0), line_h - px(4.0)),
-                                );
-                                window.paint_quad(fill(cursor_bounds, theme.cursor));
-                            }
-                        }
-
-                        // Paint gutter mask + indicator + line numbers on top so scrolled code never overlaps gutter
-                        let gutter_bounds = Bounds::new(
-                            point(row_bounds.origin.x, exact_top),
-                            size(px(GUTTER_WIDTH + 2.0), line_h),
-                        );
-                        window.paint_quad(fill(gutter_bounds, theme.bg_editor));
-                        if let Some(bg_color) = bg {
-                            window.paint_quad(fill(gutter_bounds, *bg_color));
-                        }
-                        if let Some(ind_color) = indicator {
-                            let ind_bounds = Bounds::new(
-                                point(row_bounds.origin.x, exact_top),
-                                size(px(3.0), line_h),
-                            );
-                            window.paint_quad(fill(ind_bounds, *ind_color));
-                        }
-                        if let Some(exp) = expand_info {
-                            let is_hovered = hovered_expand_line == Some(line_idx);
-                            let pill_size = px(16.0);
-                            let pill_x = row_bounds.origin.x + px(3.5);
-                            if is_hovered {
-                                let pill_y = exact_top + (line_h - pill_size) * 0.5;
-                                let mut pill_bg: gpui::Hsla = theme.fg_muted.into();
-                                pill_bg.a = 0.14;
-                                let mut pill_border: gpui::Hsla = theme.fg_muted.into();
-                                pill_border.a = 0.25;
-                                let mut pill = fill(
-                                    Bounds::new(point(pill_x, pill_y), size(pill_size, pill_size)),
-                                    pill_bg,
-                                );
-                                pill.corner_radii = (4.0).into();
-                                pill.border_widths = gpui::Edges::all(px(0.5));
-                                pill.border_color = pill_border;
-                                window.paint_quad(pill);
-                            }
-                            let icon_color: gpui::Hsla = if is_hovered {
-                                theme.fg_primary.into()
-                            } else {
-                                let mut c: gpui::Hsla = theme.fg_muted.into();
-                                c.a *= 0.78;
-                                c
-                            };
-                            let icon_center =
-                                point(pill_x + pill_size * 0.5, exact_top + line_h * 0.5);
-                            paint_expand_icon(icon_center, exp.direction, icon_color, window);
-                        }
-                        if let Some(gutter_shaped) = gutter {
-                            let _ = gutter_shaped.paint(
-                                point(row_bounds.origin.x + px(20.0), exact_top),
-                                line_h,
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-                }
+                self.paint_cached_line(
+                    paint::RowGeometry {
+                        line_idx,
+                        exact_top,
+                        row_h,
+                    },
+                    cached,
+                    &frame_ctx,
+                    &mut max_visible_code_w,
+                    window,
+                    cx,
+                );
             }
         }
 
-        if !prepaint_state.slots.is_empty() {
-            let slot_clip_bounds = if let Some((_, sticky_offset_y)) =
-                sticky_header_state(&self.display_map, current_scroll, line_height)
-            {
-                let clip_top = (sticky_offset_y + HEADER_HEIGHT).max(0.0);
-                let next_h = (f32::from(bounds.size.height) - clip_top).max(0.0);
-                Bounds::new(
-                    point(bounds.origin.x, bounds.origin.y + px(clip_top)),
-                    size(bounds.size.width, px(next_h)),
-                )
-            } else {
-                bounds
-            };
-            window.with_content_mask(
-                Some(ContentMask {
-                    bounds: slot_clip_bounds,
-                }),
-                |window| {
-                    for slot in &mut prepaint_state.slots {
-                        slot.element.paint(window, cx);
-                    }
-                },
-            );
-        }
+        self.paint_inline_slots(bounds, prepaint_state, current_scroll, window, cx);
 
-        // 6. Sticky File Header
         drop(cache_ref);
         if max_visible_code_w > 0.0 {
             self.view.update(cx, |this, _| {
@@ -1788,180 +644,37 @@ impl Element for MultiBufferElement {
                 }
             });
         }
+
         let mut cache_ref = self.cache.borrow_mut();
-        if let Some((file_idx, sticky_offset_y)) =
-            sticky_header_state(&self.display_map, current_scroll, line_height)
-        {
-            let excerpt = &self.display_map.multi_buffer.excerpts[file_idx];
-            let header_h = px(HEADER_HEIGHT);
-            let header_origin_y = bounds.origin.y + px(sticky_offset_y);
-            let header_bounds = Bounds::new(
-                point(bounds.origin.x, header_origin_y),
-                size(bounds.size.width, header_h),
-            );
+        self.paint_sticky_header(
+            bounds,
+            current_scroll,
+            version,
+            &frame_ctx,
+            &mut cache_ref,
+            window,
+            cx,
+        );
+        drop(cache_ref);
 
-            window.paint_quad(fill(header_bounds, theme.bg_file_header));
-
-            let need_reshape = match &cache_ref.sticky_cache {
-                Some(sticky) => {
-                    sticky.version != version
-                        || sticky.excerpt_idx != file_idx
-                        || sticky.is_collapsed != excerpt.is_collapsed
-                        || sticky.file_path != excerpt.file_path
-                }
-                None => true,
-            };
-
-            if need_reshape {
-                let buf = self.display_map.multi_buffer.buffer(excerpt.buffer_id);
-                let adds = buf.map_or(0, |b| b.total_additions);
-                let dels = buf.map_or(0, |b| b.total_deletions);
-                let is_dirty = buf.is_some_and(|b| b.is_dirty);
-                let (title, stats) = shape_header_lines(
-                    &excerpt.file_path,
-                    excerpt.file_status,
-                    adds,
-                    dels,
-                    &code_font,
-                    theme,
-                    window,
-                );
-                cache_ref.sticky_cache = Some(StickyHeaderCache {
-                    version,
-                    excerpt_idx: file_idx,
-                    file_path: excerpt.file_path.clone(),
-                    is_collapsed: excerpt.is_collapsed,
-                    is_dirty,
-                    can_close: excerpt.file_status == FileDiffStatus::Unmodified,
-                    can_preview: can_preview_excerpt(&excerpt.file_path, excerpt.file_status),
-                    title,
-                    stats,
-                });
-            }
-
-            if let Some(ref sticky) = cache_ref.sticky_cache {
-                let text_alpha =
-                    clamp_finite_f32(1.0 + sticky_offset_y / (HEADER_HEIGHT * 0.45), 0.0, 1.0);
-                let is_close_hovered = sticky.can_close
-                    && hovered_close_file.as_deref() == Some(sticky.file_path.as_ref());
-                let is_preview_hovered = sticky.can_preview
-                    && hovered_preview_file.as_deref() == Some(sticky.file_path.as_ref());
-                paint_header_contents(
-                    bounds.origin.x,
-                    header_origin_y,
-                    bounds.size.width,
-                    header_h,
-                    &sticky.file_path,
-                    sticky.is_collapsed,
-                    sticky.is_dirty,
-                    sticky.can_close,
-                    is_close_hovered,
-                    sticky.can_preview,
-                    is_preview_hovered,
-                    theme.fg_secondary.into(),
-                    text_alpha,
-                    &sticky.title,
-                    sticky.stats.as_ref(),
-                    &code_font,
-                    theme,
-                    file_icon_painter.as_ref(),
-                    window,
-                    cx,
-                );
-            }
-        }
-
-        // 7. Custom Overlay Scrollbar
-        if total_lines > 0 && (scrollbar_opacity > 0.001 || scrollbar_x_opacity > 0.001) {
-            let total_content_h = self.display_map.total_height(line_height, HEADER_HEIGHT);
-            let viewport_h = f64::from(f32::from(bounds.size.height));
-
-            if scrollbar_opacity > 0.001
-                && total_content_h.is_finite()
-                && viewport_h.is_finite()
-                && viewport_h > 0.0
-                && total_content_h > viewport_h
-            {
-                let min_thumb_h = f64::from(MIN_THUMB_HEIGHT).min(viewport_h);
-                let thumb_h = clamp_finite_f64(
-                    (viewport_h / total_content_h) * viewport_h,
-                    min_thumb_h,
-                    viewport_h,
-                );
-                let track_travel = (viewport_h - thumb_h).max(1.0);
-                let max_scroll_f = (total_content_h - viewport_h).max(1.0);
-                let progress = clamp_finite_f64(current_scroll / max_scroll_f, 0.0, 1.0);
-                let thumb_top = f64::from(f32::from(bounds.origin.y)) + progress * track_travel;
-
-                let track_x = bounds.origin.x + bounds.size.width
-                    - px(SCROLLBAR_WIDTH + SCROLLBAR_PADDING_RIGHT);
-
-                let thumb_bounds = Bounds::new(
-                    point(track_x, px(thumb_top as f32)),
-                    size(px(SCROLLBAR_WIDTH), px(thumb_h as f32)),
-                );
-
-                let view_read = self.view.read(cx);
-                let thumb_alpha = if view_read.is_dragging_scrollbar {
-                    0.65
-                } else if view_read.is_hovering_scrollbar {
-                    0.50
-                } else {
-                    0.30
-                } * scrollbar_opacity;
-
-                let mut thumb_quad = fill(thumb_bounds, gpui::hsla(0.0, 0.0, 0.75, thumb_alpha));
-                thumb_quad.corner_radii = (3.0).into();
-                window.paint_quad(thumb_quad);
-            }
-
-            let max_code_w = self.view.read(cx).max_code_width;
-            let max_x = if max_code_w.is_finite() {
-                (max_code_w - code_viewport_w).max(0.0)
-            } else {
-                0.0
-            };
-            if scrollbar_x_opacity > 0.001
-                && max_x > 0.0
-                && f32::from(bounds.size.width).is_finite()
-            {
-                let track_left = f64::from(f32::from(bounds.origin.x)) + f64::from(GUTTER_WIDTH);
-                let track_w = (f64::from(f32::from(bounds.size.width))
-                    - f64::from(GUTTER_WIDTH)
-                    - f64::from(SCROLLBAR_WIDTH + SCROLLBAR_PADDING_RIGHT * 2.0))
-                .max(1.0);
-                let total_w = max_code_w.max(code_viewport_w + 1.0);
-                let min_thumb_w = f64::from(MIN_THUMB_HEIGHT).min(track_w);
-                let thumb_w =
-                    clamp_finite_f64((code_viewport_w / total_w) * track_w, min_thumb_w, track_w);
-                let travel_x = (track_w - thumb_w).max(1.0);
-                let progress_x = clamp_finite_f64(current_scroll_x / max_x, 0.0, 1.0);
-                let thumb_left = track_left + progress_x * travel_x;
-                let track_y = bounds.origin.y + bounds.size.height
-                    - px(SCROLLBAR_WIDTH + SCROLLBAR_PADDING_RIGHT);
-
-                let thumb_bounds = Bounds::new(
-                    point(px(thumb_left as f32), track_y),
-                    size(px(thumb_w as f32), px(SCROLLBAR_WIDTH)),
-                );
-                let mut thumb_quad = fill(
-                    thumb_bounds,
-                    gpui::hsla(0.0, 0.0, 0.75, 0.30 * scrollbar_x_opacity),
-                );
-                thumb_quad.corner_radii = (3.0).into();
-                window.paint_quad(thumb_quad);
-            }
-        }
+        self.paint_scrollbars(
+            bounds,
+            current_scroll,
+            current_scroll_x,
+            scrollbar_opacity,
+            scrollbar_x_opacity,
+            code_viewport_w,
+            window,
+            cx,
+        );
     }
 }
 
+mod events;
 mod helpers;
+mod paint;
 #[cfg(test)]
 mod scroll_clamp_tests;
 
 pub(crate) use aera_text::{clamp_finite_f32, clamp_finite_f64};
-use helpers::{
-    hit_test_code_position, hit_test_header_action_button, initial_lexer_state_for_row,
-    paint_expand_icon, paint_header_contents, shape_code_text, shape_header_lines,
-    sticky_header_state,
-};
+use helpers::{initial_lexer_state_for_row, sticky_header_state};

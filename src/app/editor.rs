@@ -873,7 +873,7 @@ impl AeraApp {
             .into_iter()
             .find(|&id| self.workspace.panel(id).content == Some(PanelContent::Editor));
 
-        let target = if let Some(id) = existing_editor {
+        if let Some(id) = existing_editor {
             if !self.workspace.panel(id).visible {
                 self.workspace.toggle(id);
                 self.workspace.save();
@@ -889,20 +889,13 @@ impl AeraApp {
             } else {
                 PanelId::Right
             };
-            self.workspace.select_content(slot, PanelContent::Editor);
+            self.select_panel_content(slot, PanelContent::Editor, cx);
             if !self.workspace.panel(slot).visible {
                 self.workspace.toggle(slot);
             }
             self.workspace.save();
             slot
-        };
-
-        if self.slots[target.index()].editor.is_none() {
-            let entity = self.create_editor_entity(cx);
-            self.slots[target.index()].editor = Some(entity);
         }
-
-        target
     }
 
     pub(super) fn panel_id_for_editor(&self, editor: &Entity<MultiBufferView>) -> Option<PanelId> {
@@ -973,16 +966,11 @@ impl AeraApp {
         self.review_state = None;
         self.last_focused_editor_panel = Some(panel_id);
         if self.workspace.panel(panel_id).content != Some(PanelContent::Editor) {
-            self.workspace
-                .select_content(panel_id, PanelContent::Editor);
+            self.select_panel_content(panel_id, PanelContent::Editor, cx);
         }
         if !self.workspace.panel(panel_id).visible {
             self.workspace.toggle(panel_id);
             self.workspace.save();
-        }
-        if self.slots[idx].editor.is_none() {
-            let entity = self.create_editor_entity(cx);
-            self.slots[idx].editor = Some(entity);
         }
 
         let already_in_mb = self

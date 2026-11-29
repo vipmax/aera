@@ -145,7 +145,7 @@ impl AeraApp {
             } else {
                 PanelId::Right
             };
-            self.workspace.select_content(target, PanelContent::Editor);
+            self.select_panel_content(target, PanelContent::Editor, cx);
             if !self.workspace.panel(target).visible {
                 self.workspace.toggle(target);
             }

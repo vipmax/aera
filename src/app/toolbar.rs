@@ -304,67 +304,79 @@ impl AeraApp {
             } else if state.content == Some(PanelContent::Editor)
                 && let Some(editor_panel) = &self.slots[id.index()].editor
             {
-                if self.slots[id.index()]
-                    .global_search
-                    .as_ref()
-                    .is_some_and(|gs| gs.active)
-                {
-                    panel = panel
-                        .title("Search")
-                        .hide_icon(true)
-                        .header_extra(self.render_global_search_header_extra(id, cx))
-                        .body(self.render_global_search_body(id, cx));
-                } else if let Some(preview) = &self.slots[id.index()].markdown_preview {
-                    let preview_rel = preview.rel_path.clone();
-                    let preview_view = preview.view.clone();
-                    let app_close = cx.entity().clone();
-                    let app_source = cx.entity().clone();
-                    panel = panel
-                        .title("Preview")
-                        .hide_icon(true)
-                        .header_extra(render_markdown_preview_header_extra(
-                            id,
-                            &preview_rel,
-                            &preview_view,
-                            self.theme,
-                            move |window, cx| {
-                                app_close.update(cx, |this, cx| {
-                                    this.close_markdown_preview_in_panel(id, Some(window), cx);
-                                });
-                            },
-                            move |window, cx| {
-                                app_source.update(cx, |this, cx| {
-                                    this.view_markdown_source_in_panel(id, Some(window), cx);
-                                });
-                            },
-                            cx,
-                        ))
-                        .body(preview.view.clone());
-                } else if let Some(review) = &self.review_state {
-                    panel = panel
-                        .title("Review")
-                        .hide_icon(true)
-                        .header_extra(self.render_review_header_extra(id, review, cx))
-                        .body(review.view.clone());
-                } else if let Some(commit_diff) = &self.commit_diff {
-                    panel = panel
-                        .title(commit_diff.commit.short_hash.clone())
-                        .hide_icon(true)
-                        .header_extra(self.render_commit_header_extra(id, commit_diff, cx))
-                        .body(commit_diff.view.clone());
-                } else {
-                    let editor_title = if self.changes.git_files.is_empty()
-                        && !self.files.manually_opened.is_empty()
-                    {
-                        "Files"
-                    } else {
-                        "Uncommitted"
-                    };
-                    panel = panel
-                        .title(editor_title)
-                        .hide_icon(true)
-                        .header_extra(self.render_editor_header_extra(id, editor_panel, cx))
-                        .body(editor_panel.clone());
+                match self.slots[id.index()].editor_mode() {
+                    super::EditorMode::GlobalSearch => {
+                        panel = panel
+                            .title("Search")
+                            .hide_icon(true)
+                            .header_extra(self.render_global_search_header_extra(id, cx))
+                            .body(self.render_global_search_body(id, cx));
+                    }
+                    super::EditorMode::MarkdownPreview => {
+                        if let Some(preview) = &self.slots[id.index()].markdown_preview {
+                            let preview_rel = preview.rel_path.clone();
+                            let preview_view = preview.view.clone();
+                            let app_close = cx.entity().clone();
+                            let app_source = cx.entity().clone();
+                            panel = panel
+                                .title("Preview")
+                                .hide_icon(true)
+                                .header_extra(render_markdown_preview_header_extra(
+                                    id,
+                                    &preview_rel,
+                                    &preview_view,
+                                    self.theme,
+                                    move |window, cx| {
+                                        app_close.update(cx, |this, cx| {
+                                            this.close_markdown_preview_in_panel(
+                                                id,
+                                                Some(window),
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                    move |window, cx| {
+                                        app_source.update(cx, |this, cx| {
+                                            this.view_markdown_source_in_panel(
+                                                id,
+                                                Some(window),
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                    cx,
+                                ))
+                                .body(preview.view.clone());
+                        }
+                    }
+                    super::EditorMode::Code => {
+                        if let Some(review) = &self.review_state {
+                            panel = panel
+                                .title("Review")
+                                .hide_icon(true)
+                                .header_extra(self.render_review_header_extra(id, review, cx))
+                                .body(review.view.clone());
+                        } else if let Some(commit_diff) = &self.commit_diff {
+                            panel = panel
+                                .title(commit_diff.commit.short_hash.clone())
+                                .hide_icon(true)
+                                .header_extra(self.render_commit_header_extra(id, commit_diff, cx))
+                                .body(commit_diff.view.clone());
+                        } else {
+                            let editor_title = if self.changes.git_files.is_empty()
+                                && !self.files.manually_opened.is_empty()
+                            {
+                                "Files"
+                            } else {
+                                "Uncommitted"
+                            };
+                            panel = panel
+                                .title(editor_title)
+                                .hide_icon(true)
+                                .header_extra(self.render_editor_header_extra(id, editor_panel, cx))
+                                .body(editor_panel.clone());
+                        }
+                    }
                 }
             } else if state.content == Some(PanelContent::Changes) {
                 panel = panel
