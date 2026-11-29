@@ -422,7 +422,6 @@ impl ChatView {
             return;
         }
         self.queue.queued_prompts.clear();
-        self.queue.stashed_input_draft = None;
         self.overlays.inline_image_zooms.clear();
         self.overlays.zoom_pill.clear();
         self.clear_all_inline_quote_drafts(cx);

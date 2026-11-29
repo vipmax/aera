@@ -101,10 +101,26 @@ pub struct PendingPermission {
     pub reply: async_channel::Sender<Option<String>>,
 }
 
-#[derive(Clone, Debug)]
 pub struct QueuedPrompt {
     pub id: u64,
-    pub parts: Vec<PromptPart>,
+    pub input: Entity<PromptInput>,
+    pub(crate) focus_subs_attached: bool,
+    pub(crate) subscriptions: Vec<Subscription>,
+}
+
+impl QueuedPrompt {
+    pub fn parts(&self, cx: &App) -> Vec<PromptPart> {
+        self.input.read(cx).parts()
+    }
+}
+
+impl std::fmt::Debug for QueuedPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuedPrompt")
+            .field("id", &self.id)
+            .field("input", &self.input)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -240,6 +256,7 @@ pub(crate) struct ChatScrollState {
     pub(crate) is_top_aligned: bool,
     pub(crate) follow_tail_on_overflow: bool,
     pub(crate) pending_restore_focus: bool,
+    pub(crate) pending_restore_focus_from: Vec<FocusHandle>,
     pub(crate) pending_focus_handle: Option<FocusHandle>,
     pub(crate) pending_reveal_inline_quote: Option<(u64, u64)>,
     pub(crate) pending_reveal_composer: bool,
@@ -327,7 +344,6 @@ pub(crate) struct AcpRuntimeState {
 pub(crate) struct ComposerQueueState {
     pub(crate) pending_permission: Option<PendingPermission>,
     pub(crate) queued_prompts: Vec<QueuedPrompt>,
-    pub(crate) stashed_input_draft: Option<Vec<PromptPart>>,
     pub(crate) next_queued_id: u64,
     pub(crate) inline_quote_drafts: Vec<InlineQuoteDraft>,
     pub(crate) next_inline_quote_id: u64,
@@ -393,9 +409,7 @@ mod tracking;
 mod turn_diff_ui;
 
 #[cfg(test)]
-pub(crate) use queue::{
-    primary_allow_option_index, should_stack_permission_options, summarize_queued_parts,
-};
+pub(crate) use queue::{primary_allow_option_index, should_stack_permission_options};
 
 impl ChatView {
     pub fn can_send(&self, cx: &App) -> bool {
@@ -683,6 +697,9 @@ impl ChatView {
             draft.input.update(cx, |_, cx| cx.notify());
             draft.composer_input.update(cx, |_, cx| cx.notify());
         }
+        for item in &self.queue.queued_prompts {
+            item.input.update(cx, |_, cx| cx.notify());
+        }
         let mb_theme = Arc::new(tool_multibuffer_theme(&theme));
         self.set_tool_mb_theme(mb_theme, cx);
     }
@@ -782,6 +799,7 @@ impl ChatView {
                 is_top_aligned: init.list_alignment == ListAlignment::Top,
                 follow_tail_on_overflow: false,
                 pending_restore_focus: false,
+                pending_restore_focus_from: Vec::new(),
                 pending_focus_handle: None,
                 pending_reveal_inline_quote: None,
                 pending_reveal_composer: false,
@@ -850,7 +868,6 @@ impl ChatView {
             queue: ComposerQueueState {
                 pending_permission: None,
                 queued_prompts: Vec::new(),
-                stashed_input_draft: None,
                 next_queued_id: 1,
                 inline_quote_drafts: Vec::new(),
                 next_inline_quote_id: 1,
@@ -893,12 +910,27 @@ impl ChatView {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.scroll.pending_restore_focus {
+        let restore_from_queued = self
+            .scroll
+            .pending_restore_focus_from
+            .drain(..)
+            .any(|handle| handle.is_focused(window));
+        if self.scroll.pending_restore_focus || restore_from_queued {
             self.scroll.pending_restore_focus = false;
             let focus = self.input_state.focus_handle(cx);
             window.focus(&focus, cx);
         } else if let Some(focus) = self.scroll.pending_focus_handle.take() {
             window.focus(&focus, cx);
+        }
+        for item in &mut self.queue.queued_prompts {
+            if !item.focus_subs_attached {
+                item.focus_subs_attached = true;
+                let focus = item.input.focus_handle(cx);
+                let sub_focus = cx.on_focus(&focus, window, |_, _, cx| cx.notify());
+                let sub_blur = cx.on_blur(&focus, window, |_, _, cx| cx.notify());
+                item.subscriptions.push(sub_focus);
+                item.subscriptions.push(sub_blur);
+            }
         }
         if self.search.open && self.search.dirty.replace(false) {
             self.recompute_search_matches(false, cx);
@@ -917,10 +949,10 @@ impl Render for ChatView {
 
         let entity = cx.entity().clone();
         let sticky_for_list = sticky.clone();
-        let chat_list = chat_list(self.list_state.clone(), move |idx, _window, cx| {
+        let chat_list = chat_list(self.list_state.clone(), move |idx, window, cx| {
             entity.update(cx, |this, cx| {
                 if idx == this.model.items.len() {
-                    this.render_composer_row(cx)
+                    this.render_composer_row(window, cx)
                 } else if let Some(item) = this.model.items.get(idx) {
                     this.render_row(idx, item, &sticky_for_list, resolved_sel, cx)
                 } else {

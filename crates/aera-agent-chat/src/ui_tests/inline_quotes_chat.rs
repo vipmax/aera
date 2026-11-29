@@ -278,7 +278,7 @@ fn test_inline_quote_escape_and_queue_during_streaming(cx: &mut TestAppContext) 
         let v = view.read(cx);
         assert!(v.queue.inline_quote_drafts.is_empty());
         assert_eq!(v.queue.queued_prompts.len(), 1);
-        match &v.queue.queued_prompts[0].parts[0] {
+        match &v.queue.queued_prompts[0].parts(cx)[0] {
             text_input::PromptPart::Text(t) => {
                 assert!(t.contains("> (Focused on:"));
                 assert!(t.ends_with("queued note"));

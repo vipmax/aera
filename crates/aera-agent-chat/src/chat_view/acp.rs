@@ -453,7 +453,6 @@ impl ChatView {
         self.turn_diff.generation = self.turn_diff.generation.wrapping_add(1);
         self.queue.pending_permission = None;
         self.queue.queued_prompts.clear();
-        self.queue.stashed_input_draft = None;
         self.queue.inline_quote_drafts.clear();
         self.scroll.restore_tail_on_inline_quote_dismiss = false;
         self.render_cache.tool_multibuffers.borrow_mut().clear();

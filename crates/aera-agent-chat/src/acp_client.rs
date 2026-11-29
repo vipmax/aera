@@ -4,7 +4,7 @@
 //! and bridges commands/events with GPUI via `async_channel`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -229,10 +229,7 @@ pub async fn run_acp_connection(
         )
         .on_receive_request(
             async move |request: ReadTextFileRequest, responder, _cx| {
-                let raw = tokio::fs::read_to_string(&request.path).await.map_err(|err| {
-                    agent_client_protocol::Error::internal_error()
-                        .data(format!("Failed to read {}: {err}", request.path.display()))
-                })?;
+                let raw = read_text_file(&request.path).await?;
                 let content = slice_file_lines(&raw, request.line, request.limit);
                 responder.respond(ReadTextFileResponse::new(content))
             },
@@ -240,16 +237,7 @@ pub async fn run_acp_connection(
         )
         .on_receive_request(
             async move |request: WriteTextFileRequest, responder, _cx| {
-                let old_text = tokio::fs::read_to_string(&request.path).await.ok();
-                if let Some(parent) = request.path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
-                tokio::fs::write(&request.path, &request.content).await.map_err(|err| {
-                    agent_client_protocol::Error::internal_error()
-                        .data(format!("Failed to write {}: {err}", request.path.display()))
-                })?;
+                let old_text = write_text_file(&request.path, &request.content).await?;
                 let _ = fs_tx
                     .send(AcpEvent::FsWrite {
                         path: request.path.to_string_lossy().to_string(),
@@ -418,6 +406,48 @@ pub async fn run_acp_connection(
             .await;
     }
     let _ = event_tx.send(AcpEvent::Disconnected).await;
+}
+
+async fn read_text_file(path: &Path) -> Result<String, agent_client_protocol::Error> {
+    let owned_path = path.to_path_buf();
+    let result = crate::acp_registry::run_on_tokio(async move {
+        tokio::fs::read_to_string(&owned_path)
+            .await
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .and_then(|inner| inner);
+
+    result.map_err(|err| {
+        agent_client_protocol::Error::internal_error()
+            .data(format!("Failed to read {}: {err}", path.display()))
+    })
+}
+
+async fn write_text_file(
+    path: &Path,
+    content: &str,
+) -> Result<Option<String>, agent_client_protocol::Error> {
+    let owned_path = path.to_path_buf();
+    let owned_content = content.to_string();
+    let result = crate::acp_registry::run_on_tokio(async move {
+        let old_text = tokio::fs::read_to_string(&owned_path).await.ok();
+        let parent = owned_path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        tokio::fs::write(&owned_path, &owned_content)
+            .await
+            .map(|()| old_text)
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .and_then(|inner| inner);
+
+    result.map_err(|err| {
+        agent_client_protocol::Error::internal_error()
+            .data(format!("Failed to write {}: {err}", path.display()))
+    })
 }
 
 fn slice_file_lines(raw: &str, line: Option<u32>, limit: Option<u32>) -> String {

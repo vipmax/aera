@@ -212,62 +212,84 @@ fn test_message_queue_layout_reorder_edit_and_clear(cx: &mut TestAppContext) {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
         assert_eq!(v.queue.queued_prompts[0].id, second_id);
-        let (first_summary, _) =
-            crate::chat_view::summarize_queued_parts(&v.queue.queued_prompts[0].parts);
-        let (second_summary, imgs) =
-            crate::chat_view::summarize_queued_parts(&v.queue.queued_prompts[1].parts);
-        assert_eq!(first_summary.as_ref(), "queued two");
-        assert_eq!(second_summary.as_ref(), "queued one");
-        assert_eq!(imgs.len(), 1);
+        let first_parts = v.queue.queued_prompts[0].parts(cx);
+        let second_parts = v.queue.queued_prompts[1].parts(cx);
+        assert!(
+            matches!(first_parts.as_slice(), [text_input::PromptPart::Text(t)] if t == "queued two")
+        );
+        assert!(matches!(
+            second_parts.as_slice(),
+            [text_input::PromptPart::Text(t), text_input::PromptPart::Image(_)] if t == "queued one"
+        ));
     });
 
-    // Edit queued item containing text + image in main input while stashing existing draft.
-    let img_item_id = cx.update(|_, cx| view.read(cx).queue.queued_prompts[1].id);
+    // Direct in-place editing of queued item containing text + image without overwriting main composer draft.
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.input_state.update(cx, |input, cx| {
                 input.set_value("draft tail", cx);
             });
-            v.edit_queued_prompt(img_item_id, window, cx);
+            let focus = v.queue.queued_prompts[1].input.focus_handle(cx);
+            window.focus(&focus, cx);
         });
         window.draw(cx).clear(cx);
 
         let v = view.read(cx);
-        assert_eq!(v.queue.queued_prompts.len(), 1);
-        assert!(v.queue.stashed_input_draft.is_some());
-        let parts = v.input_state.read(cx).parts();
-        assert_eq!(parts.len(), 2);
-        assert!(matches!(&parts[0], text_input::PromptPart::Text(t) if t == "queued one"));
-        assert!(matches!(&parts[1], text_input::PromptPart::Image(_)));
-        assert!(v.input_state.focus_handle(cx).is_focused(window));
+        assert_eq!(v.queue.queued_prompts.len(), 2);
+        assert!(
+            v.queue.queued_prompts[1]
+                .input
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        assert_eq!(v.input_state.read(cx).value(), "draft tail");
     });
 
-    // Finishing the edit and submitting re-queues the edited message and restores the stashed draft.
+    // Typing directly updates the queued item in place; Enter returns focus to main composer without duplicating.
     cx.simulate_keystrokes("space e d i t e d enter");
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.queue.stashed_input_draft.is_none());
         assert_eq!(v.queue.queued_prompts.len(), 2);
-        let (summary, imgs) =
-            crate::chat_view::summarize_queued_parts(&v.queue.queued_prompts[1].parts);
-        assert_eq!(summary.as_ref(), "queued one edited");
-        assert_eq!(imgs.len(), 1);
+        let edited_parts = v.queue.queued_prompts[1].parts(cx);
+        assert!(
+            matches!(
+                edited_parts.as_slice(),
+                [
+                    text_input::PromptPart::Text(t1),
+                    text_input::PromptPart::Image(_),
+                    text_input::PromptPart::Text(t2),
+                ] if t1 == "queued one" && t2 == "edited"
+            ),
+            "unexpected edited_parts: {edited_parts:?}"
+        );
         assert_eq!(v.input_state.read(cx).value(), "draft tail");
-
-        // Editing another item and clicking Restore brings the draft back cleanly.
-        v.input_state.clone().update(cx, |_, _| {});
+        assert!(v.input_state.focus_handle(cx).is_focused(window));
     });
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| v.edit_queued_prompt(second_id, window, cx));
-        window.draw(cx).clear(cx);
-        assert!(view.read(cx).queue.stashed_input_draft.is_some());
 
-        view.update(cx, |v, cx| v.restore_stashed_draft(window, cx));
+    // Escape inside a focused queued message returns focus to main composer without cancelling streaming turn.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let focus = v.queue.queued_prompts[0].input.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        window.draw(cx).clear(cx);
+        assert!(
+            view.read(cx).queue.queued_prompts[0]
+                .input
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.queue.stashed_input_draft.is_none());
-        assert_eq!(v.input_state.read(cx).value(), "draft tail");
+        assert!(
+            v.model.is_streaming,
+            "Escape in queued input must not cancel active streaming turn"
+        );
+        assert!(v.input_state.focus_handle(cx).is_focused(window));
         let input_state = v.input_state.clone();
         input_state.update(cx, |input, cx| input.set_value("", cx));
         window.draw(cx).clear(cx);
@@ -393,4 +415,101 @@ fn test_message_queue_pause_on_cancel_and_auto_dispatch(cx: &mut TestAppContext)
         }
         other => panic!("unexpected ACP command: {other:?}"),
     }
+}
+
+#[gpui::test]
+fn test_message_queue_auto_dispatch_focus_restore(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpEvent;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    // Start turn 1 and queue two prompts.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("turn one", cx);
+            });
+            v.submit_input(cx);
+
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("queued focused", cx);
+            });
+            v.submit_input(cx);
+
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("queued unfocused", cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).queue.queued_prompts.len(), 2);
+    });
+
+    // Focus the first queued item while streaming, then finish the active turn.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let focus = v.queue.queued_prompts[0].input.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        window.draw(cx).clear(cx);
+        assert!(
+            view.read(cx).queue.queued_prompts[0]
+                .input
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert_eq!(v.queue.queued_prompts.len(), 1);
+        assert!(
+            v.input_state.focus_handle(cx).is_focused(window),
+            "auto-dispatching a focused queued item must restore focus to main composer"
+        );
+    });
+
+    // Now focus the chat viewport (simulating focus elsewhere, e.g. search/other panel) and finish the turn.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            window.focus(&v.focus_handle, cx);
+        });
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).focus_handle.is_focused(window));
+
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert!(v.queue.queued_prompts.is_empty());
+        assert!(
+            v.focus_handle.is_focused(window),
+            "auto-dispatching an unfocused queued item must not steal focus"
+        );
+        assert!(!v.input_state.focus_handle(cx).is_focused(window));
+    });
 }

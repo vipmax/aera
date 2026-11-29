@@ -191,7 +191,7 @@ impl ChatView {
         .into_any_element()
     }
 
-    pub fn render_composer_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_composer_row(&self, window: &gpui::Window, cx: &mut Context<Self>) -> AnyElement {
         let row_idx = self.model.items.len();
         let av = self.avatars.size;
         let text_pl = av + 14.0;
@@ -265,15 +265,11 @@ impl ChatView {
                         .pl(px(text_pl))
                         .pr(px(12.))
                         .pt(px(4.))
-                        .pb(
-                            if self.queue.queued_prompts.is_empty()
-                                && self.queue.stashed_input_draft.is_none()
-                            {
-                                px(14.)
-                            } else {
-                                px(8.)
-                            },
-                        )
+                        .pb(if self.queue.queued_prompts.is_empty() {
+                            px(14.)
+                        } else {
+                            px(10.)
+                        })
                         .child(
                             div()
                                 .w_full()
@@ -287,38 +283,8 @@ impl ChatView {
                 d.child(
                     div()
                         .w_full()
-                        .pl(px(text_pl))
-                        .pr(px(12.))
-                        .pt(px(4.))
-                        .pb(if self.queue.stashed_input_draft.is_none() {
-                            px(14.)
-                        } else {
-                            px(8.)
-                        })
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
-                                .child(self.render_queued_prompts_card(cx)),
-                        ),
-                )
-            })
-            .when_some(self.queue.stashed_input_draft.as_ref(), |d, draft| {
-                d.child(
-                    div()
-                        .w_full()
-                        .pl(px(text_pl))
-                        .pr(px(12.))
-                        .pt(px(2.))
-                        .pb(px(10.))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
-                                .child(self.render_stashed_draft_bar(draft, cx)),
-                        ),
+                        .pb(px(12.))
+                        .child(self.render_queued_prompts(window, cx)),
                 )
             })
             .child(

@@ -1,3 +1,7 @@
+use gpui::{Animation, AnimationExt as _, pulsating_between};
+
+use crate::aura::AURA_BREATHE_DURATION_MS;
+
 use super::*;
 
 impl ChatView {
@@ -56,16 +60,9 @@ impl ChatView {
         }
 
         if !main_parts.is_empty() {
-            if let Some(draft) = self.queue.stashed_input_draft.take() {
-                self.input_state.update(cx, |state, cx| {
-                    state.set_parts(draft, cx);
-                });
-                self.remeasure_composer_row();
-            } else {
-                self.input_state.update(cx, |state, cx| {
-                    state.set_value("", cx);
-                });
-            }
+            self.input_state.update(cx, |state, cx| {
+                state.set_value("", cx);
+            });
         }
 
         if self.acp.is_connecting
@@ -86,8 +83,48 @@ impl ChatView {
         }
         let id = self.queue.next_queued_id;
         self.queue.next_queued_id += 1;
+        let input = cx.new(|cx| {
+            let mut inp = PromptInput::new("Queued message…", cx);
+            inp.set_top_padding(Some(2.0), cx);
+            inp.set_parts(parts, cx);
+            inp
+        });
+        let sub_submit = cx.subscribe(&input, move |this, ent, _: &SubmitPrompt, cx| {
+            if ent.read(cx).parts().is_empty() {
+                this.remove_queued_prompt(id, cx);
+            }
+            this.scroll.pending_restore_focus = true;
+            cx.notify();
+        });
+        let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
+            this.open_image_viewer(
+                OpenImageViewerRequested {
+                    image: ev.image.clone(),
+                    width: ev.width,
+                    height: ev.height,
+                    title: ev.label.clone(),
+                },
+                None,
+                cx,
+            );
+        });
+        let mut last_layout_rev = input.read(cx).layout_revision();
+        let sub_obs = cx.observe(&input, move |this, ent, cx| {
+            let rev = ent.read(cx).layout_revision();
+            if rev != last_layout_rev {
+                last_layout_rev = rev;
+                this.remeasure_composer_row();
+                cx.notify();
+            }
+        });
+
         let at_bottom = self.is_at_bottom();
-        self.queue.queued_prompts.push(QueuedPrompt { id, parts });
+        self.queue.queued_prompts.push(QueuedPrompt {
+            id,
+            input,
+            focus_subs_attached: false,
+            subscriptions: vec![sub_submit, sub_img, sub_obs],
+        });
         if at_bottom {
             self.scroll.follow_tail_on_overflow = true;
         }
@@ -256,18 +293,29 @@ impl ChatView {
             || self.acp.pending_replay_clear
             || self.queue.pending_permission.is_some()
             || (self.acp.is_acp && self.acp.cmd_tx.is_none())
-            || self.queue.queued_prompts.is_empty()
         {
             return false;
         }
-        let next = self.queue.queued_prompts.remove(0);
-        if !self.dispatch_prompt_parts(next.parts.clone(), cx) {
-            self.queue.queued_prompts.insert(0, next);
-            self.remeasure_composer_row();
-            cx.notify();
-            return false;
+        while !self.queue.queued_prompts.is_empty() {
+            let next = self.queue.queued_prompts.remove(0);
+            let next_focus = next.input.focus_handle(cx);
+            let parts = next.parts(cx);
+            if parts.is_empty() {
+                self.scroll.pending_restore_focus_from.push(next_focus);
+                self.remeasure_composer_row();
+                cx.notify();
+                continue;
+            }
+            if !self.dispatch_prompt_parts(parts, cx) {
+                self.queue.queued_prompts.insert(0, next);
+                self.remeasure_composer_row();
+                cx.notify();
+                return false;
+            }
+            self.scroll.pending_restore_focus_from.push(next_focus);
+            return true;
         }
-        true
+        false
     }
 
     pub fn send_queued_prompt_now(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -287,6 +335,16 @@ impl ChatView {
         else {
             return;
         };
+        let parts = self.queue.queued_prompts[ix].parts(cx);
+        if parts.is_empty() {
+            let item = self.queue.queued_prompts.remove(ix);
+            self.scroll
+                .pending_restore_focus_from
+                .push(item.input.focus_handle(cx));
+            self.remeasure_composer_row();
+            cx.notify();
+            return;
+        }
         if self.turn_diff.finalizing {
             if ix > 0 {
                 let item = self.queue.queued_prompts.remove(ix);
@@ -297,7 +355,10 @@ impl ChatView {
             return;
         }
         let item = self.queue.queued_prompts.remove(ix);
-        if !self.dispatch_prompt_parts(item.parts.clone(), cx) {
+        let item_focus = item.input.focus_handle(cx);
+        if self.dispatch_prompt_parts(parts, cx) {
+            self.scroll.pending_restore_focus_from.push(item_focus);
+        } else {
             self.queue.queued_prompts.insert(ix, item);
             self.remeasure_composer_row();
             cx.notify();
@@ -319,9 +380,16 @@ impl ChatView {
     }
 
     pub fn remove_queued_prompt(&mut self, id: u64, cx: &mut Context<Self>) {
-        let before = self.queue.queued_prompts.len();
-        self.queue.queued_prompts.retain(|item| item.id != id);
-        if self.queue.queued_prompts.len() != before {
+        if let Some(ix) = self
+            .queue
+            .queued_prompts
+            .iter()
+            .position(|item| item.id == id)
+        {
+            let item = self.queue.queued_prompts.remove(ix);
+            self.scroll
+                .pending_restore_focus_from
+                .push(item.input.focus_handle(cx));
             self.remeasure_composer_row();
             cx.notify();
         }
@@ -331,43 +399,11 @@ impl ChatView {
         if self.queue.queued_prompts.is_empty() {
             return;
         }
-        self.queue.queued_prompts.clear();
-        self.remeasure_composer_row();
-        cx.notify();
-    }
-
-    pub fn edit_queued_prompt(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self
-            .queue
-            .queued_prompts
-            .iter()
-            .position(|item| item.id == id)
-        else {
-            return;
-        };
-        let existing = self.input_state.read(cx).parts();
-        if !existing.is_empty() && self.queue.stashed_input_draft.is_none() {
-            self.queue.stashed_input_draft = Some(existing);
+        for item in self.queue.queued_prompts.drain(..) {
+            self.scroll
+                .pending_restore_focus_from
+                .push(item.input.focus_handle(cx));
         }
-        let item = self.queue.queued_prompts.remove(ix);
-        self.input_state.update(cx, |input, cx| {
-            input.set_parts(item.parts, cx);
-        });
-        let focus = self.input_state.focus_handle(cx);
-        window.focus(&focus, cx);
-        self.remeasure_composer_row();
-        cx.notify();
-    }
-
-    pub fn restore_stashed_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(draft) = self.queue.stashed_input_draft.take() else {
-            return;
-        };
-        self.input_state.update(cx, |input, cx| {
-            input.set_parts(draft, cx);
-        });
-        let focus = self.input_state.focus_handle(cx);
-        window.focus(&focus, cx);
         self.remeasure_composer_row();
         cx.notify();
     }
@@ -661,12 +697,21 @@ impl ChatView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     }
 
-    pub(crate) fn render_queued_prompts_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_queued_prompts(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = &self.theme;
+        let av = self.avatars.size;
+        let text_pl = av + 14.0;
+        let bubble_pl = (text_pl - 8.0).max(av + 4.0);
+        let text_max_width = self.layout_widths.text_max_width;
         let accent_hover = t.accent_hover;
         let danger_bg = t.danger_bg;
         let danger_fg = t.danger;
         let hover_bg = t.hover;
+        let border_strong = t.border_strong;
         let fg = t.fg;
         let is_paused = !self.model.is_streaming
             && !self.acp.is_connecting
@@ -676,393 +721,296 @@ impl ChatView {
 
         div()
             .w_full()
-            .rounded(px(10.))
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.border)
-            .px(px(12.))
-            .py(px(10.))
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(if is_paused {
-                                t.dim
+            .gap(px(12.))
+            .children(
+                self.queue
+                    .queued_prompts
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, item)| {
+                        let item_id = item.id;
+                        let is_next = ix == 0 && !is_paused;
+                        let is_focused = item.input.focus_handle(cx).is_focused(window);
+                        let input_entity = item.input.clone();
+                        let status_label: SharedString = if is_paused {
+                            if count == 1 {
+                                "Queued · Paused".into()
                             } else {
-                                t.accent
-                            }))
+                                format!("Queued #{} · Paused", ix + 1).into()
+                            }
+                        } else if is_next {
+                            if count == 1 {
+                                "Queued · Sends next".into()
+                            } else {
+                                "Queued · Next".into()
+                            }
+                        } else {
+                            format!("Queued #{}", ix + 1).into()
+                        };
+                        let status_dot_color = if is_next { t.accent } else { t.dim };
+                        let status_text_color = if is_next { t.accent } else { t.muted };
+                        let bubble_bg = if is_focused {
+                            t.surface
+                        } else {
+                            t.user_bubble_bg
+                        };
+                        let bubble_border = if is_focused || is_next {
+                            t.accent_tint_border
+                        } else {
+                            t.border
+                        };
+
+                        div()
+                            .id(("queued-item", item_id))
+                            .relative()
+                            .w_full()
+                            .min_h(px(av))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.muted)
-                                    .child(format!("Queued · {count}")),
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .opacity(0.85)
+                                    .child(self.render_avatar(&AuthorRole::User, cx)),
                             )
                             .child(
                                 div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(t.control)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if is_paused { t.dim } else { t.accent })
-                                    .child(if is_paused { "Paused" } else { "Sends next" }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .when(can_dispatch_now, |d| {
-                                d.child(
-                                    div()
-                                        .id("queue-send-next")
-                                        .px(px(8.))
-                                        .py(px(2.))
-                                        .rounded(px(5.))
-                                        .bg(t.accent)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.accent_fg)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(accent_hover))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                let _ = this.dispatch_next_queued_if_ready(cx);
-                                            }),
-                                        )
-                                        .child("Send next"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id("queue-clear")
-                                    .px(px(8.))
-                                    .py(px(2.))
-                                    .rounded(px(5.))
-                                    .text_size(px(11.5))
-                                    .text_color(t.dim)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.clear_queued_prompts(cx);
-                                        }),
-                                    )
-                                    .child("Clear"),
-                            ),
-                    ),
-            )
-            .child(
-                div().w_full().flex().flex_col().gap(px(5.)).children(
-                    self.queue
-                        .queued_prompts
-                        .iter()
-                        .enumerate()
-                        .map(|(ix, item)| {
-                            let item_id = item.id;
-                            let is_next = ix == 0 && !is_paused;
-                            let (summary, images) = summarize_queued_parts(&item.parts);
-                            let (badge_bg, badge_border, badge_fg) = if is_next {
-                                (t.accent_tint_bg, t.accent_tint_border, t.accent)
-                            } else {
-                                (t.surface, t.border, t.muted)
-                            };
-                            let image_count = images.len();
-                            let first_image = images.into_iter().next();
-                            let display_text = if !summary.is_empty() {
-                                summary
-                            } else if image_count == 1 {
-                                SharedString::from("Image attachment")
-                            } else {
-                                SharedString::from(format!("{image_count} images"))
-                            };
-
-                            div()
-                                .id(("queued-item", item_id))
-                                .w_full()
-                                .min_w_0()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(px(7.))
-                                .bg(t.control)
-                                .border_1()
-                                .border_color(if is_next {
-                                    t.accent_tint_border
-                                } else {
-                                    t.border
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .w(px(18.))
-                                        .h(px(18.))
-                                        .flex_shrink_0()
-                                        .rounded(px(5.))
-                                        .bg(badge_bg)
-                                        .border_1()
-                                        .border_color(badge_border)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(badge_fg)
-                                        .child(format!("{}", ix + 1)),
-                                )
-                                .when_some(first_image, |d, img_data| {
-                                    d.child(
+                                    .w_full()
+                                    .min_w_0()
+                                    .pl(px(bubble_pl))
+                                    .pr(px(12.))
+                                    .child(
                                         div()
-                                            .flex_shrink_0()
+                                            .w_full()
+                                            .min_w_0()
+                                            .when_some(text_max_width, |d, w| d.max_w(px(w + 16.0)))
+                                            .rounded(px(10.))
+                                            .bg(bubble_bg)
+                                            .border_1()
+                                            .border_color(bubble_border)
+                                            .when(!is_focused && !is_next, |d| {
+                                                d.hover(move |s| s.border_color(border_strong))
+                                            })
+                                            .px(px(2.))
+                                            .pt(px(6.))
+                                            .pb(px(2.))
                                             .flex()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .child({
-                                                let click_img = img_data.gpui_image.clone();
-                                                let click_w = img_data.width;
-                                                let click_h = img_data.height;
+                                            .flex_col()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .child(
                                                 div()
-                                                    .id(("queued-img", item_id))
-                                                    .w(px(20.))
-                                                    .h(px(20.))
-                                                    .rounded(px(4.))
-                                                    .overflow_hidden()
-                                                    .border_1()
-                                                    .border_color(t.border)
-                                                    .bg(t.surface)
-                                                    .cursor(CursorStyle::PointingHand)
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.open_image_viewer(
-                                                                OpenImageViewerRequested {
-                                                                    image: click_img.clone(),
-                                                                    width: click_w,
-                                                                    height: click_h,
-                                                                    title: Some(
-                                                                        "Queued image".to_string(),
-                                                                    ),
-                                                                },
-                                                                Some(window),
-                                                                cx,
-                                                            );
+                                                    .w_full()
+                                                    .px(px(6.))
+                                                    .pb(px(1.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .child({
+                                                                let dot = div()
+                                                                    .w(px(6.))
+                                                                    .h(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(status_dot_color);
+                                                                if is_next {
+                                                                    dot.with_animation(
+                                                                        ("queued-dot-pulse", item_id),
+                                                                        Animation::new(
+                                                                            Duration::from_millis(
+                                                                                AURA_BREATHE_DURATION_MS,
+                                                                            ),
+                                                                        )
+                                                                        .repeat_synced()
+                                                                        .with_easing(
+                                                                            pulsating_between(
+                                                                                0.0, 1.0,
+                                                                            ),
+                                                                        ),
+                                                                        |el, p| {
+                                                                            el.opacity(
+                                                                                0.45 + 0.55 * p,
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .into_any_element()
+                                                                } else {
+                                                                    dot.into_any_element()
+                                                                }
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(status_text_color)
+                                                                    .child(status_label),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .when(ix > 0, |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .id(("queued-up", item_id))
+                                                                        .px(px(6.))
+                                                                        .py(px(1.))
+                                                                        .rounded(px(4.))
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(t.muted)
+                                                                        .cursor_pointer()
+                                                                        .hover(move |s| {
+                                                                            s.bg(hover_bg)
+                                                                                .text_color(fg)
+                                                                        })
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    this.move_queued_prompt_up(
+                                                                                        item_id,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ),
+                                                                        )
+                                                                        .child("↑"),
+                                                                )
+                                                            })
+                                                            .when(can_dispatch_now, |d| {
+                                                                let input_for_send =
+                                                                    input_entity.clone();
+                                                                d.child(
+                                                                    div()
+                                                                        .id(("queued-send", item_id))
+                                                                        .px(px(7.))
+                                                                        .py(px(1.))
+                                                                        .rounded(px(4.))
+                                                                        .bg(t.accent)
+                                                                        .text_size(px(11.))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(t.accent_fg)
+                                                                        .cursor_pointer()
+                                                                        .hover(move |s| {
+                                                                            s.bg(accent_hover)
+                                                                        })
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      window,
+                                                                                      cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    if input_for_send
+                                                                                        .focus_handle(cx)
+                                                                                        .is_focused(window)
+                                                                                    {
+                                                                                        let focus = this
+                                                                                            .input_state
+                                                                                            .focus_handle(cx);
+                                                                                        window.focus(&focus, cx);
+                                                                                    }
+                                                                                    this.send_queued_prompt_now(
+                                                                                        item_id,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ),
+                                                                        )
+                                                                        .child("Send"),
+                                                                )
+                                                            })
+                                                            .child({
+                                                                let input_for_rm =
+                                                                    input_entity.clone();
+                                                                div()
+                                                                    .id(("queued-remove", item_id))
+                                                                    .px(px(5.))
+                                                                    .py(px(1.))
+                                                                    .rounded(px(4.))
+                                                                    .text_size(px(12.))
+                                                                    .text_color(t.dim)
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| {
+                                                                        s.bg(danger_bg)
+                                                                            .text_color(danger_fg)
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(
+                                                                            move |this,
+                                                                                  _,
+                                                                                  window,
+                                                                                  cx| {
+                                                                                cx.stop_propagation();
+                                                                                if input_for_rm
+                                                                                    .focus_handle(cx)
+                                                                                    .is_focused(window)
+                                                                                {
+                                                                                    let focus = this
+                                                                                        .input_state
+                                                                                        .focus_handle(cx);
+                                                                                    window.focus(&focus, cx);
+                                                                                }
+                                                                                this.remove_queued_prompt(
+                                                                                    item_id, cx,
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                    .child("×")
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("queued-input-wrap", item_id))
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .capture_action(cx.listener(
+                                                        |this, _: &ClearSelection, window, cx| {
+                                                            let focus =
+                                                                this.input_state.focus_handle(cx);
+                                                            window.focus(&focus, cx);
+                                                            cx.stop_propagation();
+                                                            cx.notify();
                                                         },
                                                     ))
-                                                    .child(
-                                                        gpui::img(img_data.gpui_image)
-                                                            .w(px(20.))
-                                                            .h(px(20.)),
-                                                    )
-                                            })
-                                            .when(image_count > 1, |d| {
-                                                d.child(
-                                                    div()
-                                                        .px(px(4.))
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .bg(t.surface)
-                                                        .border_1()
-                                                        .border_color(t.border)
-                                                        .text_size(px(10.))
-                                                        .text_color(t.muted)
-                                                        .child(format!("+{image_count}")),
-                                                )
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(12.5))
-                                        .line_height(px(17.))
-                                        .text_color(t.text)
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .child(display_text),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .when(ix > 0, |d| {
-                                            d.child(
-                                                div()
-                                                    .id(("queued-up", item_id))
-                                                    .px(px(6.))
-                                                    .py(px(2.))
-                                                    .rounded(px(4.))
-                                                    .text_size(px(11.5))
-                                                    .text_color(t.muted)
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(hover_bg).text_color(fg))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.move_queued_prompt_up(item_id, cx);
-                                                        }),
-                                                    )
-                                                    .child("↑"),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .id(("queued-edit", item_id))
-                                                .px(px(7.))
-                                                .py(px(2.))
-                                                .rounded(px(4.))
-                                                .bg(t.surface)
-                                                .border_1()
-                                                .border_color(t.border)
-                                                .text_size(px(11.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.muted)
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(hover_bg).text_color(fg))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.edit_queued_prompt(
-                                                            item_id, window, cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child("Edit"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("queued-remove", item_id))
-                                                .px(px(6.))
-                                                .py(px(2.))
-                                                .rounded(px(4.))
-                                                .text_size(px(12.))
-                                                .text_color(t.dim)
-                                                .cursor_pointer()
-                                                .hover(move |s| {
-                                                    s.bg(danger_bg).text_color(danger_fg)
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.remove_queued_prompt(item_id, cx);
-                                                    }),
-                                                )
-                                                .child("×"),
-                                        ),
-                                )
-                        }),
-                ),
-            )
-    }
-
-    pub(crate) fn render_stashed_draft_bar(
-        &self,
-        draft: &[PromptPart],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let t = &self.theme;
-        let hover_bg = t.hover;
-        let fg = t.fg;
-        let (summary, images) = summarize_queued_parts(draft);
-        let preview = if !summary.is_empty() {
-            summary
-        } else if images.len() == 1 {
-            SharedString::from("Image attachment")
-        } else {
-            SharedString::from(format!("{} images", images.len()))
-        };
-
-        div()
-            .w_full()
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(8.))
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.border)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.muted)
-                            .child("Draft saved:"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(11.5))
-                            .text_color(t.dim)
-                            .whitespace_nowrap()
-                            .truncate()
-                            .child(preview),
-                    ),
-            )
-            .child(
-                div()
-                    .id("draft-restore")
-                    .flex_shrink_0()
-                    .px(px(7.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .bg(t.control)
-                    .border_1()
-                    .border_color(t.border)
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.muted)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg).text_color(fg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.restore_stashed_draft(window, cx);
-                        }),
-                    )
-                    .child("Restore"),
+                                                    .capture_key_down(cx.listener(
+                                                        |this,
+                                                         ev: &gpui::KeyDownEvent,
+                                                         window,
+                                                         cx| {
+                                                            if ev.keystroke.key == "escape" {
+                                                                let focus = this
+                                                                    .input_state
+                                                                    .focus_handle(cx);
+                                                                window.focus(&focus, cx);
+                                                                cx.stop_propagation();
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(input_entity),
+                                            ),
+                                    ),
+                            )
+                    }),
             )
     }
 }
@@ -1073,27 +1021,6 @@ pub(crate) fn should_stack_permission_options(options: &[PermissionOptionChoice]
     }
     let total_chars: usize = options.iter().map(|opt| opt.name.chars().count()).sum();
     total_chars > 64 || options.iter().any(|opt| opt.name.chars().count() > 26)
-}
-
-pub(crate) fn summarize_queued_parts(parts: &[PromptPart]) -> (SharedString, Vec<InlineImage>) {
-    let mut text = String::new();
-    let mut images = Vec::new();
-    for part in parts {
-        match part {
-            PromptPart::Text(chunk) => {
-                for word in chunk.split_whitespace() {
-                    if !text.is_empty() {
-                        text.push(' ');
-                    }
-                    text.push_str(word);
-                }
-            }
-            PromptPart::Image(img) => {
-                images.push(img.clone());
-            }
-        }
-    }
-    (SharedString::from(text), images)
 }
 
 pub(crate) fn primary_allow_option_index(options: &[PermissionOptionChoice]) -> Option<usize> {
