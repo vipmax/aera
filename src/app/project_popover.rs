@@ -11,27 +11,27 @@ impl AeraApp {
     }
 
     pub(super) fn toggle_project_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.branch_popover_open = false;
-        self.project_popover_open = !self.project_popover_open;
-        self.project_error = None;
-        if self.project_popover_open {
-            let focus = self.project_path_input.read(cx).focus_handle(cx);
+        self.branch_popover.open = false;
+        self.project_popover.open = !self.project_popover.open;
+        self.project_popover.error = None;
+        if self.project_popover.open {
+            let focus = self.project_popover.path_input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         }
         cx.notify();
     }
 
     pub(super) fn close_project_popover(&mut self, cx: &mut Context<Self>) {
-        if self.project_popover_open {
-            self.project_popover_open = false;
-            self.project_error = None;
+        if self.project_popover.open {
+            self.project_popover.open = false;
+            self.project_popover.error = None;
             cx.notify();
         }
     }
 
     pub(super) fn browse_project_folder(&mut self, cx: &mut Context<Self>) {
-        self.project_popover_open = false;
-        self.project_error = None;
+        self.project_popover.open = false;
+        self.project_popover.error = None;
         cx.notify();
 
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -53,7 +53,13 @@ impl AeraApp {
     }
 
     pub(super) fn submit_project_path(&mut self, cx: &mut Context<Self>) {
-        let raw = self.project_path_input.read(cx).value().trim().to_string();
+        let raw = self
+            .project_popover
+            .path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         if raw.is_empty() {
             return;
         }
@@ -70,12 +76,13 @@ impl AeraApp {
         };
 
         if !expanded.is_dir() {
-            self.project_error = Some(format!("Folder not found: {}", expanded.display()));
+            self.project_popover.error = Some(format!("Folder not found: {}", expanded.display()));
             cx.notify();
             return;
         }
 
-        self.project_path_input
+        self.project_popover
+            .path_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.open_project(expanded, cx);
     }
@@ -83,7 +90,7 @@ impl AeraApp {
     pub(super) fn open_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let resolved = std::fs::canonicalize(&path).unwrap_or(path);
         if !resolved.is_dir() {
-            self.project_error = Some(format!("Not a directory: {}", resolved.display()));
+            self.project_popover.error = Some(format!("Not a directory: {}", resolved.display()));
             cx.notify();
             return;
         }
@@ -91,20 +98,24 @@ impl AeraApp {
         self.autosave_task = None;
 
         let path_str = resolved.to_string_lossy().to_string();
-        self.recent_projects.retain(|item| item != &path_str);
-        self.recent_projects.insert(0, path_str);
-        self.recent_projects.truncate(20);
+        self.project_popover
+            .recent_projects
+            .retain(|item| item != &path_str);
+        self.project_popover.recent_projects.insert(0, path_str);
+        self.project_popover.recent_projects.truncate(20);
 
         self.project_path = Some(resolved.clone());
-        self.project_popover_open = false;
-        self.branch_popover_open = false;
-        self.project_error = None;
-        self.comparison_target = ComparisonTarget::WorkingTree;
-        self.changes_search_open = false;
-        self.changes_search_input
+        self.project_popover.open = false;
+        self.branch_popover.open = false;
+        self.project_popover.error = None;
+        self.branch_popover.comparison_target = ComparisonTarget::WorkingTree;
+        self.changes.search_open = false;
+        self.changes
+            .search_input
             .update(cx, |input, cx| input.set_value("", cx));
-        self.files_search_open = false;
-        self.files_search_input
+        self.files.search_open = false;
+        self.files
+            .search_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.file_context_menu = None;
         self.clear_all_markdown_previews();
@@ -115,7 +126,7 @@ impl AeraApp {
         self.history
             .search_input
             .update(cx, |input, cx| input.set_value("", cx));
-        self.manually_opened_files.clear();
+        self.files.manually_opened.clear();
         self.set_files_root(Some(resolved.clone()), cx);
 
         let new_repo_root = crate::git::find_repo_root(&resolved);
@@ -126,7 +137,7 @@ impl AeraApp {
         self.watcher_task = None;
 
         let term_cwd = self.terminal_cwd();
-        for terminal_panel in self.terminal_panels.iter().flatten() {
+        for terminal_panel in self.slots.iter().filter_map(|s| s.terminal.as_ref()) {
             let cwd = term_cwd.clone();
             terminal_panel.update(cx, |tp, _| tp.set_working_dir(cwd));
         }
@@ -147,7 +158,7 @@ impl AeraApp {
                     if app.repo_generation != generation {
                         return;
                     }
-                    app.branch_metadata = meta;
+                    app.branch_popover.metadata = meta;
                     app.sync_agent_store_worktrees(cx);
                     app.apply_repo_snapshot(snapshot, cx);
                 });
@@ -156,9 +167,9 @@ impl AeraApp {
 
             self.load_history_commits(true, cx);
         } else {
-            self.branch_metadata = GitBranchMetadata::default();
+            self.branch_popover.metadata = GitBranchMetadata::default();
             self.sync_agent_store_worktrees(cx);
-            self.git_files.clear();
+            self.changes.git_files.clear();
             let mut next_mb = MultiBuffer::new();
             next_mb.base_directory = Some(resolved.clone());
             self.multi_buffer = Arc::new(next_mb);
@@ -182,7 +193,9 @@ impl AeraApp {
     }
 
     pub(super) fn remove_recent_project(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.recent_projects.retain(|item| item != path);
+        self.project_popover
+            .recent_projects
+            .retain(|item| item != path);
         self.persist_projects();
         cx.notify();
     }
@@ -194,7 +207,7 @@ impl AeraApp {
         let Ok(mut db) = Database::open(&db_path) else {
             return;
         };
-        let _ = db.save_recent_projects(&self.recent_projects);
+        let _ = db.save_recent_projects(&self.project_popover.recent_projects);
         if let Some(ref current) = self.project_path {
             let _ = db.save_current_project(&current.to_string_lossy());
         }
@@ -211,8 +224,14 @@ impl AeraApp {
             .project_path
             .as_deref()
             .map(|p| p.to_string_lossy().to_string());
-        let has_input = !self.project_path_input.read(cx).value().trim().is_empty();
-        let recents_count = self.recent_projects.len();
+        let has_input = !self
+            .project_popover
+            .path_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
+        let recents_count = self.project_popover.recent_projects.len();
 
         div()
             .id("project-popover-backdrop")
@@ -279,7 +298,7 @@ impl AeraApp {
                             .rounded(px(7.0))
                             .bg(theme.row_alt_bg())
                             .border_1()
-                            .border_color(if self.project_error.is_some() {
+                            .border_color(if self.project_popover.error.is_some() {
                                 theme.diff_deleted_gutter.alpha(0.7)
                             } else {
                                 border_color
@@ -296,7 +315,7 @@ impl AeraApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(self.project_path_input.clone()),
+                                    .child(self.project_popover.path_input.clone()),
                             )
                             .when(has_input, |row| {
                                 row.child(
@@ -348,7 +367,7 @@ impl AeraApp {
                                     ),
                             ),
                     )
-                    .when_some(self.project_error.clone(), |card, err| {
+                    .when_some(self.project_popover.error.clone(), |card, err| {
                         card.child(
                             div()
                                 .px(px(4.0))
@@ -377,11 +396,11 @@ impl AeraApp {
                                             .w_full()
                                             .max_h(px(240.0))
                                             .overflow_y_scroll()
-                                            .track_scroll(&self.recent_projects_scroll_handle)
+                                            .track_scroll(&self.project_popover.scroll_handle)
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
-                                    .children(self.recent_projects.iter().enumerate().map(
+                                    .children(self.project_popover.recent_projects.iter().enumerate().map(
                                         |(ix, path_str)| {
                                             let is_current = current_path_str.as_deref()
                                                 == Some(path_str.as_str());
@@ -521,7 +540,7 @@ impl AeraApp {
                                     )
                                     .child(OverlayScrollbar::scroll(
                                         "project-popover-scrollbar",
-                                        self.recent_projects_scroll_handle.clone(),
+                                        self.project_popover.scroll_handle.clone(),
                                         theme.foreground.alpha(0.30).into(),
                                     )),
                             )

@@ -3,12 +3,13 @@ use super::*;
 
 impl AeraApp {
     pub(super) fn toggle_changes_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.changes_search_open = !self.changes_search_open;
-        if self.changes_search_open {
-            let focus = self.changes_search_input.read(cx).focus_handle(cx);
+        self.changes.search_open = !self.changes.search_open;
+        if self.changes.search_open {
+            let focus = self.changes.search_input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         } else {
-            self.changes_search_input
+            self.changes
+                .search_input
                 .update(cx, |input, cx| input.set_value("", cx));
         }
         cx.notify();
@@ -25,7 +26,7 @@ impl AeraApp {
         {
             &commit_diff.files
         } else {
-            &self.git_files
+            &self.changes.git_files
         };
         let file_count = active_files.len();
         let (total_additions, total_deletions) = active_files
@@ -34,7 +35,7 @@ impl AeraApp {
                 (adds + f.additions, dels + f.deletions)
             });
 
-        let search_color = if self.changes_search_open {
+        let search_color = if self.changes.search_open {
             theme.accent
         } else {
             theme.gutter_foreground
@@ -121,7 +122,8 @@ impl AeraApp {
     ) -> impl IntoElement {
         let theme = self.theme;
         let query = self
-            .changes_search_input
+            .changes
+            .search_input
             .read(cx)
             .value()
             .trim()
@@ -135,7 +137,7 @@ impl AeraApp {
         {
             &commit_diff.files
         } else {
-            &self.git_files
+            &self.changes.git_files
         };
 
         let filtered_files: Vec<(usize, GitChangedFile)> = active_files
@@ -146,7 +148,7 @@ impl AeraApp {
             .collect();
 
         let border_color = theme.gutter_foreground.alpha(0.22);
-        let search_bar = self.changes_search_open.then(|| {
+        let search_bar = self.changes.search_open.then(|| {
             div()
                 .w_full()
                 .px_2()
@@ -174,7 +176,7 @@ impl AeraApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(self.changes_search_input.clone()),
+                                .child(self.changes.search_input.clone()),
                         )
                         .child(
                             IconButton::new(
@@ -374,7 +376,7 @@ impl AeraApp {
                                                             );
                                                         }
                                                     } else if let Some(f) =
-                                                        this.git_files.get(orig_idx)
+                                                        this.changes.git_files.get(orig_idx)
                                                     {
                                                         let p = f.path.clone();
                                                         this.scroll_editors_to_file(&p, cx);

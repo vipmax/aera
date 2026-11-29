@@ -2,10 +2,8 @@ use super::*;
 
 impl AeraApp {
     pub(super) fn clear_all_markdown_previews(&mut self) {
-        for idx in 0..3 {
-            self.markdown_previews[idx] = None;
-            self.markdown_preview_generations[idx] =
-                self.markdown_preview_generations[idx].wrapping_add(1);
+        for slot in self.slots.iter_mut() {
+            slot.clear_markdown_preview();
         }
     }
 
@@ -14,7 +12,7 @@ impl AeraApp {
             rel_path,
             self.repo_root.as_deref(),
             self.project_path.as_deref(),
-            self.files_tree.root_dir(),
+            self.files.tree.root_dir(),
         )
     }
 
@@ -57,7 +55,7 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         self.file_context_menu = None;
-        self.files_tree.selected_file_path = Some(rel_path.clone());
+        self.files.tree.selected_file_path = Some(rel_path.clone());
         let idx = panel_id.index();
         self.last_focused_editor_panel = Some(panel_id);
         if self.workspace.panel(panel_id).content != Some(PanelContent::Editor) {
@@ -68,15 +66,15 @@ impl AeraApp {
             self.workspace.toggle(panel_id);
             self.workspace.save();
         }
-        if self.editor_panels[idx].is_none() {
+        if self.slots[idx].editor.is_none() {
             let entity = self.create_editor_entity(cx);
-            self.editor_panels[idx] = Some(entity);
+            self.slots[idx].editor = Some(entity);
         }
-        if let Some(gs) = self.global_searches[idx].as_mut() {
+        if let Some(gs) = self.slots[idx].global_search.as_mut() {
             gs.active = false;
         }
 
-        if let Some(existing) = &self.markdown_previews[idx]
+        if let Some(existing) = &self.slots[idx].markdown_preview
             && existing.full_path == full_path
         {
             self.pending_focus = Some(existing.view.read(cx).focus_handle(cx));
@@ -85,10 +83,10 @@ impl AeraApp {
             return;
         }
 
-        self.markdown_preview_generations[idx] =
-            self.markdown_preview_generations[idx].wrapping_add(1);
-        let preview_gen = self.markdown_preview_generations[idx];
-        let root_gen = self.files_tree.root_generation();
+        self.slots[idx].markdown_preview_generation =
+            self.slots[idx].markdown_preview_generation.wrapping_add(1);
+        let preview_gen = self.slots[idx].markdown_preview_generation;
+        let root_gen = self.files.tree.root_generation();
         let fallback_text = extract_file_text_from_multibuffer(&self.multi_buffer, &rel_path)
             .or_else(|| {
                 self.commit_diff
@@ -112,8 +110,8 @@ impl AeraApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                if app.markdown_preview_generations[idx] != preview_gen
-                    || app.files_tree.root_generation() != root_gen
+                if app.slots[idx].markdown_preview_generation != preview_gen
+                    || app.files.tree.root_generation() != root_gen
                 {
                     return;
                 }
@@ -138,7 +136,7 @@ impl AeraApp {
             .repo_root
             .clone()
             .or_else(|| self.project_path.clone())
-            .or_else(|| self.files_tree.root_dir().map(Path::to_path_buf));
+            .or_else(|| self.files.tree.root_dir().map(Path::to_path_buf));
         let theme = self.markdown_preview_theme.clone();
         let view = cx.new(|cx| {
             MarkdownPreviewView::new(
@@ -190,7 +188,7 @@ impl AeraApp {
         };
         self.last_focused_editor_panel = Some(panel_id);
         self.pending_focus = Some(view.read(cx).focus_handle(cx));
-        self.markdown_previews[panel_id.index()] = Some(ActiveMarkdownPreview {
+        self.slots[panel_id.index()].markdown_preview = Some(ActiveMarkdownPreview {
             rel_path,
             full_path,
             view,
@@ -212,7 +210,7 @@ impl AeraApp {
             path,
             self.repo_root.as_deref(),
             self.project_path.as_deref(),
-            self.files_tree.root_dir(),
+            self.files.tree.root_dir(),
         );
         if is_markdown_path(&rel_path) || is_markdown_path(&path.to_string_lossy()) {
             self.open_markdown_preview_in_panel(panel_id, path.to_path_buf(), rel_path, cx);
@@ -228,9 +226,9 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         let idx = panel_id.index();
-        self.markdown_preview_generations[idx] =
-            self.markdown_preview_generations[idx].wrapping_add(1);
-        if self.markdown_previews[idx].take().is_some() {
+        self.slots[idx].markdown_preview_generation =
+            self.slots[idx].markdown_preview_generation.wrapping_add(1);
+        if self.slots[idx].markdown_preview.take().is_some() {
             self.last_focused_editor_panel = Some(panel_id);
             let target = self
                 .active_editor_focus_handle_in_panel(panel_id, cx)
@@ -250,7 +248,7 @@ impl AeraApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let Some(preview) = self.markdown_previews[panel_id.index()].as_ref() else {
+        let Some(preview) = self.slots[panel_id.index()].markdown_preview.as_ref() else {
             return;
         };
         let rel_path = preview.rel_path.clone();
@@ -290,7 +288,8 @@ impl AeraApp {
         if let Some(commit_diff) = &self.commit_diff {
             return Some(commit_diff.view.read(cx).focus_handle(cx));
         }
-        self.editor_panels[panel_id.index()]
+        self.slots[panel_id.index()]
+            .editor
             .as_ref()
             .map(|view| view.read(cx).focus_handle(cx))
             .or_else(|| {
@@ -302,7 +301,8 @@ impl AeraApp {
                     })
                     .chain(PanelId::ALL)
                     .find_map(|id| {
-                        self.editor_panels[id.index()]
+                        self.slots[id.index()]
+                            .editor
                             .as_ref()
                             .map(|view| view.read(cx).focus_handle(cx))
                     })
@@ -314,7 +314,7 @@ impl AeraApp {
         panel_id: PanelId,
         cx: &App,
     ) -> Option<(String, PathBuf)> {
-        let selected_tree = self.files_tree.selected_file_path.as_deref();
+        let selected_tree = self.files.tree.selected_file_path.as_deref();
         if let Some(review) = &self.review_state
             && let Some(rel) =
                 markdown_candidate_in_multibuffer(review.view.read(cx), selected_tree)
@@ -330,7 +330,7 @@ impl AeraApp {
             return Some((rel, full));
         }
         if self.workspace.panel(panel_id).content == Some(PanelContent::Editor)
-            && let Some(editor) = &self.editor_panels[panel_id.index()]
+            && let Some(editor) = &self.slots[panel_id.index()].editor
             && let Some(rel) = markdown_candidate_in_multibuffer(editor.read(cx), selected_tree)
             && let Some(full) = self.resolve_file_for_preview(&rel)
         {
@@ -353,7 +353,7 @@ impl AeraApp {
         for id in PanelId::ALL {
             if self.workspace.panel(id).visible
                 && self.workspace.panel(id).content == Some(PanelContent::Editor)
-                && let Some(preview) = &self.markdown_previews[id.index()]
+                && let Some(preview) = &self.slots[id.index()].markdown_preview
                 && preview.view.read(cx).is_focused(window)
             {
                 return Some(id);
@@ -362,14 +362,14 @@ impl AeraApp {
         if let Some(id) = self.last_focused_editor_panel
             && self.workspace.panel(id).visible
             && self.workspace.panel(id).content == Some(PanelContent::Editor)
-            && self.markdown_previews[id.index()].is_some()
+            && self.slots[id.index()].markdown_preview.is_some()
         {
             return Some(id);
         }
         PanelId::ALL.into_iter().find(|&id| {
             self.workspace.panel(id).visible
                 && self.workspace.panel(id).content == Some(PanelContent::Editor)
-                && self.markdown_previews[id.index()].is_some()
+                && self.slots[id.index()].markdown_preview.is_some()
         })
     }
 
@@ -383,7 +383,7 @@ impl AeraApp {
         } else {
             self.target_editor_panel(cx)
         };
-        if self.markdown_previews[panel_id.index()].is_some() {
+        if self.slots[panel_id.index()].markdown_preview.is_some() {
             self.view_markdown_source_in_panel(panel_id, window, cx);
         } else if let Some((rel_path, full_path)) =
             self.active_markdown_candidate_in_panel(panel_id, cx)
@@ -400,11 +400,11 @@ impl AeraApp {
         let roots = [
             self.repo_root.as_deref(),
             self.project_path.as_deref(),
-            self.files_tree.root_dir(),
+            self.files.tree.root_dir(),
         ];
         let mut to_refresh = [false; 3];
         for id in PanelId::ALL {
-            let Some(preview) = &self.markdown_previews[id.index()] else {
+            let Some(preview) = &self.slots[id.index()].markdown_preview else {
                 continue;
             };
             if changed_paths_match_preview(
@@ -425,7 +425,7 @@ impl AeraApp {
 
     pub(super) fn refresh_all_active_markdown_previews(&mut self, cx: &mut Context<Self>) {
         for id in PanelId::ALL {
-            if self.markdown_previews[id.index()].is_some() {
+            if self.slots[id.index()].markdown_preview.is_some() {
                 self.refresh_active_markdown_preview_in_panel(id, cx);
             }
         }
@@ -437,11 +437,11 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         let idx = panel_id.index();
-        let Some(preview) = &self.markdown_previews[idx] else {
+        let Some(preview) = &self.slots[idx].markdown_preview else {
             return;
         };
         let path = preview.full_path.clone();
-        let preview_gen = self.markdown_preview_generations[idx];
+        let preview_gen = self.slots[idx].markdown_preview_generation;
         cx.spawn(async move |this, cx| {
             let retry_path = path.clone();
             let mut content = cx
@@ -461,10 +461,10 @@ impl AeraApp {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
-                if app.markdown_preview_generations[idx] != preview_gen {
+                if app.slots[idx].markdown_preview_generation != preview_gen {
                     return;
                 }
-                if let Some(active) = &app.markdown_previews[idx] {
+                if let Some(active) = &app.slots[idx].markdown_preview {
                     active
                         .view
                         .update(cx, |view, cx| view.set_content(content, cx));

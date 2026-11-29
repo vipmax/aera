@@ -8,7 +8,7 @@ impl AeraApp {
         };
         self.repo_generation = self.repo_generation.wrapping_add(1);
         let generation = self.repo_generation;
-        let target = self.comparison_target.clone();
+        let target = self.branch_popover.comparison_target.clone();
         cx.spawn(async move |this, cx| {
             let (snapshot, meta) = cx
                 .background_executor()
@@ -23,7 +23,7 @@ impl AeraApp {
                 if app.repo_generation != generation {
                     return;
                 }
-                app.branch_metadata = meta;
+                app.branch_popover.metadata = meta;
                 app.apply_repo_snapshot(snapshot, cx);
             });
         })
@@ -37,7 +37,7 @@ impl AeraApp {
         let Some(base) = self.repo_root.clone().or_else(|| self.project_path.clone()) else {
             return;
         };
-        let root_gen = self.files_tree.root_generation();
+        let root_gen = self.files.tree.root_generation();
         let collapsed: HashMap<String, bool> = paths
             .iter()
             .map(|p| (p.clone(), self.multi_buffer.is_file_collapsed(p)))
@@ -59,17 +59,17 @@ impl AeraApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                if app.files_tree.root_generation() != root_gen {
+                if app.files.tree.root_generation() != root_gen {
                     return;
                 }
                 let mut changed = false;
                 for (rel_path, loaded_opt) in loaded {
-                    if !app.manually_opened_files.contains(&rel_path)
+                    if !app.files.manually_opened.contains(&rel_path)
                         || app.multi_buffer.is_file_dirty(&rel_path)
                     {
                         continue;
                     }
-                    let has_git_diff = app.git_files.iter().any(|f| f.path == rel_path);
+                    let has_git_diff = app.changes.git_files.iter().any(|f| f.path == rel_path);
                     if has_git_diff {
                         continue;
                     }
@@ -83,7 +83,7 @@ impl AeraApp {
                         changed = true;
                     } else {
                         Arc::make_mut(&mut app.multi_buffer).remove_file(&rel_path);
-                        app.manually_opened_files.remove(&rel_path);
+                        app.files.manually_opened.remove(&rel_path);
                         changed = true;
                     }
                 }
@@ -96,12 +96,16 @@ impl AeraApp {
     }
 
     pub(super) fn is_editing_allowed(&self) -> bool {
-        !self.is_editing_locked && matches!(self.comparison_target, ComparisonTarget::WorkingTree)
+        !self.is_editing_locked
+            && matches!(
+                self.branch_popover.comparison_target,
+                ComparisonTarget::WorkingTree
+            )
     }
 
     pub(super) fn sync_editor_editability(&self, cx: &mut Context<Self>) {
         let editable = self.is_editing_allowed();
-        for editor in self.editor_panels.iter().flatten() {
+        for editor in self.slots.iter().filter_map(|s| s.editor.as_ref()) {
             editor.update(cx, |view, cx| view.set_editable(editable, cx));
         }
     }
@@ -136,7 +140,7 @@ impl AeraApp {
             return;
         }
         self.display_map = Arc::new(DisplayMap::from_shared(self.multi_buffer.clone()));
-        for editor in self.editor_panels.iter().flatten() {
+        for editor in self.slots.iter().filter_map(|s| s.editor.as_ref()) {
             let dm = self.display_map.clone();
             editor.update(cx, |view, cx| {
                 view.update_display_map_preserving_state(dm, cx);
@@ -154,7 +158,10 @@ impl AeraApp {
     ) {
         if saved_paths.is_empty()
             || self.review_state.is_some()
-            || !matches!(self.comparison_target, ComparisonTarget::WorkingTree)
+            || !matches!(
+                self.branch_popover.comparison_target,
+                ComparisonTarget::WorkingTree
+            )
         {
             return;
         }
@@ -187,7 +194,10 @@ impl AeraApp {
             let _ = this.update(cx, |app, cx| {
                 if app.repo_generation != generation
                     || app.review_state.is_some()
-                    || !matches!(app.comparison_target, ComparisonTarget::WorkingTree)
+                    || !matches!(
+                        app.branch_popover.comparison_target,
+                        ComparisonTarget::WorkingTree
+                    )
                 {
                     return;
                 }
@@ -218,18 +228,19 @@ impl AeraApp {
                 if Arc::make_mut(&mut self.multi_buffer).set_file_status(&path, target_status) {
                     status_changed = true;
                 }
-                if let Some(existing) = self.git_files.iter_mut().find(|f| f.path == path) {
+                if let Some(existing) = self.changes.git_files.iter_mut().find(|f| f.path == path) {
                     *existing = changed_file;
                 } else {
                     let pos = self
+                        .changes
                         .git_files
                         .iter()
                         .position(|f| f.path > path)
-                        .unwrap_or(self.git_files.len());
-                    self.git_files.insert(pos, changed_file);
+                        .unwrap_or(self.changes.git_files.len());
+                    self.changes.git_files.insert(pos, changed_file);
                 }
             } else if !self.multi_buffer.is_file_dirty(&path) {
-                self.git_files.retain(|f| f.path != path);
+                self.changes.git_files.retain(|f| f.path != path);
                 if Arc::make_mut(&mut self.multi_buffer)
                     .set_file_status(&path, FileDiffStatus::Unmodified)
                 {
@@ -239,7 +250,7 @@ impl AeraApp {
         }
         if status_changed {
             self.display_map = Arc::new(DisplayMap::from_shared(self.multi_buffer.clone()));
-            for editor in self.editor_panels.iter().flatten() {
+            for editor in self.slots.iter().filter_map(|s| s.editor.as_ref()) {
                 let dm = self.display_map.clone();
                 editor.update(cx, |view, cx| {
                     view.update_display_map_preserving_state(dm, cx);
@@ -259,11 +270,18 @@ impl AeraApp {
         self.multi_buffer = source_dm.multi_buffer.clone();
         if self.repo_root.is_some()
             && self.review_state.is_none()
-            && matches!(self.comparison_target, ComparisonTarget::WorkingTree)
+            && matches!(
+                self.branch_popover.comparison_target,
+                ComparisonTarget::WorkingTree
+            )
         {
             for edited_path in edited_paths {
                 if let Some((adds, dels)) = self.multi_buffer.full_file_diff_counts(edited_path)
-                    && let Some(file) = self.git_files.iter_mut().find(|f| f.path == *edited_path)
+                    && let Some(file) = self
+                        .changes
+                        .git_files
+                        .iter_mut()
+                        .find(|f| f.path == *edited_path)
                 {
                     file.additions = adds;
                     file.deletions = dels;
@@ -275,7 +293,7 @@ impl AeraApp {
         } else {
             Arc::new(source_dm.with_inline_blocks(Vec::new()))
         };
-        for editor in self.editor_panels.iter().flatten() {
+        for editor in self.slots.iter().filter_map(|s| s.editor.as_ref()) {
             if editor != source_editor {
                 let dm = self.display_map.clone();
                 editor.update(cx, |view, cx| {
@@ -303,7 +321,7 @@ impl AeraApp {
         } else {
             Arc::new(source_dm.with_inline_blocks(Vec::new()))
         };
-        for editor in self.editor_panels.iter().flatten() {
+        for editor in self.slots.iter().filter_map(|s| s.editor.as_ref()) {
             if editor != source_editor {
                 let dm = self.display_map.clone();
                 editor.update(cx, |view, cx| {
@@ -319,7 +337,7 @@ impl AeraApp {
         snapshot: crate::git::GitRepoSnapshot,
         cx: &mut Context<Self>,
     ) {
-        self.git_files = snapshot.files;
+        self.changes.git_files = snapshot.files;
         let old_multi_buffer =
             std::mem::replace(&mut self.multi_buffer, Arc::new(snapshot.multi_buffer));
         let missing_manual = {
@@ -331,7 +349,7 @@ impl AeraApp {
             let missing_manual = preserve_manual_files_on_snapshot(
                 &old_multi_buffer,
                 next_mb,
-                &self.manually_opened_files,
+                &self.files.manually_opened,
             );
             preserve_dirty_files_on_snapshot(&old_multi_buffer, next_mb);
             missing_manual
@@ -345,7 +363,7 @@ impl AeraApp {
 
     pub(super) fn refresh_display_map(&mut self, cx: &mut Context<Self>) {
         self.display_map = Arc::new(DisplayMap::from_shared(self.multi_buffer.clone()));
-        for editor in self.editor_panels.iter().flatten() {
+        for editor in self.slots.iter().filter_map(|s| s.editor.as_ref()) {
             let dm = self.display_map.clone();
             editor.update(cx, |view, cx| view.set_display_map(dm, cx));
         }
@@ -363,7 +381,8 @@ impl AeraApp {
             RepoWatchEvent::GitStateChanged => {
                 self.refresh_all_active_markdown_previews(cx);
                 for id in PanelId::ALL {
-                    if self.global_searches[id.index()]
+                    if self.slots[id.index()]
+                        .global_search
                         .as_ref()
                         .is_some_and(|gs| gs.active && !gs.query.is_empty())
                     {
@@ -376,7 +395,7 @@ impl AeraApp {
                 self.load_history_commits(false, cx);
                 self.repo_generation = self.repo_generation.wrapping_add(1);
                 let generation = self.repo_generation;
-                let target = self.comparison_target.clone();
+                let target = self.branch_popover.comparison_target.clone();
                 cx.spawn(async move |this, cx| {
                     let (snapshot, meta) = cx
                         .background_executor()
@@ -391,7 +410,7 @@ impl AeraApp {
                         if app.repo_generation != generation {
                             return;
                         }
-                        app.branch_metadata = meta;
+                        app.branch_popover.metadata = meta;
                         app.apply_repo_snapshot(snapshot, cx);
                     });
                 })
@@ -418,7 +437,8 @@ impl AeraApp {
                 }
                 self.refresh_markdown_preview_if_changed(&paths, cx);
                 for id in PanelId::ALL {
-                    if self.global_searches[id.index()]
+                    if self.slots[id.index()]
+                        .global_search
                         .as_ref()
                         .is_some_and(|gs| gs.active && !gs.query.is_empty())
                     {
@@ -428,14 +448,17 @@ impl AeraApp {
                 let Some(root) = self.repo_root.clone() else {
                     let clean_paths: Vec<String> = paths
                         .into_iter()
-                        .filter(|p| self.manually_opened_files.contains(p))
+                        .filter(|p| self.files.manually_opened.contains(p))
                         .collect();
                     if !clean_paths.is_empty() {
                         self.reload_clean_files_async(clean_paths, cx);
                     }
                     return;
                 };
-                if !matches!(self.comparison_target, ComparisonTarget::WorkingTree) {
+                if !matches!(
+                    self.branch_popover.comparison_target,
+                    ComparisonTarget::WorkingTree
+                ) {
                     self.reload_repo(cx);
                     return;
                 }
@@ -492,19 +515,20 @@ impl AeraApp {
                     diff.buffers,
                     diff.excerpts,
                 );
-                if let Some(existing) = self.git_files.iter_mut().find(|f| f.path == path) {
+                if let Some(existing) = self.changes.git_files.iter_mut().find(|f| f.path == path) {
                     *existing = changed_file;
                 } else {
                     let pos = self
+                        .changes
                         .git_files
                         .iter()
                         .position(|f| f.path > path)
-                        .unwrap_or(self.git_files.len());
-                    self.git_files.insert(pos, changed_file);
+                        .unwrap_or(self.changes.git_files.len());
+                    self.changes.git_files.insert(pos, changed_file);
                 }
             } else {
-                self.git_files.retain(|f| f.path != path);
-                if self.manually_opened_files.contains(&path) {
+                self.changes.git_files.retain(|f| f.path != path);
+                if self.files.manually_opened.contains(&path) {
                     clean_to_reload.push(path);
                 } else {
                     Arc::make_mut(&mut self.multi_buffer).remove_file(&path);
@@ -530,7 +554,7 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(line) = target_line {
-            for editor in self.editor_panels.iter().flatten() {
+            for editor in self.slots.iter().filter_map(|s| s.editor.as_ref()) {
                 editor.update(cx, |view, cx| {
                     view.scroll_to_file_line(file_path, line, cx);
                 });
@@ -545,7 +569,7 @@ impl AeraApp {
         else {
             return;
         };
-        for editor in self.editor_panels.iter().flatten() {
+        for editor in self.slots.iter().filter_map(|s| s.editor.as_ref()) {
             editor.update(cx, |view, cx| {
                 view.scroll_to_excerpt(excerpt_idx, cx);
             });
@@ -559,7 +583,7 @@ impl AeraApp {
         target_line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = &self.editor_panels[panel_id.index()] else {
+        let Some(editor) = &self.slots[panel_id.index()].editor else {
             return;
         };
         if let Some(line) = target_line {
@@ -590,7 +614,8 @@ impl AeraApp {
             })
             .chain(PanelId::ALL)
             .find_map(|id| {
-                self.agent_panels[id.index()]
+                self.slots[id.index()]
+                    .agent
                     .as_ref()
                     .and_then(|panel| panel.read(cx).active_chat_view(cx))
             })
@@ -793,7 +818,7 @@ impl AeraApp {
 
     pub(super) fn handle_terminal_slots_removed(&mut self, ids: &[u64], cx: &mut Context<Self>) {
         let mut seen = Vec::new();
-        for panel in self.agent_panels.iter().flatten() {
+        for panel in self.slots.iter().filter_map(|s| s.agent.as_ref()) {
             if let Some(chat) = panel.read(cx).active_chat_view(cx)
                 && !seen
                     .iter()
@@ -872,9 +897,9 @@ impl AeraApp {
             slot
         };
 
-        if self.editor_panels[target.index()].is_none() {
+        if self.slots[target.index()].editor.is_none() {
             let entity = self.create_editor_entity(cx);
-            self.editor_panels[target.index()] = Some(entity);
+            self.slots[target.index()].editor = Some(entity);
         }
 
         target
@@ -883,7 +908,7 @@ impl AeraApp {
     pub(super) fn panel_id_for_editor(&self, editor: &Entity<MultiBufferView>) -> Option<PanelId> {
         PanelId::ALL
             .into_iter()
-            .find(|&id| self.editor_panels[id.index()].as_ref() == Some(editor))
+            .find(|&id| self.slots[id.index()].editor.as_ref() == Some(editor))
     }
 
     pub(crate) fn target_editor_panel(&mut self, cx: &mut Context<Self>) -> PanelId {
@@ -891,9 +916,9 @@ impl AeraApp {
             && self.workspace.panel(id).visible
             && self.workspace.panel(id).content == Some(PanelContent::Editor)
         {
-            if self.editor_panels[id.index()].is_none() {
+            if self.slots[id.index()].editor.is_none() {
                 let entity = self.create_editor_entity(cx);
-                self.editor_panels[id.index()] = Some(entity);
+                self.slots[id.index()].editor = Some(entity);
             }
             return id;
         }
@@ -902,9 +927,9 @@ impl AeraApp {
                 && self.workspace.panel(id).content == Some(PanelContent::Editor)
         });
         if let Some(id) = visible_editor {
-            if self.editor_panels[id.index()].is_none() {
+            if self.slots[id.index()].editor.is_none() {
                 let entity = self.create_editor_entity(cx);
-                self.editor_panels[id.index()] = Some(entity);
+                self.slots[id.index()].editor = Some(entity);
             }
             return id;
         }
@@ -941,10 +966,10 @@ impl AeraApp {
     ) {
         self.file_context_menu = None;
         let idx = panel_id.index();
-        self.markdown_previews[idx] = None;
-        self.markdown_preview_generations[idx] =
-            self.markdown_preview_generations[idx].wrapping_add(1);
-        self.files_tree.selected_file_path = Some(rel_path.to_string());
+        self.slots[idx].markdown_preview = None;
+        self.slots[idx].markdown_preview_generation =
+            self.slots[idx].markdown_preview_generation.wrapping_add(1);
+        self.files.tree.selected_file_path = Some(rel_path.to_string());
         self.review_state = None;
         self.last_focused_editor_panel = Some(panel_id);
         if self.workspace.panel(panel_id).content != Some(PanelContent::Editor) {
@@ -955,9 +980,9 @@ impl AeraApp {
             self.workspace.toggle(panel_id);
             self.workspace.save();
         }
-        if self.editor_panels[idx].is_none() {
+        if self.slots[idx].editor.is_none() {
             let entity = self.create_editor_entity(cx);
-            self.editor_panels[idx] = Some(entity);
+            self.slots[idx].editor = Some(entity);
         }
 
         let already_in_mb = self
@@ -972,7 +997,7 @@ impl AeraApp {
             return;
         }
 
-        let root_gen = self.files_tree.root_generation();
+        let root_gen = self.files.tree.root_generation();
         let full_path_buf = full_path.to_path_buf();
         let rel_path_owned = rel_path.to_string();
         cx.notify();
@@ -990,7 +1015,7 @@ impl AeraApp {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
-                if app.files_tree.root_generation() != root_gen {
+                if app.files.tree.root_generation() != root_gen {
                     return;
                 }
                 let already = app
@@ -1004,7 +1029,7 @@ impl AeraApp {
                         vec![buffer],
                         vec![excerpt],
                     );
-                    app.manually_opened_files.insert(rel_path.clone());
+                    app.files.manually_opened.insert(rel_path.clone());
                     app.refresh_display_map(cx);
                 }
                 app.scroll_panel_editor_to_file_at(panel_id, &rel_path, target_line, cx);
@@ -1018,9 +1043,9 @@ impl AeraApp {
         if self.multi_buffer.is_file_dirty(rel_path) {
             self.flush_dirty_saves(cx);
         }
-        self.manually_opened_files.remove(rel_path);
-        if self.files_tree.selected_file_path.as_deref() == Some(rel_path) {
-            self.files_tree.selected_file_path = None;
+        self.files.manually_opened.remove(rel_path);
+        if self.files.tree.selected_file_path.as_deref() == Some(rel_path) {
+            self.files.tree.selected_file_path = None;
         }
         if Arc::make_mut(&mut self.multi_buffer).remove_file(rel_path) {
             self.refresh_display_map(cx);
@@ -1042,8 +1067,8 @@ impl AeraApp {
         } else {
             theme.gutter_foreground
         };
-        let file_count = self.git_files.len();
-        let open_clean_count = self.manually_opened_files.len();
+        let file_count = self.changes.git_files.len();
+        let open_clean_count = self.files.manually_opened.len();
         let changes_label = if file_count == 0 && open_clean_count > 0 {
             if open_clean_count == 1 {
                 "1 file".to_string()
@@ -1057,6 +1082,7 @@ impl AeraApp {
         };
 
         let (total_additions, total_deletions) = self
+            .changes
             .git_files
             .iter()
             .fold((0usize, 0usize), |(adds, dels), f| {
@@ -1064,7 +1090,10 @@ impl AeraApp {
             });
 
         let editor_handle = editor_panel.clone();
-        let is_branch_target = !matches!(self.comparison_target, ComparisonTarget::WorkingTree);
+        let is_branch_target = !matches!(
+            self.branch_popover.comparison_target,
+            ComparisonTarget::WorkingTree
+        );
         let is_locked = self.is_editing_locked || is_branch_target;
         let lock_icon = if is_locked {
             Icon::Lock
@@ -1114,7 +1143,10 @@ impl AeraApp {
                             theme,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                if matches!(this.comparison_target, ComparisonTarget::WorkingTree) {
+                                if matches!(
+                                    this.branch_popover.comparison_target,
+                                    ComparisonTarget::WorkingTree
+                                ) {
                                     this.toggle_editing_lock(cx);
                                 }
                             }),

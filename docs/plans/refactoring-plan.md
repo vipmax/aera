@@ -164,7 +164,8 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 
 #### 2.1 Разделение `src/app.rs` на директорию `src/app/`
 - [x] Разнести `src/app.rs` (9 028 LOC) на 12 тематических модулей: `src/app/{mod,branch_popover,changes_panel,editor,files_panel,history_panel,markdown,project_popover,review,settings_panel,toolbar,tests}.rs`.
-- [ ] **Убрать 6 параллельных массивов `[Option<...>; 3]`** и ввести `PanelSlots` / `EditorMode`, убрать ленивое создание `Entity` из `Render::render` и сгруппировать 78 полей `AeraApp` в доменные структуры.
+- [x] **Убрать 6 параллельных массивов `[Option<...>; 3]` и сгруппировать поля `AeraApp`**: введены `PanelSlots` (`[PanelSlot; 3]`), `SettingsUiState`, `ProjectPopoverState`, `BranchPopoverState`, `ChangesPanelState`, `FilesPanelState` (66 → 30 полей `AeraApp`), создание панелей вынесено в `sync_panel_entities`.
+- [ ] Окончательно убрать вызов `sync_panel_entities` из `Render::render` (после перевода всех мест/тестов с прямого `workspace.select_content`) и ввести `EditorMode` внутри `PanelSlot`.
 
 #### 2.2 Рефакторинг `src/git.rs`, `src/storage.rs`, `src/settings.rs`
 - [x] **Разделить `src/git.rs` (2 653 LOC)** на `src/git/{mod,diff,worktree,turn_diff,tests}.rs`.

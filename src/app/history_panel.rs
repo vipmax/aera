@@ -555,7 +555,7 @@ impl AeraApp {
             let app_entity = cx.entity().clone();
             let scroll_for_canvas = scroll_handle.clone();
             let selected_commit_hash = self.commit_diff.as_ref().map(|cd| cd.commit.hash.clone());
-            let working_changes_count = self.git_files.len();
+            let working_changes_count = self.changes.git_files.len();
             let graph_visible = self.history.graph_visible;
             let has_more = self.history.has_more;
             let is_loading = self.history.is_loading;

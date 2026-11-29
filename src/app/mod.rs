@@ -192,47 +192,127 @@ pub(crate) struct SettingsStatusMessage {
     pub(crate) is_error: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct PanelSlot {
+    pub(crate) agent: Option<Entity<AgentPanel>>,
+    pub(crate) terminal: Option<Entity<TerminalPanel>>,
+    pub(crate) editor: Option<Entity<MultiBufferView>>,
+    pub(crate) global_search: Option<GlobalSearchState>,
+    pub(crate) markdown_preview: Option<ActiveMarkdownPreview>,
+    pub(crate) markdown_preview_generation: u64,
+}
+
+impl PanelSlot {
+    pub(crate) fn clear_markdown_preview(&mut self) -> Option<ActiveMarkdownPreview> {
+        self.markdown_preview_generation = self.markdown_preview_generation.wrapping_add(1);
+        self.markdown_preview.take()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PanelSlots([PanelSlot; 3]);
+
+impl PanelSlots {
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, PanelSlot> {
+        self.0.iter()
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, PanelSlot> {
+        self.0.iter_mut()
+    }
+}
+
+impl std::ops::Index<PanelId> for PanelSlots {
+    type Output = PanelSlot;
+
+    fn index(&self, id: PanelId) -> &Self::Output {
+        &self.0[id.index()]
+    }
+}
+
+impl std::ops::IndexMut<PanelId> for PanelSlots {
+    fn index_mut(&mut self, id: PanelId) -> &mut Self::Output {
+        &mut self.0[id.index()]
+    }
+}
+
+impl std::ops::Index<usize> for PanelSlots {
+    type Output = PanelSlot;
+
+    fn index(&self, idx: usize) -> &Self::Output {
+        &self.0[idx]
+    }
+}
+
+impl std::ops::IndexMut<usize> for PanelSlots {
+    fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
+        &mut self.0[idx]
+    }
+}
+
+pub(crate) struct SettingsUiState {
+    pub(crate) search_open: bool,
+    pub(crate) search_input: Entity<PromptInput>,
+    pub(crate) shell_input: Entity<PromptInput>,
+    pub(crate) theme_picker_open: bool,
+    pub(crate) theme_scroll_handle: gpui::ScrollHandle,
+    pub(crate) scroll_handle: gpui::ScrollHandle,
+    pub(crate) return_state: Option<(PanelId, Option<PanelContent>, bool)>,
+    pub(crate) status: Option<SettingsStatusMessage>,
+}
+
+pub(crate) struct ProjectPopoverState {
+    pub(crate) recent_projects: Vec<String>,
+    pub(crate) open: bool,
+    pub(crate) path_input: Entity<PromptInput>,
+    pub(crate) error: Option<String>,
+    pub(crate) scroll_handle: gpui::ScrollHandle,
+}
+
+pub(crate) struct BranchPopoverState {
+    pub(crate) metadata: GitBranchMetadata,
+    pub(crate) comparison_target: ComparisonTarget,
+    pub(crate) open: bool,
+    pub(crate) filter_input: Entity<PromptInput>,
+    pub(crate) new_worktree_open: bool,
+    pub(crate) new_worktree_branch_input: Entity<PromptInput>,
+    pub(crate) new_worktree_base_input: Entity<PromptInput>,
+    pub(crate) worktree_creating: bool,
+    pub(crate) worktree_error: Option<String>,
+    pub(crate) scroll_handle: gpui::ScrollHandle,
+}
+
+pub(crate) struct ChangesPanelState {
+    pub(crate) git_files: Vec<GitChangedFile>,
+    pub(crate) search_open: bool,
+    pub(crate) search_input: Entity<PromptInput>,
+}
+
+pub(crate) struct FilesPanelState {
+    pub(crate) tree: FileTreeState,
+    pub(crate) search_open: bool,
+    pub(crate) search_input: Entity<PromptInput>,
+    pub(crate) search_task: Option<gpui::Task<()>>,
+    pub(crate) manually_opened: HashSet<String>,
+}
+
 pub struct AeraApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) workspace: Workspace,
     pub(crate) theme: &'static Theme,
     pub(crate) settings: AppSettings,
-    pub(crate) settings_search_open: bool,
-    pub(crate) settings_search_input: Entity<PromptInput>,
-    pub(crate) settings_shell_input: Entity<PromptInput>,
-    pub(crate) settings_theme_picker_open: bool,
-    pub(crate) settings_theme_scroll_handle: gpui::ScrollHandle,
-    pub(crate) settings_scroll_handle: gpui::ScrollHandle,
-    settings_return_state: Option<(PanelId, Option<PanelContent>, bool)>,
-    pub(crate) settings_status: Option<SettingsStatusMessage>,
+    pub(crate) settings_ui: SettingsUiState,
     pub(crate) agent_store: Entity<AgentSessionStore>,
-    agent_panels: [Option<Entity<AgentPanel>>; 3],
-    terminal_panels: [Option<Entity<TerminalPanel>>; 3],
+    pub(crate) slots: PanelSlots,
     pub(crate) project_path: Option<PathBuf>,
-    recent_projects: Vec<String>,
-    project_popover_open: bool,
-    project_path_input: Entity<PromptInput>,
-    project_error: Option<String>,
-    branch_metadata: GitBranchMetadata,
-    comparison_target: ComparisonTarget,
-    branch_popover_open: bool,
-    branch_filter_input: Entity<PromptInput>,
-    new_worktree_open: bool,
-    new_worktree_branch_input: Entity<PromptInput>,
-    new_worktree_base_input: Entity<PromptInput>,
-    worktree_creating: bool,
-    worktree_error: Option<String>,
+    pub(crate) project_popover: ProjectPopoverState,
+    pub(crate) branch_popover: BranchPopoverState,
     pub(crate) repo_root: Option<PathBuf>,
     repo_generation: u64,
-    git_files: Vec<GitChangedFile>,
     multi_buffer: Arc<MultiBuffer>,
     display_map: Arc<DisplayMap>,
     pub(crate) multibuffer_theme: Arc<MultiBufferTheme>,
     pub(crate) markdown_preview_theme: Arc<MarkdownPreviewTheme>,
-    pub(crate) editor_panels: [Option<Entity<MultiBufferView>>; 3],
-    pub(crate) global_searches: [Option<GlobalSearchState>; 3],
-    pub(crate) markdown_previews: [Option<ActiveMarkdownPreview>; 3],
-    markdown_preview_generations: [u64; 3],
     last_focused_editor_panel: Option<PanelId>,
     pub(crate) is_editing_locked: bool,
     autosave_task: Option<gpui::Task<()>>,
@@ -244,15 +324,8 @@ pub struct AeraApp {
     commit_diff: Option<CommitDiffState>,
     commit_diff_generation: u64,
     history: HistoryState,
-    changes_search_open: bool,
-    changes_search_input: Entity<PromptInput>,
-    files_tree: FileTreeState,
-    files_search_open: bool,
-    files_search_input: Entity<PromptInput>,
-    files_search_task: Option<gpui::Task<()>>,
-    manually_opened_files: HashSet<String>,
-    branch_scroll_handle: gpui::ScrollHandle,
-    recent_projects_scroll_handle: gpui::ScrollHandle,
+    pub(crate) changes: ChangesPanelState,
+    pub(crate) files: FilesPanelState,
     repo_watcher: Option<RepoWatcher>,
     watcher_task: Option<gpui::Task<()>>,
     #[cfg(test)]
@@ -449,7 +522,7 @@ impl AeraApp {
                     if app.repo_generation != 0 {
                         return;
                     }
-                    app.branch_metadata = meta;
+                    app.branch_popover.metadata = meta;
                     app.sync_agent_store_worktrees(cx);
                     app.apply_repo_snapshot(snapshot, cx);
                 });
@@ -501,7 +574,7 @@ impl AeraApp {
                     })
                     .await;
                 let _ = this.update(cx, |app, cx| {
-                    app.files_tree.apply_loaded_dirs(root_gen, loaded);
+                    app.files.tree.apply_loaded_dirs(root_gen, loaded);
                     cx.notify();
                 });
             })
@@ -589,42 +662,44 @@ impl AeraApp {
             workspace: Workspace::load_or_default(),
             theme,
             settings,
-            settings_search_open: false,
-            settings_search_input,
-            settings_shell_input,
-            settings_theme_picker_open: false,
-            settings_theme_scroll_handle: gpui::ScrollHandle::new(),
-            settings_scroll_handle: gpui::ScrollHandle::new(),
-            settings_return_state: None,
-            settings_status: None,
+            settings_ui: SettingsUiState {
+                search_open: false,
+                search_input: settings_search_input,
+                shell_input: settings_shell_input,
+                theme_picker_open: false,
+                theme_scroll_handle: gpui::ScrollHandle::new(),
+                scroll_handle: gpui::ScrollHandle::new(),
+                return_state: None,
+                status: None,
+            },
             agent_store,
-            agent_panels: [None, None, None],
-            terminal_panels: [None, None, None],
+            slots: PanelSlots::default(),
             project_path,
-            recent_projects,
-            project_popover_open: false,
-            project_path_input,
-            project_error: None,
-            branch_metadata: GitBranchMetadata::default(),
-            comparison_target: ComparisonTarget::WorkingTree,
-            branch_popover_open: false,
-            branch_filter_input,
-            new_worktree_open: false,
-            new_worktree_branch_input,
-            new_worktree_base_input,
-            worktree_creating: false,
-            worktree_error: None,
+            project_popover: ProjectPopoverState {
+                recent_projects,
+                open: false,
+                path_input: project_path_input,
+                error: None,
+                scroll_handle: gpui::ScrollHandle::new(),
+            },
+            branch_popover: BranchPopoverState {
+                metadata: GitBranchMetadata::default(),
+                comparison_target: ComparisonTarget::WorkingTree,
+                open: false,
+                filter_input: branch_filter_input,
+                new_worktree_open: false,
+                new_worktree_branch_input,
+                new_worktree_base_input,
+                worktree_creating: false,
+                worktree_error: None,
+                scroll_handle: gpui::ScrollHandle::new(),
+            },
             repo_root,
             repo_generation: 0,
-            git_files: Vec::new(),
             multi_buffer: empty_mb,
             display_map,
             multibuffer_theme,
             markdown_preview_theme,
-            editor_panels: [None, None, None],
-            global_searches: [None, None, None],
-            markdown_previews: [None, None, None],
-            markdown_preview_generations: [0; 3],
             last_focused_editor_panel: None,
             is_editing_locked: false,
             autosave_task: None,
@@ -636,15 +711,18 @@ impl AeraApp {
             commit_diff: None,
             commit_diff_generation: 0,
             history,
-            changes_search_open: false,
-            changes_search_input,
-            files_tree,
-            files_search_open: false,
-            files_search_input,
-            files_search_task: None,
-            manually_opened_files: HashSet::new(),
-            branch_scroll_handle: gpui::ScrollHandle::new(),
-            recent_projects_scroll_handle: gpui::ScrollHandle::new(),
+            changes: ChangesPanelState {
+                git_files: Vec::new(),
+                search_open: false,
+                search_input: changes_search_input,
+            },
+            files: FilesPanelState {
+                tree: files_tree,
+                search_open: false,
+                search_input: files_search_input,
+                search_task: None,
+                manually_opened: HashSet::new(),
+            },
             repo_watcher,
             watcher_task,
             #[cfg(test)]
@@ -735,42 +813,44 @@ impl AeraApp {
             workspace: Workspace::default(),
             theme,
             settings,
-            settings_search_open: false,
-            settings_search_input: cx.new(|cx| PromptInput::new("Search settings...", cx)),
-            settings_shell_input: cx.new(|cx| PromptInput::new("Shell...", cx)),
-            settings_theme_picker_open: false,
-            settings_theme_scroll_handle: gpui::ScrollHandle::new(),
-            settings_scroll_handle: gpui::ScrollHandle::new(),
-            settings_return_state: None,
-            settings_status: None,
+            settings_ui: SettingsUiState {
+                search_open: false,
+                search_input: cx.new(|cx| PromptInput::new("Search settings...", cx)),
+                shell_input: cx.new(|cx| PromptInput::new("Shell...", cx)),
+                theme_picker_open: false,
+                theme_scroll_handle: gpui::ScrollHandle::new(),
+                scroll_handle: gpui::ScrollHandle::new(),
+                return_state: None,
+                status: None,
+            },
             agent_store,
-            agent_panels: [None, None, None],
-            terminal_panels: [None, None, None],
+            slots: PanelSlots::default(),
             project_path: Some(project_dir.clone()),
-            recent_projects: Vec::new(),
-            project_popover_open: false,
-            project_path_input: cx.new(|cx| PromptInput::new("Path...", cx)),
-            project_error: None,
-            branch_metadata: GitBranchMetadata::default(),
-            comparison_target: ComparisonTarget::WorkingTree,
-            branch_popover_open: false,
-            branch_filter_input: cx.new(|cx| PromptInput::new("Branch...", cx)),
-            new_worktree_open: false,
-            new_worktree_branch_input: cx.new(|cx| PromptInput::new("New branch...", cx)),
-            new_worktree_base_input: cx.new(|cx| PromptInput::new("Base...", cx)),
-            worktree_creating: false,
-            worktree_error: None,
+            project_popover: ProjectPopoverState {
+                recent_projects: Vec::new(),
+                open: false,
+                path_input: cx.new(|cx| PromptInput::new("Path...", cx)),
+                error: None,
+                scroll_handle: gpui::ScrollHandle::new(),
+            },
+            branch_popover: BranchPopoverState {
+                metadata: GitBranchMetadata::default(),
+                comparison_target: ComparisonTarget::WorkingTree,
+                open: false,
+                filter_input: cx.new(|cx| PromptInput::new("Branch...", cx)),
+                new_worktree_open: false,
+                new_worktree_branch_input: cx.new(|cx| PromptInput::new("New branch...", cx)),
+                new_worktree_base_input: cx.new(|cx| PromptInput::new("Base...", cx)),
+                worktree_creating: false,
+                worktree_error: None,
+                scroll_handle: gpui::ScrollHandle::new(),
+            },
             repo_root: Some(project_dir),
             repo_generation: 0,
-            git_files: Vec::new(),
             multi_buffer: empty_mb,
             display_map,
             multibuffer_theme,
             markdown_preview_theme,
-            editor_panels: [None, None, None],
-            global_searches: [None, None, None],
-            markdown_previews: [None, None, None],
-            markdown_preview_generations: [0; 3],
             last_focused_editor_panel: None,
             is_editing_locked: false,
             autosave_task: None,
@@ -782,15 +862,18 @@ impl AeraApp {
             commit_diff: None,
             commit_diff_generation: 0,
             history,
-            changes_search_open: false,
-            changes_search_input: cx.new(|cx| PromptInput::new("Filter changes...", cx)),
-            files_tree,
-            files_search_open: false,
-            files_search_input: cx.new(|cx| PromptInput::new("Filter files...", cx)),
-            files_search_task: None,
-            manually_opened_files: HashSet::new(),
-            branch_scroll_handle: gpui::ScrollHandle::new(),
-            recent_projects_scroll_handle: gpui::ScrollHandle::new(),
+            changes: ChangesPanelState {
+                git_files: Vec::new(),
+                search_open: false,
+                search_input: cx.new(|cx| PromptInput::new("Filter changes...", cx)),
+            },
+            files: FilesPanelState {
+                tree: files_tree,
+                search_open: false,
+                search_input: cx.new(|cx| PromptInput::new("Filter files...", cx)),
+                search_task: None,
+                manually_opened: HashSet::new(),
+            },
             repo_watcher: None,
             watcher_task: None,
             disable_live_file_watcher: true,
@@ -805,34 +888,31 @@ impl AeraApp {
             PanelEvent::SelectContent { panel, content } => {
                 if content != PanelContent::Settings
                     && self
-                        .settings_return_state
+                        .settings_ui
+                        .return_state
                         .is_some_and(|(id, _, _)| id == panel)
                 {
-                    self.settings_return_state = None;
+                    self.settings_ui.return_state = None;
                 }
                 if content != PanelContent::Editor {
-                    let idx = panel.index();
-                    self.markdown_previews[idx] = None;
-                    self.markdown_preview_generations[idx] =
-                        self.markdown_preview_generations[idx].wrapping_add(1);
+                    self.slots[panel].clear_markdown_preview();
                     if self.last_focused_editor_panel == Some(panel) {
                         self.last_focused_editor_panel = None;
                     }
                 }
                 self.workspace.select_content(panel, content);
                 self.workspace.save();
+                self.sync_panel_entities(cx);
             }
             PanelEvent::ClearContent(panel) => {
                 if self
-                    .settings_return_state
+                    .settings_ui
+                    .return_state
                     .is_some_and(|(id, _, _)| id == panel)
                 {
-                    self.settings_return_state = None;
+                    self.settings_ui.return_state = None;
                 }
-                let idx = panel.index();
-                self.markdown_previews[idx] = None;
-                self.markdown_preview_generations[idx] =
-                    self.markdown_preview_generations[idx].wrapping_add(1);
+                self.slots[panel].clear_markdown_preview();
                 if self.last_focused_editor_panel == Some(panel) {
                     self.last_focused_editor_panel = None;
                 }
@@ -841,20 +921,38 @@ impl AeraApp {
             }
             PanelEvent::Back(panel) => {
                 if self.workspace.panel(panel).content == Some(PanelContent::Agent)
-                    && let Some(agent_panel) = &self.agent_panels[panel.index()]
+                    && let Some(agent_panel) = &self.slots[panel.index()].agent
                 {
                     agent_panel.update(cx, AgentPanel::go_back);
                 }
             }
             PanelEvent::TitleClick { panel, anchor } => {
                 if self.workspace.panel(panel).content == Some(PanelContent::Agent)
-                    && let Some(agent_panel) = &self.agent_panels[panel.index()]
+                    && let Some(agent_panel) = &self.slots[panel.index()].agent
                 {
                     agent_panel.update(cx, |agent, cx| agent.toggle_sessions_popover(anchor, cx));
                 }
             }
         }
         cx.notify();
+    }
+
+    fn sync_panel_entities(&mut self, cx: &mut Context<Self>) {
+        for id in PanelId::ALL {
+            let content = self.workspace.panel(id).content;
+            if content == Some(PanelContent::Agent) && self.slots[id].agent.is_none() {
+                let store = self.agent_store.clone();
+                let entity = cx.new(|cx| AgentPanel::new(store, cx));
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                self.slots[id].agent = Some(entity);
+            } else if content == Some(PanelContent::Editor) && self.slots[id].editor.is_none() {
+                let entity = self.create_editor_entity(cx);
+                self.slots[id].editor = Some(entity);
+            } else if content == Some(PanelContent::Terminal) && self.slots[id].terminal.is_none() {
+                let entity = self.create_terminal_entity(cx);
+                self.slots[id].terminal = Some(entity);
+            }
+        }
     }
 }
 
@@ -869,40 +967,27 @@ impl Render for AeraApp {
         if let Some(focus) = self.pending_focus.take() {
             window.focus(&focus, cx);
         }
-        for id in PanelId::ALL {
-            let content = self.workspace.panel(id).content;
-            if content == Some(PanelContent::Agent) && self.agent_panels[id.index()].is_none() {
-                let store = self.agent_store.clone();
-                let entity = cx.new(|cx| AgentPanel::new(store, cx));
-                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
-                self.agent_panels[id.index()] = Some(entity);
-            } else if content == Some(PanelContent::Editor)
-                && self.editor_panels[id.index()].is_none()
-            {
-                let entity = self.create_editor_entity(cx);
-                self.editor_panels[id.index()] = Some(entity);
-            } else if content == Some(PanelContent::Terminal)
-                && self.terminal_panels[id.index()].is_none()
-            {
-                let entity = self.create_terminal_entity(cx);
-                self.terminal_panels[id.index()] = Some(entity);
-            }
-        }
+        self.sync_panel_entities(cx);
         for id in PanelId::ALL {
             if self.workspace.panel(id).visible
                 && self.workspace.panel(id).content == Some(PanelContent::Editor)
             {
-                let preview_focused = self.markdown_previews[id.index()]
+                let preview_focused = self.slots[id.index()]
+                    .markdown_preview
                     .as_ref()
                     .is_some_and(|p| p.view.read(cx).is_focused(window));
-                let gs_focused = self.global_searches[id.index()].as_ref().is_some_and(|gs| {
-                    gs.active
-                        && (gs.query_input.focus_handle(cx).is_focused(window)
-                            || gs.include_input.focus_handle(cx).is_focused(window)
-                            || gs.exclude_input.focus_handle(cx).is_focused(window)
-                            || gs.view.focus_handle(cx).is_focused(window))
-                });
-                let editor_focused = self.editor_panels[id.index()]
+                let gs_focused = self.slots[id.index()]
+                    .global_search
+                    .as_ref()
+                    .is_some_and(|gs| {
+                        gs.active
+                            && (gs.query_input.focus_handle(cx).is_focused(window)
+                                || gs.include_input.focus_handle(cx).is_focused(window)
+                                || gs.exclude_input.focus_handle(cx).is_focused(window)
+                                || gs.view.focus_handle(cx).is_focused(window))
+                    });
+                let editor_focused = self.slots[id.index()]
+                    .editor
                     .as_ref()
                     .is_some_and(|e| e.focus_handle(cx).is_focused(window));
                 if preview_focused || gs_focused || editor_focused {
@@ -1016,9 +1101,10 @@ impl Render for AeraApp {
                     if this.image_viewer.is_some() {
                         this.close_image_viewer(Some(window), cx);
                         cx.stop_propagation();
-                    } else if this.project_popover_open {
+                    } else if this.project_popover.open {
                         let had_focus = this
-                            .project_path_input
+                            .project_popover
+                            .path_input
                             .read(cx)
                             .focus_handle(cx)
                             .is_focused(window);
@@ -1027,18 +1113,21 @@ impl Render for AeraApp {
                             window.focus(&this.focus_handle, cx);
                         }
                         cx.stop_propagation();
-                    } else if this.branch_popover_open {
+                    } else if this.branch_popover.open {
                         let had_focus = this
-                            .branch_filter_input
+                            .branch_popover
+                            .filter_input
                             .read(cx)
                             .focus_handle(cx)
                             .is_focused(window)
                             || this
+                                .branch_popover
                                 .new_worktree_branch_input
                                 .read(cx)
                                 .focus_handle(cx)
                                 .is_focused(window)
                             || this
+                                .branch_popover
                                 .new_worktree_base_input
                                 .read(cx)
                                 .focus_handle(cx)
@@ -1070,20 +1159,21 @@ impl Render for AeraApp {
                             .update(cx, |input, cx| input.set_value("", cx));
                         this.history.graph_rows = build_graph_layout(&this.history.commits, true);
                         cx.notify();
-                    } else if this.settings_search_open
+                    } else if this.settings_ui.search_open
                         && this
-                            .settings_search_input
+                            .settings_ui
+                            .search_input
                             .read(cx)
                             .focus_handle(cx)
                             .is_focused(window)
                     {
-                        if this.settings_search_input.read(cx).value().is_empty() {
+                        if this.settings_ui.search_input.read(cx).value().is_empty() {
                             this.toggle_settings_search(window, cx);
                         } else {
                             this.clear_settings_search(Some(window), cx);
                         }
                     } else if let Some(panel_id) = this.focused_markdown_preview_panel(window, cx)
-                        && let Some(preview) = &this.markdown_previews[panel_id.index()]
+                        && let Some(preview) = &this.slots[panel_id.index()].markdown_preview
                     {
                         if preview.view.read(cx).is_search_open() {
                             preview
@@ -1144,10 +1234,10 @@ impl Render for AeraApp {
             .text_color(self.theme.foreground)
             .child(self.render_toolbar(toolbar_left_inset, cx))
             .child(body)
-            .when(self.project_popover_open, |root| {
+            .when(self.project_popover.open, |root| {
                 root.child(self.render_project_popover(toolbar_left_inset, cx))
             })
-            .when(self.branch_popover_open, |root| {
+            .when(self.branch_popover.open, |root| {
                 root.child(self.render_branch_popover(toolbar_left_inset, cx))
             })
             .when_some(popover_element, gpui::ParentElement::child)

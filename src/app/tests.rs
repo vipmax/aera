@@ -110,7 +110,7 @@ fn markdown_preview_end_to_end_toggle_watcher_and_escape(cx: &mut gpui::TestAppC
             None,
             true,
         ));
-        app.manually_opened_files.insert("README.md".to_string());
+        app.files.manually_opened.insert("README.md".to_string());
         app.refresh_display_map(cx);
         app.ensure_editor_panel_visible(cx);
         app
@@ -123,7 +123,7 @@ fn markdown_preview_end_to_end_toggle_watcher_and_escape(cx: &mut gpui::TestAppC
         super::PanelId::ALL
             .into_iter()
             .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
-            .and_then(|id| app.editor_panels[id.index()].clone())
+            .and_then(|id| app.slots[id.index()].editor.clone())
             .expect("editor panel")
     });
 
@@ -136,7 +136,8 @@ fn markdown_preview_end_to_end_toggle_watcher_and_escape(cx: &mut gpui::TestAppC
         super::PanelId::ALL
             .into_iter()
             .find(|&id| {
-                app.markdown_previews[id.index()]
+                app.slots[id.index()]
+                    .markdown_preview
                     .as_ref()
                     .is_some_and(|p| p.rel_path == "README.md")
             })
@@ -154,7 +155,8 @@ fn markdown_preview_end_to_end_toggle_watcher_and_escape(cx: &mut gpui::TestAppC
     cx.run_until_parked();
 
     app.update(cx, |app, cx| {
-        let pv = app.markdown_previews[preview_panel.index()]
+        let pv = app.slots[preview_panel.index()]
+            .markdown_preview
             .as_ref()
             .expect("active preview")
             .view
@@ -175,20 +177,20 @@ fn markdown_preview_end_to_end_toggle_watcher_and_escape(cx: &mut gpui::TestAppC
     cx.simulate_keystrokes("cmd-e");
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| {
-        app.markdown_previews[preview_panel.index()].is_none()
+        app.slots[preview_panel.index()].markdown_preview.is_none()
     }));
 
     cx.simulate_keystrokes("cmd-e");
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| {
-        app.markdown_previews[preview_panel.index()].is_some()
+        app.slots[preview_panel.index()].markdown_preview.is_some()
     }));
 
     // Escape dismisses preview when no search/selection is active.
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| {
-        app.markdown_previews[preview_panel.index()].is_none()
+        app.slots[preview_panel.index()].markdown_preview.is_none()
     }));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -227,7 +229,7 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
                 None,
                 true,
             ));
-            app.manually_opened_files.insert(name.to_string());
+            app.files.manually_opened.insert(name.to_string());
         }
         app.refresh_display_map(cx);
         app.workspace
@@ -242,8 +244,8 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
         }
         let center_editor = app.create_editor_entity(cx);
         let right_editor = app.create_editor_entity(cx);
-        app.editor_panels[PanelId::Center.index()] = Some(center_editor);
-        app.editor_panels[PanelId::Right.index()] = Some(right_editor);
+        app.slots[PanelId::Center.index()].editor = Some(center_editor);
+        app.slots[PanelId::Right.index()].editor = Some(right_editor);
         app
     });
 
@@ -252,10 +254,12 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
     // Request different markdown previews from Center and Right editors independently.
     let (center_editor, right_editor) = app.read_with(cx, |app, _| {
         (
-            app.editor_panels[PanelId::Center.index()]
+            app.slots[PanelId::Center.index()]
+                .editor
                 .clone()
                 .expect("center editor"),
-            app.editor_panels[PanelId::Right.index()]
+            app.slots[PanelId::Right.index()]
+                .editor
                 .clone()
                 .expect("right editor"),
         )
@@ -272,10 +276,12 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
     cx.run_until_parked();
 
     let (center_pv, right_pv) = app.read_with(cx, |app, _| {
-        let p1 = app.markdown_previews[PanelId::Center.index()]
+        let p1 = app.slots[PanelId::Center.index()]
+            .markdown_preview
             .as_ref()
             .expect("center preview");
-        let p2 = app.markdown_previews[PanelId::Right.index()]
+        let p2 = app.slots[PanelId::Right.index()]
+            .markdown_preview
             .as_ref()
             .expect("right preview");
         assert_eq!(p1.rel_path, "ONE.md");
@@ -300,16 +306,20 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
     cx.run_until_parked();
     assert!(!right_pv.read_with(cx, |v, _| v.is_search_open()));
     assert!(app.read_with(cx, |app, _| {
-        app.markdown_previews[PanelId::Center.index()].is_some()
-            && app.markdown_previews[PanelId::Right.index()].is_some()
+        app.slots[PanelId::Center.index()]
+            .markdown_preview
+            .is_some()
+            && app.slots[PanelId::Right.index()].markdown_preview.is_some()
     }));
 
     // Cmd+E while focused on Right closes only Right preview, keeping Center open.
     cx.simulate_keystrokes("cmd-e");
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| {
-        app.markdown_previews[PanelId::Center.index()].is_some()
-            && app.markdown_previews[PanelId::Right.index()].is_none()
+        app.slots[PanelId::Center.index()]
+            .markdown_preview
+            .is_some()
+            && app.slots[PanelId::Right.index()].markdown_preview.is_none()
     }));
 
     // Opening a non-markdown or another file in Right via target_editor_panel does not close Center preview.
@@ -319,10 +329,11 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
     });
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| {
-        app.markdown_previews[PanelId::Center.index()]
+        app.slots[PanelId::Center.index()]
+            .markdown_preview
             .as_ref()
             .is_some_and(|p| p.rel_path == "ONE.md")
-            && app.markdown_previews[PanelId::Right.index()].is_none()
+            && app.slots[PanelId::Right.index()].markdown_preview.is_none()
     }));
 
     // Focusing Center preview and pressing Escape closes only Center preview.
@@ -334,7 +345,9 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| {
-        app.markdown_previews[PanelId::Center.index()].is_none()
+        app.slots[PanelId::Center.index()]
+            .markdown_preview
+            .is_none()
     }));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -359,9 +372,9 @@ fn files_tree_eye_button_opens_markdown_preview(cx: &mut gpui::TestAppContext) {
 
     let (app, cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
-        let root_gen = app.files_tree.root_generation();
+        let root_gen = app.files.tree.root_generation();
         let loaded = load_directories_batch(vec![dir.clone()], Some(&dir));
-        app.files_tree.apply_loaded_dirs(root_gen, loaded);
+        app.files.tree.apply_loaded_dirs(root_gen, loaded);
         app.workspace
             .select_content(PanelId::Left, PanelContent::Files);
         app.workspace
@@ -389,7 +402,8 @@ fn files_tree_eye_button_opens_markdown_preview(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
 
     assert!(app.read_with(cx, |app, _| {
-        app.markdown_previews[PanelId::Center.index()]
+        app.slots[PanelId::Center.index()]
+            .markdown_preview
             .as_ref()
             .is_some_and(|p| p.rel_path == "README.md")
             && app.multi_buffer.excerpts.is_empty()
@@ -419,9 +433,9 @@ fn markdown_preview_reloads_on_watch_and_working_tree_events(cx: &mut gpui::Test
     let (app, cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.repo_root = None;
-        let root_gen = app.files_tree.root_generation();
+        let root_gen = app.files.tree.root_generation();
         let batch = load_directories_batch(vec![dir.clone()], Some(&dir));
-        app.files_tree.apply_loaded_dirs(root_gen, batch);
+        app.files.tree.apply_loaded_dirs(root_gen, batch);
         app.ensure_editor_panel_visible(cx);
         app.open_markdown_preview(md_path.clone(), "LIVE.md".to_string(), cx);
         app
@@ -429,7 +443,8 @@ fn markdown_preview_reloads_on_watch_and_working_tree_events(cx: &mut gpui::Test
 
     cx.run_until_parked();
     let pv = app.read_with(cx, |app, _| {
-        app.markdown_previews[PanelId::Center.index()]
+        app.slots[PanelId::Center.index()]
+            .markdown_preview
             .as_ref()
             .expect("preview installed")
             .view
@@ -524,7 +539,7 @@ fn editor_lock_save_self_save_suppression_and_dirty_preservation(cx: &mut gpui::
             vec![buf],
             vec![ex],
         );
-        app.manually_opened_files.insert("main.rs".to_string());
+        app.files.manually_opened.insert("main.rs".to_string());
         app.refresh_display_map(cx);
         app.ensure_editor_panel_visible(cx);
         app
@@ -536,7 +551,7 @@ fn editor_lock_save_self_save_suppression_and_dirty_preservation(cx: &mut gpui::
         PanelId::ALL
             .into_iter()
             .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
-            .and_then(|id| app.editor_panels[id.index()].clone())
+            .and_then(|id| app.slots[id.index()].editor.clone())
             .expect("editor panel")
     });
 
@@ -738,7 +753,7 @@ fn git_diff_lazy_file_promotion_multi_hunk_edit_undo_and_save(cx: &mut gpui::Tes
         PanelId::ALL
             .into_iter()
             .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
-            .and_then(|id| app.editor_panels[id.index()].clone())
+            .and_then(|id| app.slots[id.index()].editor.clone())
             .expect("editor panel")
     });
 
@@ -868,7 +883,7 @@ fn clean_file_edit_renders_live_diff_and_promotes_to_git_changes_on_save(
             vec![buf],
             vec![ex],
         );
-        app.manually_opened_files.insert("clean.rs".to_string());
+        app.files.manually_opened.insert("clean.rs".to_string());
         app.refresh_display_map(cx);
         app.ensure_editor_panel_visible(cx);
         app
@@ -879,7 +894,7 @@ fn clean_file_edit_renders_live_diff_and_promotes_to_git_changes_on_save(
         PanelId::ALL
             .into_iter()
             .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
-            .and_then(|id| app.editor_panels[id.index()].clone())
+            .and_then(|id| app.slots[id.index()].editor.clone())
             .expect("editor panel")
     });
 
@@ -934,10 +949,10 @@ fn clean_file_edit_renders_live_diff_and_promotes_to_git_changes_on_save(
     cx.run_until_parked();
 
     app.read_with(cx, |app, _| {
-        assert_eq!(app.git_files.len(), 1);
-        assert_eq!(app.git_files[0].path, "clean.rs");
-        assert_eq!(app.git_files[0].additions, 1);
-        assert_eq!(app.git_files[0].deletions, 1);
+        assert_eq!(app.changes.git_files.len(), 1);
+        assert_eq!(app.changes.git_files[0].path, "clean.rs");
+        assert_eq!(app.changes.git_files[0].additions, 1);
+        assert_eq!(app.changes.git_files[0].deletions, 1);
         assert_eq!(
             app.multi_buffer.excerpts[0].file_status,
             FileDiffStatus::Modified
@@ -956,14 +971,14 @@ fn clean_file_edit_renders_live_diff_and_promotes_to_git_changes_on_save(
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
         assert!(app.multi_buffer.excerpts[0].hunk.is_none());
-        assert_eq!(app.git_files[0].additions, 0);
-        assert_eq!(app.git_files[0].deletions, 0);
+        assert_eq!(app.changes.git_files[0].additions, 0);
+        assert_eq!(app.changes.git_files[0].deletions, 0);
     });
     cx.simulate_keystrokes("cmd-s");
     cx.run_until_parked();
 
     app.read_with(cx, |app, _| {
-        assert_eq!(app.git_files.len(), 0);
+        assert_eq!(app.changes.git_files.len(), 0);
         assert_eq!(
             app.multi_buffer.excerpts[0].file_status,
             FileDiffStatus::Unmodified
@@ -1003,7 +1018,7 @@ fn autosave_timer_flushes_dirty_buffer_after_600ms_and_updates_markdown_preview(
             vec![buf],
             vec![ex],
         );
-        app.manually_opened_files.insert("README.md".to_string());
+        app.files.manually_opened.insert("README.md".to_string());
         app.refresh_display_map(cx);
         app.ensure_editor_panel_visible(cx);
         app
@@ -1017,7 +1032,8 @@ fn autosave_timer_flushes_dirty_buffer_after_600ms_and_updates_markdown_preview(
             .expect("editor panel id")
     });
     let editor = app.read_with(cx, |app, _| {
-        app.editor_panels[editor_panel_id.index()]
+        app.slots[editor_panel_id.index()]
+            .editor
             .clone()
             .expect("editor")
     });
@@ -1038,7 +1054,7 @@ fn autosave_timer_flushes_dirty_buffer_after_600ms_and_updates_markdown_preview(
     });
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| {
-        app.markdown_previews[PanelId::Right.index()].is_some()
+        app.slots[PanelId::Right.index()].markdown_preview.is_some()
     }));
 
     let body_row = editor.read_with(cx, |v, _| {
@@ -1080,7 +1096,8 @@ fn autosave_timer_flushes_dirty_buffer_after_600ms_and_updates_markdown_preview(
     assert!(app.read_with(cx, |app, _| app.multi_buffer.undo_manager.can_undo()));
 
     let preview_view = app.read_with(cx, |app, _| {
-        app.markdown_previews[PanelId::Right.index()]
+        app.slots[PanelId::Right.index()]
+            .markdown_preview
             .as_ref()
             .expect("preview")
             .view
@@ -1123,7 +1140,7 @@ fn two_editor_panels_sync_edits_undo_and_selection_across_panels(cx: &mut gpui::
             vec![buf],
             vec![ex],
         );
-        app.manually_opened_files.insert("shared.rs".to_string());
+        app.files.manually_opened.insert("shared.rs".to_string());
         app.refresh_display_map(cx);
         app.workspace
             .select_content(PanelId::Center, PanelContent::Editor);
@@ -1137,18 +1154,20 @@ fn two_editor_panels_sync_edits_undo_and_selection_across_panels(cx: &mut gpui::
         }
         let center_editor = app.create_editor_entity(cx);
         let right_editor = app.create_editor_entity(cx);
-        app.editor_panels[PanelId::Center.index()] = Some(center_editor);
-        app.editor_panels[PanelId::Right.index()] = Some(right_editor);
+        app.slots[PanelId::Center.index()].editor = Some(center_editor);
+        app.slots[PanelId::Right.index()].editor = Some(right_editor);
         app
     });
     cx.run_until_parked();
 
     let (center_editor, right_editor) = app.read_with(cx, |app, _| {
         (
-            app.editor_panels[PanelId::Center.index()]
+            app.slots[PanelId::Center.index()]
+                .editor
                 .clone()
                 .expect("center editor"),
-            app.editor_panels[PanelId::Right.index()]
+            app.slots[PanelId::Right.index()]
+                .editor
                 .clone()
                 .expect("right editor"),
         )
@@ -1228,10 +1247,10 @@ fn branch_comparison_mode_blocks_editing_and_ignores_save(cx: &mut gpui::TestApp
             vec![buf],
             vec![ex],
         );
-        app.manually_opened_files.insert("branch.rs".to_string());
+        app.files.manually_opened.insert("branch.rs".to_string());
         app.refresh_display_map(cx);
         app.ensure_editor_panel_visible(cx);
-        app.comparison_target = ComparisonTarget::Branch("main".to_string());
+        app.branch_popover.comparison_target = ComparisonTarget::Branch("main".to_string());
         app.sync_editor_editability(cx);
         app
     });
@@ -1241,7 +1260,7 @@ fn branch_comparison_mode_blocks_editing_and_ignores_save(cx: &mut gpui::TestApp
         PanelId::ALL
             .into_iter()
             .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
-            .and_then(|id| app.editor_panels[id.index()].clone())
+            .and_then(|id| app.slots[id.index()].editor.clone())
             .expect("editor panel")
     });
 
@@ -1304,7 +1323,7 @@ fn bun_repo_typing_at_first_file_latency_repro(cx: &mut gpui::TestAppContext) {
         PanelId::ALL
             .into_iter()
             .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
-            .and_then(|id| app.editor_panels[id.index()].clone())
+            .and_then(|id| app.slots[id.index()].editor.clone())
             .expect("editor panel")
     });
 
@@ -1446,18 +1465,20 @@ fn two_editor_panels_sync_lazy_excerpt_expansion_across_panels(cx: &mut gpui::Te
         }
         let center_editor = app.create_editor_entity(cx);
         let right_editor = app.create_editor_entity(cx);
-        app.editor_panels[PanelId::Center.index()] = Some(center_editor);
-        app.editor_panels[PanelId::Right.index()] = Some(right_editor);
+        app.slots[PanelId::Center.index()].editor = Some(center_editor);
+        app.slots[PanelId::Right.index()].editor = Some(right_editor);
         app
     });
     cx.run_until_parked();
 
     let (center_editor, right_editor) = app.read_with(cx, |app, _| {
         (
-            app.editor_panels[PanelId::Center.index()]
+            app.slots[PanelId::Center.index()]
+                .editor
                 .clone()
                 .expect("center"),
-            app.editor_panels[PanelId::Right.index()]
+            app.slots[PanelId::Right.index()]
+                .editor
                 .clone()
                 .expect("right"),
         )

@@ -82,11 +82,11 @@ impl AeraApp {
         let buttons = PanelId::ALL.map(|id| self.render_panel_button(id, cx));
         let project_name = self.current_project_name();
         let has_branch =
-            self.repo_root.is_some() && !self.branch_metadata.current_branch.is_empty();
-        let branch_label = match &self.comparison_target {
-            ComparisonTarget::WorkingTree => self.branch_metadata.current_branch.clone(),
+            self.repo_root.is_some() && !self.branch_popover.metadata.current_branch.is_empty();
+        let branch_label = match &self.branch_popover.comparison_target {
+            ComparisonTarget::WorkingTree => self.branch_popover.metadata.current_branch.clone(),
             ComparisonTarget::Branch(target) => {
-                format!("{} → {target}", self.branch_metadata.current_branch)
+                format!("{} → {target}", self.branch_popover.metadata.current_branch)
             }
         };
 
@@ -127,7 +127,7 @@ impl AeraApp {
                             .h(px(26.0))
                             .px(px(6.0))
                             .rounded(px(7.0))
-                            .when(self.project_popover_open, |s| s.bg(theme.button_hover_bg()))
+                            .when(self.project_popover.open, |s| s.bg(theme.button_hover_bg()))
                             .flex()
                             .items_center()
                             .gap_1p5()
@@ -169,7 +169,7 @@ impl AeraApp {
                                 .h(px(26.0))
                                 .px(px(6.0))
                                 .rounded(px(7.0))
-                                .when(self.branch_popover_open, |s| s.bg(theme.button_hover_bg()))
+                                .when(self.branch_popover.open, |s| s.bg(theme.button_hover_bg()))
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
@@ -282,7 +282,7 @@ impl AeraApp {
                 Rc::clone(&on_event),
             );
             if state.content == Some(PanelContent::Agent)
-                && let Some(agent_panel) = &self.agent_panels[id.index()]
+                && let Some(agent_panel) = &self.slots[id.index()].agent
             {
                 let agent = agent_panel.read(cx);
                 panel = panel
@@ -302,9 +302,10 @@ impl AeraApp {
                     panel = panel.header_extra(selector);
                 }
             } else if state.content == Some(PanelContent::Editor)
-                && let Some(editor_panel) = &self.editor_panels[id.index()]
+                && let Some(editor_panel) = &self.slots[id.index()].editor
             {
-                if self.global_searches[id.index()]
+                if self.slots[id.index()]
+                    .global_search
                     .as_ref()
                     .is_some_and(|gs| gs.active)
                 {
@@ -313,7 +314,7 @@ impl AeraApp {
                         .hide_icon(true)
                         .header_extra(self.render_global_search_header_extra(id, cx))
                         .body(self.render_global_search_body(id, cx));
-                } else if let Some(preview) = &self.markdown_previews[id.index()] {
+                } else if let Some(preview) = &self.slots[id.index()].markdown_preview {
                     let preview_rel = preview.rel_path.clone();
                     let preview_view = preview.view.clone();
                     let app_close = cx.entity().clone();
@@ -352,12 +353,13 @@ impl AeraApp {
                         .header_extra(self.render_commit_header_extra(id, commit_diff, cx))
                         .body(commit_diff.view.clone());
                 } else {
-                    let editor_title =
-                        if self.git_files.is_empty() && !self.manually_opened_files.is_empty() {
-                            "Files"
-                        } else {
-                            "Uncommitted"
-                        };
+                    let editor_title = if self.changes.git_files.is_empty()
+                        && !self.files.manually_opened.is_empty()
+                    {
+                        "Files"
+                    } else {
+                        "Uncommitted"
+                    };
                     panel = panel
                         .title(editor_title)
                         .hide_icon(true)
@@ -388,7 +390,7 @@ impl AeraApp {
                     .header_extra(self.render_history_header_extra(id, cx))
                     .body(self.render_history_panel(id, &state.scroll_handle, cx));
             } else if state.content == Some(PanelContent::Terminal)
-                && let Some(terminal_panel) = &self.terminal_panels[id.index()]
+                && let Some(terminal_panel) = &self.slots[id.index()].terminal
             {
                 let header_extra = terminal_panel.update(cx, |tp, cx| tp.render_header_extra(cx));
                 panel = panel

@@ -5,7 +5,8 @@ impl AeraApp {
         let repo_name = self.current_project_name();
         let default_cwd = self.repo_root.clone().or_else(|| self.project_path.clone());
         let worktrees: Vec<WorktreeOption> = self
-            .branch_metadata
+            .branch_popover
+            .metadata
             .worktrees
             .iter()
             .map(|w| WorktreeOption {
@@ -27,14 +28,15 @@ impl AeraApp {
     }
 
     pub(super) fn toggle_branch_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.project_popover_open = false;
-        self.branch_popover_open = !self.branch_popover_open;
-        self.worktree_error = None;
-        if self.branch_popover_open {
-            self.new_worktree_open = false;
-            self.branch_filter_input
+        self.project_popover.open = false;
+        self.branch_popover.open = !self.branch_popover.open;
+        self.branch_popover.worktree_error = None;
+        if self.branch_popover.open {
+            self.branch_popover.new_worktree_open = false;
+            self.branch_popover
+                .filter_input
                 .update(cx, |input, cx| input.set_value("", cx));
-            let focus = self.branch_filter_input.read(cx).focus_handle(cx);
+            let focus = self.branch_popover.filter_input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
             if let Some(ref root) = self.repo_root {
                 let root_clone = root.clone();
@@ -48,7 +50,7 @@ impl AeraApp {
                         if app.repo_generation != generation {
                             return;
                         }
-                        app.branch_metadata = meta;
+                        app.branch_popover.metadata = meta;
                         cx.notify();
                     });
                 })
@@ -59,10 +61,10 @@ impl AeraApp {
     }
 
     pub(super) fn close_branch_popover(&mut self, cx: &mut Context<Self>) {
-        if self.branch_popover_open {
-            self.branch_popover_open = false;
-            self.new_worktree_open = false;
-            self.worktree_error = None;
+        if self.branch_popover.open {
+            self.branch_popover.open = false;
+            self.branch_popover.new_worktree_open = false;
+            self.branch_popover.worktree_error = None;
             cx.notify();
         }
     }
@@ -74,8 +76,8 @@ impl AeraApp {
     ) {
         self.flush_dirty_saves(cx);
         self.autosave_task = None;
-        self.comparison_target = target;
-        self.branch_popover_open = false;
+        self.branch_popover.comparison_target = target;
+        self.branch_popover.open = false;
         self.sync_editor_editability(cx);
         self.reload_repo(cx);
         cx.notify();
@@ -88,16 +90,18 @@ impl AeraApp {
         }
         self.flush_dirty_saves(cx);
         self.autosave_task = None;
-        self.branch_popover_open = false;
-        self.new_worktree_open = false;
-        self.worktree_error = None;
-        self.comparison_target = ComparisonTarget::WorkingTree;
+        self.branch_popover.open = false;
+        self.branch_popover.new_worktree_open = false;
+        self.branch_popover.worktree_error = None;
+        self.branch_popover.comparison_target = ComparisonTarget::WorkingTree;
         self.sync_editor_editability(cx);
-        self.changes_search_open = false;
-        self.changes_search_input
+        self.changes.search_open = false;
+        self.changes
+            .search_input
             .update(cx, |input, cx| input.set_value("", cx));
-        self.files_search_open = false;
-        self.files_search_input
+        self.files.search_open = false;
+        self.files
+            .search_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.file_context_menu = None;
         self.clear_all_markdown_previews();
@@ -108,7 +112,7 @@ impl AeraApp {
         self.history
             .search_input
             .update(cx, |input, cx| input.set_value("", cx));
-        self.manually_opened_files.clear();
+        self.files.manually_opened.clear();
         self.set_files_root(Some(resolved.clone()), cx);
 
         self.repo_root = Some(resolved.clone());
@@ -117,7 +121,7 @@ impl AeraApp {
         self.repo_watcher = None;
         self.watcher_task = None;
 
-        for terminal_panel in self.terminal_panels.iter().flatten() {
+        for terminal_panel in self.slots.iter().filter_map(|s| s.terminal.as_ref()) {
             let cwd = resolved.clone();
             terminal_panel.update(cx, |tp, _| tp.set_working_dir(cwd));
         }
@@ -137,7 +141,7 @@ impl AeraApp {
                 if app.repo_generation != generation {
                     return;
                 }
-                app.branch_metadata = meta;
+                app.branch_popover.metadata = meta;
                 app.sync_agent_store_worktrees(cx);
                 app.apply_repo_snapshot(snapshot, cx);
             });
@@ -165,17 +169,19 @@ impl AeraApp {
             return;
         };
         let branch = self
+            .branch_popover
             .new_worktree_branch_input
             .read(cx)
             .value()
             .trim()
             .to_string();
         if branch.is_empty() {
-            self.worktree_error = Some("Enter a branch name".to_string());
+            self.branch_popover.worktree_error = Some("Enter a branch name".to_string());
             cx.notify();
             return;
         }
         let base_raw = self
+            .branch_popover
             .new_worktree_base_input
             .read(cx)
             .value()
@@ -187,8 +193,8 @@ impl AeraApp {
             Some(base_raw)
         };
 
-        self.worktree_creating = true;
-        self.worktree_error = None;
+        self.branch_popover.worktree_creating = true;
+        self.branch_popover.worktree_error = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -197,17 +203,19 @@ impl AeraApp {
                 .spawn(async move { crate::git::create_worktree(&root, &branch, base.as_deref()) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.worktree_creating = false;
+                app.branch_popover.worktree_creating = false;
                 match res {
                     Ok(wt_path) => {
-                        app.new_worktree_branch_input
+                        app.branch_popover
+                            .new_worktree_branch_input
                             .update(cx, |input, cx| input.set_value("", cx));
-                        app.new_worktree_base_input
+                        app.branch_popover
+                            .new_worktree_base_input
                             .update(cx, |input, cx| input.set_value("", cx));
                         app.switch_to_worktree(wt_path, cx);
                     }
                     Err(err) => {
-                        app.worktree_error = Some(err);
+                        app.branch_popover.worktree_error = Some(err);
                         cx.notify();
                     }
                 }
@@ -223,7 +231,8 @@ impl AeraApp {
         let switching_away = std::fs::canonicalize(&root).ok().as_ref()
             == std::fs::canonicalize(&wt_path).ok().as_ref();
         let main_wt = self
-            .branch_metadata
+            .branch_popover
+            .metadata
             .worktrees
             .iter()
             .find(|w| w.is_main)
@@ -252,7 +261,7 @@ impl AeraApp {
                                 .spawn(async move { crate::git::load_branch_metadata(&cur_clone) })
                                 .await;
                             let _ = this.update(cx, |app, cx| {
-                                app.branch_metadata = meta;
+                                app.branch_popover.metadata = meta;
                                 cx.notify();
                             });
                         })
@@ -260,7 +269,7 @@ impl AeraApp {
                     }
                 }
                 Err(err) => {
-                    app.worktree_error = Some(err);
+                    app.branch_popover.worktree_error = Some(err);
                     cx.notify();
                 }
             });
@@ -276,7 +285,8 @@ impl AeraApp {
         let theme = self.theme;
         let border_color = theme.gutter_foreground.alpha(0.24);
         let query = self
-            .branch_filter_input
+            .branch_popover
+            .filter_input
             .read(cx)
             .value()
             .trim()
@@ -288,7 +298,8 @@ impl AeraApp {
             .and_then(|p| std::fs::canonicalize(p).ok());
 
         let worktrees: Vec<_> = self
-            .branch_metadata
+            .branch_popover
+            .metadata
             .worktrees
             .iter()
             .filter(|w| {
@@ -303,15 +314,18 @@ impl AeraApp {
             .collect();
 
         let branches: Vec<_> = self
-            .branch_metadata
+            .branch_popover
+            .metadata
             .local_branches
             .iter()
             .filter(|b| query.is_empty() || b.to_ascii_lowercase().contains(&query))
             .cloned()
             .collect();
 
-        let is_working_tree_target =
-            matches!(self.comparison_target, ComparisonTarget::WorkingTree);
+        let is_working_tree_target = matches!(
+            self.branch_popover.comparison_target,
+            ComparisonTarget::WorkingTree
+        );
 
         div()
             .id("branch-popover-backdrop")
@@ -363,7 +377,7 @@ impl AeraApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(self.branch_filter_input.clone()),
+                                    .child(self.branch_popover.filter_input.clone()),
                             ),
                     )
                     .child(
@@ -443,7 +457,7 @@ impl AeraApp {
                                     .w_full()
                                     .max_h(px(340.0))
                                     .overflow_y_scroll()
-                                    .track_scroll(&self.branch_scroll_handle)
+                                    .track_scroll(&self.branch_popover.scroll_handle)
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -473,11 +487,11 @@ impl AeraApp {
                                             .cursor(CursorStyle::PointingHand)
                                             .hover(|s| s.bg(theme.button_hover_bg()))
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.new_worktree_open = !this.new_worktree_open;
-                                                this.worktree_error = None;
-                                                if this.new_worktree_open {
+                                                this.branch_popover.new_worktree_open = !this.branch_popover.new_worktree_open;
+                                                this.branch_popover.worktree_error = None;
+                                                if this.branch_popover.new_worktree_open {
                                                     let focus = this
-                                                        .new_worktree_branch_input
+                                                        .branch_popover.new_worktree_branch_input
                                                         .read(cx)
                                                         .focus_handle(cx);
                                                     window.focus(&focus, cx);
@@ -498,7 +512,7 @@ impl AeraApp {
                                             ),
                                     ),
                             )
-                            .when(self.new_worktree_open, |card| {
+                            .when(self.branch_popover.new_worktree_open, |card| {
                                 card.child(
                                     div()
                                         .w_full()
@@ -521,7 +535,7 @@ impl AeraApp {
                                                 .border_color(border_color)
                                                 .flex()
                                                 .items_center()
-                                                .child(self.new_worktree_branch_input.clone()),
+                                                .child(self.branch_popover.new_worktree_branch_input.clone()),
                                         )
                                         .child(
                                             div()
@@ -533,9 +547,9 @@ impl AeraApp {
                                                 .border_color(border_color)
                                                 .flex()
                                                 .items_center()
-                                                .child(self.new_worktree_base_input.clone()),
+                                                .child(self.branch_popover.new_worktree_base_input.clone()),
                                         )
-                                        .when_some(self.worktree_error.clone(), |form, err| {
+                                        .when_some(self.branch_popover.worktree_error.clone(), |form, err| {
                                             form.child(
                                                 div()
                                                     .text_size(px(10.5))
@@ -560,8 +574,8 @@ impl AeraApp {
                                                         .cursor(CursorStyle::PointingHand)
                                                         .hover(|s| s.bg(theme.button_hover_bg()))
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.new_worktree_open = false;
-                                                            this.worktree_error = None;
+                                                            this.branch_popover.new_worktree_open = false;
+                                                            this.branch_popover.worktree_error = None;
                                                             cx.notify();
                                                         }))
                                                         .child("Cancel"),
@@ -581,11 +595,11 @@ impl AeraApp {
                                                         .cursor(CursorStyle::PointingHand)
                                                         .hover(|s| s.bg(theme.accent.alpha(0.32)))
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            if !this.worktree_creating {
+                                                            if !this.branch_popover.worktree_creating {
                                                                 this.create_new_worktree(cx);
                                                             }
                                                         }))
-                                                        .child(if self.worktree_creating {
+                                                        .child(if self.branch_popover.worktree_creating {
                                                             "Creating..."
                                                         } else {
                                                             "Create"
@@ -741,9 +755,9 @@ impl AeraApp {
                                     .children(branches.into_iter().enumerate().map(
                                         |(ix, branch)| {
                                             let is_current =
-                                                branch == self.branch_metadata.current_branch;
+                                                branch == self.branch_popover.metadata.current_branch;
                                             let is_selected_target = matches!(
-                                                &self.comparison_target,
+                                                &self.branch_popover.comparison_target,
                                                 ComparisonTarget::Branch(b) if b == &branch
                                             );
                                             let subtitle = if is_current {
@@ -845,7 +859,7 @@ impl AeraApp {
                             )
                             .child(OverlayScrollbar::scroll(
                                 "branch-popover-scrollbar",
-                                self.branch_scroll_handle.clone(),
+                                self.branch_popover.scroll_handle.clone(),
                                 theme.foreground.alpha(0.30).into(),
                             )),
                     ),

@@ -69,7 +69,7 @@ impl GlobalSearchState {
 
         let idx = panel_id.index();
         let sub_q = cx.observe(&query_input, move |this: &mut AeraApp, _, cx| {
-            let Some(gs) = this.global_searches[idx].as_mut() else {
+            let Some(gs) = this.slots[idx].global_search.as_mut() else {
                 return;
             };
             let text = gs.query_input.read(cx).value().to_string();
@@ -82,7 +82,7 @@ impl GlobalSearchState {
             }
         });
         let sub_inc = cx.observe(&include_input, move |this: &mut AeraApp, _, cx| {
-            let Some(gs) = this.global_searches[idx].as_mut() else {
+            let Some(gs) = this.slots[idx].global_search.as_mut() else {
                 return;
             };
             let text = gs.include_input.read(cx).value().to_string();
@@ -94,7 +94,7 @@ impl GlobalSearchState {
             }
         });
         let sub_exc = cx.observe(&exclude_input, move |this: &mut AeraApp, _, cx| {
-            let Some(gs) = this.global_searches[idx].as_mut() else {
+            let Some(gs) = this.slots[idx].global_search.as_mut() else {
                 return;
             };
             let text = gs.exclude_input.read(cx).value().to_string();
@@ -139,7 +139,7 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) -> PanelId {
         for id in PanelId::ALL {
-            if let Some(gs) = &self.global_searches[id.index()]
+            if let Some(gs) = &self.slots[id.index()].global_search
                 && gs.active
                 && (gs.query_input.focus_handle(cx).is_focused(window)
                     || gs.include_input.focus_handle(cx).is_focused(window)
@@ -148,14 +148,14 @@ impl AeraApp {
             {
                 return id;
             }
-            if let Some(preview) = &self.markdown_previews[id.index()]
+            if let Some(preview) = &self.slots[id.index()].markdown_preview
                 && self.workspace.panel(id).visible
                 && self.workspace.panel(id).content == Some(PanelContent::Editor)
                 && preview.view.read(cx).is_focused(window)
             {
                 return id;
             }
-            if let Some(editor) = &self.editor_panels[id.index()]
+            if let Some(editor) = &self.slots[id.index()].editor
                 && self.workspace.panel(id).visible
                 && self.workspace.panel(id).content == Some(PanelContent::Editor)
                 && editor.focus_handle(cx).is_focused(window)
@@ -168,7 +168,8 @@ impl AeraApp {
 
     pub(crate) fn toggle_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel_id = self.focused_or_first_editor_panel(window, cx);
-        let is_query_focused = self.global_searches[panel_id.index()]
+        let is_query_focused = self.slots[panel_id.index()]
+            .global_search
             .as_ref()
             .is_some_and(|gs| gs.active && gs.query_input.focus_handle(cx).is_focused(window));
         if is_query_focused {
@@ -194,7 +195,8 @@ impl AeraApp {
             self.ensure_editor_panel_visible(cx)
         };
 
-        let selected = self.editor_panels[panel_id.index()]
+        let selected = self.slots[panel_id.index()]
+            .editor
             .as_ref()
             .and_then(|panel| {
                 let text = panel.read(cx).selected_text();
@@ -207,12 +209,12 @@ impl AeraApp {
             });
 
         let idx = panel_id.index();
-        if self.global_searches[idx].is_none() {
+        if self.slots[idx].global_search.is_none() {
             let state = GlobalSearchState::new(panel_id, self.multibuffer_theme.clone(), cx);
-            self.global_searches[idx] = Some(state);
+            self.slots[idx].global_search = Some(state);
         }
 
-        let Some(gs) = self.global_searches[idx].as_mut() else {
+        let Some(gs) = self.slots[idx].global_search.as_mut() else {
             return;
         };
         gs.active = true;
@@ -240,7 +242,7 @@ impl AeraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(gs) = self.global_searches[panel_id.index()].as_mut() {
+        if let Some(gs) = self.slots[panel_id.index()].global_search.as_mut() {
             gs.active = false;
             gs.is_searching = false;
             gs.search_seq = gs.search_seq.wrapping_add(1);
@@ -276,7 +278,7 @@ impl AeraApp {
             return;
         };
         let idx = panel_id.index();
-        let Some(gs) = self.global_searches[idx].as_mut() else {
+        let Some(gs) = self.slots[idx].global_search.as_mut() else {
             return;
         };
         if !gs.active || gs.query.is_empty() || gs.is_searching {
@@ -296,7 +298,7 @@ impl AeraApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                let Some(gs) = app.global_searches[idx].as_mut() else {
+                let Some(gs) = app.slots[idx].global_search.as_mut() else {
                     return;
                 };
                 if gs.search_seq != seq || !gs.active {
@@ -314,7 +316,7 @@ impl AeraApp {
                 cx.notify();
             });
         });
-        if let Some(gs) = self.global_searches[idx].as_mut() {
+        if let Some(gs) = self.slots[idx].global_search.as_mut() {
             gs.search_task = Some(task);
         }
     }
@@ -327,7 +329,7 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         let idx = panel_id.index();
-        let Some(gs) = self.global_searches[idx].as_mut() else {
+        let Some(gs) = self.slots[idx].global_search.as_mut() else {
             return;
         };
         gs.search_seq = gs.search_seq.wrapping_add(1);
@@ -355,7 +357,7 @@ impl AeraApp {
             return;
         };
 
-        let Some(gs) = self.global_searches[idx].as_mut() else {
+        let Some(gs) = self.slots[idx].global_search.as_mut() else {
             return;
         };
         let query = gs.query.clone();
@@ -376,7 +378,7 @@ impl AeraApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                let Some(gs) = app.global_searches[idx].as_mut() else {
+                let Some(gs) = app.slots[idx].global_search.as_mut() else {
                     return;
                 };
                 if gs.search_seq != seq || !gs.active {
@@ -397,7 +399,7 @@ impl AeraApp {
                 cx.notify();
             });
         });
-        if let Some(gs) = self.global_searches[idx].as_mut() {
+        if let Some(gs) = self.slots[idx].global_search.as_mut() {
             gs.search_task = Some(task);
         }
     }
@@ -408,7 +410,7 @@ impl AeraApp {
         forward: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(gs) = self.global_searches[panel_id.index()].as_ref() else {
+        let Some(gs) = self.slots[panel_id.index()].global_search.as_ref() else {
             return;
         };
         if gs.query.is_empty() {
@@ -429,7 +431,7 @@ impl AeraApp {
     ) -> impl IntoElement {
         let theme = self.theme;
         let idx = panel_id.index();
-        let Some(gs) = self.global_searches[idx].as_ref() else {
+        let Some(gs) = self.slots[idx].global_search.as_ref() else {
             return div().into_any_element();
         };
         let (total, current) = gs.view.read(cx).search_match_status();
@@ -514,13 +516,13 @@ impl AeraApp {
             .items_center()
             .gap(px(6.0))
             .capture_action(cx.listener(move |this, _: &Up, _, cx| {
-                if let Some(gs) = &this.global_searches[idx] {
+                if let Some(gs) = &this.slots[idx].global_search {
                     gs.view.update(cx, |v, cx| v.step_search_match(false, cx));
                 }
                 cx.stop_propagation();
             }))
             .capture_action(cx.listener(move |this, _: &Down, _, cx| {
-                if let Some(gs) = &this.global_searches[idx] {
+                if let Some(gs) = &this.slots[idx].global_search {
                     gs.view.update(cx, |v, cx| v.step_search_match(true, cx));
                 }
                 cx.stop_propagation();
@@ -538,7 +540,7 @@ impl AeraApp {
                     this.close_global_search(panel_id, window, cx);
                     cx.stop_propagation();
                 } else if ev.keystroke.modifiers.platform && ev.keystroke.key == "g" {
-                    if let Some(gs) = &this.global_searches[idx] {
+                    if let Some(gs) = &this.slots[idx].global_search {
                         gs.view.update(cx, |v, cx| {
                             v.step_search_match(!ev.keystroke.modifiers.shift, cx);
                         });
@@ -570,7 +572,7 @@ impl AeraApp {
                         toggle_btn("gs-case", "Aa", gs.query.case_sensitive).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                if let Some(gs) = this.global_searches[idx].as_mut() {
+                                if let Some(gs) = this.slots[idx].global_search.as_mut() {
                                     gs.query.case_sensitive = !gs.query.case_sensitive;
                                 }
                                 this.trigger_global_search(panel_id, 0, cx);
@@ -581,7 +583,7 @@ impl AeraApp {
                         toggle_btn("gs-word", "ab", gs.query.whole_word).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                if let Some(gs) = this.global_searches[idx].as_mut() {
+                                if let Some(gs) = this.slots[idx].global_search.as_mut() {
                                     gs.query.whole_word = !gs.query.whole_word;
                                 }
                                 this.trigger_global_search(panel_id, 0, cx);
@@ -592,7 +594,7 @@ impl AeraApp {
                         toggle_btn("gs-regex", ".*", gs.query.is_regex).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                if let Some(gs) = this.global_searches[idx].as_mut() {
+                                if let Some(gs) = this.slots[idx].global_search.as_mut() {
                                     gs.query.is_regex = !gs.query.is_regex;
                                 }
                                 this.trigger_global_search(panel_id, 0, cx);
@@ -603,7 +605,7 @@ impl AeraApp {
                         toggle_btn("gs-filters", "Files", gs.show_filters).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                if let Some(gs) = this.global_searches[idx].as_mut() {
+                                if let Some(gs) = this.slots[idx].global_search.as_mut() {
                                     gs.show_filters = !gs.show_filters;
                                 }
                                 cx.notify();
@@ -625,7 +627,7 @@ impl AeraApp {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        if let Some(gs) = &this.global_searches[idx] {
+                        if let Some(gs) = &this.slots[idx].global_search {
                             gs.view.update(cx, |v, cx| v.step_search_match(false, cx));
                         }
                     }),
@@ -635,7 +637,7 @@ impl AeraApp {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        if let Some(gs) = &this.global_searches[idx] {
+                        if let Some(gs) = &this.slots[idx].global_search {
                             gs.view.update(cx, |v, cx| v.step_search_match(true, cx));
                         }
                     }),
@@ -654,7 +656,8 @@ impl AeraApp {
                             collapse_color,
                             theme,
                             cx.listener(move |this, _, _, cx| {
-                                if this.global_searches[idx]
+                                if this.slots[idx]
+                                    .global_search
                                     .as_ref()
                                     .is_some_and(|gs| gs.total_files_matched > 0)
                                 {
@@ -700,7 +703,7 @@ impl AeraApp {
         _cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
-        let Some(gs) = self.global_searches[panel_id.index()].as_ref() else {
+        let Some(gs) = self.slots[panel_id.index()].global_search.as_ref() else {
             return div().into_any_element();
         };
 

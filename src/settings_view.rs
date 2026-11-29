@@ -25,7 +25,7 @@ impl AeraApp {
     ) -> impl IntoElement {
         let theme = self.theme;
         let is_default = self.settings == AppSettings::default();
-        let search_color = if self.settings_search_open {
+        let search_color = if self.settings_ui.search_open {
             theme.accent
         } else {
             theme.gutter_foreground
@@ -77,11 +77,11 @@ impl AeraApp {
     ) -> impl IntoElement {
         let theme = self.theme;
         let border_color = theme.gutter_foreground.alpha(0.22);
-        let query = self.settings_search_input.read(cx).value().to_string();
+        let query = self.settings_ui.search_input.read(cx).value().to_string();
         let trimmed_query = query.trim();
         let filtered = filter_settings(trimmed_query);
 
-        let search_bar = self.settings_search_open.then(|| {
+        let search_bar = self.settings_ui.search_open.then(|| {
             div()
                 .w_full()
                 .px_2()
@@ -106,7 +106,7 @@ impl AeraApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(self.settings_search_input.clone()),
+                                .child(self.settings_ui.search_input.clone()),
                         )
                         .child(
                             IconButton::new(
@@ -208,18 +208,18 @@ impl AeraApp {
                         .id(("settings-scroll", panel_id.index()))
                         .size_full()
                         .overflow_y_scroll()
-                        .track_scroll(&self.settings_scroll_handle)
+                        .track_scroll(&self.settings_ui.scroll_handle)
                         .child(list),
                 )
                 .child(OverlayScrollbar::scroll(
                     ("settings-scrollbar", panel_id.index()),
-                    self.settings_scroll_handle.clone(),
+                    self.settings_ui.scroll_handle.clone(),
                     theme.foreground.alpha(0.30).into(),
                 ))
                 .into_any_element()
         };
 
-        let status_banner = self.settings_status.as_ref().map(|status| {
+        let status_banner = self.settings_ui.status.as_ref().map(|status| {
             let (bg, border, fg) = if status.is_error {
                 (
                     theme.diff_deleted_background,
@@ -583,7 +583,7 @@ impl AeraApp {
         let current = self.settings.resolved_theme();
         let filtered_themes = filter_themes(query);
         let narrowed_by_search = !query.is_empty() && filtered_themes.len() < Theme::ALL.len();
-        let expanded = self.settings_theme_picker_open || narrowed_by_search;
+        let expanded = self.settings_ui.theme_picker_open || narrowed_by_search;
 
         let summary_row = div()
             .id(("settings-theme-toggle", panel_id.index()))
@@ -601,7 +601,7 @@ impl AeraApp {
             .cursor(CursorStyle::PointingHand)
             .hover(|s| s.bg(theme.button_hover_bg()))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.settings_theme_picker_open = !this.settings_theme_picker_open;
+                this.settings_ui.theme_picker_open = !this.settings_ui.theme_picker_open;
                 cx.notify();
             }))
             .child(
@@ -657,9 +657,9 @@ impl AeraApp {
                 .w_full()
                 .max_h(px(240.0))
                 .overflow_y_scroll()
-                .track_scroll(&self.settings_theme_scroll_handle)
+                .track_scroll(&self.settings_ui.theme_scroll_handle)
                 .on_scroll(cx.listener(|this, _, _, cx| {
-                    if f32::from(this.settings_theme_scroll_handle.max_offset().y) > 0.5 {
+                    if f32::from(this.settings_ui.theme_scroll_handle.max_offset().y) > 0.5 {
                         cx.stop_propagation();
                     }
                 }))
@@ -730,7 +730,7 @@ impl AeraApp {
                         ),
                 );
             }
-            let theme_scroll_handle = self.settings_theme_scroll_handle.clone();
+            let theme_scroll_handle = self.settings_ui.theme_scroll_handle.clone();
             container = container.child(
                 div()
                     .relative()
@@ -1066,7 +1066,8 @@ impl AeraApp {
         let theme = self.theme;
         let border_color = theme.gutter_foreground.alpha(0.22);
         let pending_value = self
-            .settings_shell_input
+            .settings_ui
+            .shell_input
             .read(cx)
             .value()
             .trim()
@@ -1092,7 +1093,7 @@ impl AeraApp {
                     .border_color(border_color)
                     .flex()
                     .items_center()
-                    .child(self.settings_shell_input.clone()),
+                    .child(self.settings_ui.shell_input.clone()),
             )
             .when(is_dirty, |row| {
                 row.child(

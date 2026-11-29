@@ -17,10 +17,10 @@ impl AeraApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_search_open
+        if self.settings_ui.search_open
             && let Some(window) = window
         {
-            let focus = self.settings_search_input.read(cx).focus_handle(cx);
+            let focus = self.settings_ui.search_input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         }
     }
@@ -50,7 +50,7 @@ impl AeraApp {
         if let Some(id) = self.settings_panel_slot() {
             if self.workspace.panel(id).visible {
                 if let Some((ret_id, prev_content, prev_visible)) =
-                    self.settings_return_state.take()
+                    self.settings_ui.return_state.take()
                     && ret_id == id
                 {
                     match prev_content {
@@ -99,7 +99,7 @@ impl AeraApp {
             .unwrap_or(PanelId::Center);
 
         let prev_panel = self.workspace.panel(slot);
-        self.settings_return_state = Some((slot, prev_panel.content, prev_panel.visible));
+        self.settings_ui.return_state = Some((slot, prev_panel.content, prev_panel.visible));
         self.workspace.select_content(slot, PanelContent::Settings);
         if !self.workspace.panel(slot).visible {
             self.workspace.toggle(slot);
@@ -133,13 +133,17 @@ impl AeraApp {
             self.settings.editor_font_size,
         ));
         self.markdown_preview_theme = preview_theme.clone();
-        for preview in self.markdown_previews.iter().flatten() {
+        for preview in self
+            .slots
+            .iter()
+            .filter_map(|s| s.markdown_preview.as_ref())
+        {
             preview
                 .view
                 .update(cx, |view, cx| view.set_theme(preview_theme.clone(), cx));
         }
 
-        for editor in self.editor_panels.iter().flatten() {
+        for editor in self.slots.iter().filter_map(|s| s.editor.as_ref()) {
             editor.update(cx, |view, cx| view.set_theme(mb_theme.clone(), cx));
         }
         if let Some(review) = &self.review_state {
@@ -152,7 +156,7 @@ impl AeraApp {
                 .view
                 .update(cx, |view, cx| view.set_theme(mb_theme.clone(), cx));
         }
-        for gs in self.global_searches.iter().flatten() {
+        for gs in self.slots.iter().filter_map(|s| s.global_search.as_ref()) {
             gs.view
                 .update(cx, |view, cx| view.set_theme(mb_theme.clone(), cx));
         }
@@ -173,7 +177,7 @@ impl AeraApp {
         let term_mode: aera_terminal::TerminalDisplayMode =
             self.settings.terminal_default_mode.into();
         let term_shell = self.settings.terminal_shell_override();
-        for terminal in self.terminal_panels.iter().flatten() {
+        for terminal in self.slots.iter().filter_map(|s| s.terminal.as_ref()) {
             terminal.update(cx, |tp, cx| {
                 tp.set_theme(term_theme, cx);
                 tp.set_font_size(term_font_size, cx);
@@ -188,12 +192,13 @@ impl AeraApp {
     }
 
     pub(crate) fn toggle_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_search_open = !self.settings_search_open;
-        if self.settings_search_open {
-            let focus = self.settings_search_input.read(cx).focus_handle(cx);
+        self.settings_ui.search_open = !self.settings_ui.search_open;
+        if self.settings_ui.search_open {
+            let focus = self.settings_ui.search_input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         } else {
-            self.settings_search_input
+            self.settings_ui
+                .search_input
                 .update(cx, |input, cx| input.set_value("", cx));
         }
         cx.notify();
@@ -204,7 +209,8 @@ impl AeraApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.settings_search_input
+        self.settings_ui
+            .search_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.focus_settings_search(window, cx);
         cx.notify();
@@ -213,8 +219,9 @@ impl AeraApp {
     pub(crate) fn reset_all_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = AppSettings::default();
         self.settings.save();
-        self.settings_status = None;
-        self.settings_shell_input
+        self.settings_ui.status = None;
+        self.settings_ui
+            .shell_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.agent_store.update(cx, |store, cx| {
             store.set_avatar_size(aera_agent_chat::avatar_settings::DEFAULT_AVATAR_SIZE, cx);
@@ -223,7 +230,7 @@ impl AeraApp {
     }
 
     pub(crate) fn clear_settings_status(&mut self, cx: &mut Context<Self>) {
-        self.settings_status = None;
+        self.settings_ui.status = None;
         cx.notify();
     }
 
@@ -263,7 +270,7 @@ impl AeraApp {
                 .and_then(|n| n.to_str())
                 .map_or_else(|| path.display().to_string(), ToString::to_string);
             let _ = this.update(cx, |app, cx| {
-                app.settings_status = Some(match result {
+                app.settings_ui.status = Some(match result {
                     Ok(()) => SettingsStatusMessage {
                         text: format!("Exported settings to {file_label}"),
                         is_error: false,
@@ -280,7 +287,7 @@ impl AeraApp {
     }
 
     pub(crate) fn import_settings_yaml(&mut self, cx: &mut Context<Self>) {
-        self.settings_status = None;
+        self.settings_ui.status = None;
         cx.notify();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -306,7 +313,7 @@ impl AeraApp {
                 Ok(raw) => match AppSettings::from_yaml(&raw) {
                     Ok(bundle) => app.apply_imported_yaml_bundle(bundle, &path, cx),
                     Err(err) => {
-                        app.settings_status = Some(SettingsStatusMessage {
+                        app.settings_ui.status = Some(SettingsStatusMessage {
                             text: format!("Invalid YAML: {err}"),
                             is_error: true,
                         });
@@ -314,7 +321,7 @@ impl AeraApp {
                     }
                 },
                 Err(err) => {
-                    app.settings_status = Some(SettingsStatusMessage {
+                    app.settings_ui.status = Some(SettingsStatusMessage {
                         text: format!("Failed to read file: {err}"),
                         is_error: true,
                     });
@@ -334,7 +341,8 @@ impl AeraApp {
         self.settings = bundle.settings.clamped();
         self.settings.save();
         let shell = self.settings.terminal_shell.clone();
-        self.settings_shell_input
+        self.settings_ui
+            .shell_input
             .update(cx, |input, cx| input.set_value(shell, cx));
         if let Some(avatar_size) = bundle.agent_avatar_size {
             self.agent_store.update(cx, |store, cx| {
@@ -345,7 +353,7 @@ impl AeraApp {
             .file_name()
             .and_then(|n| n.to_str())
             .map_or_else(|| source_path.display().to_string(), ToString::to_string);
-        self.settings_status = Some(SettingsStatusMessage {
+        self.settings_ui.status = Some(SettingsStatusMessage {
             text: format!("Imported settings from {file_label}"),
             is_error: false,
         });
@@ -391,18 +399,21 @@ impl AeraApp {
 
     pub(crate) fn apply_terminal_shell_from_input(&mut self, cx: &mut Context<Self>) {
         let raw = self
-            .settings_shell_input
+            .settings_ui
+            .shell_input
             .read(cx)
             .value()
             .trim()
             .to_string();
-        self.settings_shell_input
+        self.settings_ui
+            .shell_input
             .update(cx, |input, cx| input.set_value(raw.clone(), cx));
         self.update_settings(cx, |s| s.terminal_shell = raw);
     }
 
     pub(crate) fn reset_terminal_shell(&mut self, cx: &mut Context<Self>) {
-        self.settings_shell_input
+        self.settings_ui
+            .shell_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.update_settings(cx, |s| s.terminal_shell.clear());
     }

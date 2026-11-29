@@ -2,15 +2,16 @@ use super::*;
 
 impl AeraApp {
     pub(super) fn toggle_files_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.files_search_open = !self.files_search_open;
-        if self.files_search_open {
-            let focus = self.files_search_input.read(cx).focus_handle(cx);
+        self.files.search_open = !self.files.search_open;
+        if self.files.search_open {
+            let focus = self.files.search_input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         } else {
-            self.files_search_task = None;
-            self.files_search_input
+            self.files.search_task = None;
+            self.files
+                .search_input
                 .update(cx, |input, cx| input.set_value("", cx));
-            let _ = self.files_tree.set_search_query("");
+            let _ = self.files.tree.set_search_query("");
         }
         cx.notify();
     }
@@ -19,15 +20,15 @@ impl AeraApp {
         if dirs.is_empty() {
             return;
         }
-        let root_gen = self.files_tree.root_generation();
-        let root_dir = self.files_tree.root_dir().map(Path::to_path_buf);
+        let root_gen = self.files.tree.root_generation();
+        let root_dir = self.files.tree.root_dir().map(Path::to_path_buf);
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move { load_directories_batch(dirs, root_dir.as_deref()) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.files_tree.apply_loaded_dirs(root_gen, loaded);
+                app.files.tree.apply_loaded_dirs(root_gen, loaded);
                 cx.notify();
             });
         })
@@ -35,8 +36,8 @@ impl AeraApp {
     }
 
     pub(super) fn set_files_root(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.files_search_task = None;
-        if let Some(root_to_load) = self.files_tree.set_root(dir) {
+        self.files.search_task = None;
+        if let Some(root_to_load) = self.files.tree.set_root(dir) {
             self.spawn_load_file_dirs(vec![root_to_load], cx);
         } else {
             cx.notify();
@@ -44,21 +45,21 @@ impl AeraApp {
     }
 
     pub(super) fn toggle_files_dir(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if let Some(dir_to_load) = self.files_tree.toggle_expand(path) {
+        if let Some(dir_to_load) = self.files.tree.toggle_expand(path) {
             self.spawn_load_file_dirs(vec![dir_to_load], cx);
         }
         cx.notify();
     }
 
     pub(super) fn reload_files_tree(&mut self, ensure_root_expanded: bool, cx: &mut Context<Self>) {
-        let dirs = self.files_tree.prepare_reload(ensure_root_expanded);
+        let dirs = self.files.tree.prepare_reload(ensure_root_expanded);
         self.spawn_load_file_dirs(dirs, cx);
 
-        let query = self.files_tree.search_query().to_string();
+        let query = self.files.tree.search_query().to_string();
         if !query.trim().is_empty() {
-            let _ = self.files_tree.set_search_query("");
-            if let Some(req) = self.files_tree.set_search_query(&query) {
-                let root_gen = self.files_tree.root_generation();
+            let _ = self.files.tree.set_search_query("");
+            if let Some(req) = self.files.tree.set_search_query(&query) {
+                let root_gen = self.files.tree.root_generation();
                 self.spawn_files_search(root_gen, req, false, cx);
             }
         }
@@ -66,12 +67,12 @@ impl AeraApp {
     }
 
     pub(super) fn update_files_search_query(&mut self, query: &str, cx: &mut Context<Self>) {
-        if let Some(req) = self.files_tree.set_search_query(query) {
-            let root_gen = self.files_tree.root_generation();
+        if let Some(req) = self.files.tree.set_search_query(query) {
+            let root_gen = self.files.tree.root_generation();
             cx.notify();
             self.spawn_files_search(root_gen, req, true, cx);
         } else {
-            self.files_search_task = None;
+            self.files.search_task = None;
             cx.notify();
         }
     }
@@ -83,7 +84,7 @@ impl AeraApp {
         debounce: bool,
         cx: &mut Context<Self>,
     ) {
-        self.files_search_task = Some(cx.spawn(async move |this, cx| {
+        self.files.search_task = Some(cx.spawn(async move |this, cx| {
             if debounce {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(50))
@@ -97,7 +98,8 @@ impl AeraApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.files_tree
+                app.files
+                    .tree
                     .apply_search_result(root_gen, search_gen, result);
                 cx.notify();
             });
@@ -132,9 +134,9 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
-        let root_label = self.files_tree.root_name().unwrap_or("").to_string();
-        let can_collapse = self.files_tree.can_collapse_all();
-        let search_color = if self.files_search_open {
+        let root_label = self.files.tree.root_name().unwrap_or("").to_string();
+        let can_collapse = self.files.tree.can_collapse_all();
+        let search_color = if self.files.search_open {
             theme.accent
         } else {
             theme.gutter_foreground
@@ -172,7 +174,7 @@ impl AeraApp {
                                 theme.gutter_foreground,
                                 theme,
                                 cx.listener(|this, _, _, cx| {
-                                    this.files_tree.collapse_all();
+                                    this.files.tree.collapse_all();
                                     cx.notify();
                                 }),
                             )
@@ -243,7 +245,7 @@ impl AeraApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(self.files_search_input.clone()),
+                            .child(self.files.search_input.clone()),
                     )
                     .child(
                         IconButton::new(
@@ -270,18 +272,20 @@ impl AeraApp {
     ) -> impl IntoElement {
         let theme = self.theme;
         let search_bar = self
-            .files_search_open
+            .files
+            .search_open
             .then(|| self.render_files_search_bar(panel_id, cx));
-        let visible_rows = self.files_tree.visible_rows().to_vec();
-        let is_searching = !self.files_tree.search_query().trim().is_empty();
+        let visible_rows = self.files.tree.visible_rows().to_vec();
+        let is_searching = !self.files.tree.search_query().trim().is_empty();
 
         let list_body = if visible_rows.is_empty() {
-            render_files_empty_state(self.files_tree.root_dir().is_none(), is_searching, theme)
+            render_files_empty_state(self.files.tree.root_dir().is_none(), is_searching, theme)
         } else {
             let count = visible_rows.len();
             let app_entity = cx.entity().clone();
             let scroll_for_canvas = scroll_handle.clone();
             let git_status_map: HashMap<String, GitChangeStatus> = self
+                .changes
                 .git_files
                 .iter()
                 .map(|f| (f.path.clone(), f.status))
@@ -298,10 +302,10 @@ impl AeraApp {
                     self.workspace.panel(id).visible
                         && self.workspace.panel(id).content == Some(PanelContent::Editor)
                 })
-                .filter_map(|id| self.markdown_previews[id.index()].as_ref())
+                .filter_map(|id| self.slots[id.index()].markdown_preview.as_ref())
                 .map(|p| p.rel_path.clone())
                 .collect();
-            let selected_file_path = self.files_tree.selected_file_path.clone();
+            let selected_file_path = self.files.tree.selected_file_path.clone();
             let repo_root = self.repo_root.clone();
 
             div()
