@@ -59,7 +59,7 @@ use crate::settings::{
     TerminalModeSetting, YamlSettingsBundle, chat_theme_from, markdown_preview_theme_from,
     multibuffer_theme_from,
 };
-use crate::storage::{AgentSessionDb, Database, default_db_path};
+use crate::storage::{AppDatabase, StartupSnapshot};
 use crate::theme::Theme;
 use crate::watcher::{RepoWatchEvent, RepoWatcher, SingleFileWatcher};
 use crate::widgets::{ActionChip, IconButton};
@@ -298,6 +298,7 @@ pub(crate) struct FilesPanelState {
 
 pub struct AeraApp {
     pub(crate) focus_handle: FocusHandle,
+    db: Option<AppDatabase>,
     pub(crate) workspace: Workspace,
     pub(crate) theme: &'static Theme,
     pub(crate) settings: AppSettings,
@@ -351,21 +352,18 @@ mod tests;
 mod toolbar;
 
 impl AeraApp {
-    pub fn new(window: &mut gpui::Window, cx: &mut Context<Self>) -> Self {
-        let db = default_db_path().and_then(|path| Database::open(&path).ok());
-        let initial_settings = db
-            .as_ref()
-            .and_then(|db| db.load_agent_settings().ok())
-            .unwrap_or_default();
-        let mut recent_projects = db
-            .as_ref()
-            .and_then(|db| db.load_recent_projects().ok())
-            .unwrap_or_default();
-        let settings = AppSettings::load_or_default();
+    pub fn new(
+        db: Option<AppDatabase>,
+        startup: StartupSnapshot,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_settings = startup.agent_settings;
+        let mut recent_projects = startup.recent_projects;
+        let settings = AppSettings::from_json_str(startup.app_settings_json.as_deref());
         let saved_current = if settings.restore_last_project {
-            db.as_ref()
-                .and_then(|db| db.load_current_project().ok())
-                .flatten()
+            startup
+                .current_project
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
         } else {
@@ -379,16 +377,14 @@ impl AeraApp {
             recent_projects.truncate(20);
         }
 
-        let session_db = default_db_path().and_then(|p| AgentSessionDb::open(&p).ok());
-        let session_db_for_store = session_db.clone();
+        let db_for_agent_setting = db.clone();
+        let session_db_for_store = db.clone();
         let agent_store = cx.new(|cx| {
             let mut store = AgentSessionStore::new_with_settings(
                 initial_settings,
-                |key, value| {
-                    if let Some(path) = default_db_path()
-                        && let Ok(mut db) = Database::open(&path)
-                    {
-                        let _ = db.save_agent_setting(key, value);
+                move |key, value| {
+                    if let Some(db) = db_for_agent_setting.as_ref() {
+                        db.save_agent_setting(key.to_string(), value.to_string());
                     }
                 },
                 cx,
@@ -631,7 +627,8 @@ impl AeraApp {
         })
         .detach();
 
-        let window_bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+        let db_for_bounds = db.clone();
+        let window_bounds_sub = cx.observe_window_bounds(window, move |this, window, cx| {
             if window.is_fullscreen() || !this.settings.remember_window_bounds {
                 return;
             }
@@ -642,14 +639,13 @@ impl AeraApp {
                 width: f32::from(b.size.width),
                 height: f32::from(b.size.height),
             };
+            let db = db_for_bounds.clone();
             this.window_bounds_task = Some(cx.spawn(async move |_, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(250))
                     .await;
-                if let Some(path) = default_db_path()
-                    && let Ok(mut db) = Database::open(&path)
-                {
-                    let _ = db.save_window_bounds(saved);
+                if let Some(db) = db {
+                    db.save_window_bounds(saved);
                 }
             }));
         });
@@ -657,9 +653,11 @@ impl AeraApp {
         let mut history = HistoryState::new(history_search_input);
         history.graph_visible = settings.history_show_graph;
 
+        let db_for_quit = db.clone();
         let mut app = Self {
             focus_handle: cx.focus_handle(),
-            workspace: Workspace::load_or_default(),
+            db: db.clone(),
+            workspace: Workspace::from_startup(startup.panels, db),
             theme,
             settings,
             settings_ui: SettingsUiState {
@@ -736,7 +734,7 @@ impl AeraApp {
                 this.agent_store.update(cx, |store, cx| {
                     store.persist_pending_sessions(cx);
                 });
-                let db = session_db.clone();
+                let db = db_for_quit.clone();
                 cx.background_executor().spawn(async move {
                     if let Some(db) = db {
                         db.flush();
@@ -810,6 +808,7 @@ impl AeraApp {
 
         Self {
             focus_handle: cx.focus_handle(),
+            db: None,
             workspace: Workspace::default(),
             theme,
             settings,
@@ -880,6 +879,12 @@ impl AeraApp {
             window_bounds_sub: cx.observe_window_bounds(window, |_, _, _| {}),
             window_bounds_task: None,
             quit_sub: cx.on_app_quit(|_, _| async {}),
+        }
+    }
+
+    pub(crate) fn save_settings(&self) {
+        if let Some(db) = &self.db {
+            self.settings.save_to_db(db);
         }
     }
 

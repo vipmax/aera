@@ -65,18 +65,15 @@ fn main() {
         app::init(cx);
         cx.set_http_client(Arc::new(http_client::AeraHttpClient::new()));
 
-        let app_settings = AppSettings::load_or_default();
+        let db = storage::default_db_path().and_then(|p| storage::AppDatabase::open(&p).ok());
+        let startup = db
+            .as_ref()
+            .map_or_default(storage::AppDatabase::load_startup_snapshot);
+        let app_settings = AppSettings::from_json_str(startup.app_settings_json.as_deref());
         let saved_bounds = if app_settings.remember_window_bounds {
-            storage::default_db_path()
-                .and_then(|p| storage::Database::open(&p).ok())
-                .and_then(|db| db.load_window_bounds().ok())
-                .flatten()
-                .filter(|b| {
-                    b.x.is_finite()
-                        && b.y.is_finite()
-                        && b.width.is_finite()
-                        && b.height.is_finite()
-                })
+            startup.window_bounds.filter(|b| {
+                b.x.is_finite() && b.y.is_finite() && b.width.is_finite() && b.height.is_finite()
+            })
         } else {
             None
         };
@@ -105,7 +102,7 @@ fn main() {
         };
 
         cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| AeraApp::new(window, cx));
+            let view = cx.new(|cx| AeraApp::new(db, startup, window, cx));
             window.focus(&view.focus_handle(cx), cx);
             view
         })

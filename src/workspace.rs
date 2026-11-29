@@ -5,7 +5,8 @@
 //! rendering, so every behaviour here is covered by unit tests.
 
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{Bounds, Pixels, UniformListScrollHandle};
@@ -14,7 +15,9 @@ use crate::content::PanelContent;
 use crate::layout::{
     DEFAULT_SIDE_WIDTH, Layout, MIN_SIDE_WIDTH, PanelId, PanelSpec, max_side_width,
 };
-use crate::storage::{Database, SavedPanel, default_db_path};
+#[cfg(test)]
+use crate::storage::Database;
+use crate::storage::{AppDatabase, SavedPanel};
 
 /// Per-panel UI state.
 #[derive(Debug)]
@@ -99,7 +102,7 @@ struct DragState {
 pub struct Workspace {
     panels: [PanelState; 3],
     drag: Option<DragState>,
-    db_path: Option<PathBuf>,
+    db: Option<AppDatabase>,
 }
 
 impl Workspace {
@@ -211,32 +214,36 @@ impl Workspace {
         self.drag.take().is_some()
     }
 
-    /// Loads the workspace state from `~/aera/aera.db`, falling back to
-    /// [`Workspace::default`] if the database has no saved panels yet.
-    pub fn load_or_default() -> Self {
-        let Some(path) = default_db_path() else {
-            return Self::default();
-        };
-        Self::load_from(&path)
-    }
-
-    /// Persists the workspace state into its attached database (typically `~/aera/aera.db`).
-    /// No-op for an unattached [`Workspace::default`].
-    pub fn save(&self) {
-        if let Some(path) = &self.db_path {
-            let _ = self.save_to(path);
-        }
-    }
-
-    pub fn load_from(path: &Path) -> Self {
-        let mut workspace = Database::open(path)
-            .ok()
-            .and_then(|db| db.load_panels().ok().flatten())
-            .map_or_else(Self::default, Self::from_saved);
-        workspace.db_path = Some(path.to_path_buf());
+    /// Builds a [`Workspace`] from startup snapshot panels and attaches `db` for future saves.
+    pub fn from_startup(panels: Option<[SavedPanel; 3]>, db: Option<AppDatabase>) -> Self {
+        let mut workspace = panels.map_or_else(Self::default, Self::from_saved);
+        workspace.db = db;
         workspace
     }
 
+    /// Persists the workspace state into its attached [`AppDatabase`] without blocking the UI.
+    /// No-op for an unattached [`Workspace::default`].
+    pub fn save(&self) {
+        if let Some(db) = &self.db {
+            db.save_panels(&self.to_saved());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn flush(&self) {
+        if let Some(db) = &self.db {
+            db.flush();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn load_from(path: &Path) -> Self {
+        let db = AppDatabase::open(path).ok();
+        let panels = db.as_ref().and_then(|db| db.load_startup_snapshot().panels);
+        Self::from_startup(panels, db)
+    }
+
+    #[cfg(test)]
     pub fn save_to(&self, path: &Path) -> rusqlite::Result<()> {
         let mut db = Database::open(path)?;
         db.save_panels(&self.to_saved())
@@ -488,15 +495,16 @@ mod tests {
 
         // Unattached default workspace must be a no-op on `save()`.
         let mut unattached = Workspace::default();
-        assert!(unattached.db_path.is_none());
+        assert!(unattached.db.is_none());
         unattached.select_content(PanelId::Center, PanelContent::Editor);
         unattached.save();
 
         // Attached workspace persists changes made after loading (even when DB didn't exist yet).
         let mut attached = Workspace::load_from(&path);
-        assert_eq!(attached.db_path.as_deref(), Some(path.as_path()));
+        assert!(attached.db.is_some());
         attached.select_content(PanelId::Left, PanelContent::Agent);
         attached.save();
+        attached.flush();
 
         let reloaded = Workspace::load_from(&path);
         assert_eq!(

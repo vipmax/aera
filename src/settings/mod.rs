@@ -1,5 +1,6 @@
 //! Application settings model, SQLite persistence, theme conversion, and search catalog.
 
+#[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,7 +10,9 @@ use aera_multibuffer::MultiBufferTheme;
 use aera_terminal::TerminalDisplayMode;
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{Database, default_db_path};
+use crate::storage::AppDatabase;
+#[cfg(test)]
+use crate::storage::Database;
 use crate::theme::{DEFAULT_THEME_ID, Theme};
 
 pub const MIN_FONT_SIZE: f32 = 9.0;
@@ -127,30 +130,34 @@ impl AppSettings {
         }
     }
 
-    pub fn load_or_default() -> Self {
-        let Some(path) = default_db_path() else {
+    /// Parses serialized application settings JSON, falling back to [`Self::default`].
+    pub fn from_json_str(raw: Option<&str>) -> Self {
+        let Some(raw) = raw else {
             return Self::default();
         };
-        Self::load_from(&path)
+        serde_json::from_str::<Self>(raw).map_or_default(Self::clamped)
     }
 
-    pub fn load_from(path: &Path) -> Self {
+    /// Persists clamped application settings asynchronously through `db`.
+    pub fn save_to_db(&self, db: &AppDatabase) {
+        if let Ok(json) = serde_json::to_string(&self.clone().clamped()) {
+            db.save_app_settings_json(json);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_from(path: &Path) -> Self {
         let Ok(db) = Database::open(path) else {
             return Self::default();
         };
         let Ok(Some(raw)) = db.load_app_settings_json() else {
             return Self::default();
         };
-        serde_json::from_str::<Self>(&raw).map_or_default(Self::clamped)
+        Self::from_json_str(Some(&raw))
     }
 
-    pub fn save(&self) {
-        if let Some(path) = default_db_path() {
-            let _ = self.save_to(&path);
-        }
-    }
-
-    pub fn save_to(&self, path: &Path) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    pub(super) fn save_to(&self, path: &Path) -> rusqlite::Result<()> {
         let mut db = Database::open(path)?;
         let json = serde_json::to_string(&self.clone().clamped())
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;

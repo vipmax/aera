@@ -116,7 +116,7 @@ impl AeraApp {
     ) {
         mutate(&mut self.settings);
         self.settings = self.settings.clone().clamped();
-        self.settings.save();
+        self.save_settings();
         self.apply_settings(cx);
     }
 
@@ -218,7 +218,7 @@ impl AeraApp {
 
     pub(crate) fn reset_all_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = AppSettings::default();
-        self.settings.save();
+        self.save_settings();
         self.settings_ui.status = None;
         self.settings_ui
             .shell_input
@@ -339,7 +339,7 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         self.settings = bundle.settings.clamped();
-        self.settings.save();
+        self.save_settings();
         let shell = self.settings.terminal_shell.clone();
         self.settings_ui
             .shell_input

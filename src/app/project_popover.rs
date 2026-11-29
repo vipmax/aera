@@ -201,15 +201,12 @@ impl AeraApp {
     }
 
     pub(super) fn persist_projects(&self) {
-        let Some(db_path) = default_db_path() else {
+        let Some(db) = &self.db else {
             return;
         };
-        let Ok(mut db) = Database::open(&db_path) else {
-            return;
-        };
-        let _ = db.save_recent_projects(&self.project_popover.recent_projects);
+        db.save_recent_projects(self.project_popover.recent_projects.clone());
         if let Some(ref current) = self.project_path {
-            let _ = db.save_current_project(&current.to_string_lossy());
+            db.save_current_project(current.to_string_lossy().to_string());
         }
     }
 

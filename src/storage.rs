@@ -485,14 +485,25 @@ impl Database {
     }
 }
 
-enum SessionDbCmd {
-    Upsert(SavedAgentSession),
-    Delete(String),
-    Load {
+/// Initial application state loaded once at startup from `aera.db`.
+#[derive(Clone, Debug, Default)]
+pub struct StartupSnapshot {
+    pub app_settings_json: Option<String>,
+    pub panels: Option<[SavedPanel; 3]>,
+    pub window_bounds: Option<SavedWindowBounds>,
+    pub agent_settings: BTreeMap<String, String>,
+    pub recent_projects: Vec<String>,
+    pub current_project: Option<String>,
+}
+
+enum DbCmd {
+    UpsertSession(SavedAgentSession),
+    DeleteSession(String),
+    LoadSessions {
         cwds: Vec<String>,
         reply: mpsc::SyncSender<Vec<SavedAgentSession>>,
     },
-    LoadItems {
+    LoadSessionItems {
         id: String,
         reply: mpsc::SyncSender<Option<String>>,
     },
@@ -501,20 +512,40 @@ enum SessionDbCmd {
         query_lower: String,
         reply: mpsc::SyncSender<Vec<(String, String)>>,
     },
+    LoadStartup(mpsc::SyncSender<StartupSnapshot>),
+    SavePanels([SavedPanel; 3]),
+    SaveAppSettingsJson(String),
+    SaveAgentSetting {
+        key: String,
+        value: String,
+    },
+    SaveRecentProjects(Vec<String>),
+    SaveCurrentProject(String),
+    SaveWindowBounds(SavedWindowBounds),
     Flush(mpsc::SyncSender<()>),
 }
 
-/// Asynchronous background session persistence handle backed by a dedicated SQLite worker thread.
-///
-/// Writes (`upsert_agent_session`, `delete_agent_session`) are queued without blocking the UI,
-/// while reads and `flush` act as FIFO barriers over the same thread.
-#[derive(Clone, Debug)]
-pub struct AgentSessionDb {
-    tx: mpsc::Sender<SessionDbCmd>,
+fn log_db_err<T>(op: &str, res: Result<T>) -> Option<T> {
+    match res {
+        Ok(val) => Some(val),
+        Err(err) => {
+            eprintln!("aera-db {op} failed: {err}");
+            None
+        }
+    }
 }
 
-impl AgentSessionDb {
-    /// Opens a background session database worker on `path`.
+/// Asynchronous persistence handle backed by a single long-lived SQLite worker thread.
+///
+/// Opens `aera.db` once, queues all writes without blocking the UI thread, and executes
+/// startup reads and `flush` as FIFO barriers over the same connection.
+#[derive(Clone, Debug)]
+pub struct AppDatabase {
+    tx: mpsc::Sender<DbCmd>,
+}
+
+impl AppDatabase {
+    /// Opens a background database worker on `path`.
     pub fn open(path: &Path) -> Result<Self> {
         let db = Database::open(path)?;
         Ok(Self::from_database(db))
@@ -527,37 +558,94 @@ impl AgentSessionDb {
     }
 
     fn from_database(mut db: Database) -> Self {
-        let (tx, rx) = mpsc::channel::<SessionDbCmd>();
+        let (tx, rx) = mpsc::channel::<DbCmd>();
         let spawn_res = std::thread::Builder::new()
-            .name("aera-session-db".to_string())
+            .name("aera-db".to_string())
             .spawn(move || {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
-                        SessionDbCmd::Upsert(session) => {
-                            let _ = db.upsert_agent_session(&session);
+                        DbCmd::UpsertSession(session) => {
+                            log_db_err("upsert_agent_session", db.upsert_agent_session(&session));
                         }
-                        SessionDbCmd::Delete(id) => {
-                            let _ = db.delete_agent_session(&id);
+                        DbCmd::DeleteSession(id) => {
+                            log_db_err("delete_agent_session", db.delete_agent_session(&id));
                         }
-                        SessionDbCmd::Load { cwds, reply } => {
-                            let rows = db.load_agent_sessions(&cwds).unwrap_or_default();
+                        DbCmd::LoadSessions { cwds, reply } => {
+                            let rows =
+                                log_db_err("load_agent_sessions", db.load_agent_sessions(&cwds))
+                                    .unwrap_or_default();
                             let _ = reply.send(rows);
                         }
-                        SessionDbCmd::LoadItems { id, reply } => {
-                            let items = db.load_agent_session_items(&id).ok().flatten();
+                        DbCmd::LoadSessionItems { id, reply } => {
+                            let items = log_db_err(
+                                "load_agent_session_items",
+                                db.load_agent_session_items(&id),
+                            )
+                            .flatten();
                             let _ = reply.send(items);
                         }
-                        SessionDbCmd::SearchSnippets {
+                        DbCmd::SearchSnippets {
                             cwds,
                             query_lower,
                             reply,
                         } => {
-                            let snippets = db
-                                .search_agent_session_snippets(&cwds, &query_lower)
-                                .unwrap_or_default();
+                            let snippets = log_db_err(
+                                "search_agent_session_snippets",
+                                db.search_agent_session_snippets(&cwds, &query_lower),
+                            )
+                            .unwrap_or_default();
                             let _ = reply.send(snippets);
                         }
-                        SessionDbCmd::Flush(reply) => {
+                        DbCmd::LoadStartup(reply) => {
+                            let snapshot = StartupSnapshot {
+                                app_settings_json: log_db_err(
+                                    "load_app_settings_json",
+                                    db.load_app_settings_json(),
+                                )
+                                .flatten(),
+                                panels: log_db_err("load_panels", db.load_panels()).flatten(),
+                                window_bounds: log_db_err(
+                                    "load_window_bounds",
+                                    db.load_window_bounds(),
+                                )
+                                .flatten(),
+                                agent_settings: log_db_err(
+                                    "load_agent_settings",
+                                    db.load_agent_settings(),
+                                )
+                                .unwrap_or_default(),
+                                recent_projects: log_db_err(
+                                    "load_recent_projects",
+                                    db.load_recent_projects(),
+                                )
+                                .unwrap_or_default(),
+                                current_project: log_db_err(
+                                    "load_current_project",
+                                    db.load_current_project(),
+                                )
+                                .flatten(),
+                            };
+                            let _ = reply.send(snapshot);
+                        }
+                        DbCmd::SavePanels(panels) => {
+                            log_db_err("save_panels", db.save_panels(&panels));
+                        }
+                        DbCmd::SaveAppSettingsJson(json) => {
+                            log_db_err("save_app_settings_json", db.save_app_settings_json(&json));
+                        }
+                        DbCmd::SaveAgentSetting { key, value } => {
+                            log_db_err("save_agent_setting", db.save_agent_setting(&key, &value));
+                        }
+                        DbCmd::SaveRecentProjects(paths) => {
+                            log_db_err("save_recent_projects", db.save_recent_projects(&paths));
+                        }
+                        DbCmd::SaveCurrentProject(path) => {
+                            log_db_err("save_current_project", db.save_current_project(&path));
+                        }
+                        DbCmd::SaveWindowBounds(bounds) => {
+                            log_db_err("save_window_bounds", db.save_window_bounds(bounds));
+                        }
+                        DbCmd::Flush(reply) => {
                             let _ = reply.send(());
                         }
                     }
@@ -569,19 +657,52 @@ impl AgentSessionDb {
         Self { tx }
     }
 
+    /// Loads startup settings, workspace panels, window bounds, and project metadata once.
+    pub fn load_startup_snapshot(&self) -> StartupSnapshot {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self.tx.send(DbCmd::LoadStartup(reply)).is_err() {
+            return StartupSnapshot::default();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
+    pub fn save_panels(&self, panels: &[SavedPanel; 3]) {
+        let _ = self.tx.send(DbCmd::SavePanels(*panels));
+    }
+
+    pub fn save_app_settings_json(&self, json: String) {
+        let _ = self.tx.send(DbCmd::SaveAppSettingsJson(json));
+    }
+
+    pub fn save_agent_setting(&self, key: String, value: String) {
+        let _ = self.tx.send(DbCmd::SaveAgentSetting { key, value });
+    }
+
+    pub fn save_recent_projects(&self, paths: Vec<String>) {
+        let _ = self.tx.send(DbCmd::SaveRecentProjects(paths));
+    }
+
+    pub fn save_current_project(&self, path: String) {
+        let _ = self.tx.send(DbCmd::SaveCurrentProject(path));
+    }
+
+    pub fn save_window_bounds(&self, bounds: SavedWindowBounds) {
+        let _ = self.tx.send(DbCmd::SaveWindowBounds(bounds));
+    }
+
     pub fn upsert_agent_session(&self, session: SavedAgentSession) {
-        let _ = self.tx.send(SessionDbCmd::Upsert(session));
+        let _ = self.tx.send(DbCmd::UpsertSession(session));
     }
 
     pub fn delete_agent_session(&self, id: String) {
-        let _ = self.tx.send(SessionDbCmd::Delete(id));
+        let _ = self.tx.send(DbCmd::DeleteSession(id));
     }
 
     pub fn load_agent_sessions(&self, cwds: &[String]) -> Vec<SavedAgentSession> {
         let (reply, rx) = mpsc::sync_channel(1);
         if self
             .tx
-            .send(SessionDbCmd::Load {
+            .send(DbCmd::LoadSessions {
                 cwds: cwds.to_vec(),
                 reply,
             })
@@ -596,7 +717,7 @@ impl AgentSessionDb {
         let (reply, rx) = mpsc::sync_channel(1);
         if self
             .tx
-            .send(SessionDbCmd::LoadItems {
+            .send(DbCmd::LoadSessionItems {
                 id: id.to_string(),
                 reply,
             })
@@ -615,7 +736,7 @@ impl AgentSessionDb {
         let (reply, rx) = mpsc::sync_channel(1);
         if self
             .tx
-            .send(SessionDbCmd::SearchSnippets {
+            .send(DbCmd::SearchSnippets {
                 cwds: cwds.to_vec(),
                 query_lower: query_lower.to_string(),
                 reply,
@@ -630,7 +751,7 @@ impl AgentSessionDb {
     /// Blocks until every previously queued write has been committed to SQLite.
     pub fn flush(&self) {
         let (reply, rx) = mpsc::sync_channel(1);
-        if self.tx.send(SessionDbCmd::Flush(reply)).is_ok() {
+        if self.tx.send(DbCmd::Flush(reply)).is_ok() {
             let _ = rx.recv();
         }
     }
@@ -1287,8 +1408,56 @@ mod tests {
     }
 
     #[test]
+    fn app_database_persists_app_state_and_flushes_writes() {
+        let db = AppDatabase::open_in_memory().expect("app db");
+        let panels = [
+            SavedPanel {
+                visible: true,
+                width: 310.0,
+                content: Some(PanelContent::Files),
+            },
+            SavedPanel {
+                visible: true,
+                width: 400.0,
+                content: Some(PanelContent::Editor),
+            },
+            SavedPanel {
+                visible: false,
+                width: 280.0,
+                content: None,
+            },
+        ];
+        db.save_panels(&panels);
+        db.save_app_settings_json(r#"{"theme_id":"nord"}"#.to_string());
+        db.save_agent_setting("avatar_size".to_string(), "36".to_string());
+        db.save_recent_projects(vec!["/tmp/one".to_string(), "/tmp/two".to_string()]);
+        db.save_current_project("/tmp/one".to_string());
+        db.save_window_bounds(SavedWindowBounds {
+            x: 10.0,
+            y: 20.0,
+            width: 1280.0,
+            height: 800.0,
+        });
+        db.flush();
+
+        let snap = db.load_startup_snapshot();
+        assert_eq!(snap.panels, Some(panels));
+        assert_eq!(
+            snap.app_settings_json.as_deref(),
+            Some(r#"{"theme_id":"nord"}"#)
+        );
+        assert_eq!(
+            snap.agent_settings.get("avatar_size").map(String::as_str),
+            Some("36")
+        );
+        assert_eq!(snap.recent_projects, vec!["/tmp/one", "/tmp/two"]);
+        assert_eq!(snap.current_project.as_deref(), Some("/tmp/one"));
+        assert!(snap.window_bounds.is_some());
+    }
+
+    #[test]
     fn session_db_worker_flushes_writes_before_reads_and_quit() {
-        let worker = AgentSessionDb::open_in_memory().expect("worker db");
+        let worker = AppDatabase::open_in_memory().expect("worker db");
         let sess = make_session_with_image("worker-1", "Queued session text", b"abc123");
         worker.upsert_agent_session(sess);
         worker.flush();

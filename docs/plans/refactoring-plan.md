@@ -169,7 +169,7 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 
 #### 2.2 Рефакторинг `src/git.rs`, `src/storage.rs`, `src/settings.rs`
 - [x] **Разделить `src/git.rs` (2 653 LOC)** на `src/git/{mod,diff,worktree,turn_diff,tests}.rs`.
-- [ ] **Устранить многократный `Database::open()`** ([`src/storage.rs`](../../src/storage.rs)) — единый handle/actor `AppDatabase`.
+- [x] **Устранить многократный `Database::open()`** ([`src/storage.rs`](../../src/storage.rs)) — единый handle/actor `AppDatabase` (`StartupSnapshot` при старте, асинхронные записи, `flush` при выходе).
 - [x] **Разделить `src/settings.rs` (1 536 LOC)** на `src/settings/{mod,yaml,theme_adapters,registry,tests}.rs`.
 
 ---
