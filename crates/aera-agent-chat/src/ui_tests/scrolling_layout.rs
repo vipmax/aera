@@ -137,7 +137,7 @@ fn test_cross_block_mouse_selection_and_copy(cx: &mut TestAppContext) {
     let (first_pt, second_pt) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let vp = view.read(cx).list_state.viewport_bounds();
-        let blocks = view.read(cx).rendered_texts.borrow();
+        let blocks = view.read(cx).selection_state.rendered_texts.borrow();
         let mut sorted: Vec<_> = blocks
             .iter()
             .filter(|b| {
@@ -173,7 +173,11 @@ fn test_cross_block_mouse_selection_and_copy(cx: &mut TestAppContext) {
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        let sel = view.read(cx).selection.expect("selection should be active");
+        let sel = view
+            .read(cx)
+            .selection_state
+            .selection
+            .expect("selection should be active");
         assert_ne!(sel.anchor.item_id, sel.focus.item_id);
     });
 
@@ -204,9 +208,9 @@ fn test_cross_block_mouse_selection_and_copy(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(second_pt, None, gpui::Modifiers::default());
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        assert!(!view.read(cx).is_selecting);
+        assert!(!view.read(cx).selection_state.is_selecting);
         assert!(
-            view.read(cx).selection.is_none(),
+            view.read(cx).selection_state.selection.is_none(),
             "moving mouse without holding button must not select text"
         );
     });
@@ -220,7 +224,7 @@ fn test_double_click_and_drag_selects_by_words(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(ChatView::new);
     let (p1, p2) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        let blocks = view.read(cx).rendered_texts.borrow();
+        let blocks = view.read(cx).selection_state.rendered_texts.borrow();
         let blk = blocks
             .iter()
             .filter(|b| b.plain.split_whitespace().count() >= 3)
@@ -245,7 +249,11 @@ fn test_double_click_and_drag_selects_by_words(cx: &mut TestAppContext) {
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        let sel = view.read(cx).selection.expect("word selection active");
+        let sel = view
+            .read(cx)
+            .selection_state
+            .selection
+            .expect("word selection active");
         let text = sel.extract_text(&view.read(cx).model.items);
         assert!(
             text.contains(' '),
@@ -262,7 +270,7 @@ fn test_autoscroll_while_selecting_past_viewport_edges(cx: &mut TestAppContext) 
     let (view, cx) = cx.add_window_view(ChatView::new);
     let (start_pt, above_vp, below_vp, scroll_before_up) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        let blocks = view.read(cx).rendered_texts.borrow();
+        let blocks = view.read(cx).selection_state.rendered_texts.borrow();
         let mut sorted: Vec<_> = blocks.iter().collect();
         sorted.sort_by_key(|b| b.idx);
         let mid = sorted[sorted.len() / 2];
@@ -361,7 +369,7 @@ fn test_sticky_avatar_survives_toggle_expanded_at_bottom(cx: &mut TestAppContext
         view.update(cx, |v, cx| v.toggle_expanded(thought_ix, cx));
         window.draw(cx).clear(cx);
         assert!(
-            view.read(cx).last_render_sticky.is_sticking,
+            view.read(cx).scroll.last_render_sticky.is_sticking,
             "sticky avatar must not disappear on frame 1 right after toggle_expanded"
         );
     });
@@ -373,7 +381,7 @@ fn test_sticky_avatar_survives_toggle_expanded_at_bottom(cx: &mut TestAppContext
             sticky.is_sticking,
             "sticky avatar must remain active after toggling Thought near bottom"
         );
-        assert_eq!(view.read(cx).last_render_sticky, sticky);
+        assert_eq!(view.read(cx).scroll.last_render_sticky, sticky);
     });
 
     let wheel_pt = cx.update(|_, cx| view.read(cx).list_state.viewport_bounds().center());
@@ -464,7 +472,7 @@ fn test_double_escape_stops_streaming_agent(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(!v.model.is_streaming, "escape must stop the agent");
-        assert!(v.toast.is_none());
+        assert!(v.overlays.toast.is_none());
     });
 }
 
@@ -499,7 +507,7 @@ fn test_expand_and_collapse_short_chat_tool_group_has_no_scroll_jump_or_top_void
         view.list_state =
             crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Top, px(400.))
                 .with_uniform_item_height(px(48.));
-        view.is_top_aligned = true;
+        view.scroll.is_top_aligned = true;
         view
     });
 
@@ -602,7 +610,7 @@ fn test_multiline_run_command_renders_as_single_line_row(cx: &mut TestAppContext
         view.list_state =
             crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Top, px(400.))
                 .with_uniform_item_height(px(48.));
-        view.is_top_aligned = true;
+        view.scroll.is_top_aligned = true;
         view
     });
 

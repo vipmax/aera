@@ -190,7 +190,8 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 #### 3.3 `chat_view.rs` (5 998 LOC) + `blocks_ui.rs` (2 620 LOC) → `chat_view/` и `blocks_ui/`
 - [x] Разбить `chat_view.rs` на `chat_view/{mod,acp,inline_quotes,popovers,queue,scroll,search,turn_diff_ui}.rs`.
 - [x] Разбить `blocks_ui.rs` на `blocks_ui/{mod,composer,tools,tests}.rs`.
-- [ ] Сгруппировать 88 полей `ChatView` в доменные под-структуры, объединить `ChatView::new`/`new_acp` (`init_common`) и 3 пайплайна inline quotes, убрать захардкоженные цвета и синхронный I/O аватаров.
+- [x] Сгруппировать 83 поля `ChatView` в 8 `pub(crate)` доменных под-структур (`ChatScrollState`, `ChatSelectionState`, `ChatAvatarState`, `ChatUiOverlays`, `ChatRenderCache`, `ChatTurnDiffState`, `AcpRuntimeState`, `ComposerQueueState`), сузить публичность и объединить `ChatView::new`/`new_acp` через `init_common` (+ вычистить открывшийся мёртвый код в `quote.rs`/`selection.rs`).
+- [ ] Объединить 3 пайплайна inline quotes в `chat_view/inline_quotes.rs`, убрать захардкоженные цвета и синхронный I/O аватаров.
 
 #### 3.4 `agent_panel/` (6 237 LOC) и `ui_tests.rs` (5 652 LOC)
 - [x] В `agent_panel/store.rs`: выделен `attach_chat_subscriptions(...)` (убрано 3× дублирование подписок).

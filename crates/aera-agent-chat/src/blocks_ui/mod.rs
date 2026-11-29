@@ -141,14 +141,14 @@ impl ChatView {
         aura_id: impl Into<gpui::SharedString>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let av = self.avatar_size;
+        let av = self.avatars.size;
         let tab = match role {
             AuthorRole::User => AvatarPopoverTab::UserAvatar,
             AuthorRole::Agent => AvatarPopoverTab::AgentAvatar,
         };
         let img_src = match role {
-            AuthorRole::User => self.user_avatar.clone(),
-            AuthorRole::Agent => self.agent_avatar.clone(),
+            AuthorRole::User => self.avatars.user_avatar.clone(),
+            AuthorRole::Agent => self.avatars.agent_avatar.clone(),
         };
         let avatar_circle = div()
             .w(px(av))
@@ -209,7 +209,7 @@ impl ChatView {
         resolved_sel: Option<ResolvedSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let av = self.avatar_size;
+        let av = self.avatars.size;
         let text_pl = av + 14.0;
         let hide_inline_avatar = sticky.is_sticking && sticky.active_turn_id == Some(item.turn_id);
         let show_inline_avatar = item.is_first_in_turn && !hide_inline_avatar;
@@ -289,13 +289,15 @@ impl ChatView {
         let active_turn = self.model.active_streaming_turn_id();
         let aura_state = if item.author == AuthorRole::Agent && active_turn == Some(item.turn_id) {
             AuraState::Active
-        } else if item.author == AuthorRole::Agent && self.fading_aura_turn == Some(item.turn_id) {
+        } else if item.author == AuthorRole::Agent
+            && self.overlays.fading_aura_turn == Some(item.turn_id)
+        {
             AuraState::Fading
         } else {
             AuraState::Hidden
         };
         let has_user_checkpoint = item.author == AuthorRole::User
-            && self.turn_diff_backend.is_some()
+            && self.turn_diff.backend.is_some()
             && self.model.checkpoint_for_turn(item.turn_id).is_some();
         let max_content_width = match item.kind {
             BlockKind::ToolCall
@@ -365,7 +367,12 @@ impl ChatView {
                             ),
                     ),
             );
-        TrackRowBounds::new(idx, self.rendered_row_bounds.clone(), row_div).into_any_element()
+        TrackRowBounds::new(
+            idx,
+            self.selection_state.rendered_row_bounds.clone(),
+            row_div,
+        )
+        .into_any_element()
     }
 
     fn cached_text_render(
@@ -376,7 +383,7 @@ impl ChatView {
         base_color: Hsla,
         bold_color: Hsla,
     ) -> CachedTextRender {
-        let mut cache = self.text_render_cache.borrow_mut();
+        let mut cache = self.render_cache.text.borrow_mut();
         if let Some(entry) = cache.get(&item.id)
             && entry.is_heading == is_heading
             && entry.allow_incomplete_links == allow_incomplete_links
@@ -427,7 +434,7 @@ impl ChatView {
         SharedString,
         Vec<(std::ops::Range<usize>, HighlightStyle)>,
     ) {
-        let mut cache = self.code_render_cache.borrow_mut();
+        let mut cache = self.render_cache.code.borrow_mut();
         if let Some(entry) = cache.get(&item.id)
             && entry.code_lang == item.code_lang
             && entry.raw_text.as_ref() == item.raw_text
@@ -465,7 +472,7 @@ impl ChatView {
         let body_color = self.theme.text;
         let bold_color = self.theme.fg;
         {
-            let cache = self.table_render_cache.borrow();
+            let cache = self.render_cache.table.borrow();
             if let Some(entry) = cache.get(&item.id)
                 && entry.allow_incomplete_links == allow_incomplete_links
                 && entry.header_color == header_color
@@ -512,7 +519,7 @@ impl ChatView {
             plain_len: layout.plain_text.len(),
         });
 
-        let mut cache = self.table_render_cache.borrow_mut();
+        let mut cache = self.render_cache.table.borrow_mut();
         if cache.len() > self.model.items.len() + 64 {
             cache.clear();
         }
@@ -521,7 +528,8 @@ impl ChatView {
     }
 
     fn inline_drafts_for_item(&self, item_id: u64) -> Vec<&InlineQuoteDraft> {
-        self.inline_quote_drafts
+        self.queue
+            .inline_quote_drafts
             .iter()
             .filter(|d| d.multibuffer.is_none() && d.terminal.is_none() && d.item_id == item_id)
             .collect()
@@ -549,7 +557,7 @@ impl ChatView {
                 plain,
                 links,
                 sel_range,
-                self.rendered_texts.clone(),
+                self.selection_state.rendered_texts.clone(),
             )
             .with_quote_ranges(extra_quote_ranges)
             .with_search_results(self.active_search_results())
@@ -586,7 +594,7 @@ impl ChatView {
                     seg_plain,
                     seg_links,
                     seg_sel,
-                    self.rendered_texts.clone(),
+                    self.selection_state.rendered_texts.clone(),
                 )
                 .with_base_offset(seg_range.start)
                 .with_quote_ranges(seg_quotes)
@@ -767,7 +775,7 @@ impl ChatView {
             raw,
             Vec::new(),
             sel_range,
-            self.rendered_texts.clone(),
+            self.selection_state.rendered_texts.clone(),
         )
         .with_quote_ranges(quote_ranges)
         .with_search_results(self.active_search_results());
@@ -886,7 +894,7 @@ impl ChatView {
                     cell.plain.clone(),
                     cell.links.clone(),
                     cell_sel,
-                    self.rendered_texts.clone(),
+                    self.selection_state.rendered_texts.clone(),
                 )
                 .with_base_offset(cell.base_offset)
                 .with_quote_ranges(cell_quotes)

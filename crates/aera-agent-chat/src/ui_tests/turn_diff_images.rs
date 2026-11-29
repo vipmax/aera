@@ -315,8 +315,8 @@ fn test_live_turn_diff_emits_review_update_and_turn_label(cx: &mut TestAppContex
         let mut v = ChatView::new(window, cx)
             .with_working_dir(Some(temp_dir.clone()))
             .with_turn_diff_backend(Some(backend_dyn));
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         v.model.items.clear();
         v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
         v
@@ -574,8 +574,8 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
         let mut v = ChatView::new(window, cx)
             .with_working_dir(Some(temp_dir.clone()))
             .with_turn_diff_backend(Some(backend_dyn));
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         v.model.items.clear();
         v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
         v
@@ -646,12 +646,12 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
             v.open_checkpoint_menu(turn1_id, gpui::point(px(40.), px(40.)), cx);
         });
         window.draw(cx).clear(cx);
-        assert!(view.read(cx).checkpoint_menu.is_some());
+        assert!(view.read(cx).overlays.checkpoint_menu.is_some());
     });
     cx.simulate_keystrokes("escape");
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        assert!(view.read(cx).checkpoint_menu.is_none());
+        assert!(view.read(cx).overlays.checkpoint_menu.is_none());
     });
 
     // Restore checkpoint for turn 1 -> moves backend state back to "initial" and stores "after_turn_1" for Undo Restore.
@@ -828,9 +828,9 @@ fn test_custom_layout_widths_cap_text_and_tool_blocks_independently(cx: &mut Tes
         });
         window.draw(cx).clear(cx);
 
-        let av = view.read(cx).avatar_size;
+        let av = view.read(cx).avatars.size;
         let expected_left = vp.left() + px(18.0 + av + 14.0);
-        let blocks = view.read(cx).rendered_texts.borrow();
+        let blocks = view.read(cx).selection_state.rendered_texts.borrow();
         let text_bounds = blocks
             .iter()
             .find(|b| b.item_id == 5001)
@@ -867,6 +867,7 @@ fn test_custom_layout_widths_cap_text_and_tool_blocks_independently(cx: &mut Tes
         window.draw(cx).clear(cx);
         let full_text_bounds = view
             .read(cx)
+            .selection_state
             .rendered_texts
             .borrow()
             .iter()
@@ -1002,7 +1003,12 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
     let (wide_c1_center, wide_c10_left_before) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
 
-        let blocks = view.read(cx).rendered_texts.borrow().clone();
+        let blocks = view
+            .read(cx)
+            .selection_state
+            .rendered_texts
+            .borrow()
+            .clone();
         let narrow_cells: Vec<_> = blocks.iter().filter(|b| b.item_id == 6001).collect();
         assert_eq!(narrow_cells.len(), 6);
 
@@ -1108,7 +1114,7 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
     });
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        let blocks = view.read(cx).rendered_texts.borrow();
+        let blocks = view.read(cx).selection_state.rendered_texts.borrow();
         let wide_c10_left_after = blocks
             .iter()
             .filter(|b| b.item_id == 6002)
@@ -1124,7 +1130,7 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
 
     // Mouse selection across columns + Copy produces clean TSV.
     let (start_pt, end_pt) = view.read_with(cx, |v, _| {
-        let blocks = v.rendered_texts.borrow();
+        let blocks = v.selection_state.rendered_texts.borrow();
         let narrow_cells: Vec<_> = blocks.iter().filter(|b| b.item_id == 6001).collect();
         let p0 = gpui::Point::new(
             narrow_cells[2].bounds.left() + px(1.),
@@ -1145,7 +1151,8 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
     cx.simulate_mouse_up(end_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
 
     let selected_tsv = view.read_with(cx, |v, _| {
-        v.selection
+        v.selection_state
+            .selection
             .map_or_default(|s| s.extract_text(&v.model.items))
     });
     assert_eq!(selected_tsv, "alpha\t10\nbeta\t200");
@@ -1156,9 +1163,9 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
             v.open_inline_quote_from_selection(window, cx);
         });
         window.draw(cx).clear(cx);
-        assert_eq!(view.read(cx).inline_quote_drafts.len(), 1);
+        assert_eq!(view.read(cx).queue.inline_quote_drafts.len(), 1);
         assert_eq!(
-            view.read(cx).inline_quote_drafts[0].selected_text,
+            view.read(cx).queue.inline_quote_drafts[0].selected_text,
             "alpha\t10\nbeta\t200"
         );
     });
@@ -1206,7 +1213,7 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
     cx.run_until_parked();
     view.read_with(cx, |v, cx| {
         assert!(
-            v.image_viewer.is_none(),
+            v.overlays.image_viewer.is_none(),
             "clicking remove must not open viewer"
         );
         assert!(
@@ -1243,7 +1250,10 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
     });
 
     let viewer = view.read_with(cx, |v, _| {
-        v.image_viewer.clone().expect("viewer should be open")
+        v.overlays
+            .image_viewer
+            .clone()
+            .expect("viewer should be open")
     });
     viewer.read_with(cx, |m, _| {
         assert_eq!(m.natural_size(), (1568, 1176));
@@ -1325,7 +1335,10 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
-        assert!(v.image_viewer.is_none(), "Escape should close image viewer");
+        assert!(
+            v.overlays.image_viewer.is_none(),
+            "Escape should close image viewer"
+        );
     });
 }
 
@@ -1371,6 +1384,7 @@ fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppC
     });
     view.read_with(cx, |v, cx| {
         let viewer = v
+            .overlays
             .image_viewer
             .as_ref()
             .expect("chat image should open viewer");
@@ -1382,7 +1396,7 @@ fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppC
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
         assert!(
-            v.image_viewer.is_none(),
+            v.overlays.image_viewer.is_none(),
             "clicking backdrop should close viewer"
         );
     });
@@ -1405,7 +1419,7 @@ fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppC
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
         assert!(
-            v.image_viewer.is_none(),
+            v.overlays.image_viewer.is_none(),
             "external mode must not open local modal"
         );
     });
@@ -1630,7 +1644,7 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
     });
     view.read_with(cx, |v, _| {
         assert!(
-            v.image_viewer.is_none(),
+            v.overlays.image_viewer.is_none(),
             "zoom pill click must not open modal"
         );
         assert!(
@@ -1687,7 +1701,10 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
             .expect("img bounds after -")
     });
     view.read_with(cx, |v, _| {
-        assert!(v.image_viewer.is_none(), "pill buttons must not open modal");
+        assert!(
+            v.overlays.image_viewer.is_none(),
+            "pill buttons must not open modal"
+        );
         assert!(
             (v.inline_image_zoom(img_item_id) - 1.0).abs() < 0.001,
             "- pill click from 1.25 should snap back to 1.0"
@@ -1702,6 +1719,7 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
     });
     view.read_with(cx, |v, cx| {
         let viewer = v
+            .overlays
             .image_viewer
             .as_ref()
             .expect("image body click opens modal");
@@ -1786,7 +1804,7 @@ fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
         "composer row should remeasure taller: before={composer_h_before:?}, after={composer_h_after:?}"
     );
     view.read_with(cx, |v, cx| {
-        assert!(v.image_viewer.is_none());
+        assert!(v.overlays.image_viewer.is_none());
         assert!(v.input_state.read(cx).image_zoom(img_id) > 1.2);
     });
 
@@ -1803,7 +1821,7 @@ fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
         crate::text_input::take_recorded_image_bounds()[0]
     });
     view.read_with(cx, |v, cx| {
-        assert!(v.image_viewer.is_none());
+        assert!(v.overlays.image_viewer.is_none());
         assert!((v.input_state.read(cx).image_zoom(img_id) - 1.0).abs() < 0.001);
     });
     assert!(
@@ -1816,7 +1834,7 @@ fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
         window.draw(cx).clear(cx);
     });
     view.read_with(cx, |v, _| {
-        assert!(v.image_viewer.is_some());
+        assert!(v.overlays.image_viewer.is_some());
     });
 }
 

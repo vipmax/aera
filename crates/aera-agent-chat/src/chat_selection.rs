@@ -21,7 +21,7 @@ pub(crate) enum SelectionMode {
 
 impl ChatView {
     pub fn copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(sel) = self.selection else {
+        let Some(sel) = self.selection_state.selection else {
             return;
         };
         let text = sel.extract_text(&self.model.items);
@@ -36,39 +36,39 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.image_viewer.is_some() {
-            self.last_escape_at = None;
+        if self.overlays.image_viewer.is_some() {
+            self.overlays.last_escape_at = None;
             self.close_image_viewer(Some(window), cx);
             return;
         }
         if self.search.open {
-            self.last_escape_at = None;
+            self.overlays.last_escape_at = None;
             self.close_find(window, cx);
             return;
         }
-        if self.checkpoint_menu.is_some() {
-            self.last_escape_at = None;
+        if self.overlays.checkpoint_menu.is_some() {
+            self.overlays.last_escape_at = None;
             self.close_checkpoint_menu(cx);
             return;
         }
-        if self.config_menu.is_some() {
-            self.last_escape_at = None;
+        if self.overlays.config_menu.is_some() {
+            self.overlays.last_escape_at = None;
             self.close_config_menu(cx);
             return;
         }
-        if self.selection.is_some() || self.is_selecting {
-            self.last_escape_at = None;
-            self.selection = None;
-            self.is_selecting = false;
-            self.drag_pos = None;
+        if self.selection_state.selection.is_some() || self.selection_state.is_selecting {
+            self.overlays.last_escape_at = None;
+            self.selection_state.selection = None;
+            self.selection_state.is_selecting = false;
+            self.selection_state.drag_pos = None;
             cx.notify();
             return;
         }
         if !self.model.is_streaming {
-            self.last_escape_at = None;
+            self.overlays.last_escape_at = None;
             return;
         }
-        self.last_escape_at = None;
+        self.overlays.last_escape_at = None;
         self.cancel_turn(cx);
     }
 
@@ -80,7 +80,7 @@ impl ChatView {
     ) {
         window.focus(&self.focus_handle, cx);
         let hit = {
-            let blocks = self.rendered_texts.borrow();
+            let blocks = self.selection_state.rendered_texts.borrow();
             if ev.click_count >= 2 {
                 hit_test_direct(&blocks, ev.position)
             } else {
@@ -88,8 +88,8 @@ impl ChatView {
             }
         };
         let Some(hit) = hit else {
-            self.selection = None;
-            self.is_selecting = false;
+            self.selection_state.selection = None;
+            self.selection_state.is_selecting = false;
             cx.notify();
             return;
         };
@@ -102,7 +102,7 @@ impl ChatView {
                 .find(|b| b.id == hit.item_id)
                 .and_then(plain_text_for_item)
                 .map_or(hit.offset, |p| p.len());
-            self.selection = Some(ChatSelection {
+            self.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: hit.item_id,
                     offset: 0,
@@ -112,11 +112,11 @@ impl ChatView {
                     offset: block_len,
                 },
             });
-            self.selection_mode = SelectionMode::Block {
+            self.selection_state.mode = SelectionMode::Block {
                 base_item_id: hit.item_id,
             };
-            self.is_selecting = true;
-            self.drag_pos = Some(ev.position);
+            self.selection_state.is_selecting = true;
+            self.selection_state.drag_pos = Some(ev.position);
             cx.notify();
             return;
         }
@@ -138,38 +138,38 @@ impl ChatView {
                 item_id: hit.item_id,
                 offset: word.end,
             };
-            self.selection = Some(ChatSelection {
+            self.selection_state.selection = Some(ChatSelection {
                 anchor: base_start,
                 focus: base_end,
             });
-            self.selection_mode = SelectionMode::Word {
+            self.selection_state.mode = SelectionMode::Word {
                 base_start,
                 base_end,
             };
-            self.is_selecting = true;
-            self.drag_pos = Some(ev.position);
+            self.selection_state.is_selecting = true;
+            self.selection_state.drag_pos = Some(ev.position);
             cx.notify();
             return;
         }
 
-        self.selection_mode = SelectionMode::Char;
+        self.selection_state.mode = SelectionMode::Char;
         if ev.modifiers.shift {
-            if let Some(sel) = &mut self.selection {
+            if let Some(sel) = &mut self.selection_state.selection {
                 sel.focus = hit;
             } else {
-                self.selection = Some(ChatSelection {
+                self.selection_state.selection = Some(ChatSelection {
                     anchor: hit,
                     focus: hit,
                 });
             }
         } else {
-            self.selection = Some(ChatSelection {
+            self.selection_state.selection = Some(ChatSelection {
                 anchor: hit,
                 focus: hit,
             });
         }
-        self.is_selecting = true;
-        self.drag_pos = Some(ev.position);
+        self.selection_state.is_selecting = true;
+        self.selection_state.drag_pos = Some(ev.position);
         cx.notify();
     }
 
@@ -232,7 +232,7 @@ impl ChatView {
 
         let hit_pos = Point::new(pos.x, clamp_hit_y(pos.y, vp.top(), vp.bottom()));
         let hit = {
-            let blocks = self.rendered_texts.borrow();
+            let blocks = self.selection_state.rendered_texts.borrow();
             hit_test_blocks(&blocks, hit_pos)
         };
         let Some(hit) = hit else {
@@ -240,9 +240,9 @@ impl ChatView {
             return;
         };
 
-        match self.selection_mode {
+        match self.selection_state.mode {
             SelectionMode::Char => {
-                if let Some(sel) = &mut self.selection {
+                if let Some(sel) = &mut self.selection_state.selection {
                     sel.focus = hit;
                 }
             }
@@ -265,7 +265,7 @@ impl ChatView {
                     self.anchor_ord(base_end),
                 ) {
                     if h_ord < s_ord {
-                        self.selection = Some(ChatSelection {
+                        self.selection_state.selection = Some(ChatSelection {
                             anchor: base_end,
                             focus: TextAnchor {
                                 item_id: hit.item_id,
@@ -273,7 +273,7 @@ impl ChatView {
                             },
                         });
                     } else if h_ord > e_ord {
-                        self.selection = Some(ChatSelection {
+                        self.selection_state.selection = Some(ChatSelection {
                             anchor: base_start,
                             focus: TextAnchor {
                                 item_id: hit.item_id,
@@ -281,7 +281,7 @@ impl ChatView {
                             },
                         });
                     } else {
-                        self.selection = Some(ChatSelection {
+                        self.selection_state.selection = Some(ChatSelection {
                             anchor: base_start,
                             focus: base_end,
                         });
@@ -296,7 +296,7 @@ impl ChatView {
                         plain_text_for_item(&self.model.items[bi]).map_or(0, |p| p.len());
                     let hit_len = plain_text_for_item(&self.model.items[hi]).map_or(0, |p| p.len());
                     if hi < bi {
-                        self.selection = Some(ChatSelection {
+                        self.selection_state.selection = Some(ChatSelection {
                             anchor: TextAnchor {
                                 item_id: base_item_id,
                                 offset: base_len,
@@ -307,7 +307,7 @@ impl ChatView {
                             },
                         });
                     } else {
-                        self.selection = Some(ChatSelection {
+                        self.selection_state.selection = Some(ChatSelection {
                             anchor: TextAnchor {
                                 item_id: base_item_id,
                                 offset: 0,
@@ -325,10 +325,10 @@ impl ChatView {
     }
 
     fn ensure_autoscroll_loop(&mut self, cx: &mut Context<Self>) {
-        if self.autoscroll_active {
+        if self.scroll.autoscroll_active {
             return;
         }
-        self.autoscroll_active = true;
+        self.scroll.autoscroll_active = true;
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -336,19 +336,19 @@ impl ChatView {
                     .await;
                 let keep_running = this
                     .update(cx, |view, cx| {
-                        if !view.is_selecting {
-                            view.autoscroll_active = false;
+                        if !view.selection_state.is_selecting {
+                            view.scroll.autoscroll_active = false;
                             return false;
                         }
-                        let Some(pos) = view.drag_pos else {
-                            view.autoscroll_active = false;
+                        let Some(pos) = view.selection_state.drag_pos else {
+                            view.scroll.autoscroll_active = false;
                             return false;
                         };
                         if view.autoscroll_delta(pos).is_some() {
                             view.update_drag_selection(pos, cx);
                             true
                         } else {
-                            view.autoscroll_active = false;
+                            view.scroll.autoscroll_active = false;
                             false
                         }
                     })
@@ -362,14 +362,14 @@ impl ChatView {
     }
 
     pub fn handle_global_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if !self.is_selecting {
+        if !self.selection_state.is_selecting {
             return;
         }
         if !ev.dragging() {
             self.finish_selection(cx);
             return;
         }
-        self.drag_pos = Some(ev.position);
+        self.selection_state.drag_pos = Some(ev.position);
         self.update_drag_selection(ev.position, cx);
         if self.autoscroll_delta(ev.position).is_some() {
             self.ensure_autoscroll_loop(cx);
@@ -377,27 +377,28 @@ impl ChatView {
     }
 
     fn finish_selection(&mut self, cx: &mut Context<Self>) {
-        self.is_selecting = false;
-        self.drag_pos = None;
+        self.selection_state.is_selecting = false;
+        self.selection_state.drag_pos = None;
         if self
+            .selection_state
             .selection
             .as_ref()
             .is_some_and(super::selection::ChatSelection::is_empty)
         {
-            self.selection = None;
+            self.selection_state.selection = None;
         }
         cx.notify();
     }
 
     pub fn handle_global_mouse_up(&mut self, cx: &mut Context<Self>) {
-        if !self.is_selecting {
+        if !self.selection_state.is_selecting {
             return;
         }
-        let clicked_url = self.selection.and_then(|sel| {
+        let clicked_url = self.selection_state.selection.and_then(|sel| {
             if !sel.is_empty() {
                 return None;
             }
-            let blocks = self.rendered_texts.borrow();
+            let blocks = self.selection_state.rendered_texts.borrow();
             blocks.iter().find_map(|block| {
                 if block.item_id != sel.anchor.item_id {
                     return None;

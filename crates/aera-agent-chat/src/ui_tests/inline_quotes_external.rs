@@ -17,8 +17,8 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
     let (view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         v.model.items.clear();
         v.model.items.push(ChatBlockItem {
             id: 9001,
@@ -59,6 +59,7 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
     let mb_view = cx.update(|_, cx| {
         let v = view.read(cx);
         let (_, mb) = v
+            .render_cache
             .tool_multibuffers
             .borrow()
             .get(&9001)
@@ -98,8 +99,8 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert_eq!(v.inline_quote_drafts.len(), 1);
-        let draft = &v.inline_quote_drafts[0];
+        assert_eq!(v.queue.inline_quote_drafts.len(), 1);
+        let draft = &v.queue.inline_quote_drafts[0];
         assert!(draft.source_label.contains("src/demo.rs:"));
         assert_eq!(draft.input.read(cx).value(), "w");
         assert_eq!(draft.composer_input.read(cx).value(), "w");
@@ -116,7 +117,7 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        let draft = &v.inline_quote_drafts[0];
+        let draft = &v.queue.inline_quote_drafts[0];
         assert_eq!(draft.input.read(cx).value(), "why\nline2\nline3");
         assert_eq!(draft.composer_input.read(cx).value(), "why\nline2\nline3");
         assert_eq!(
@@ -127,7 +128,9 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
 
     // Editing in the bottom composer mirrors back into the multibuffer inline quote & shrinks height.
     cx.update(|window, cx| {
-        let comp = view.read(cx).inline_quote_drafts[0].composer_input.clone();
+        let comp = view.read(cx).queue.inline_quote_drafts[0]
+            .composer_input
+            .clone();
         comp.update(cx, |inp, cx| {
             inp.set_value("single", cx);
         });
@@ -137,7 +140,7 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        let draft = &v.inline_quote_drafts[0];
+        let draft = &v.queue.inline_quote_drafts[0];
         assert_eq!(draft.input.read(cx).value(), "single");
         assert_eq!(
             mb_view.read(cx).inline_quote_slots[0].block.height_in_lines,
@@ -149,7 +152,7 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
     cx.simulate_keystrokes("enter");
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        assert!(view.read(cx).inline_quote_drafts.is_empty());
+        assert!(view.read(cx).queue.inline_quote_drafts.is_empty());
         assert!(mb_view.read(cx).inline_quote_slots.is_empty());
     });
 
@@ -179,8 +182,8 @@ fn test_multibuffer_inline_quote_escape_dismisses_and_restores_focus(cx: &mut Te
     let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
     let (view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         v.model.items.clear();
         v.model.items.push(ChatBlockItem {
             id: 9002,
@@ -218,6 +221,7 @@ fn test_multibuffer_inline_quote_escape_dismisses_and_restores_focus(cx: &mut Te
 
     let mb_view = cx.update(|_, cx| {
         view.read(cx)
+            .render_cache
             .tool_multibuffers
             .borrow()
             .get(&9002)
@@ -241,14 +245,14 @@ fn test_multibuffer_inline_quote_escape_dismisses_and_restores_focus(cx: &mut Te
     cx.simulate_keystrokes("x");
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        assert_eq!(view.read(cx).inline_quote_drafts.len(), 1);
+        assert_eq!(view.read(cx).queue.inline_quote_drafts.len(), 1);
         assert_eq!(mb_view.read(cx).inline_quote_slots.len(), 1);
     });
 
     cx.simulate_keystrokes("escape");
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        assert!(view.read(cx).inline_quote_drafts.is_empty());
+        assert!(view.read(cx).queue.inline_quote_drafts.is_empty());
         assert!(mb_view.read(cx).inline_quote_slots.is_empty());
         assert!(mb_view.read(cx).focus_handle.is_focused(window));
     });
@@ -271,8 +275,8 @@ fn test_standalone_multibuffer_inline_quote_routes_to_active_chat(cx: &mut TestA
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
     let (chat_view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         v
     });
 
@@ -327,9 +331,12 @@ fn test_standalone_multibuffer_inline_quote_routes_to_active_chat(cx: &mut TestA
         assert_eq!(mb.inline_quote_slots.len(), 1);
         assert_eq!(mb.inline_quote_slots[0].block.height_in_lines, 2);
         let chat = chat_view.read(cx);
-        assert_eq!(chat.inline_quote_drafts.len(), 1);
+        assert_eq!(chat.queue.inline_quote_drafts.len(), 1);
         assert_eq!(
-            chat.inline_quote_drafts[0].composer_input.read(cx).value(),
+            chat.queue.inline_quote_drafts[0]
+                .composer_input
+                .read(cx)
+                .value(),
             "note\nmore"
         );
     });
@@ -338,7 +345,7 @@ fn test_standalone_multibuffer_inline_quote_routes_to_active_chat(cx: &mut TestA
     cx2.update(|window, cx| {
         window.draw(cx).clear(cx);
         assert!(mb_view.read(cx).inline_quote_slots.is_empty());
-        assert!(chat_view.read(cx).inline_quote_drafts.is_empty());
+        assert!(chat_view.read(cx).queue.inline_quote_drafts.is_empty());
     });
 
     match cmd_rx.try_recv().expect("ACP SendPrompt sent") {
@@ -370,8 +377,8 @@ fn test_multibuffer_multiple_inline_quotes_preserve_top_to_bottom_order(cx: &mut
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
     let (chat_view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         v
     });
 
@@ -568,14 +575,17 @@ fn test_multibuffer_set_display_map_preserves_and_prunes_chat_drafts(cx: &mut Te
     cx2.run_until_parked();
     cx2.update(|_, cx| {
         assert_eq!(mb_view.read(cx).inline_quote_slots.len(), 1);
-        assert_eq!(chat_view.read(cx).inline_quote_drafts.len(), 1);
+        assert_eq!(chat_view.read(cx).queue.inline_quote_drafts.len(), 1);
         let chat = chat_view.read(cx);
-        assert_eq!(chat.inline_quote_drafts[0].input.read(cx).value(), "keep");
         assert_eq!(
-            chat.inline_quote_drafts[0].source_label.as_ref(),
+            chat.queue.inline_quote_drafts[0].input.read(cx).value(),
+            "keep"
+        );
+        assert_eq!(
+            chat.queue.inline_quote_drafts[0].source_label.as_ref(),
             "src/keep.rs:2"
         );
-        let mb_target = chat.inline_quote_drafts[0]
+        let mb_target = chat.queue.inline_quote_drafts[0]
             .multibuffer
             .as_ref()
             .expect("multibuffer target");
@@ -603,13 +613,16 @@ fn test_multibuffer_set_display_map_preserves_and_prunes_chat_drafts(cx: &mut Te
     cx2.update(|_, cx| {
         assert!(mb_view.read(cx).inline_quote_slots.is_empty());
         let chat = chat_view.read(cx);
-        assert_eq!(chat.inline_quote_drafts.len(), 1);
+        assert_eq!(chat.queue.inline_quote_drafts.len(), 1);
         assert_eq!(
-            chat.inline_quote_drafts[0].composer_input.read(cx).value(),
+            chat.queue.inline_quote_drafts[0]
+                .composer_input
+                .read(cx)
+                .value(),
             "keep"
         );
         assert!(
-            chat.inline_quote_drafts[0]
+            chat.queue.inline_quote_drafts[0]
                 .multibuffer
                 .as_ref()
                 .is_some_and(|m| m.detached)
@@ -618,9 +631,9 @@ fn test_multibuffer_set_display_map_preserves_and_prunes_chat_drafts(cx: &mut Te
 
     // Dismiss the detached draft, then create an empty draft on src/other.rs and remove src/other.rs -> empty draft is dismissed.
     cx2.update(|window, cx| {
-        let draft_id = chat_view.read(cx).inline_quote_drafts[0].id;
+        let draft_id = chat_view.read(cx).queue.inline_quote_drafts[0].id;
         chat_view.update(cx, |c, cx| c.dismiss_inline_quote(draft_id, None, cx));
-        assert!(chat_view.read(cx).inline_quote_drafts.is_empty());
+        assert!(chat_view.read(cx).queue.inline_quote_drafts.is_empty());
 
         mb_view.update(cx, |mb, cx| {
             mb.selection = Some(Selection {
@@ -641,7 +654,7 @@ fn test_multibuffer_set_display_map_preserves_and_prunes_chat_drafts(cx: &mut Te
     cx2.run_until_parked();
     cx2.update(|_, cx| {
         assert!(mb_view.read(cx).inline_quote_slots.is_empty());
-        assert!(chat_view.read(cx).inline_quote_drafts.is_empty());
+        assert!(chat_view.read(cx).queue.inline_quote_drafts.is_empty());
     });
 }
 
@@ -696,7 +709,9 @@ fn test_multibuffer_inline_quote_wrapped_line_does_not_flicker_height(cx: &mut T
     cx2.simulate_keystrokes("a");
     cx2.update(|window, cx| {
         window.draw(cx).clear(cx);
-        let input = chat_view.read(cx).inline_quote_drafts[0].input.clone();
+        let input = chat_view.read(cx).queue.inline_quote_drafts[0]
+            .input
+            .clone();
         let long = "word ".repeat(60);
         input.update(cx, |inp, cx| inp.set_value(long, cx));
         window.draw(cx).clear(cx);
@@ -736,8 +751,8 @@ fn test_multibuffer_cross_file_inline_quote_formats_both_files(cx: &mut TestAppC
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
     let (chat_view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         v
     });
 
@@ -800,7 +815,7 @@ fn test_multibuffer_cross_file_inline_quote_formats_both_files(cx: &mut TestAppC
         window.draw(cx).clear(cx);
         let chat = chat_view.read(cx);
         assert_eq!(
-            chat.inline_quote_drafts[0].source_label.as_ref(),
+            chat.queue.inline_quote_drafts[0].source_label.as_ref(),
             "src/first.rs:2 – src/second.rs:1"
         );
     });
@@ -836,8 +851,8 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
     let (chat_view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         v
     });
 
@@ -885,8 +900,8 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let chat = chat_view.read(cx);
-        assert_eq!(chat.inline_quote_drafts.len(), 1);
-        let d = &chat.inline_quote_drafts[0];
+        assert_eq!(chat.queue.inline_quote_drafts.len(), 1);
+        let d = &chat.queue.inline_quote_drafts[0];
         assert_eq!(d.source_label.as_ref(), "Terminal • $ cargo check");
         assert_eq!(d.input.read(cx).value(), "w");
         assert_eq!(d.composer_input.read(cx).value(), "w");
@@ -897,7 +912,7 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
     });
     cx.run_until_parked();
     cx.update(|_, cx| {
-        let d = &chat_view.read(cx).inline_quote_drafts[0];
+        let d = &chat_view.read(cx).queue.inline_quote_drafts[0];
         assert_eq!(d.composer_input.read(cx).value(), "w\nline2");
         assert_eq!(
             *height_updates.lock().expect("lock"),
@@ -910,7 +925,7 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
     });
     cx.run_until_parked();
     cx.update(|window, cx| {
-        let d = &chat_view.read(cx).inline_quote_drafts[0];
+        let d = &chat_view.read(cx).queue.inline_quote_drafts[0];
         assert_eq!(d.input.read(cx).value(), "w\nline2!");
 
         // Detach (simulating Cmd+K / closing terminal tab) keeps non-empty comment in composer.
@@ -918,15 +933,18 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
             c.detach_or_dismiss_inline_quote(opened1.slot_id, cx);
         });
         let chat = chat_view.read(cx);
-        assert_eq!(chat.inline_quote_drafts.len(), 1);
+        assert_eq!(chat.queue.inline_quote_drafts.len(), 1);
         assert!(
-            chat.inline_quote_drafts[0]
+            chat.queue.inline_quote_drafts[0]
                 .terminal
                 .as_ref()
                 .is_some_and(|t| t.detached)
         );
         assert_eq!(
-            chat.inline_quote_drafts[0].composer_input.read(cx).value(),
+            chat.queue.inline_quote_drafts[0]
+                .composer_input
+                .read(cx)
+                .value(),
             "w\nline2!"
         );
 
@@ -943,7 +961,7 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
         chat_view.update(cx, |c, cx| {
             c.dismiss_inline_quote(opened1.slot_id, Some(window), cx);
         });
-        assert!(chat_view.read(cx).inline_quote_drafts.is_empty());
+        assert!(chat_view.read(cx).queue.inline_quote_drafts.is_empty());
     });
     assert!(removed_slots.lock().expect("lock").is_empty());
     assert_eq!(focus_calls.load(Ordering::Relaxed), 0);
@@ -959,7 +977,7 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
         chat_view.update(cx, |c, cx| {
             c.dismiss_inline_quote(opened2.slot_id, Some(window), cx);
         });
-        assert!(chat_view.read(cx).inline_quote_drafts.is_empty());
+        assert!(chat_view.read(cx).queue.inline_quote_drafts.is_empty());
     });
     assert_eq!(*removed_slots.lock().expect("lock"), vec![opened2.slot_id]);
     assert_eq!(focus_calls.load(Ordering::Relaxed), 1);
@@ -980,7 +998,7 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
     cx.run_until_parked();
     cx.update(|_, cx| {
         assert_eq!(
-            chat_view.read(cx).inline_quote_drafts[0]
+            chat_view.read(cx).queue.inline_quote_drafts[0]
                 .composer_input
                 .read(cx)
                 .value(),

@@ -345,8 +345,8 @@ impl AgentPanel {
         let chat_for_action = chat.clone();
         let panel_for_new = self.self_handle.clone();
 
-        let model_selector = if chat_ref.is_connecting && !has_config_options {
-            let dots = match chat_ref.connecting_tick % 4 {
+        let model_selector = if chat_ref.acp.is_connecting && !has_config_options {
+            let dots = match chat_ref.acp.connecting_tick % 4 {
                 0 => "",
                 1 => ".",
                 2 => "..",
@@ -939,7 +939,7 @@ impl AgentPanel {
                 let is_connecting = connecting_tick.is_some();
                 let short_id = session.display_short_id(cx);
                 let short_id_for_menu = short_id.clone();
-                let avatar = session.chat.read(cx).agent_avatar.clone();
+                let avatar = session.chat.read(cx).avatars.agent_avatar.clone();
                 let agent_name = session.agent_name.clone();
                 let profile = session.profile.clone();
                 let location_label = store.session_location_label(session);

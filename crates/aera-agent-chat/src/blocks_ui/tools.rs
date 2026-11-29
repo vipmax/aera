@@ -204,7 +204,11 @@ impl ChatView {
                                                             .font(aera_ui::monospace_font())
                                                             .text_size(px(11.5))
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(self.tool_mb_theme.fg_added)
+                                                            .text_color(
+                                                                self.render_cache
+                                                                    .tool_mb_theme
+                                                                    .fg_added,
+                                                            )
                                                             .child(format!("+{added_lines}")),
                                                     )
                                                 })
@@ -215,7 +219,9 @@ impl ChatView {
                                                             .text_size(px(11.5))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(
-                                                                self.tool_mb_theme.fg_deleted,
+                                                                self.render_cache
+                                                                    .tool_mb_theme
+                                                                    .fg_deleted,
                                                             )
                                                             .child(format!("-{deleted_lines}")),
                                                     )
@@ -317,10 +323,10 @@ impl ChatView {
         let t = &self.theme;
         let item_id = item.id;
         let is_live_streaming = self.model.active_streaming_turn_id() == Some(item.turn_id);
-        let is_reverting = self.reverting_item_ids.contains(&item_id);
+        let is_reverting = self.turn_diff.reverting_item_ids.contains(&item_id);
         let is_reverted = summary.is_reverted || summary.checkpoint_reverted;
         let show_revert_btn =
-            self.turn_diff_backend.is_some() && !is_live_streaming && summary.can_undo_or_redo();
+            self.turn_diff.backend.is_some() && !is_live_streaming && summary.can_undo_or_redo();
         let show_review_btn = !summary.files.is_empty();
         let total_additions = summary.total_additions();
         let total_deletions = summary.total_deletions();
@@ -334,8 +340,8 @@ impl ChatView {
         let row_hover = t.fg.alpha(0.05);
         let divider_bg = t.fg.alpha(0.08);
 
-        let fg_added: Hsla = self.tool_mb_theme.fg_added.into();
-        let fg_deleted: Hsla = self.tool_mb_theme.fg_deleted.into();
+        let fg_added: Hsla = self.render_cache.tool_mb_theme.fg_added.into();
+        let fg_deleted: Hsla = self.render_cache.tool_mb_theme.fg_deleted.into();
         let revert_label = if is_reverting {
             if is_reverted {
                 "Redoing..."
@@ -496,13 +502,17 @@ impl ChatView {
                 let filename = file.filename().to_string();
                 let dir = file.directory();
                 let file_path = file.path.clone();
-                let file_icon = self.file_icon_renderer.as_ref().map(|render_icon| {
-                    render_icon(
-                        &file.path,
-                        13.0,
-                        if is_reverted { t.muted } else { t.dim }.into(),
-                    )
-                });
+                let file_icon = self
+                    .turn_diff
+                    .file_icon_renderer
+                    .as_ref()
+                    .map(|render_icon| {
+                        render_icon(
+                            &file.path,
+                            13.0,
+                            if is_reverted { t.muted } else { t.dim }.into(),
+                        )
+                    });
                 let show_row_stats = !is_reverted && (file.additions > 0 || file.deletions > 0);
                 let row_id = SharedString::from(format!("ef-row-{item_id}-{file_ix}"));
 
@@ -841,7 +851,7 @@ impl ChatView {
         };
         let file_label = extract_file_label(&item.tool_title, &item.code_lang);
 
-        let mut cache = self.tool_multibuffers.borrow_mut();
+        let mut cache = self.render_cache.tool_multibuffers.borrow_mut();
         let (view, total_display_lines, inline_quote_lines) =
             if let Some((cached_len, entity)) = cache.get_mut(&item.id) {
                 if *cached_len != cache_key_len {
@@ -863,10 +873,11 @@ impl ChatView {
                 } else {
                     build_tool_display_map(&file_label, &detail)
                 };
-                let theme = self.tool_mb_theme.clone();
+                let theme = self.render_cache.tool_mb_theme.clone();
                 let line_h = theme.line_height;
                 let weak_chat = cx.weak_entity();
                 let matching_drafts: Vec<_> = self
+                    .queue
                     .inline_quote_drafts
                     .iter()
                     .filter_map(|d| {
@@ -887,7 +898,7 @@ impl ChatView {
                         })
                     })
                     .collect();
-                let file_icon_painter = self.file_icon_painter.clone();
+                let file_icon_painter = self.turn_diff.file_icon_painter.clone();
                 let entity = cx.new(|cx| {
                     let mut view = aera_multibuffer::MultiBufferView::new(dm, theme, cx)
                         .with_inline_quote_enabled(true)
@@ -985,14 +996,15 @@ impl ChatView {
                         cx.notify();
                     }
                 });
-                self.tool_multibuffer_subs
+                self.render_cache
+                    .tool_multibuffer_subs
                     .borrow_mut()
                     .insert(item.id, vec![sub_ev, sub_obs]);
                 cache.insert(item.id, (cache_key_len, entity.clone()));
                 (entity, lines, iq_lines)
             };
 
-        let line_h = self.tool_mb_theme.line_height;
+        let line_h = self.render_cache.tool_mb_theme.line_height;
         let max_height = 320.0 + inline_quote_lines as f32 * line_h;
         let height = if line_h.is_finite() && max_height.is_finite() {
             let lo = line_h.min(max_height);

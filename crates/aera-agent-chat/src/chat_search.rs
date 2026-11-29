@@ -929,7 +929,7 @@ mod tests {
         // Select "needle" inside item 1 and press Cmd+F -> populates search input & focuses it.
         cx.update(|window, cx| {
             view.update(cx, |v, cx| {
-                v.selection = Some(ChatSelection {
+                v.selection_state.selection = Some(ChatSelection {
                     anchor: TextAnchor {
                         item_id: 9001,
                         offset: 6,
@@ -1052,7 +1052,7 @@ mod tests {
         });
         settle_frames(cx, 3);
         view.read_with(cx, |v, _| {
-            assert!(v.is_top_aligned, "short chat starts top-aligned");
+            assert!(v.scroll.is_top_aligned, "short chat starts top-aligned");
         });
 
         cx.update(|window, cx| {

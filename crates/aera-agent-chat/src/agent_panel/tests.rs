@@ -560,7 +560,7 @@ fn restore_saved_acp_session_preserves_turn_diff_backend(cx: &mut TestAppContext
             .expect("restored session")
             .chat
             .clone();
-        assert!(chat.read(cx).turn_diff_backend.is_some());
+        assert!(chat.read(cx).turn_diff.backend.is_some());
     });
 }
 
@@ -678,7 +678,7 @@ fn store_external_image_viewer_propagates_and_forwards_requests(cx: &mut TestApp
                 Some(window),
                 cx,
             );
-            assert!(view.image_viewer.is_none());
+            assert!(view.overlays.image_viewer.is_none());
         });
     });
     cx.run_until_parked();

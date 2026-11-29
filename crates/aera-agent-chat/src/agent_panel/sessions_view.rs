@@ -95,7 +95,7 @@ impl AgentPanel {
             .iter()
             .filter_map(|s| {
                 s.persistent_id.clone().map(|pid| {
-                    let avatar = s.chat.read(cx).agent_avatar.clone();
+                    let avatar = s.chat.read(cx).avatars.agent_avatar.clone();
                     let streaming = s.is_streaming(cx);
                     let connecting = s.connecting_tick(cx).is_some();
                     (pid, s.id, avatar, streaming, connecting)

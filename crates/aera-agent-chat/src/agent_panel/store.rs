@@ -136,12 +136,12 @@ impl AgentSession {
 
     pub(super) fn connecting_tick(&self, cx: &App) -> Option<u8> {
         let chat = self.chat.read(cx);
-        chat.is_connecting.then_some(chat.connecting_tick)
+        chat.acp.is_connecting.then_some(chat.acp.connecting_tick)
     }
 
     pub(super) fn display_short_id(&self, cx: &App) -> SharedString {
         let chat = self.chat.read(cx);
-        if self.agent.is_some() && !chat.is_connecting {
+        if self.agent.is_some() && !chat.acp.is_connecting {
             let sid = chat.model.session_id.0.as_ref();
             if !sid.is_empty() {
                 let prefix: String = sid.chars().take(8).collect();
@@ -588,7 +588,7 @@ impl AgentSessionStore {
                 .count();
             (
                 view.model.is_streaming,
-                view.is_connecting,
+                view.acp.is_connecting,
                 count,
                 view.model.metadata_revision,
                 view.model.session_id.0.to_string(),
@@ -665,7 +665,7 @@ impl AgentSessionStore {
                 message_count,
                 prompt_count,
                 view.model.serialize_items(),
-                view.agent_id.clone(),
+                view.avatars.agent_id.clone(),
                 view.model.metadata_revision,
             )
         };
@@ -1042,8 +1042,8 @@ impl AgentSessionStore {
                     let b = bytes.clone();
                     let paths = new_paths.clone();
                     sess.chat.update(cx, |chat, cx| {
-                        chat.saved_agent_avatar_paths = paths;
-                        if chat.agent_id == *agent_id {
+                        chat.avatars.saved_agent_paths = paths;
+                        if chat.avatars.agent_id == *agent_id {
                             chat.apply_custom_avatars(None, Some(b), cx);
                         }
                     });

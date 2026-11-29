@@ -74,7 +74,7 @@ fn test_permission_card_layout_and_cancellation(cx: &mut TestAppContext) {
     let (tx1, rx1) = async_channel::bounded(1);
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.pending_permission = Some(PendingPermission {
+            v.queue.pending_permission = Some(PendingPermission {
                 title: "Run cargo test --workspace?".to_string(),
                 tool_kind: Some("Run".to_string()),
                 detail: Some("cargo test --workspace".to_string()),
@@ -99,7 +99,7 @@ fn test_permission_card_layout_and_cancellation(cx: &mut TestAppContext) {
             v.respond_permission(Some("once".to_string()), cx);
         });
         window.draw(cx).clear(cx);
-        assert!(view.read(cx).pending_permission.is_none());
+        assert!(view.read(cx).queue.pending_permission.is_none());
         let restored_h = view
             .read(cx)
             .row_bounds(composer_ix)
@@ -113,7 +113,7 @@ fn test_permission_card_layout_and_cancellation(cx: &mut TestAppContext) {
     let (tx2, rx2) = async_channel::bounded(1);
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.pending_permission = Some(PendingPermission {
+            v.queue.pending_permission = Some(PendingPermission {
                 title: "Commit changes on main?".to_string(),
                 tool_kind: None,
                 detail: None,
@@ -125,7 +125,7 @@ fn test_permission_card_layout_and_cancellation(cx: &mut TestAppContext) {
         window.draw(cx).clear(cx);
         view.update(cx, super::super::chat_view::ChatView::cancel_turn);
         window.draw(cx).clear(cx);
-        assert!(view.read(cx).pending_permission.is_none());
+        assert!(view.read(cx).queue.pending_permission.is_none());
     });
     assert_eq!(rx2.try_recv().ok(), Some(None));
 }
@@ -192,7 +192,7 @@ fn test_message_queue_layout_reorder_edit_and_clear(cx: &mut TestAppContext) {
 
         let v = view.read(cx);
         assert!(v.input_state.read(cx).parts().is_empty());
-        assert_eq!(v.queued_prompts.len(), 2);
+        assert_eq!(v.queue.queued_prompts.len(), 2);
         let composer_ix = v.model.items.len();
         let with_queue_h = v
             .row_bounds(composer_ix)
@@ -206,23 +206,23 @@ fn test_message_queue_layout_reorder_edit_and_clear(cx: &mut TestAppContext) {
     });
 
     // Reorder second queued item to top.
-    let second_id = cx.update(|_, cx| view.read(cx).queued_prompts[1].id);
+    let second_id = cx.update(|_, cx| view.read(cx).queue.queued_prompts[1].id);
     cx.update(|window, cx| {
         view.update(cx, |v, cx| v.move_queued_prompt_up(second_id, cx));
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert_eq!(v.queued_prompts[0].id, second_id);
+        assert_eq!(v.queue.queued_prompts[0].id, second_id);
         let (first_summary, _) =
-            crate::chat_view::summarize_queued_parts(&v.queued_prompts[0].parts);
+            crate::chat_view::summarize_queued_parts(&v.queue.queued_prompts[0].parts);
         let (second_summary, imgs) =
-            crate::chat_view::summarize_queued_parts(&v.queued_prompts[1].parts);
+            crate::chat_view::summarize_queued_parts(&v.queue.queued_prompts[1].parts);
         assert_eq!(first_summary.as_ref(), "queued two");
         assert_eq!(second_summary.as_ref(), "queued one");
         assert_eq!(imgs.len(), 1);
     });
 
     // Edit queued item containing text + image in main input while stashing existing draft.
-    let img_item_id = cx.update(|_, cx| view.read(cx).queued_prompts[1].id);
+    let img_item_id = cx.update(|_, cx| view.read(cx).queue.queued_prompts[1].id);
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.input_state.update(cx, |input, cx| {
@@ -233,8 +233,8 @@ fn test_message_queue_layout_reorder_edit_and_clear(cx: &mut TestAppContext) {
         window.draw(cx).clear(cx);
 
         let v = view.read(cx);
-        assert_eq!(v.queued_prompts.len(), 1);
-        assert!(v.stashed_input_draft.is_some());
+        assert_eq!(v.queue.queued_prompts.len(), 1);
+        assert!(v.queue.stashed_input_draft.is_some());
         let parts = v.input_state.read(cx).parts();
         assert_eq!(parts.len(), 2);
         assert!(matches!(&parts[0], text_input::PromptPart::Text(t) if t == "queued one"));
@@ -247,9 +247,10 @@ fn test_message_queue_layout_reorder_edit_and_clear(cx: &mut TestAppContext) {
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.stashed_input_draft.is_none());
-        assert_eq!(v.queued_prompts.len(), 2);
-        let (summary, imgs) = crate::chat_view::summarize_queued_parts(&v.queued_prompts[1].parts);
+        assert!(v.queue.stashed_input_draft.is_none());
+        assert_eq!(v.queue.queued_prompts.len(), 2);
+        let (summary, imgs) =
+            crate::chat_view::summarize_queued_parts(&v.queue.queued_prompts[1].parts);
         assert_eq!(summary.as_ref(), "queued one edited");
         assert_eq!(imgs.len(), 1);
         assert_eq!(v.input_state.read(cx).value(), "draft tail");
@@ -260,12 +261,12 @@ fn test_message_queue_layout_reorder_edit_and_clear(cx: &mut TestAppContext) {
     cx.update(|window, cx| {
         view.update(cx, |v, cx| v.edit_queued_prompt(second_id, window, cx));
         window.draw(cx).clear(cx);
-        assert!(view.read(cx).stashed_input_draft.is_some());
+        assert!(view.read(cx).queue.stashed_input_draft.is_some());
 
         view.update(cx, |v, cx| v.restore_stashed_draft(window, cx));
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.stashed_input_draft.is_none());
+        assert!(v.queue.stashed_input_draft.is_none());
         assert_eq!(v.input_state.read(cx).value(), "draft tail");
         let input_state = v.input_state.clone();
         input_state.update(cx, |input, cx| input.set_value("", cx));
@@ -276,7 +277,7 @@ fn test_message_queue_layout_reorder_edit_and_clear(cx: &mut TestAppContext) {
         view.update(cx, super::super::chat_view::ChatView::clear_queued_prompts);
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.queued_prompts.is_empty());
+        assert!(v.queue.queued_prompts.is_empty());
         let restored_h = v
             .row_bounds(v.model.items.len())
             .expect("restored composer bounds")
@@ -297,8 +298,8 @@ fn test_message_queue_pause_on_cancel_and_auto_dispatch(cx: &mut TestAppContext)
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
     let (view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         v
     });
 
@@ -329,7 +330,7 @@ fn test_message_queue_pause_on_cancel_and_auto_dispatch(cx: &mut TestAppContext)
             v.submit_input(cx);
         });
         window.draw(cx).clear(cx);
-        assert_eq!(view.read(cx).queued_prompts.len(), 2);
+        assert_eq!(view.read(cx).queue.queued_prompts.len(), 2);
     });
 
     // Cancel turn -> queue must stay paused (not dropped and not auto-sent).
@@ -338,7 +339,7 @@ fn test_message_queue_pause_on_cancel_and_auto_dispatch(cx: &mut TestAppContext)
         window.draw(cx).clear(cx);
         let v = view.read(cx);
         assert!(!v.model.is_streaming);
-        assert_eq!(v.queued_prompts.len(), 2);
+        assert_eq!(v.queue.queued_prompts.len(), 2);
     });
     assert!(matches!(cmd_rx.try_recv().ok(), Some(AcpCommand::Cancel)));
     assert!(
@@ -347,13 +348,13 @@ fn test_message_queue_pause_on_cancel_and_auto_dispatch(cx: &mut TestAppContext)
     );
 
     // Manually resume next queued item ("Send next").
-    let first_queued_id = cx.update(|_, cx| view.read(cx).queued_prompts[0].id);
+    let first_queued_id = cx.update(|_, cx| view.read(cx).queue.queued_prompts[0].id);
     cx.update(|window, cx| {
         view.update(cx, |v, cx| v.send_queued_prompt_now(first_queued_id, cx));
         window.draw(cx).clear(cx);
         let v = view.read(cx);
         assert!(v.model.is_streaming);
-        assert_eq!(v.queued_prompts.len(), 1);
+        assert_eq!(v.queue.queued_prompts.len(), 1);
     });
     match cmd_rx
         .try_recv()
@@ -380,7 +381,7 @@ fn test_message_queue_pause_on_cancel_and_auto_dispatch(cx: &mut TestAppContext)
         });
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.queued_prompts.is_empty());
+        assert!(v.queue.queued_prompts.is_empty());
         assert!(v.model.is_streaming);
     });
     match cmd_rx.try_recv().expect("auto-dispatched queued prompt") {

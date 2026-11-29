@@ -7,40 +7,6 @@ impl ChatView {
         model.context_usage = None;
         model.status_text = "Connecting…".to_string();
 
-        let list_state = ChatListState::new(1, ListAlignment::Top, CHAT_LIST_OVERDRAW)
-            .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
-
-        let input_state = cx.new(|cx| PromptInput::new("Queue a follow-up… (Enter)", cx));
-        let sub_submit = cx.subscribe(&input_state, |this, _, _: &SubmitPrompt, cx| {
-            this.submit_input(cx);
-        });
-        let sub_img = cx.subscribe(&input_state, |this, _, ev: &OpenImageRequested, cx| {
-            this.open_image_viewer(
-                OpenImageViewerRequested {
-                    image: ev.image.clone(),
-                    width: ev.width,
-                    height: ev.height,
-                    title: ev.label.clone(),
-                },
-                None,
-                cx,
-            );
-        });
-        let mut last_input_layout_rev = input_state.read(cx).layout_revision();
-        let sub_input = cx.observe(&input_state, move |this, ent, cx| {
-            let rev = ent.read(cx).layout_revision();
-            if rev != last_input_layout_rev {
-                last_input_layout_rev = rev;
-                this.remeasure_composer_row();
-            }
-            cx.notify();
-        });
-        let (search, sub_search) = Self::init_search(cx);
-
-        let png_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
-        let theme = ChatTheme::global(cx);
-        let tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
-
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
 
@@ -68,10 +34,10 @@ impl ChatView {
                     .await;
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        if !view.is_connecting {
+                        if !view.acp.is_connecting {
                             return false;
                         }
-                        view.connecting_tick = (view.connecting_tick + 1) % 4;
+                        view.acp.connecting_tick = (view.acp.connecting_tick + 1) % 4;
                         cx.notify();
                         true
                     })
@@ -82,98 +48,27 @@ impl ChatView {
             }
         });
 
-        Self {
-            model,
-            list_state,
-            focus_handle: cx.focus_handle(),
-            input_state,
-            search,
-            selection: None,
-            selection_mode: SelectionMode::Char,
-            is_selecting: false,
-            drag_pos: None,
-            autoscroll_active: false,
-            rendered_texts: Rc::new(RefCell::new(Vec::new())),
-            rendered_row_bounds: Rc::new(RefCell::new(Vec::new())),
-            rendered_inline_quote_bounds: Rc::new(RefCell::new(Vec::new())),
-            last_render_sticky: StickyAvatarState {
-                active_turn_id: None,
-                active_role: AuthorRole::Agent,
-                is_sticking: false,
-                sticky_y: px(8.),
+        Self::init_common(
+            ChatViewInit {
+                model,
+                list_alignment: ListAlignment::Top,
+                placeholder: "Queue a follow-up… (Enter)",
+                show_titlebar: false,
+                working_dir,
+                acp: AcpRuntimeState {
+                    cmd_tx: Some(cmd_tx),
+                    is_acp: true,
+                    is_connecting: true,
+                    connecting_tick: 0,
+                    pending_replay_clear: is_resuming,
+                    replay_buffer: Vec::new(),
+                    active_prompt_task: None,
+                    mock_stream_task: None,
+                    tasks: vec![bg_task, ui_task, tick_task],
+                },
             },
-            last_render_scrolled_up: false,
-            agent_avatar: png_img(AGENT_AVATAR_PNG),
-            user_avatar: png_img(USER_AVATAR_PNG),
-            agent_avatar_bytes: Arc::new(AGENT_AVATAR_PNG.to_vec()),
-            user_avatar_bytes: Arc::new(USER_AVATAR_PNG.to_vec()),
-            avatar_size: DEFAULT_AVATAR_SIZE,
-            layout_widths: ChatLayoutWidths::default(),
-            agent_id: "mock".to_string(),
-            agent_label: "Mock Agent".to_string(),
-            available_agent_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],
-            saved_agent_avatar_paths: BTreeMap::new(),
-            avatar_popover: None,
-            inline_image_zooms: HashMap::new(),
-            zoom_pill: crate::text_input::ZoomPillTimer::default(),
-            image_viewer: None,
-            external_image_viewer: false,
-            image_viewer_sub: None,
-            theme,
-            toast: None,
-            toast_seq: 0,
-            last_escape_at: None,
-
-            fading_aura_turn: None,
-            fading_aura_seq: 0,
-            config_menu: None,
-            checkpoint_menu: None,
-            saved_config_options: BTreeMap::new(),
-            tool_multibuffers: RefCell::new(BTreeMap::new()),
-            tool_multibuffer_subs: RefCell::new(BTreeMap::new()),
-            tool_mb_theme,
-            text_render_cache: RefCell::new(HashMap::new()),
-            code_render_cache: RefCell::new(HashMap::new()),
-            table_render_cache: RefCell::new(HashMap::new()),
-            show_titlebar: false,
-            is_top_aligned: true,
-            follow_tail_on_overflow: false,
-
-            is_connecting: true,
-            connecting_tick: 0,
-            pending_replay_clear: is_resuming,
-            replay_buffer: Vec::new(),
-            working_dir,
-            turn_diff_backend: None,
-            file_icon_renderer: None,
-            file_icon_painter: None,
-            active_turn_snapshot: None,
-            live_diff_in_flight: false,
-            live_diff_pending: false,
-            finalizing_turn_diff: false,
-            turn_diff_generation: 0,
-            reverting_item_ids: HashSet::new(),
-            restoring_checkpoint_turns: HashSet::new(),
-            active_prompt_task: None,
-            turn_diff_task: None,
-            live_diff_task: None,
-            acp_cmd_tx: Some(cmd_tx),
-            is_acp_session: true,
-            pending_permission: None,
-            queued_prompts: Vec::new(),
-            stashed_input_draft: None,
-            next_queued_id: 1,
-            inline_quote_drafts: Vec::new(),
-            next_inline_quote_id: 1,
-            pending_restore_focus: false,
-            pending_focus_handle: None,
-            pending_reveal_inline_quote: None,
-            pending_reveal_composer: false,
-            restore_tail_on_inline_quote_dismiss: false,
-            mock_stream_task: None,
-            acp_tasks: vec![bg_task, ui_task, tick_task],
-            _subscriptions: vec![sub_submit, sub_img, sub_input, sub_search],
-        }
+            cx,
+        )
     }
 
     pub(crate) fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
@@ -183,8 +78,8 @@ impl ChatView {
                 agent_name,
                 config_options,
             } => {
-                self.is_connecting = false;
-                self.pending_replay_clear = false;
+                self.acp.is_connecting = false;
+                self.acp.pending_replay_clear = false;
                 self.model.session_id = session_id;
                 self.model.config_options = config_options;
                 let overrides: Vec<(String, String)> = self
@@ -192,7 +87,7 @@ impl ChatView {
                     .config_options
                     .iter()
                     .filter_map(|opt| {
-                        let saved = self.saved_config_options.get(&opt.id)?;
+                        let saved = self.overlays.saved_config_options.get(&opt.id)?;
                         if saved != &opt.current_value
                             && opt.options.iter().any(|choice| choice.value == *saved)
                         {
@@ -204,7 +99,7 @@ impl ChatView {
                     .collect();
                 for (option_id, value) in overrides {
                     let _ = self.model.set_config_option(&option_id, value.clone());
-                    if let Some(tx) = &self.acp_cmd_tx {
+                    if let Some(tx) = &self.acp.cmd_tx {
                         let _ = tx.try_send(AcpCommand::SetConfigOption {
                             config_id: option_id,
                             value,
@@ -213,8 +108,8 @@ impl ChatView {
                 }
                 let label = agent_name.unwrap_or_else(|| "ACP".to_string());
                 self.model.status_text = format!("Connected · {label}");
-                if !self.replay_buffer.is_empty() {
-                    let has_replayed_history = self.replay_buffer.iter().any(|n| {
+                if !self.acp.replay_buffer.is_empty() {
+                    let has_replayed_history = self.acp.replay_buffer.iter().any(|n| {
                         matches!(
                             n.update,
                             SessionUpdate::UserMessageChunk(_)
@@ -243,6 +138,7 @@ impl ChatView {
                             String,
                             usize,
                         )> = self
+                            .queue
                             .inline_quote_drafts
                             .iter()
                             .filter(|d| d.item_id != u64::MAX)
@@ -271,12 +167,12 @@ impl ChatView {
                                 ))
                             })
                             .collect();
-                        self.tool_multibuffers.borrow_mut().clear();
-                        self.tool_multibuffer_subs.borrow_mut().clear();
-                        self.inline_image_zooms.clear();
-                        self.zoom_pill.clear();
+                        self.render_cache.tool_multibuffers.borrow_mut().clear();
+                        self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
+                        self.overlays.inline_image_zooms.clear();
+                        self.overlays.zoom_pill.clear();
                         let _ = self.model.clear_for_replay();
-                        for notif in std::mem::take(&mut self.replay_buffer) {
+                        for notif in std::mem::take(&mut self.acp.replay_buffer) {
                             let _ = self.model.apply_acp_notification(notif);
                         }
                         self.model.restore_tool_diffs(&saved_diffs);
@@ -286,6 +182,7 @@ impl ChatView {
                         let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
                         if !saved_draft_keys.is_empty()
                             || self
+                                .queue
                                 .inline_quote_drafts
                                 .iter()
                                 .any(|d| d.item_id != u64::MAX)
@@ -315,8 +212,9 @@ impl ChatView {
                                     remapped_ids.insert(draft_id, item.id);
                                 }
                             }
-                            let mut keep_flags = Vec::with_capacity(self.inline_quote_drafts.len());
-                            for d in &self.inline_quote_drafts {
+                            let mut keep_flags =
+                                Vec::with_capacity(self.queue.inline_quote_drafts.len());
+                            for d in &self.queue.inline_quote_drafts {
                                 let keep = d.item_id == u64::MAX
                                     || remapped_ids.contains_key(&d.id)
                                     || !d.input.read(cx).parts().is_empty()
@@ -324,7 +222,7 @@ impl ChatView {
                                 keep_flags.push(keep);
                             }
                             let mut idx = 0usize;
-                            self.inline_quote_drafts.retain_mut(|d| {
+                            self.queue.inline_quote_drafts.retain_mut(|d| {
                                 let keep = keep_flags[idx];
                                 idx += 1;
                                 if !keep {
@@ -347,12 +245,14 @@ impl ChatView {
                                 }
                                 true
                             });
-                            if let Some((old_item_id, draft_id)) = self.pending_reveal_inline_quote
+                            if let Some((old_item_id, draft_id)) =
+                                self.scroll.pending_reveal_inline_quote
                             {
                                 if let Some(&new_id) = remapped_ids.get(&draft_id) {
-                                    self.pending_reveal_inline_quote = Some((new_id, draft_id));
+                                    self.scroll.pending_reveal_inline_quote =
+                                        Some((new_id, draft_id));
                                 } else if old_item_id != u64::MAX {
-                                    self.pending_reveal_inline_quote = None;
+                                    self.scroll.pending_reveal_inline_quote = None;
                                 }
                             }
                         }
@@ -366,12 +266,12 @@ impl ChatView {
                             self.list_state.scroll_to(top);
                         } else {
                             self.scroll_to_end();
-                            if self.is_top_aligned {
-                                self.pending_reveal_composer = true;
+                            if self.scroll.is_top_aligned {
+                                self.scroll.pending_reveal_composer = true;
                             }
                         }
                     } else {
-                        for notif in std::mem::take(&mut self.replay_buffer) {
+                        for notif in std::mem::take(&mut self.acp.replay_buffer) {
                             let ops = self.model.apply_acp_notification(notif);
                             self.apply_ops(ops);
                         }
@@ -381,9 +281,9 @@ impl ChatView {
                 let _ = self.dispatch_next_queued_if_ready(cx);
             }
             AcpEvent::Notification(notif) => {
-                self.is_connecting = false;
-                if self.pending_replay_clear {
-                    self.replay_buffer.push(notif);
+                self.acp.is_connecting = false;
+                if self.acp.pending_replay_clear {
+                    self.acp.replay_buffer.push(notif);
                     return;
                 }
                 let is_tool_event = matches!(
@@ -413,7 +313,7 @@ impl ChatView {
                 reply,
             } => {
                 let at_bottom = self.is_at_bottom();
-                self.pending_permission = Some(PendingPermission {
+                self.queue.pending_permission = Some(PendingPermission {
                     title,
                     tool_kind,
                     detail,
@@ -421,7 +321,7 @@ impl ChatView {
                     reply,
                 });
                 if at_bottom {
-                    self.follow_tail_on_overflow = true;
+                    self.scroll.follow_tail_on_overflow = true;
                 }
                 self.sync_input_placeholder(cx);
                 self.remeasure_composer_row();
@@ -439,26 +339,28 @@ impl ChatView {
             }
             AcpEvent::Error(err) => {
                 let prev_turn = self.model.active_streaming_turn_id();
-                self.is_connecting = false;
+                self.acp.is_connecting = false;
                 let ops = self.model.push_system_error(&err);
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
                 self.sync_input_placeholder(cx);
                 self.finalize_turn_diff(prev_turn, false, cx);
-                if !self.queued_prompts.is_empty() {
+                if !self.queue.queued_prompts.is_empty() {
                     self.remeasure_composer_row();
                 }
             }
             AcpEvent::Disconnected => {
                 let prev_turn = self.model.active_streaming_turn_id();
-                self.is_connecting = false;
+                self.acp.is_connecting = false;
                 let ops = self.model.finish_acp_turn("Disconnected");
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
-                self.acp_cmd_tx = None;
+                self.acp.cmd_tx = None;
                 self.sync_input_placeholder(cx);
                 self.finalize_turn_diff(prev_turn, false, cx);
-                if self.pending_permission.take().is_some() || !self.queued_prompts.is_empty() {
+                if self.queue.pending_permission.take().is_some()
+                    || !self.queue.queued_prompts.is_empty()
+                {
                     self.remeasure_composer_row();
                 }
             }
@@ -467,18 +369,18 @@ impl ChatView {
     }
 
     pub fn cancel_turn(&mut self, cx: &mut Context<Self>) {
-        self.last_escape_at = None;
-        let had_perm = if let Some(perm) = self.pending_permission.take() {
+        self.overlays.last_escape_at = None;
+        let had_perm = if let Some(perm) = self.queue.pending_permission.take() {
             let _ = perm.reply.try_send(None);
             true
         } else {
             false
         };
-        if let Some(tx) = &self.acp_cmd_tx {
+        if let Some(tx) = &self.acp.cmd_tx {
             let _ = tx.try_send(AcpCommand::Cancel);
         }
-        self.mock_stream_task.take();
-        self.active_prompt_task.take();
+        self.acp.mock_stream_task.take();
+        self.acp.active_prompt_task.take();
         let was_streaming = self.model.is_streaming;
         if was_streaming {
             let prev_turn = self.model.active_streaming_turn_id();
@@ -488,7 +390,7 @@ impl ChatView {
             self.finalize_turn_diff(prev_turn, false, cx);
         }
         self.sync_input_placeholder(cx);
-        if had_perm || (was_streaming && !self.queued_prompts.is_empty()) {
+        if had_perm || (was_streaming && !self.queue.queued_prompts.is_empty()) {
             self.remeasure_composer_row();
         }
         if had_perm || was_streaming {
@@ -497,25 +399,25 @@ impl ChatView {
     }
 
     pub fn shutdown(&mut self) {
-        if let Some(tx) = self.acp_cmd_tx.take() {
+        if let Some(tx) = self.acp.cmd_tx.take() {
             let _ = tx.try_send(AcpCommand::Shutdown);
         }
-        self.mock_stream_task = None;
-        self.active_prompt_task = None;
-        self.turn_diff_task = None;
-        self.live_diff_task = None;
-        self.active_turn_snapshot = None;
-        self.live_diff_in_flight = false;
-        self.live_diff_pending = false;
-        self.finalizing_turn_diff = false;
-        self.turn_diff_generation = self.turn_diff_generation.wrapping_add(1);
-        self.pending_permission = None;
-        self.queued_prompts.clear();
-        self.stashed_input_draft = None;
-        self.inline_quote_drafts.clear();
-        self.restore_tail_on_inline_quote_dismiss = false;
-        self.tool_multibuffers.borrow_mut().clear();
-        self.tool_multibuffer_subs.borrow_mut().clear();
-        self.acp_tasks.clear();
+        self.acp.mock_stream_task = None;
+        self.acp.active_prompt_task = None;
+        self.turn_diff.turn_diff_task = None;
+        self.turn_diff.live_diff_task = None;
+        self.turn_diff.active_snapshot = None;
+        self.turn_diff.live_in_flight = false;
+        self.turn_diff.live_pending = false;
+        self.turn_diff.finalizing = false;
+        self.turn_diff.generation = self.turn_diff.generation.wrapping_add(1);
+        self.queue.pending_permission = None;
+        self.queue.queued_prompts.clear();
+        self.queue.stashed_input_draft = None;
+        self.queue.inline_quote_drafts.clear();
+        self.scroll.restore_tail_on_inline_quote_dismiss = false;
+        self.render_cache.tool_multibuffers.borrow_mut().clear();
+        self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
+        self.acp.tasks.clear();
     }
 }

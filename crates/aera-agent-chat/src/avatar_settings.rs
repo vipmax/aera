@@ -208,16 +208,18 @@ impl ChatView {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.config_menu = None;
-        let user_draft = AvatarEditDraft::from_bytes(self.user_avatar_bytes.as_ref().clone());
-        let agent_draft = AvatarEditDraft::from_bytes(self.agent_avatar_bytes.as_ref().clone());
-        self.avatar_popover = Some(AvatarPopoverState {
+        self.overlays.config_menu = None;
+        let user_draft =
+            AvatarEditDraft::from_bytes(self.avatars.user_avatar_bytes.as_ref().clone());
+        let agent_draft =
+            AvatarEditDraft::from_bytes(self.avatars.agent_avatar_bytes.as_ref().clone());
+        self.avatars.popover = Some(AvatarPopoverState {
             anchor,
             active_tab: tab,
             user_draft,
-            selected_agent_id: self.agent_id.clone(),
+            selected_agent_id: self.avatars.agent_id.clone(),
             agent_draft,
-            avatar_size: self.avatar_size,
+            avatar_size: self.avatars.size,
             show_profile_menu: false,
             dragging_crop_last: None,
             dragging_zoom: false,
@@ -229,12 +231,12 @@ impl ChatView {
     }
 
     pub fn close_avatar_popover(&mut self, cx: &mut Context<Self>) {
-        self.avatar_popover = None;
+        self.avatars.popover = None;
         cx.notify();
     }
 
     pub(crate) fn sync_composer_top_padding(&self, cx: &mut Context<Self>) {
-        let text_top = (self.avatar_size * 0.5 - 10.0).max(0.0).round();
+        let text_top = (self.avatars.size * 0.5 - 10.0).max(0.0).round();
         let pad = if text_top < 6.0 { Some(text_top) } else { None };
         self.input_state.update(cx, |input, cx| {
             input.set_top_padding(pad, cx);
@@ -242,7 +244,7 @@ impl ChatView {
     }
 
     pub fn set_avatar_size(&mut self, size: f32, cx: &mut Context<Self>) {
-        self.avatar_size = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        self.avatars.size = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
         self.sync_composer_top_padding(cx);
         cx.notify();
     }
@@ -254,12 +256,13 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         if let Some(bytes) = user_bytes {
-            self.user_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()));
-            self.user_avatar_bytes = Arc::new(bytes);
+            self.avatars.user_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()));
+            self.avatars.user_avatar_bytes = Arc::new(bytes);
         }
         if let Some(bytes) = agent_bytes {
-            self.agent_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()));
-            self.agent_avatar_bytes = Arc::new(bytes);
+            self.avatars.agent_avatar =
+                Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()));
+            self.avatars.agent_avatar_bytes = Arc::new(bytes);
         }
         cx.notify();
     }
@@ -283,7 +286,7 @@ impl ChatView {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
-                if let Some(pop) = &mut view.avatar_popover {
+                if let Some(pop) = &mut view.avatars.popover {
                     let mut draft = AvatarEditDraft::from_bytes(bytes);
                     draft.dirty = true;
                     match pop.active_tab {
@@ -299,7 +302,7 @@ impl ChatView {
     }
 
     fn save_avatar_popover(&mut self, cx: &mut Context<Self>) {
-        let Some(pop) = self.avatar_popover.take() else {
+        let Some(pop) = self.avatars.popover.take() else {
             return;
         };
 
@@ -308,15 +311,16 @@ impl ChatView {
             .avatar_size
             .round()
             .clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
-        self.avatar_size = size_rounded;
+        self.avatars.size = size_rounded;
         self.sync_composer_top_padding(cx);
         cx.emit(AvatarSettingsChanged::Size(size_rounded));
 
         // 2. Save user avatar if modified
         if pop.user_draft.reset_to_default {
             let default_bytes = Self::default_user_avatar_bytes().to_vec();
-            self.user_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, default_bytes.clone()));
-            self.user_avatar_bytes = Arc::new(default_bytes);
+            self.avatars.user_avatar =
+                Arc::new(Image::from_bytes(ImageFormat::Png, default_bytes.clone()));
+            self.avatars.user_avatar_bytes = Arc::new(default_bytes);
             cx.emit(AvatarSettingsChanged::UserPath(String::new()));
         } else if pop.user_draft.dirty
             && let Ok(png) = render_cropped_png(&pop.user_draft)
@@ -325,8 +329,9 @@ impl ChatView {
             let _ = fs::create_dir_all(&dir);
             let path = dir.join("user.png");
             if fs::write(&path, &png).is_ok() {
-                self.user_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
-                self.user_avatar_bytes = Arc::new(png);
+                self.avatars.user_avatar =
+                    Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
+                self.avatars.user_avatar_bytes = Arc::new(png);
                 cx.emit(AvatarSettingsChanged::UserPath(
                     path.to_string_lossy().into_owned(),
                 ));
@@ -336,11 +341,11 @@ impl ChatView {
         // 3. Save agent avatar if modified
         let target_agent_id = pop.selected_agent_id.clone();
         if pop.agent_draft.reset_to_default {
-            if target_agent_id == self.agent_id {
+            if target_agent_id == self.avatars.agent_id {
                 let default_bytes = Self::default_agent_avatar_bytes().to_vec();
-                self.agent_avatar =
+                self.avatars.agent_avatar =
                     Arc::new(Image::from_bytes(ImageFormat::Png, default_bytes.clone()));
-                self.agent_avatar_bytes = Arc::new(default_bytes);
+                self.avatars.agent_avatar_bytes = Arc::new(default_bytes);
             }
             cx.emit(AvatarSettingsChanged::AgentPath {
                 agent_id: target_agent_id,
@@ -353,9 +358,10 @@ impl ChatView {
             let _ = fs::create_dir_all(&dir);
             let path = dir.join(avatar_file_name(&format!("agent_{target_agent_id}")));
             if fs::write(&path, &png).is_ok() {
-                if target_agent_id == self.agent_id {
-                    self.agent_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
-                    self.agent_avatar_bytes = Arc::new(png);
+                if target_agent_id == self.avatars.agent_id {
+                    self.avatars.agent_avatar =
+                        Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
+                    self.avatars.agent_avatar_bytes = Arc::new(png);
                 }
                 cx.emit(AvatarSettingsChanged::AgentPath {
                     agent_id: target_agent_id,
@@ -404,7 +410,7 @@ impl ChatView {
                 .cursor(CursorStyle::PointingHand)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(p) = &mut this.avatar_popover {
+                    if let Some(p) = &mut this.avatars.popover {
                         p.active_tab = tab;
                         p.show_profile_menu = false;
                         cx.notify();
@@ -461,7 +467,7 @@ impl ChatView {
                     }),
                 )
                 .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                    let Some(pop) = &mut this.avatar_popover else {
+                    let Some(pop) = &mut this.avatars.popover else {
                         return;
                     };
                     if let Some(last) = pop.dragging_crop_last {
@@ -511,7 +517,7 @@ impl ChatView {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _, _, _| {
-                        if let Some(pop) = &mut this.avatar_popover {
+                        if let Some(pop) = &mut this.avatars.popover {
                             pop.dragging_crop_last = None;
                             pop.dragging_zoom = false;
                             pop.dragging_size = false;
@@ -607,10 +613,14 @@ impl ChatView {
         let zoom_bounds_click = pop.zoom_track_bounds.clone();
 
         let selected_label = self
-            .available_agent_profiles
+            .avatars
+            .available_profiles
             .iter()
             .find(|(id, _)| id == &pop.selected_agent_id)
-            .map_or_else(|| self.agent_label.clone(), |(_, label)| label.clone());
+            .map_or_else(
+                || self.avatars.agent_label.clone(),
+                |(_, label)| label.clone(),
+            );
 
         div()
             .w_full()
@@ -618,123 +628,135 @@ impl ChatView {
             .flex_col()
             .items_center()
             .gap(px(10.))
-            .when(!is_user && !self.available_agent_profiles.is_empty(), |d| {
-                d.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(theme.muted)
-                                .child("Agent Profile:"),
-                        )
-                        .child(
-                            div()
-                                .id("avatar-profile-dropdown")
-                                .flex_1()
-                                .min_w_0()
-                                .px(px(8.))
-                                .py(px(4.))
-                                .rounded(px(6.))
-                                .bg(theme.control)
-                                .border_1()
-                                .border_color(theme.border)
-                                .hover(|s| s.bg(theme.hover))
-                                .cursor(CursorStyle::PointingHand)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(4.))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(p) = &mut this.avatar_popover {
-                                        p.show_profile_menu = !p.show_profile_menu;
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.fg)
-                                        .truncate()
-                                        .child(selected_label),
-                                )
-                                .child(div().text_size(px(10.)).text_color(theme.muted).child("▾")),
-                        )
-                        .when(pop.show_profile_menu, |d| {
-                            let items: Vec<_> = self
-                                .available_agent_profiles
-                                .iter()
-                                .enumerate()
-                                .map(|(ix, (pid, plabel))| {
-                                    let pid_click = pid.clone();
-                                    let is_sel = pid == &pop.selected_agent_id;
-                                    div()
-                                        .id(("avatar-prof-item", ix))
-                                        .w_full()
-                                        .px(px(8.))
-                                        .py(px(5.))
-                                        .rounded(px(5.))
-                                        .bg(if is_sel {
-                                            theme.hover
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .hover(|s| s.bg(theme.hover))
-                                        .cursor(CursorStyle::PointingHand)
-                                        .text_size(px(11.5))
-                                        .text_color(if is_sel { theme.accent } else { theme.fg })
-                                        .truncate()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let path = this
-                                                .saved_agent_avatar_paths
-                                                .get(&pid_click)
-                                                .cloned();
-                                            if let Some(p) = &mut this.avatar_popover {
-                                                p.selected_agent_id.clone_from(&pid_click);
-                                                p.show_profile_menu = false;
-                                                let bytes = path
-                                                    .as_deref()
-                                                    .and_then(load_avatar_image_from_path)
-                                                    .map_or_else(
-                                                        || {
-                                                            Self::default_agent_avatar_bytes()
-                                                                .to_vec()
-                                                        },
-                                                        |(b, _)| b,
-                                                    );
-                                                p.agent_draft = AvatarEditDraft::from_bytes(bytes);
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(plabel.clone())
-                                })
-                                .collect();
-                            d.child(
+            .when(
+                !is_user && !self.avatars.available_profiles.is_empty(),
+                |d| {
+                    d.child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
                                 div()
-                                    .id("avatar-profile-menu")
-                                    .absolute()
-                                    .top(px(28.))
-                                    .right_0()
-                                    .w(px(190.))
-                                    .p(px(4.))
-                                    .rounded(px(8.))
-                                    .bg(theme.bg)
+                                    .text_size(px(11.5))
+                                    .text_color(theme.muted)
+                                    .child("Agent Profile:"),
+                            )
+                            .child(
+                                div()
+                                    .id("avatar-profile-dropdown")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(theme.control)
                                     .border_1()
                                     .border_color(theme.border)
-                                    .shadow_lg()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .cursor(CursorStyle::PointingHand)
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .children(items),
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(p) = &mut this.avatars.popover {
+                                            p.show_profile_menu = !p.show_profile_menu;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.fg)
+                                            .truncate()
+                                            .child(selected_label),
+                                    )
+                                    .child(
+                                        div().text_size(px(10.)).text_color(theme.muted).child("▾"),
+                                    ),
                             )
-                        }),
-                )
-            })
+                            .when(pop.show_profile_menu, |d| {
+                                let items: Vec<_> = self
+                                    .avatars
+                                    .available_profiles
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(ix, (pid, plabel))| {
+                                        let pid_click = pid.clone();
+                                        let is_sel = pid == &pop.selected_agent_id;
+                                        div()
+                                            .id(("avatar-prof-item", ix))
+                                            .w_full()
+                                            .px(px(8.))
+                                            .py(px(5.))
+                                            .rounded(px(5.))
+                                            .bg(if is_sel {
+                                                theme.hover
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .hover(|s| s.bg(theme.hover))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .text_size(px(11.5))
+                                            .text_color(if is_sel {
+                                                theme.accent
+                                            } else {
+                                                theme.fg
+                                            })
+                                            .truncate()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let path = this
+                                                    .avatars
+                                                    .saved_agent_paths
+                                                    .get(&pid_click)
+                                                    .cloned();
+                                                if let Some(p) = &mut this.avatars.popover {
+                                                    p.selected_agent_id.clone_from(&pid_click);
+                                                    p.show_profile_menu = false;
+                                                    let bytes = path
+                                                        .as_deref()
+                                                        .and_then(load_avatar_image_from_path)
+                                                        .map_or_else(
+                                                            || {
+                                                                Self::default_agent_avatar_bytes()
+                                                                    .to_vec()
+                                                            },
+                                                            |(b, _)| b,
+                                                        );
+                                                    p.agent_draft =
+                                                        AvatarEditDraft::from_bytes(bytes);
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(plabel.clone())
+                                    })
+                                    .collect();
+                                d.child(
+                                    div()
+                                        .id("avatar-profile-menu")
+                                        .absolute()
+                                        .top(px(28.))
+                                        .right_0()
+                                        .w(px(190.))
+                                        .p(px(4.))
+                                        .rounded(px(8.))
+                                        .bg(theme.bg)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .shadow_lg()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .children(items),
+                                )
+                            }),
+                    )
+                },
+            )
             .child(
                 div()
                     .id("avatar-crop-box")
@@ -750,7 +772,7 @@ impl ChatView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, _, _| {
-                            if let Some(p) = &mut this.avatar_popover {
+                            if let Some(p) = &mut this.avatars.popover {
                                 p.dragging_crop_last = Some(ev.position);
                             }
                         }),
@@ -796,7 +818,7 @@ impl ChatView {
                             .text_color(theme.muted)
                             .hover(|s| s.text_color(theme.fg))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = &mut this.avatar_popover {
+                                if let Some(p) = &mut this.avatars.popover {
                                     let d = if p.active_tab == AvatarPopoverTab::UserAvatar {
                                         &mut p.user_draft
                                     } else {
@@ -832,7 +854,7 @@ impl ChatView {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     let b = zoom_bounds_click.get();
-                                    if let Some(p) = &mut this.avatar_popover {
+                                    if let Some(p) = &mut this.avatars.popover {
                                         p.dragging_zoom = true;
                                         if b.size.width > px(1.) {
                                             let frac = ((ev.position.x - b.origin.x)
@@ -891,7 +913,7 @@ impl ChatView {
                             .text_color(theme.muted)
                             .hover(|s| s.text_color(theme.fg))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = &mut this.avatar_popover {
+                                if let Some(p) = &mut this.avatars.popover {
                                     let d = if p.active_tab == AvatarPopoverTab::UserAvatar {
                                         &mut p.user_draft
                                     } else {
@@ -954,7 +976,7 @@ impl ChatView {
                             .text_size(px(11.5))
                             .text_color(theme.fg)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = &mut this.avatar_popover {
+                                if let Some(p) = &mut this.avatars.popover {
                                     let d = if p.active_tab == AvatarPopoverTab::UserAvatar {
                                         &mut p.user_draft
                                     } else {
@@ -977,7 +999,7 @@ impl ChatView {
                             .text_size(px(11.5))
                             .text_color(theme.muted)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = &mut this.avatar_popover {
+                                if let Some(p) = &mut this.avatars.popover {
                                     if p.active_tab == AvatarPopoverTab::UserAvatar {
                                         let mut d = AvatarEditDraft::from_bytes(
                                             Self::default_user_avatar_bytes().to_vec(),
@@ -1088,7 +1110,7 @@ impl ChatView {
                                     .text_size(px(12.))
                                     .text_color(theme.text)
                                     .truncate()
-                                    .child(format!("{} response", self.agent_label)),
+                                    .child(format!("{} response", self.avatars.agent_label)),
                             ),
                     ),
             )
@@ -1125,7 +1147,7 @@ impl ChatView {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     let b = size_bounds_click.get();
-                                    if let Some(p) = &mut this.avatar_popover {
+                                    if let Some(p) = &mut this.avatars.popover {
                                         p.dragging_size = true;
                                         if b.size.width > px(1.) {
                                             let frac = ((ev.position.x - b.origin.x)
@@ -1188,7 +1210,7 @@ impl ChatView {
                         .text_size(px(11.))
                         .text_color(theme.muted)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(p) = &mut this.avatar_popover {
+                            if let Some(p) = &mut this.avatars.popover {
                                 p.avatar_size = DEFAULT_AVATAR_SIZE;
                                 cx.notify();
                             }

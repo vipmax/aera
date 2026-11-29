@@ -14,15 +14,15 @@ impl ChatView {
                 opt.current_value = val.clone();
             }
         }
-        self.saved_config_options = saved;
+        self.overlays.saved_config_options = saved;
         self
     }
 
     pub fn toggle_config_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
-        if self.config_menu.is_some() {
-            self.config_menu = None;
+        if self.overlays.config_menu.is_some() {
+            self.overlays.config_menu = None;
         } else {
-            self.config_menu = Some(ConfigMenuState {
+            self.overlays.config_menu = Some(ConfigMenuState {
                 anchor,
                 active_option_id: None,
             });
@@ -32,20 +32,20 @@ impl ChatView {
     }
 
     pub(crate) fn close_config_menu(&mut self, cx: &mut Context<Self>) {
-        if self.config_menu.take().is_some() {
+        if self.overlays.config_menu.take().is_some() {
             cx.notify();
         }
     }
 
     pub(super) fn open_config_submenu(&mut self, option_id: String, cx: &mut Context<Self>) {
-        if let Some(menu) = &mut self.config_menu {
+        if let Some(menu) = &mut self.overlays.config_menu {
             menu.active_option_id = Some(option_id);
             cx.notify();
         }
     }
 
     pub(super) fn back_to_config_root(&mut self, cx: &mut Context<Self>) {
-        if let Some(menu) = &mut self.config_menu {
+        if let Some(menu) = &mut self.overlays.config_menu {
             menu.active_option_id = None;
             cx.notify();
         }
@@ -58,9 +58,10 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let _ = self.model.set_config_option(option_id, value.clone());
-        self.saved_config_options
+        self.overlays
+            .saved_config_options
             .insert(option_id.to_string(), value.clone());
-        if let Some(tx) = &self.acp_cmd_tx {
+        if let Some(tx) = &self.acp.cmd_tx {
             let _ = tx.try_send(AcpCommand::SetConfigOption {
                 config_id: option_id.to_string(),
                 value: value.clone(),
@@ -70,7 +71,7 @@ impl ChatView {
             option_id: option_id.to_string(),
             value,
         });
-        self.config_menu = None;
+        self.overlays.config_menu = None;
         cx.notify();
     }
 

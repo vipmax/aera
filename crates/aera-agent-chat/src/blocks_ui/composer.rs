@@ -8,11 +8,11 @@ impl ChatView {
     ) -> AnyElement {
         let t = &self.theme;
         let draft_id = draft.id;
-        let disconnected = self.is_acp_session && self.acp_cmd_tx.is_none();
-        let will_queue = self.is_connecting
+        let disconnected = self.acp.is_acp && self.acp.cmd_tx.is_none();
+        let will_queue = self.acp.is_connecting
             || self.model.is_streaming
-            || self.pending_replay_clear
-            || self.pending_permission.is_some();
+            || self.acp.pending_replay_clear
+            || self.queue.pending_permission.is_some();
         let can_submit = !disconnected
             && (!draft.input.read(cx).parts().is_empty()
                 || !self.input_state.read(cx).parts().is_empty()
@@ -99,7 +99,7 @@ impl ChatView {
                                     .items_center()
                                     .gap(px(6.))
                                     .child(
-                                        img(self.user_avatar.clone())
+                                        img(self.avatars.user_avatar.clone())
                                             .w(px(16.))
                                             .h(px(16.))
                                             .rounded_full()
@@ -183,13 +183,17 @@ impl ChatView {
                     )
                     .child(div().w_full().min_w_0().child(draft.input.clone())),
             );
-        TrackQuoteBounds::new(draft_id, self.rendered_inline_quote_bounds.clone(), card)
-            .into_any_element()
+        TrackQuoteBounds::new(
+            draft_id,
+            self.selection_state.rendered_inline_quote_bounds.clone(),
+            card,
+        )
+        .into_any_element()
     }
 
     pub fn render_composer_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let row_idx = self.model.items.len();
-        let av = self.avatar_size;
+        let av = self.avatars.size;
         let text_pl = av + 14.0;
         let text_top = (av * 0.5 - 10.0).max(0.0).round();
         let composer_pl = text_pl - 6.0;
@@ -254,7 +258,7 @@ impl ChatView {
             .pb(px(24.))
             .flex()
             .flex_col()
-            .when_some(self.pending_permission.as_ref(), |d, perm| {
+            .when_some(self.queue.pending_permission.as_ref(), |d, perm| {
                 d.child(
                     div()
                         .w_full()
@@ -262,7 +266,8 @@ impl ChatView {
                         .pr(px(12.))
                         .pt(px(4.))
                         .pb(
-                            if self.queued_prompts.is_empty() && self.stashed_input_draft.is_none()
+                            if self.queue.queued_prompts.is_empty()
+                                && self.queue.stashed_input_draft.is_none()
                             {
                                 px(14.)
                             } else {
@@ -278,14 +283,14 @@ impl ChatView {
                         ),
                 )
             })
-            .when(!self.queued_prompts.is_empty(), |d| {
+            .when(!self.queue.queued_prompts.is_empty(), |d| {
                 d.child(
                     div()
                         .w_full()
                         .pl(px(text_pl))
                         .pr(px(12.))
                         .pt(px(4.))
-                        .pb(if self.stashed_input_draft.is_none() {
+                        .pb(if self.queue.stashed_input_draft.is_none() {
                             px(14.)
                         } else {
                             px(8.)
@@ -299,7 +304,7 @@ impl ChatView {
                         ),
                 )
             })
-            .when_some(self.stashed_input_draft.as_ref(), |d, draft| {
+            .when_some(self.queue.stashed_input_draft.as_ref(), |d, draft| {
                 d.child(
                     div()
                         .w_full()
@@ -353,8 +358,12 @@ impl ChatView {
                             ),
                     ),
             );
-        TrackRowBounds::new(row_idx, self.rendered_row_bounds.clone(), composer_div)
-            .into_any_element()
+        TrackRowBounds::new(
+            row_idx,
+            self.selection_state.rendered_row_bounds.clone(),
+            composer_div,
+        )
+        .into_any_element()
     }
 
     pub(super) fn render_composer_quote_badge(
@@ -468,7 +477,7 @@ impl ChatView {
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.dismiss_inline_quote(draft_id, Some(window), cx);
-                            if this.inline_quote_drafts.is_empty() {
+                            if this.queue.inline_quote_drafts.is_empty() {
                                 let focus = this.input_state.focus_handle(cx);
                                 window.focus(&focus, cx);
                             }

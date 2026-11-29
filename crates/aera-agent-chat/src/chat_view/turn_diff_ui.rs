@@ -2,7 +2,7 @@ use super::*;
 
 impl ChatView {
     pub fn with_turn_diff_backend(mut self, backend: Option<Arc<dyn TurnDiffBackend>>) -> Self {
-        self.turn_diff_backend = backend;
+        self.turn_diff.backend = backend;
         self
     }
 
@@ -11,12 +11,12 @@ impl ChatView {
         backend: Option<Arc<dyn TurnDiffBackend>>,
         cx: &mut Context<Self>,
     ) {
-        self.turn_diff_backend = backend;
-        if self.turn_diff_backend.is_none() {
-            self.active_turn_snapshot = None;
-            self.live_diff_in_flight = false;
-            self.live_diff_pending = false;
-            self.live_diff_task = None;
+        self.turn_diff.backend = backend;
+        if self.turn_diff.backend.is_none() {
+            self.turn_diff.active_snapshot = None;
+            self.turn_diff.live_in_flight = false;
+            self.turn_diff.live_pending = false;
+            self.turn_diff.live_diff_task = None;
         }
         cx.notify();
     }
@@ -25,33 +25,33 @@ impl ChatView {
         if !self.model.is_streaming {
             return;
         }
-        let Some(backend) = self.turn_diff_backend.clone() else {
+        let Some(backend) = self.turn_diff.backend.clone() else {
             return;
         };
-        let Some((turn_id, dir, snapshot)) = self.active_turn_snapshot.as_ref() else {
+        let Some((turn_id, dir, snapshot)) = self.turn_diff.active_snapshot.as_ref() else {
             return;
         };
         if !self.model.turn_has_tool_calls(*turn_id) {
             return;
         }
-        if self.live_diff_in_flight {
-            self.live_diff_pending = true;
+        if self.turn_diff.live_in_flight {
+            self.turn_diff.live_pending = true;
             return;
         }
-        self.live_diff_in_flight = true;
+        self.turn_diff.live_in_flight = true;
         let turn_id = *turn_id;
         let dir = dir.clone();
         let snapshot = snapshot.clone();
-        let diff_gen = self.turn_diff_generation;
+        let diff_gen = self.turn_diff.generation;
 
-        self.live_diff_task = Some(cx.spawn(async move |this, cx| {
+        self.turn_diff.live_diff_task = Some(cx.spawn(async move |this, cx| {
             let summary = cx
                 .background_executor()
                 .spawn(async move { backend.compute_summary(&dir, &snapshot) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.live_diff_in_flight = false;
-                if view.turn_diff_generation == diff_gen
+                view.turn_diff.live_in_flight = false;
+                if view.turn_diff.generation == diff_gen
                     && view.model.is_streaming
                     && view.model.active_streaming_turn_id() == Some(turn_id)
                 {
@@ -66,8 +66,8 @@ impl ChatView {
                         cx.notify();
                     }
                 }
-                if view.live_diff_pending {
-                    view.live_diff_pending = false;
+                if view.turn_diff.live_pending {
+                    view.turn_diff.live_pending = false;
                     view.schedule_live_turn_diff(cx);
                 }
             });
@@ -80,14 +80,14 @@ impl ChatView {
         drain_queue: bool,
         cx: &mut Context<Self>,
     ) {
-        self.live_diff_in_flight = false;
-        self.live_diff_pending = false;
-        self.live_diff_task = None;
-        self.turn_diff_generation = self.turn_diff_generation.wrapping_add(1);
-        let diff_gen = self.turn_diff_generation;
+        self.turn_diff.live_in_flight = false;
+        self.turn_diff.live_pending = false;
+        self.turn_diff.live_diff_task = None;
+        self.turn_diff.generation = self.turn_diff.generation.wrapping_add(1);
+        let diff_gen = self.turn_diff.generation;
 
-        let snapshot_entry = self.active_turn_snapshot.take();
-        if let Some(backend) = self.turn_diff_backend.clone()
+        let snapshot_entry = self.turn_diff.active_snapshot.take();
+        if let Some(backend) = self.turn_diff.backend.clone()
             && let Some(turn_id) = prev_turn
             && self.model.turn_has_tool_calls(turn_id)
         {
@@ -95,17 +95,17 @@ impl ChatView {
             if let Some((snap_turn, dir, snapshot)) =
                 snapshot_entry.filter(|(t, _, _)| *t == turn_id)
             {
-                self.finalizing_turn_diff = drain_queue;
+                self.turn_diff.finalizing = drain_queue;
                 let dir_bg = dir.clone();
-                self.turn_diff_task = Some(cx.spawn(async move |this, cx| {
+                self.turn_diff.turn_diff_task = Some(cx.spawn(async move |this, cx| {
                     let computed = cx
                         .background_executor()
                         .spawn(async move { backend.compute_summary(&dir_bg, &snapshot) })
                         .await;
                     let _ = this.update(cx, |view, cx| {
-                        view.turn_diff_task = None;
-                        view.finalizing_turn_diff = false;
-                        if view.turn_diff_generation == diff_gen {
+                        view.turn_diff.turn_diff_task = None;
+                        view.turn_diff.finalizing = false;
+                        if view.turn_diff.generation == diff_gen {
                             let resolved = computed.or_else(|| {
                                 EditedFilesSummary::from_tool_diffs(&fallback_diffs, Some(&dir))
                             });
@@ -121,7 +121,7 @@ impl ChatView {
                         }
                         if drain_queue
                             && !view.dispatch_next_queued_if_ready(cx)
-                            && !view.queued_prompts.is_empty()
+                            && !view.queue.queued_prompts.is_empty()
                         {
                             view.remeasure_composer_row();
                         }
@@ -131,7 +131,7 @@ impl ChatView {
                 return;
             }
 
-            let working_dir = self.working_dir.clone();
+            let working_dir = self.turn_diff.working_dir.clone();
             if let Some(summary) =
                 EditedFilesSummary::from_tool_diffs(&fallback_diffs, working_dir.as_deref())
             {
@@ -143,7 +143,9 @@ impl ChatView {
             }
         }
 
-        if drain_queue && !self.dispatch_next_queued_if_ready(cx) && !self.queued_prompts.is_empty()
+        if drain_queue
+            && !self.dispatch_next_queued_if_ready(cx)
+            && !self.queue.queued_prompts.is_empty()
         {
             self.remeasure_composer_row();
         }
@@ -214,8 +216,8 @@ impl ChatView {
             return;
         }
         if let (Some(backend), Some(dir)) = (
-            self.turn_diff_backend.clone(),
-            self.working_dir.clone().filter(|d| d.exists()),
+            self.turn_diff.backend.clone(),
+            self.turn_diff.working_dir.clone().filter(|d| d.exists()),
         ) {
             let summary_bg = summary.clone();
             cx.spawn(async move |this, cx| {
@@ -246,10 +248,10 @@ impl ChatView {
     }
 
     pub fn toggle_revert_edited_files(&mut self, item_id: u64, cx: &mut Context<Self>) {
-        if self.reverting_item_ids.contains(&item_id) {
+        if self.turn_diff.reverting_item_ids.contains(&item_id) {
             return;
         }
-        let Some(backend) = self.turn_diff_backend.clone() else {
+        let Some(backend) = self.turn_diff.backend.clone() else {
             return;
         };
         let Some(mut summary) = self
@@ -261,9 +263,9 @@ impl ChatView {
         else {
             return;
         };
-        let working_dir = self.working_dir.clone();
+        let working_dir = self.turn_diff.working_dir.clone();
         let was_reverted = summary.is_reverted;
-        self.reverting_item_ids.insert(item_id);
+        self.turn_diff.reverting_item_ids.insert(item_id);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -279,7 +281,7 @@ impl ChatView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.reverting_item_ids.remove(&item_id);
+                view.turn_diff.reverting_item_ids.remove(&item_id);
                 if ok {
                     let ops = view
                         .model
@@ -306,40 +308,40 @@ impl ChatView {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if self.turn_diff_backend.is_none() || self.model.checkpoint_for_turn(turn_id).is_none() {
+        if self.turn_diff.backend.is_none() || self.model.checkpoint_for_turn(turn_id).is_none() {
             return;
         }
-        self.config_menu = None;
-        self.avatar_popover = None;
-        self.checkpoint_menu = Some(CheckpointMenuState { turn_id, anchor });
+        self.overlays.config_menu = None;
+        self.avatars.popover = None;
+        self.overlays.checkpoint_menu = Some(CheckpointMenuState { turn_id, anchor });
         cx.notify();
     }
 
     pub(crate) fn close_checkpoint_menu(&mut self, cx: &mut Context<Self>) {
-        if self.checkpoint_menu.take().is_some() {
+        if self.overlays.checkpoint_menu.take().is_some() {
             cx.notify();
         }
     }
 
     pub fn restore_checkpoint_for_turn(&mut self, turn_id: i32, cx: &mut Context<Self>) {
-        if !self.restoring_checkpoint_turns.is_empty() {
+        if !self.turn_diff.restoring_checkpoint_turns.is_empty() {
             return;
         }
         if self.model.is_streaming {
             self.show_toast("Stop streaming before restoring checkpoint", cx);
             return;
         }
-        let Some(backend) = self.turn_diff_backend.clone() else {
+        let Some(backend) = self.turn_diff.backend.clone() else {
             return;
         };
-        let Some(dir) = self.working_dir.clone().filter(|d| d.exists()) else {
+        let Some(dir) = self.turn_diff.working_dir.clone().filter(|d| d.exists()) else {
             self.show_toast("Working directory unavailable", cx);
             return;
         };
         let Some(mut checkpoint) = self.model.checkpoint_for_turn(turn_id).cloned() else {
             return;
         };
-        self.restoring_checkpoint_turns.insert(turn_id);
+        self.turn_diff.restoring_checkpoint_turns.insert(turn_id);
         cx.notify();
 
         let target_snapshot = checkpoint.snapshot.clone();
@@ -360,7 +362,7 @@ impl ChatView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.restoring_checkpoint_turns.remove(&turn_id);
+                view.turn_diff.restoring_checkpoint_turns.remove(&turn_id);
                 if ok {
                     checkpoint.undo_restore_snapshot = pre_restore;
                     let mut ops = view.model.set_checkpoint_for_turn(turn_id, checkpoint);
@@ -378,17 +380,17 @@ impl ChatView {
     }
 
     pub fn undo_restore_checkpoint_for_turn(&mut self, turn_id: i32, cx: &mut Context<Self>) {
-        if !self.restoring_checkpoint_turns.is_empty() {
+        if !self.turn_diff.restoring_checkpoint_turns.is_empty() {
             return;
         }
         if self.model.is_streaming {
             self.show_toast("Stop streaming before undoing restore", cx);
             return;
         }
-        let Some(backend) = self.turn_diff_backend.clone() else {
+        let Some(backend) = self.turn_diff.backend.clone() else {
             return;
         };
-        let Some(dir) = self.working_dir.clone().filter(|d| d.exists()) else {
+        let Some(dir) = self.turn_diff.working_dir.clone().filter(|d| d.exists()) else {
             self.show_toast("Working directory unavailable", cx);
             return;
         };
@@ -398,7 +400,7 @@ impl ChatView {
         let Some(undo_snapshot) = checkpoint.undo_restore_snapshot.clone() else {
             return;
         };
-        self.restoring_checkpoint_turns.insert(turn_id);
+        self.turn_diff.restoring_checkpoint_turns.insert(turn_id);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -407,7 +409,7 @@ impl ChatView {
                 .spawn(async move { backend.restore_checkpoint(&dir, &undo_snapshot) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.restoring_checkpoint_turns.remove(&turn_id);
+                view.turn_diff.restoring_checkpoint_turns.remove(&turn_id);
                 if ok {
                     checkpoint.undo_restore_snapshot = None;
                     let mut ops = view.model.set_checkpoint_for_turn(turn_id, checkpoint);
@@ -436,7 +438,7 @@ impl ChatView {
         let turn_id = menu.turn_id;
         let anchor = menu.anchor;
         let hover_bg = t.hover;
-        let is_restoring = !self.restoring_checkpoint_turns.is_empty();
+        let is_restoring = !self.turn_diff.restoring_checkpoint_turns.is_empty();
         let can_undo_restore = self
             .model
             .checkpoint_for_turn(turn_id)

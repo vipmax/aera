@@ -27,7 +27,7 @@ impl ChatView {
         let was_open = self.search.open;
         self.search.open = true;
         let mut query_replaced = false;
-        if let Some(sel) = self.selection {
+        if let Some(sel) = self.selection_state.selection {
             let text = sel.extract_text(&self.model.items);
             if !text.is_empty() && !text.contains('\n') && text.len() <= 200 {
                 if self.search.input.read(cx).value() == text {
@@ -134,7 +134,8 @@ impl ChatView {
                 Some(scroll_top.item_ix)
             } else {
                 let vp = self.list_state.viewport_bounds();
-                self.rendered_row_bounds
+                self.selection_state
+                    .rendered_row_bounds
                     .borrow()
                     .iter()
                     .filter(|(ix, b)| *ix < self.model.items.len() && b.bottom() > vp.top())
@@ -189,7 +190,7 @@ impl ChatView {
     }
 
     pub(crate) fn search_match_y_range(&self, m: ChatSearchMatch) -> Option<(Pixels, Pixels)> {
-        let texts = self.rendered_texts.borrow();
+        let texts = self.selection_state.rendered_texts.borrow();
         let mut min_top: Option<Pixels> = None;
         let mut max_bottom: Option<Pixels> = None;
         for b in texts.iter() {
@@ -251,15 +252,17 @@ impl ChatView {
             self.search.pending_reveal_retries = 0;
             return;
         };
-        self.autoscroll_active = false;
+        self.scroll.autoscroll_active = false;
         self.search.pending_reveal_match = Some(m);
         self.search.pending_reveal_retries = 6;
         let vp = self.list_state.viewport_bounds();
-        let in_viewport =
-            vp.size.height > px(1.)
-                && self.rendered_row_bounds.borrow().iter().any(|&(ix, b)| {
-                    ix == m.item_idx && b.bottom() > vp.top() && b.top() < vp.bottom()
-                });
+        let in_viewport = vp.size.height > px(1.)
+            && self
+                .selection_state
+                .rendered_row_bounds
+                .borrow()
+                .iter()
+                .any(|&(ix, b)| ix == m.item_idx && b.bottom() > vp.top() && b.top() < vp.bottom());
         if !in_viewport {
             self.list_state.scroll_to_reveal_item(m.item_idx);
         }

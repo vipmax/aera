@@ -2,7 +2,7 @@ use super::*;
 
 impl ChatView {
     pub fn has_sendable_inline_quotes(&self, cx: &App) -> bool {
-        self.inline_quote_drafts.iter().any(|d| {
+        self.queue.inline_quote_drafts.iter().any(|d| {
             !d.input.read(cx).parts().is_empty() || !d.composer_input.read(cx).parts().is_empty()
         })
     }
@@ -44,7 +44,7 @@ impl ChatView {
     }
 
     pub(crate) fn ordered_inline_quote_drafts(&self) -> Vec<&InlineQuoteDraft> {
-        let mut drafts: Vec<&InlineQuoteDraft> = self.inline_quote_drafts.iter().collect();
+        let mut drafts: Vec<&InlineQuoteDraft> = self.queue.inline_quote_drafts.iter().collect();
         drafts.sort_by_key(|d| self.inline_quote_sort_key(d));
         drafts
     }
@@ -64,10 +64,10 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         if !self.focus_handle.is_focused(window)
-            || self.is_selecting
-            || self.config_menu.is_some()
-            || self.checkpoint_menu.is_some()
-            || self.avatar_popover.is_some()
+            || self.selection_state.is_selecting
+            || self.overlays.config_menu.is_some()
+            || self.overlays.checkpoint_menu.is_some()
+            || self.avatars.popover.is_some()
         {
             return;
         }
@@ -81,7 +81,7 @@ impl ChatView {
         if ch.is_empty() || ch.chars().any(char::is_control) || ch.trim().is_empty() {
             return;
         }
-        let Some(sel) = self.selection.filter(|s| !s.is_empty()) else {
+        let Some(sel) = self.selection_state.selection.filter(|s| !s.is_empty()) else {
             return;
         };
         if sel.extract_text(&self.model.items).trim().is_empty() {
@@ -101,7 +101,7 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<PromptInput>> {
-        let sel = self.selection?;
+        let sel = self.selection_state.selection?;
         let (start_ix, end_ix, start, end) = sel.ordered(&self.model.items)?;
 
         let (target_ix, selected_range, selected_text, context_text) = if start_ix == end_ix {
@@ -143,11 +143,12 @@ impl ChatView {
         };
 
         let item_id = self.model.items[target_ix].id;
-        self.selection = None;
-        self.is_selecting = false;
-        self.drag_pos = None;
+        self.selection_state.selection = None;
+        self.selection_state.is_selecting = false;
+        self.selection_state.drag_pos = None;
 
         if let Some(existing) = self
+            .queue
             .inline_quote_drafts
             .iter()
             .find(|d| d.item_id == item_id && d.selected_range == selected_range)
@@ -159,8 +160,8 @@ impl ChatView {
             return Some(input);
         }
 
-        let draft_id = self.next_inline_quote_id;
-        self.next_inline_quote_id += 1;
+        let draft_id = self.queue.next_inline_quote_id;
+        self.queue.next_inline_quote_id += 1;
 
         let source_label: SharedString = match self.model.items[target_ix].author {
             AuthorRole::Agent => "Agent response".into(),
@@ -218,6 +219,7 @@ impl ChatView {
             let mut size_changed = zoom_rev != last_zoom_rev;
             last_zoom_rev = zoom_rev;
             if let Some(d) = this
+                .queue
                 .inline_quote_drafts
                 .iter_mut()
                 .find(|d| d.id == draft_id)
@@ -229,7 +231,7 @@ impl ChatView {
             }
             if size_changed {
                 this.pin_scroll_to_visual_top();
-                this.pending_reveal_inline_quote = Some((item_id, draft_id));
+                this.scroll.pending_reveal_inline_quote = Some((item_id, draft_id));
                 this.remeasure_item_by_id(item_id);
                 this.remeasure_composer_row();
             }
@@ -253,6 +255,7 @@ impl ChatView {
             let mut size_changed = zoom_rev != last_composer_zoom_rev;
             last_composer_zoom_rev = zoom_rev;
             if let Some(d) = this
+                .queue
                 .inline_quote_drafts
                 .iter_mut()
                 .find(|d| d.id == draft_id)
@@ -263,7 +266,7 @@ impl ChatView {
                 size_changed = true;
             }
             if size_changed {
-                this.pending_reveal_composer = true;
+                this.scroll.pending_reveal_composer = true;
                 this.remeasure_item_by_id(item_id);
                 this.remeasure_composer_row();
             }
@@ -274,7 +277,7 @@ impl ChatView {
 
         let focus = input.focus_handle(cx);
         let return_input = input.clone();
-        self.inline_quote_drafts.push(InlineQuoteDraft {
+        self.queue.inline_quote_drafts.push(InlineQuoteDraft {
             id: draft_id,
             item_id,
             source_label,
@@ -300,7 +303,7 @@ impl ChatView {
 
         window.focus(&focus, cx);
         self.pin_scroll_to_visual_top();
-        self.pending_reveal_inline_quote = Some((item_id, draft_id));
+        self.scroll.pending_reveal_inline_quote = Some((item_id, draft_id));
         self.remeasure_item_by_id(item_id);
         self.remeasure_composer_row();
         if self.row_bounds(target_ix).is_none() {
@@ -316,6 +319,7 @@ impl ChatView {
         mb_view: WeakEntity<aera_multibuffer::MultiBufferView>,
     ) {
         if let Some(d) = self
+            .queue
             .inline_quote_drafts
             .iter_mut()
             .find(|d| d.id == draft_id)
@@ -507,6 +511,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<FocusHandle> {
         let input = self
+            .queue
             .inline_quote_drafts
             .iter()
             .find(|d| d.id == slot_id && d.terminal.as_ref().is_some_and(|t| !t.detached))
@@ -515,7 +520,7 @@ impl ChatView {
             input.update(cx, |inp, cx| inp.insert_text_at_cursor(initial_char, cx));
         }
         let focus = input.focus_handle(cx);
-        self.pending_focus_handle = Some(focus.clone());
+        self.scroll.pending_focus_handle = Some(focus.clone());
         cx.notify();
         Some(focus)
     }
@@ -526,8 +531,8 @@ impl ChatView {
         callbacks: TerminalQuoteCallbacks,
         cx: &mut Context<Self>,
     ) -> OpenedTerminalInlineQuote {
-        let draft_id = self.next_inline_quote_id;
-        self.next_inline_quote_id += 1;
+        let draft_id = self.queue.next_inline_quote_id;
+        self.queue.next_inline_quote_id += 1;
 
         let line_h = req.line_height.max(12.0);
         let input =
@@ -604,6 +609,7 @@ impl ChatView {
             let mut grew = false;
             let mut term_cb = None;
             if let Some(d) = this
+                .queue
                 .inline_quote_drafts
                 .iter_mut()
                 .find(|d| d.id == draft_id)
@@ -663,6 +669,7 @@ impl ChatView {
             let mut grew = false;
             let mut term_cb = None;
             if let Some(d) = this
+                .queue
                 .inline_quote_drafts
                 .iter_mut()
                 .find(|d| d.id == draft_id)
@@ -689,7 +696,7 @@ impl ChatView {
                 set_height(slot_id, explicit_lines, cx);
             }
             if size_changed {
-                this.pending_reveal_composer = true;
+                this.scroll.pending_reveal_composer = true;
                 this.remeasure_composer_row();
             }
             if synced || size_changed {
@@ -707,7 +714,7 @@ impl ChatView {
         let source_label: SharedString =
             terminal_source_label(&req.command, &req.working_directory).into();
 
-        self.inline_quote_drafts.push(InlineQuoteDraft {
+        self.queue.inline_quote_drafts.push(InlineQuoteDraft {
             id: draft_id,
             item_id: u64::MAX,
             source_label,
@@ -723,12 +730,8 @@ impl ChatView {
             terminal: Some(TerminalQuoteTarget {
                 slot_id: draft_id,
                 tab_id: req.tab_id,
-                start_block_id: req.start_block_id,
                 start_line_idx: req.start_line_idx,
                 start_col: req.start_col,
-                end_block_id: req.end_block_id,
-                end_line_idx: req.end_line_idx,
-                end_col: req.end_col,
                 command: req.command,
                 working_directory: req.working_directory,
                 detached: false,
@@ -744,7 +747,7 @@ impl ChatView {
             ],
         });
 
-        self.pending_focus_handle = Some(focus.clone());
+        self.scroll.pending_focus_handle = Some(focus.clone());
         self.remeasure_composer_row();
         cx.notify();
 
@@ -756,7 +759,7 @@ impl ChatView {
     }
 
     pub(super) fn clear_all_inline_quote_drafts(&mut self, cx: &mut Context<Self>) {
-        let drained = std::mem::take(&mut self.inline_quote_drafts);
+        let drained = std::mem::take(&mut self.queue.inline_quote_drafts);
         for draft in drained {
             if let Some(mb) = draft.multibuffer
                 && !mb.detached
@@ -770,7 +773,7 @@ impl ChatView {
                 (term.callbacks.remove_slot)(term.slot_id, cx);
             }
         }
-        self.restore_tail_on_inline_quote_dismiss = false;
+        self.scroll.restore_tail_on_inline_quote_dismiss = false;
     }
 
     pub fn open_inline_quote_from_multibuffer_event(
@@ -789,7 +792,7 @@ impl ChatView {
             end_col,
             file_path,
             end_file_path,
-            language,
+            language: _,
             start_lineno,
             end_lineno,
             selected_text,
@@ -808,6 +811,7 @@ impl ChatView {
             *end_code_offset,
             *end_col,
         ) && let Some(existing) = self
+            .queue
             .inline_quote_drafts
             .iter()
             .find(|d| d.id == existing_block_id)
@@ -818,13 +822,13 @@ impl ChatView {
             }
             let focus = input.focus_handle(cx);
             mb_view.update(cx, |v, cx| v.set_pending_inline_focus(focus.clone(), cx));
-            self.pending_focus_handle = Some(focus);
+            self.scroll.pending_focus_handle = Some(focus);
             cx.notify();
             return Some(input);
         }
 
-        let draft_id = self.next_inline_quote_id;
-        self.next_inline_quote_id += 1;
+        let draft_id = self.queue.next_inline_quote_id;
+        self.queue.next_inline_quote_id += 1;
 
         let line_h = mb_view.read(cx).theme.line_height;
         let input =
@@ -899,6 +903,7 @@ impl ChatView {
             let mut mb_ent = None;
             let mut cur_item_id = None;
             if let Some(d) = this
+                .queue
                 .inline_quote_drafts
                 .iter_mut()
                 .find(|d| d.id == draft_id)
@@ -930,7 +935,7 @@ impl ChatView {
                 }
                 if let Some(chat_item_id) = cur_item_id {
                     this.pin_scroll_to_visual_top();
-                    this.pending_reveal_inline_quote = Some((chat_item_id, draft_id));
+                    this.scroll.pending_reveal_inline_quote = Some((chat_item_id, draft_id));
                     this.remeasure_item_by_id(chat_item_id);
                 }
                 this.remeasure_composer_row();
@@ -966,6 +971,7 @@ impl ChatView {
             let mut mb_ent = None;
             let mut cur_item_id = None;
             if let Some(d) = this
+                .queue
                 .inline_quote_drafts
                 .iter_mut()
                 .find(|d| d.id == draft_id)
@@ -995,7 +1001,7 @@ impl ChatView {
                         }
                     });
                 }
-                this.pending_reveal_composer = true;
+                this.scroll.pending_reveal_composer = true;
                 if let Some(chat_item_id) = cur_item_id {
                     this.remeasure_item_by_id(chat_item_id);
                 }
@@ -1051,7 +1057,7 @@ impl ChatView {
         };
 
         let return_input = input.clone();
-        self.inline_quote_drafts.push(InlineQuoteDraft {
+        self.queue.inline_quote_drafts.push(InlineQuoteDraft {
             id: draft_id,
             item_id: item_id.unwrap_or(u64::MAX),
             source_label,
@@ -1075,7 +1081,6 @@ impl ChatView {
                 end_col: *end_col,
                 file_path: file_path.clone(),
                 end_file_path: end_file_path.clone(),
-                language,
                 start_lineno: *start_lineno,
                 end_lineno: *end_lineno,
                 detached: false,
@@ -1091,10 +1096,10 @@ impl ChatView {
             ],
         });
 
-        self.pending_focus_handle = Some(focus);
+        self.scroll.pending_focus_handle = Some(focus);
         if let Some(chat_item_id) = item_id {
             self.pin_scroll_to_visual_top();
-            self.pending_reveal_inline_quote = Some((chat_item_id, draft_id));
+            self.scroll.pending_reveal_inline_quote = Some((chat_item_id, draft_id));
             self.remeasure_item_by_id(chat_item_id);
             if let Some(target_ix) = self.model.items.iter().position(|b| b.id == chat_item_id)
                 && self.row_bounds(target_ix).is_none()
@@ -1115,6 +1120,7 @@ impl ChatView {
         let mut changed = false;
         for r in remapped {
             let Some(d) = self
+                .queue
                 .inline_quote_drafts
                 .iter_mut()
                 .find(|d| d.id == r.block_id)
@@ -1161,6 +1167,7 @@ impl ChatView {
 
     pub fn detach_or_dismiss_inline_quote(&mut self, draft_id: u64, cx: &mut Context<Self>) {
         let Some(pos) = self
+            .queue
             .inline_quote_drafts
             .iter()
             .position(|d| d.id == draft_id)
@@ -1168,14 +1175,14 @@ impl ChatView {
             return;
         };
         let has_content = {
-            let d = &self.inline_quote_drafts[pos];
+            let d = &self.queue.inline_quote_drafts[pos];
             !d.input.read(cx).parts().is_empty() || !d.composer_input.read(cx).parts().is_empty()
         };
         if !has_content {
             self.dismiss_inline_quote(draft_id, None, cx);
             return;
         }
-        let d = &mut self.inline_quote_drafts[pos];
+        let d = &mut self.queue.inline_quote_drafts[pos];
         let old_item_id = d.item_id;
         d.item_id = u64::MAX;
         if let Some(ref mut mb) = d.multibuffer {
@@ -1188,7 +1195,7 @@ impl ChatView {
         if old_item_id != u64::MAX {
             self.remeasure_item_by_id(old_item_id);
         }
-        self.pending_reveal_composer = true;
+        self.scroll.pending_reveal_composer = true;
         self.remeasure_composer_row();
         cx.notify();
     }
@@ -1200,13 +1207,14 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let Some(pos) = self
+            .queue
             .inline_quote_drafts
             .iter()
             .position(|d| d.id == draft_id)
         else {
             return;
         };
-        let removed = self.inline_quote_drafts.remove(pos);
+        let removed = self.queue.inline_quote_drafts.remove(pos);
         let removed_mb_view = removed
             .multibuffer
             .as_ref()
@@ -1225,14 +1233,14 @@ impl ChatView {
             self.remeasure_item_by_id(removed.item_id);
         }
         self.remeasure_composer_row();
-        if self.inline_quote_drafts.is_empty()
-            && std::mem::take(&mut self.restore_tail_on_inline_quote_dismiss)
+        if self.queue.inline_quote_drafts.is_empty()
+            && std::mem::take(&mut self.scroll.restore_tail_on_inline_quote_dismiss)
         {
             self.scroll_to_end();
         }
         if let Some(window) = window {
             let from_composer = removed.composer_input.focus_handle(cx).is_focused(window);
-            if let Some(last) = self.inline_quote_drafts.last() {
+            if let Some(last) = self.queue.inline_quote_drafts.last() {
                 let focus = if from_composer {
                     last.composer_input.focus_handle(cx)
                 } else {
@@ -1262,18 +1270,19 @@ impl ChatView {
         &mut self,
         cx: &mut Context<Self>,
     ) -> (Vec<PromptPart>, Vec<u64>) {
-        if self.inline_quote_drafts.is_empty() {
+        if self.queue.inline_quote_drafts.is_empty() {
             return (Vec::new(), Vec::new());
         }
 
-        let mut ordered_indices: Vec<usize> = (0..self.inline_quote_drafts.len()).collect();
-        ordered_indices.sort_by_key(|&i| self.inline_quote_sort_key(&self.inline_quote_drafts[i]));
+        let mut ordered_indices: Vec<usize> = (0..self.queue.inline_quote_drafts.len()).collect();
+        ordered_indices
+            .sort_by_key(|&i| self.inline_quote_sort_key(&self.queue.inline_quote_drafts[i]));
 
         let mut text_blocks: Vec<String> = Vec::new();
         let mut images: Vec<InlineImage> = Vec::new();
 
         for i in ordered_indices {
-            let draft = &self.inline_quote_drafts[i];
+            let draft = &self.queue.inline_quote_drafts[i];
             let mut draft_parts = draft.input.read(cx).parts();
             if draft_parts.is_empty() {
                 draft_parts = draft.composer_input.read(cx).parts();
@@ -1327,12 +1336,13 @@ impl ChatView {
         }
 
         let affected_item_ids: Vec<u64> = self
+            .queue
             .inline_quote_drafts
             .iter()
             .filter_map(|d| (d.item_id != u64::MAX).then_some(d.item_id))
             .collect();
         self.clear_all_inline_quote_drafts(cx);
-        self.pending_restore_focus = true;
+        self.scroll.pending_restore_focus = true;
 
         let mut parts = Vec::new();
         if !text_blocks.is_empty() {
@@ -1349,7 +1359,8 @@ impl ChatView {
     }
 
     pub fn inline_quote_bounds(&self, draft_id: u64) -> Option<Bounds<Pixels>> {
-        self.rendered_inline_quote_bounds
+        self.selection_state
+            .rendered_inline_quote_bounds
             .borrow()
             .iter()
             .find(|(id, _)| *id == draft_id)

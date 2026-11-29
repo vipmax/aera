@@ -18,8 +18,8 @@ fn test_inline_quote_expands_paragraph_pushes_text_down_and_submits(cx: &mut Tes
     let (view, cx) =
         cx.add_window_view(|window, cx| {
             let mut v = ChatView::new(window, cx);
-            v.acp_cmd_tx = Some(cmd_tx);
-            v.is_acp_session = true;
+            v.acp.cmd_tx = Some(cmd_tx);
+            v.acp.is_acp = true;
             // Inject a multiline text block followed by a trailing block so we can verify
             // both intra-block text splitting and downstream row pushing.
             let mut ops = v.model.begin_user_and_agent_turn(
@@ -60,7 +60,7 @@ fn test_inline_quote_expands_paragraph_pushes_text_down_and_submits(cx: &mut Tes
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.list_state.scroll_to_reveal_item(target_ix);
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: target_id,
                     offset: sel_start,
@@ -75,7 +75,7 @@ fn test_inline_quote_expands_paragraph_pushes_text_down_and_submits(cx: &mut Tes
         window.draw(cx).clear(cx);
 
         let v = view.read(cx);
-        assert!(v.selection.is_some());
+        assert!(v.selection_state.selection.is_some());
     });
 
     let (before_row_h, before_seg_count) = cx.update(|_, cx| {
@@ -86,6 +86,7 @@ fn test_inline_quote_expands_paragraph_pushes_text_down_and_submits(cx: &mut Tes
             .size
             .height;
         let seg_count = v
+            .selection_state
             .rendered_texts
             .borrow()
             .iter()
@@ -101,9 +102,9 @@ fn test_inline_quote_expands_paragraph_pushes_text_down_and_submits(cx: &mut Tes
         window.draw(cx).clear(cx);
 
         let v = view.read(cx);
-        assert!(v.selection.is_none());
-        assert_eq!(v.inline_quote_drafts.len(), 1);
-        let draft = &v.inline_quote_drafts[0];
+        assert!(v.selection_state.selection.is_none());
+        assert_eq!(v.queue.inline_quote_drafts.len(), 1);
+        let draft = &v.queue.inline_quote_drafts[0];
         assert_eq!(draft.selected_text, "target phrase");
         assert_eq!(draft.context_text, "Line one has target phrase here.");
         assert!(
@@ -125,6 +126,7 @@ fn test_inline_quote_expands_paragraph_pushes_text_down_and_submits(cx: &mut Tes
         );
 
         let segs: Vec<_> = v
+            .selection_state
             .rendered_texts
             .borrow()
             .iter()
@@ -151,7 +153,7 @@ fn test_inline_quote_expands_paragraph_pushes_text_down_and_submits(cx: &mut Tes
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.inline_quote_drafts.is_empty());
+        assert!(v.queue.inline_quote_drafts.is_empty());
         let restored_row_h = v
             .row_bounds(target_ix)
             .map_or(before_row_h, |b| b.size.height);
@@ -222,7 +224,7 @@ fn test_inline_quote_escape_and_queue_during_streaming(cx: &mut TestAppContext) 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.list_state.scroll_to_reveal_item(target_ix);
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: target_id,
                     offset: 0,
@@ -235,7 +237,7 @@ fn test_inline_quote_escape_and_queue_during_streaming(cx: &mut TestAppContext) 
             v.open_inline_quote_from_selection(window, cx);
         });
         window.draw(cx).clear(cx);
-        assert_eq!(view.read(cx).inline_quote_drafts.len(), 1);
+        assert_eq!(view.read(cx).queue.inline_quote_drafts.len(), 1);
     });
 
     cx.simulate_keystrokes("escape");
@@ -243,7 +245,7 @@ fn test_inline_quote_escape_and_queue_during_streaming(cx: &mut TestAppContext) 
         window.draw(cx).clear(cx);
         let v = view.read(cx);
         assert!(
-            v.inline_quote_drafts.is_empty(),
+            v.queue.inline_quote_drafts.is_empty(),
             "Escape inside inline quote must dismiss the quote draft"
         );
         assert!(
@@ -255,7 +257,7 @@ fn test_inline_quote_escape_and_queue_during_streaming(cx: &mut TestAppContext) 
     // Re-open inline quote while streaming, type comment + Enter -> should enqueue cleanly.
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: target_id,
                     offset: 0,
@@ -274,9 +276,9 @@ fn test_inline_quote_escape_and_queue_during_streaming(cx: &mut TestAppContext) 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.inline_quote_drafts.is_empty());
-        assert_eq!(v.queued_prompts.len(), 1);
-        match &v.queued_prompts[0].parts[0] {
+        assert!(v.queue.inline_quote_drafts.is_empty());
+        assert_eq!(v.queue.queued_prompts.len(), 1);
+        match &v.queue.queued_prompts[0].parts[0] {
             text_input::PromptPart::Text(t) => {
                 assert!(t.contains("> (Focused on:"));
                 assert!(t.ends_with("queued note"));
@@ -300,8 +302,8 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
     let (view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         let _ = v
             .model
             .begin_user_and_agent_turn("Alpha line one.\nBeta line two.\nGamma line three.");
@@ -374,7 +376,7 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.list_state.scroll_to_reveal_item(text_ix);
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: text_id,
                     offset: beta_range.start,
@@ -392,7 +394,7 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: text_id,
                     offset: alpha_range.start,
@@ -412,7 +414,7 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.list_state.scroll_to_reveal_item(code_ix);
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: code_id,
                     offset: code_range.start,
@@ -428,6 +430,7 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
 
         let v = view.read(cx);
         let segs: Vec<_> = v
+            .selection_state
             .rendered_texts
             .borrow()
             .iter()
@@ -457,7 +460,7 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.inline_quote_drafts.is_empty());
+        assert!(v.queue.inline_quote_drafts.is_empty());
         assert!(
             v.input_state.focus_handle(cx).is_focused(window),
             "focus should return to main composer after submitting inline quotes"
@@ -493,8 +496,8 @@ fn test_inline_quote_mirrors_in_bottom_composer_bidirectionally(cx: &mut TestApp
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
     let (view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         {
             use agent_client_protocol::v1::schema::{
                 ContentChunk, SessionNotification, SessionUpdate, TextContent,
@@ -540,7 +543,7 @@ fn test_inline_quote_mirrors_in_bottom_composer_bidirectionally(cx: &mut TestApp
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.list_state.scroll_to_reveal_item(target_ix);
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: target_id,
                     offset: sel_range.start,
@@ -555,8 +558,8 @@ fn test_inline_quote_mirrors_in_bottom_composer_bidirectionally(cx: &mut TestApp
         window.draw(cx).clear(cx);
 
         let v = view.read(cx);
-        assert_eq!(v.inline_quote_drafts.len(), 1);
-        let draft = &v.inline_quote_drafts[0];
+        assert_eq!(v.queue.inline_quote_drafts.len(), 1);
+        let draft = &v.queue.inline_quote_drafts[0];
         assert_eq!(draft.source_label.as_ref(), "Agent response");
         let after_composer_h = v
             .row_bounds(composer_ix)
@@ -574,7 +577,7 @@ fn test_inline_quote_mirrors_in_bottom_composer_bidirectionally(cx: &mut TestApp
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        let draft = &v.inline_quote_drafts[0];
+        let draft = &v.queue.inline_quote_drafts[0];
         assert_eq!(draft.input.read(cx).value(), "hello");
         assert_eq!(draft.composer_input.read(cx).value(), "hello");
 
@@ -587,7 +590,7 @@ fn test_inline_quote_mirrors_in_bottom_composer_bidirectionally(cx: &mut TestApp
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.inline_quote_drafts.is_empty());
+        assert!(v.queue.inline_quote_drafts.is_empty());
         assert!(v.input_state.focus_handle(cx).is_focused(window));
         let restored_composer_h = v
             .row_bounds(v.model.items.len())
@@ -650,7 +653,7 @@ fn test_inline_quote_newline_anchors_top_when_bottom_pinned(cx: &mut TestAppCont
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(!v.is_top_aligned, "chat must overflow viewport");
+        assert!(!v.scroll.is_top_aligned, "chat must overflow viewport");
         assert!(v.is_at_bottom(), "chat must start pinned at bottom");
         assert!(
             v.list_state.logical_scroll_top().item_ix > v.model.items.len(),
@@ -671,6 +674,7 @@ fn test_inline_quote_newline_anchors_top_when_bottom_pinned(cx: &mut TestAppCont
         let s = plain.find("first line").expect("first line");
         let e = s + "first line".len();
         let top_y = v
+            .selection_state
             .rendered_texts
             .borrow()
             .iter()
@@ -685,7 +689,7 @@ fn test_inline_quote_newline_anchors_top_when_bottom_pinned(cx: &mut TestAppCont
     // Opening inline quote while bottom-pinned must anchor the top and push trailing lines down.
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: target_id,
                     offset: sel_start,
@@ -702,8 +706,7 @@ fn test_inline_quote_newline_anchors_top_when_bottom_pinned(cx: &mut TestAppCont
 
     let tail_y_after_open = cx.update(|_, cx| {
         let v = view.read(cx);
-        let segs: Vec<_> = v
-            .rendered_texts
+        let segs: Vec<_> = v.selection_state.rendered_texts
             .borrow()
             .iter()
             .filter(|b| b.item_id == target_id)
@@ -734,11 +737,10 @@ fn test_inline_quote_newline_anchors_top_when_bottom_pinned(cx: &mut TestAppCont
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        let draft = &v.inline_quote_drafts[0];
+        let draft = &v.queue.inline_quote_drafts[0];
         assert_eq!(draft.input.read(cx).value(), "\na\nb\nc");
 
-        let segs: Vec<_> = v
-            .rendered_texts
+        let segs: Vec<_> = v.selection_state.rendered_texts
             .borrow()
             .iter()
             .filter(|b| b.item_id == target_id)
@@ -785,7 +787,7 @@ fn test_inline_quote_newline_anchors_top_when_bottom_pinned(cx: &mut TestAppCont
         window.draw(cx).clear(cx);
         let v = view.read(cx);
         let vp = v.list_state.viewport_bounds();
-        let d = &v.inline_quote_drafts[0];
+        let d = &v.queue.inline_quote_drafts[0];
         assert_eq!(d.composer_input.read(cx).value(), "\na\nb\nc\nd\ne");
         let composer = v
             .row_bounds(v.model.items.len())
@@ -813,8 +815,8 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
     let (view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
-        v.acp_cmd_tx = Some(cmd_tx);
-        v.is_acp_session = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
         let _ = v
             .model
             .begin_user_and_agent_turn("Alpha line with target phrase inside.\nSecond line below.");
@@ -846,7 +848,7 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.list_state.scroll_to_reveal_item(target_ix);
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: target_id,
                     offset: sel_start,
@@ -871,16 +873,16 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.inline_quote_drafts.is_empty());
-        assert!(v.selection.is_some());
+        assert!(v.queue.inline_quote_drafts.is_empty());
+        assert!(v.selection_state.selection.is_some());
     });
 
     // Cmd+C must still copy the selected chat text without opening a quote.
     cx.simulate_keystrokes("cmd-c");
     cx.update(|_, cx| {
         let v = view.read(cx);
-        assert!(v.inline_quote_drafts.is_empty());
-        assert!(v.selection.is_some());
+        assert!(v.queue.inline_quote_drafts.is_empty());
+        assert!(v.selection_state.selection.is_some());
         let copied = cx
             .read_from_clipboard()
             .and_then(|item| item.text())
@@ -894,7 +896,7 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
         window.draw(cx).clear(cx);
         let v = view.read(cx);
         assert!(v.search.open);
-        assert!(v.inline_quote_drafts.is_empty());
+        assert!(v.queue.inline_quote_drafts.is_empty());
         assert_eq!(v.search.input.read(cx).value(), "query");
         assert!(v.search.input.focus_handle(cx).is_focused(window));
     });
@@ -906,8 +908,8 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
         let v = view.read(cx);
         assert!(!v.search.open);
         assert!(v.focus_handle.is_focused(window));
-        assert!(v.selection.is_some());
-        assert!(v.inline_quote_drafts.is_empty());
+        assert!(v.selection_state.selection.is_some());
+        assert!(v.queue.inline_quote_drafts.is_empty());
     });
 
     // Typing regular text while chat text is selected must immediately start inline quoting
@@ -916,9 +918,9 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.selection.is_none());
-        assert_eq!(v.inline_quote_drafts.len(), 1);
-        let draft = &v.inline_quote_drafts[0];
+        assert!(v.selection_state.selection.is_none());
+        assert_eq!(v.queue.inline_quote_drafts.len(), 1);
+        let draft = &v.queue.inline_quote_drafts[0];
         assert_eq!(draft.selected_text, "target phrase");
         assert!(draft.input.focus_handle(cx).is_focused(window));
         assert_eq!(draft.input.read(cx).value(), "N");
@@ -929,7 +931,7 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.inline_quote_drafts.is_empty());
+        assert!(v.queue.inline_quote_drafts.is_empty());
     });
 
     match cmd_rx.try_recv().expect("ACP SendPrompt sent") {
@@ -947,7 +949,7 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     // typing goes to input_state / does not trigger quoting.
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: target_id,
                     offset: sel_start,
@@ -967,7 +969,7 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.inline_quote_drafts.is_empty());
+        assert!(v.queue.inline_quote_drafts.is_empty());
         assert_eq!(v.input_state.read(cx).value(), "abc");
         view.update(cx, |v, cx| {
             window.focus(&v.focus_handle, cx);
@@ -978,8 +980,8 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.selection.is_none());
-        assert!(v.inline_quote_drafts.is_empty());
+        assert!(v.selection_state.selection.is_none());
+        assert!(v.queue.inline_quote_drafts.is_empty());
     });
 }
 
@@ -1017,7 +1019,7 @@ fn test_short_streaming_chat_inline_quote_overflow_does_not_yank_scroll(cx: &mut
         view.list_state =
             crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Top, px(400.))
                 .with_uniform_item_height(px(48.));
-        view.is_top_aligned = true;
+        view.scroll.is_top_aligned = true;
         view
     });
 
@@ -1025,7 +1027,7 @@ fn test_short_streaming_chat_inline_quote_overflow_does_not_yank_scroll(cx: &mut
         window.draw(cx).clear(cx);
         let v = view.read(cx);
         assert!(
-            v.is_top_aligned,
+            v.scroll.is_top_aligned,
             "chat must start top-aligned without overflow"
         );
         assert!(v.model.is_streaming, "chat must be actively streaming");
@@ -1042,7 +1044,7 @@ fn test_short_streaming_chat_inline_quote_overflow_does_not_yank_scroll(cx: &mut
     // Open an inline quote on the top message and grow it with newlines so total content overflows.
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: target_id,
                     offset: sel_start,
@@ -1068,11 +1070,11 @@ fn test_short_streaming_chat_inline_quote_overflow_does_not_yank_scroll(cx: &mut
         window.draw(cx).clear(cx);
         let v = view.read(cx);
         assert!(
-            !v.is_top_aligned,
+            !v.scroll.is_top_aligned,
             "inline quote expansion should overflow short chat into bottom-aligned list"
         );
         let vp = v.list_state.viewport_bounds();
-        let draft = &v.inline_quote_drafts[0];
+        let draft = &v.queue.inline_quote_drafts[0];
         assert_eq!(
             v.current_scroll_y(),
             px(0.),
@@ -1118,7 +1120,7 @@ fn test_inline_quote_escape_restores_tail_follow_when_started_at_bottom(cx: &mut
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(!v.is_top_aligned);
+        assert!(!v.scroll.is_top_aligned);
         assert!(v.is_at_bottom());
         assert!(v.model.is_streaming);
         assert!(v.list_state.logical_scroll_top().item_ix > v.model.items.len());
@@ -1139,7 +1141,7 @@ fn test_inline_quote_escape_restores_tail_follow_when_started_at_bottom(cx: &mut
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.selection = Some(ChatSelection {
+            v.selection_state.selection = Some(ChatSelection {
                 anchor: TextAnchor {
                     item_id: target_id,
                     offset: sel_start,
@@ -1152,7 +1154,7 @@ fn test_inline_quote_escape_restores_tail_follow_when_started_at_bottom(cx: &mut
             v.open_inline_quote_from_selection(window, cx);
         });
         window.draw(cx).clear(cx);
-        assert_eq!(view.read(cx).inline_quote_drafts.len(), 1);
+        assert_eq!(view.read(cx).queue.inline_quote_drafts.len(), 1);
     });
 
     // Dismissing the inline quote with Escape must restore bottom tail-follow.
@@ -1160,7 +1162,7 @@ fn test_inline_quote_escape_restores_tail_follow_when_started_at_bottom(cx: &mut
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
-        assert!(v.inline_quote_drafts.is_empty());
+        assert!(v.queue.inline_quote_drafts.is_empty());
         assert!(
             v.list_state.logical_scroll_top().item_ix > v.model.items.len(),
             "dismissing inline quote opened from bottom must restore tail-following"
@@ -1214,9 +1216,9 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
 
     let (chat_view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
-        v.is_acp_session = true;
-        v.is_connecting = true;
-        v.pending_replay_clear = true;
+        v.acp.is_acp = true;
+        v.acp.is_connecting = true;
+        v.acp.pending_replay_clear = true;
         v.model.items.clear();
         v.model.items.push(ChatBlockItem {
             id: 5001,
@@ -1382,7 +1384,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
     cx2.simulate_keystrokes("e d i t o r");
     cx.update(|_, cx| {
         assert_eq!(
-            chat_view.read(cx).inline_quote_drafts.len(),
+            chat_view.read(cx).queue.inline_quote_drafts.len(),
             1,
             "step 1 standalone"
         );
@@ -1392,6 +1394,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
     let old_tool_mb = cx.update(|_, cx| {
         chat_view
             .read(cx)
+            .render_cache
             .tool_multibuffers
             .borrow()
             .get(&5002)
@@ -1413,7 +1416,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
     cx.simulate_keystrokes("t o o l");
     cx.update(|_, cx| {
         assert_eq!(
-            chat_view.read(cx).inline_quote_drafts.len(),
+            chat_view.read(cx).queue.inline_quote_drafts.len(),
             2,
             "step 2 tool"
         );
@@ -1425,7 +1428,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             .expect("plain text")
             .len();
         chat_view.update(cx, |v, cx| {
-            v.selection = Some(crate::selection::ChatSelection {
+            v.selection_state.selection = Some(crate::selection::ChatSelection {
                 anchor: crate::selection::TextAnchor {
                     item_id: 5003,
                     offset: 0,
@@ -1445,7 +1448,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        assert_eq!(chat_view.read(cx).inline_quote_drafts.len(), 3);
+        assert_eq!(chat_view.read(cx).queue.inline_quote_drafts.len(), 3);
     });
 
     // Simulate ACP replay + Connected arriving while agent was "Loading...".
@@ -1493,12 +1496,13 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
 
     cx.update(|_, cx| {
         let chat = chat_view.read(cx);
-        assert!(!chat.is_connecting);
-        assert!(!chat.pending_replay_clear);
-        assert_eq!(chat.inline_quote_drafts.len(), 3);
+        assert!(!chat.acp.is_connecting);
+        assert!(!chat.acp.pending_replay_clear);
+        assert_eq!(chat.queue.inline_quote_drafts.len(), 3);
         assert_eq!(chat.input_state.read(cx).value(), "main draft");
 
         let standalone_draft = chat
+            .queue
             .inline_quote_drafts
             .iter()
             .find(|d| d.item_id == u64::MAX)
@@ -1514,6 +1518,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             .expect("replayed tool item")
             .id;
         let tool_draft = chat
+            .queue
             .inline_quote_drafts
             .iter()
             .find(|d| {
@@ -1525,6 +1530,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
         assert_eq!(tool_draft.input.read(cx).value(), "tool");
 
         let new_tool_mb = chat
+            .render_cache
             .tool_multibuffers
             .borrow()
             .get(&tool_item_id)
@@ -1548,6 +1554,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             .expect("replayed agent text item")
             .id;
         let chat_draft = chat
+            .queue
             .inline_quote_drafts
             .iter()
             .find(|d| d.multibuffer.is_none() && d.item_id == text_item_id)
@@ -1573,6 +1580,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             .id;
         let tool_input = chat_view
             .read(cx)
+            .queue
             .inline_quote_drafts
             .iter()
             .find(|d| d.item_id == tool_item_id)
@@ -1594,6 +1602,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
         window.draw(cx).clear(cx);
         let new_tool_mb = chat_view
             .read(cx)
+            .render_cache
             .tool_multibuffers
             .borrow()
             .get(&tool_item_id)

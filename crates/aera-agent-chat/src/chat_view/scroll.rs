@@ -19,16 +19,16 @@ impl ChatView {
         if self.model.active_streaming_turn_id().is_some() {
             return;
         }
-        self.fading_aura_turn = Some(turn_id);
-        self.fading_aura_seq = self.fading_aura_seq.wrapping_add(1);
-        let seq = self.fading_aura_seq;
+        self.overlays.fading_aura_turn = Some(turn_id);
+        self.overlays.fading_aura_seq = self.overlays.fading_aura_seq.wrapping_add(1);
+        let seq = self.overlays.fading_aura_seq;
         cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(460))
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.fading_aura_seq == seq {
-                    this.fading_aura_turn = None;
+                if this.overlays.fading_aura_seq == seq {
+                    this.overlays.fading_aura_turn = None;
                     cx.notify();
                 }
             });
@@ -37,22 +37,23 @@ impl ChatView {
     }
 
     pub fn sync_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
-        if self.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
+        if self.scroll.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
             let total = self.model.items.len() + 1;
             let prev_top = self.list_state.logical_scroll_top();
-            let inline_quote_active = self.pending_reveal_inline_quote.is_some()
-                || (!self.inline_quote_drafts.is_empty() && !self.pending_reveal_composer);
-            let follow_tail =
-                !inline_quote_active && (self.model.is_streaming || self.follow_tail_on_overflow);
-            self.follow_tail_on_overflow = false;
+            let inline_quote_active = self.scroll.pending_reveal_inline_quote.is_some()
+                || (!self.queue.inline_quote_drafts.is_empty()
+                    && !self.scroll.pending_reveal_composer);
+            let follow_tail = !inline_quote_active
+                && (self.model.is_streaming || self.scroll.follow_tail_on_overflow);
+            self.scroll.follow_tail_on_overflow = false;
             let bottom_state = ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
                 .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
             self.list_state = bottom_state;
-            self.is_top_aligned = false;
+            self.scroll.is_top_aligned = false;
             if follow_tail {
                 self.scroll_to_end();
-                self.pending_reveal_inline_quote = None;
-                self.pending_reveal_composer = false;
+                self.scroll.pending_reveal_inline_quote = None;
+                self.scroll.pending_reveal_composer = false;
             } else {
                 self.list_state.scroll_to(prev_top);
             }
@@ -62,25 +63,25 @@ impl ChatView {
             });
             return;
         }
-        if !self.is_top_aligned
+        if !self.scroll.is_top_aligned
             && self.list_state.viewport_bounds().size.height > px(1.)
             && self.list_state.max_offset_for_scrollbar().y <= px(0.)
         {
             let total = self.model.items.len() + 1;
             self.list_state = ChatListState::new(total, ListAlignment::Top, CHAT_LIST_OVERDRAW)
                 .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
-            self.is_top_aligned = true;
-            self.follow_tail_on_overflow = false;
+            self.scroll.is_top_aligned = true;
+            self.scroll.follow_tail_on_overflow = false;
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
             });
             return;
         }
-        self.follow_tail_on_overflow = false;
-        let had_reveal_inline = self.pending_reveal_inline_quote.is_some();
+        self.scroll.follow_tail_on_overflow = false;
+        let had_reveal_inline = self.scroll.pending_reveal_inline_quote.is_some();
         let mut adjusted_reveal = false;
-        if let Some((reveal_item_id, draft_id)) = self.pending_reveal_inline_quote.take()
+        if let Some((reveal_item_id, draft_id)) = self.scroll.pending_reveal_inline_quote.take()
             && let Some(ix) = self.model.items.iter().position(|b| b.id == reveal_item_id)
         {
             let vp = self.list_state.viewport_bounds();
@@ -118,8 +119,8 @@ impl ChatView {
                 }
             }
         }
-        if self.pending_reveal_composer {
-            self.pending_reveal_composer = false;
+        if self.scroll.pending_reveal_composer {
+            self.scroll.pending_reveal_composer = false;
             let vp = self.list_state.viewport_bounds();
             if vp.size.height > px(1.) {
                 let composer_ix = self.model.items.len();
@@ -195,19 +196,21 @@ impl ChatView {
                 let _ = weak.update(cx, |_, cx| cx.notify());
             });
         }
-        if self.restore_tail_on_inline_quote_dismiss
-            && !self.inline_quote_drafts.is_empty()
-            && !self.is_top_aligned
+        if self.scroll.restore_tail_on_inline_quote_dismiss
+            && !self.queue.inline_quote_drafts.is_empty()
+            && !self.scroll.is_top_aligned
             && !had_reveal_inline
             && self.row_bounds(self.model.items.len()).is_none()
             && !self.is_at_bottom()
         {
-            self.restore_tail_on_inline_quote_dismiss = false;
+            self.scroll.restore_tail_on_inline_quote_dismiss = false;
         }
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
 
-        if sticky != self.last_render_sticky || scrolled_up != self.last_render_scrolled_up {
+        if sticky != self.scroll.last_render_sticky
+            || scrolled_up != self.scroll.last_render_scrolled_up
+        {
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
@@ -226,9 +229,9 @@ impl ChatView {
                     self.list_state.remeasure_items(range);
                 }
                 ListOp::Reset(count) => {
-                    self.text_render_cache.borrow_mut().clear();
-                    self.code_render_cache.borrow_mut().clear();
-                    self.table_render_cache.borrow_mut().clear();
+                    self.render_cache.text.borrow_mut().clear();
+                    self.render_cache.code.borrow_mut().clear();
+                    self.render_cache.table.borrow_mut().clear();
                     self.list_state.reset(count + 1);
                 }
             }
@@ -260,8 +263,8 @@ impl ChatView {
     }
 
     pub fn scroll_to_end(&mut self) {
-        self.follow_tail_on_overflow = true;
-        self.restore_tail_on_inline_quote_dismiss = false;
+        self.scroll.follow_tail_on_overflow = true;
+        self.scroll.restore_tail_on_inline_quote_dismiss = false;
         let total = self.model.items.len() + 1;
         if self.list_state.viewport_bounds().size.height > px(1.) {
             // For `ListAlignment::Bottom`, setting scrollbar offset to bottom clears
@@ -277,9 +280,9 @@ impl ChatView {
     }
 
     pub fn show_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.toast_seq += 1;
-        let seq = self.toast_seq;
-        self.toast = Some(msg.into());
+        self.overlays.toast_seq += 1;
+        let seq = self.overlays.toast_seq;
+        self.overlays.toast = Some(msg.into());
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -287,8 +290,8 @@ impl ChatView {
                 .timer(Duration::from_millis(1600))
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.toast_seq == seq {
-                    view.toast = None;
+                if view.overlays.toast_seq == seq {
+                    view.overlays.toast = None;
                     cx.notify();
                 }
             });
@@ -303,13 +306,15 @@ impl ChatView {
         let vp = self.list_state.viewport_bounds();
         let was_expanded = self.model.items.get(idx).is_some_and(|b| b.expanded);
         let idx_in_view = self
+            .selection_state
             .rendered_row_bounds
             .borrow()
             .iter()
             .any(|&(row_ix, _)| row_ix == idx);
 
         let anchor = if top.item_ix >= old_list_count {
-            self.rendered_row_bounds
+            self.selection_state
+                .rendered_row_bounds
                 .borrow()
                 .iter()
                 .min_by_key(|(ix, _)| *ix)
@@ -323,47 +328,47 @@ impl ChatView {
 
         // Estimate height removed when collapsing so we can switch from `ListAlignment::Bottom`
         // to `ListAlignment::Top` synchronously before painting, avoiding a 1-frame top void.
-        let estimated_removed_h = if !self.is_top_aligned && was_expanded && vp.size.height > px(1.)
-        {
-            if self
-                .model
-                .items
-                .get(idx)
-                .is_some_and(|b| b.kind == crate::model::BlockKind::ToolGroup)
-            {
-                let gid = self.model.items[idx].group_id;
-                let mut end_ix = idx + 1;
-                while self.model.items.get(end_ix).is_some_and(|b| {
-                    b.kind == crate::model::BlockKind::ToolCall && b.group_id == gid
-                }) {
-                    end_ix += 1;
+        let estimated_removed_h =
+            if !self.scroll.is_top_aligned && was_expanded && vp.size.height > px(1.) {
+                if self
+                    .model
+                    .items
+                    .get(idx)
+                    .is_some_and(|b| b.kind == crate::model::BlockKind::ToolGroup)
+                {
+                    let gid = self.model.items[idx].group_id;
+                    let mut end_ix = idx + 1;
+                    while self.model.items.get(end_ix).is_some_and(|b| {
+                        b.kind == crate::model::BlockKind::ToolCall && b.group_id == gid
+                    }) {
+                        end_ix += 1;
+                    }
+                    ((idx + 1)..end_ix)
+                        .map(|i| {
+                            self.list_state
+                                .bounds_for_item(i)
+                                .map_or(px(28.), |b| b.size.height)
+                        })
+                        .fold(px(0.), |a, b| a + b)
+                } else {
+                    self.list_state
+                        .bounds_for_item(idx)
+                        .map_or(px(0.), |b| (b.size.height - px(28.)).max(px(0.)))
                 }
-                ((idx + 1)..end_ix)
-                    .map(|i| {
-                        self.list_state
-                            .bounds_for_item(i)
-                            .map_or(px(28.), |b| b.size.height)
-                    })
-                    .fold(px(0.), |a, b| a + b)
             } else {
-                self.list_state
-                    .bounds_for_item(idx)
-                    .map_or(px(0.), |b| (b.size.height - px(28.)).max(px(0.)))
-            }
-        } else {
-            px(0.)
-        };
+                px(0.)
+            };
 
         let ops = self.model.toggle_expanded(idx);
         self.apply_ops(ops);
         let new_list_count = self.model.items.len() + 1;
 
-        if !self.is_top_aligned && was_expanded && prev_max_y <= estimated_removed_h {
+        if !self.scroll.is_top_aligned && was_expanded && prev_max_y <= estimated_removed_h {
             self.list_state =
                 ChatListState::new(new_list_count, ListAlignment::Top, CHAT_LIST_OVERDRAW)
                     .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
-            self.is_top_aligned = true;
-            self.follow_tail_on_overflow = false;
+            self.scroll.is_top_aligned = true;
+            self.scroll.follow_tail_on_overflow = false;
             cx.notify();
             return;
         }
@@ -416,13 +421,13 @@ impl ChatView {
         if self.model.is_streaming {
             return;
         }
-        self.queued_prompts.clear();
-        self.stashed_input_draft = None;
-        self.inline_image_zooms.clear();
-        self.zoom_pill.clear();
+        self.queue.queued_prompts.clear();
+        self.queue.stashed_input_draft = None;
+        self.overlays.inline_image_zooms.clear();
+        self.overlays.zoom_pill.clear();
         self.clear_all_inline_quote_drafts(cx);
-        self.tool_multibuffers.borrow_mut().clear();
-        self.tool_multibuffer_subs.borrow_mut().clear();
+        self.render_cache.tool_multibuffers.borrow_mut().clear();
+        self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
         let op = self.model.reset_demo();
         self.apply_ops(vec![op]);
         self.remeasure_composer_row();
@@ -432,7 +437,7 @@ impl ChatView {
     }
 
     pub(crate) fn pin_scroll_to_visual_top(&mut self) {
-        if self.is_top_aligned {
+        if self.scroll.is_top_aligned {
             return;
         }
         let list_count = self.model.items.len() + 1;
@@ -444,6 +449,7 @@ impl ChatView {
             return;
         }
         let anchor = self
+            .selection_state
             .rendered_row_bounds
             .borrow()
             .iter()
@@ -454,8 +460,8 @@ impl ChatView {
                 offset_in_item: (vp.top() - b.top()).max(px(0.)),
             });
         if let Some(offset) = anchor {
-            if !self.inline_quote_drafts.is_empty() {
-                self.restore_tail_on_inline_quote_dismiss = true;
+            if !self.queue.inline_quote_drafts.is_empty() {
+                self.scroll.restore_tail_on_inline_quote_dismiss = true;
             }
             self.list_state.scroll_to(offset);
         }
@@ -490,7 +496,7 @@ impl ChatView {
             // `bounds_for_item` returns `None`; read the prepainted row bounds instead.
             let mut best_le: Option<(usize, Bounds<Pixels>)> = None;
             let mut min_row: Option<(usize, Bounds<Pixels>)> = None;
-            for &(ix, b) in self.rendered_row_bounds.borrow().iter() {
+            for &(ix, b) in self.selection_state.rendered_row_bounds.borrow().iter() {
                 if min_row.is_none_or(|(min_ix, _)| ix < min_ix) {
                     min_row = Some((ix, b));
                 }
@@ -502,7 +508,7 @@ impl ChatView {
             }
             match best_le.or(min_row) {
                 Some((ix, _)) => ix,
-                None => return self.last_render_sticky.clone(),
+                None => return self.scroll.last_render_sticky.clone(),
             }
         } else {
             // Advance active_ix to the item actually crossing `y = sticky_top`, so a turn

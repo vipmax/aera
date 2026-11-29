@@ -70,7 +70,7 @@ mod tests {
         let target = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let vp = view.read(cx).list_state.viewport_bounds();
-            let blocks = view.read(cx).rendered_texts.borrow();
+            let blocks = view.read(cx).selection_state.rendered_texts.borrow();
             let first = blocks
                 .iter()
                 .find(|b| {
