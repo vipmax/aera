@@ -1,6 +1,224 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum QuoteInputRole {
+    Inline,
+    Composer,
+}
+
+#[derive(Clone, Copy)]
+enum InlineQuoteStyle {
+    Compact,
+    LineHeight(f32),
+}
+
+struct QuoteInputSnapshot {
+    val: String,
+    imgs: Vec<crate::inline_image::InlineImage>,
+    len: usize,
+    img_count: usize,
+    explicit_lines: usize,
+    zoom_rev: u64,
+}
+
+impl QuoteInputSnapshot {
+    fn read(ent: &Entity<PromptInput>, cx: &App) -> Self {
+        let inp = ent.read(cx);
+        let val = inp.value().to_string();
+        let imgs = inp.images().to_vec();
+        let len = val.len();
+        let img_count = val.matches(INLINE_IMAGE_MARKER).count();
+        let explicit_lines = val.matches('\n').count() + 1;
+        Self {
+            val,
+            imgs,
+            len,
+            img_count,
+            explicit_lines,
+            zoom_rev: inp.zoom_revision(),
+        }
+    }
+}
+
 impl ChatView {
+    fn observe_quote_peer(
+        draft_id: u64,
+        role: QuoteInputRole,
+        source: &Entity<PromptInput>,
+        peer: Entity<PromptInput>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let mut last_zoom_rev = source.read(cx).zoom_revision();
+        cx.observe(source, move |this, ent, cx| {
+            let snap = QuoteInputSnapshot::read(&ent, cx);
+            let synced = peer.update(cx, |p, cx| p.sync_from_peer(&snap.val, &snap.imgs, cx));
+            let mut size_changed = snap.zoom_rev != last_zoom_rev;
+            last_zoom_rev = snap.zoom_rev;
+
+            let mut explicit_lines_changed = false;
+            let mut grew = false;
+            let mut term_cb = None;
+            let mut mb_ent = None;
+            let mut cur_item_id = None;
+
+            if let Some(d) = this
+                .queue
+                .inline_quote_drafts
+                .iter_mut()
+                .find(|d| d.id == draft_id)
+            {
+                if d.last_explicit_lines != snap.explicit_lines {
+                    grew = snap.explicit_lines > d.last_explicit_lines;
+                    d.last_explicit_lines = snap.explicit_lines;
+                    explicit_lines_changed = true;
+                }
+                if d.last_content_len != snap.len || d.last_image_count != snap.img_count {
+                    d.last_content_len = snap.len;
+                    d.last_image_count = snap.img_count;
+                    size_changed = true;
+                }
+                if explicit_lines_changed
+                    && (grew || snap.img_count == 0)
+                    && let Some(ref term) = d.terminal
+                    && !term.detached
+                {
+                    term_cb = Some((term.slot_id, term.callbacks.set_height.clone()));
+                }
+                mb_ent = d
+                    .multibuffer
+                    .as_ref()
+                    .filter(|mb| !mb.detached)
+                    .and_then(|mb| mb.mb_view.upgrade());
+                cur_item_id = (d.item_id != u64::MAX).then_some(d.item_id);
+            }
+
+            if let Some((slot_id, set_height)) = term_cb {
+                set_height(slot_id, snap.explicit_lines, cx);
+            }
+            if size_changed {
+                if explicit_lines_changed && let Some(mb_ent) = mb_ent {
+                    mb_ent.update(cx, |v, cx| {
+                        let cur_h = v.inline_quote_slot_height(draft_id).unwrap_or(1);
+                        if snap.explicit_lines > cur_h || snap.img_count == 0 {
+                            v.set_inline_quote_height(draft_id, snap.explicit_lines, cx);
+                        }
+                    });
+                }
+                match role {
+                    QuoteInputRole::Inline => {
+                        if let Some(chat_item_id) = cur_item_id {
+                            this.pin_scroll_to_visual_top();
+                            this.scroll.pending_reveal_inline_quote =
+                                Some((chat_item_id, draft_id));
+                            this.remeasure_item_by_id(chat_item_id);
+                        }
+                    }
+                    QuoteInputRole::Composer => {
+                        this.scroll.pending_reveal_composer = true;
+                        if let Some(chat_item_id) = cur_item_id {
+                            this.remeasure_item_by_id(chat_item_id);
+                        }
+                    }
+                }
+                this.remeasure_composer_row();
+            }
+            if synced || size_changed {
+                cx.notify();
+            }
+        })
+    }
+
+    fn create_inline_quote_inputs(
+        draft_id: u64,
+        style: InlineQuoteStyle,
+        initial_char: &str,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<PromptInput>,
+        Entity<PromptInput>,
+        Vec<Subscription>,
+        usize,
+        usize,
+    ) {
+        let input = cx.new(|cx| {
+            let inp = PromptInput::new("Write a comment…", cx);
+            match style {
+                InlineQuoteStyle::Compact => inp.with_compact(true),
+                InlineQuoteStyle::LineHeight(line_h) => inp.with_inline_line_height(line_h),
+            }
+        });
+        let composer_input = cx.new(|cx| PromptInput::new("Write a comment…", cx));
+
+        if !initial_char.is_empty() {
+            input.update(cx, |inp, cx| inp.insert_text_at_cursor(initial_char, cx));
+            composer_input.update(cx, |peer, cx| peer.sync_from_peer(initial_char, &[], cx));
+        }
+        let initial_len = initial_char.len();
+        let initial_lines = initial_char.matches('\n').count() + 1;
+
+        let sub_submit = cx.subscribe(&input, move |this, _, _: &SubmitPrompt, cx| {
+            this.submit_inline_quotes(cx);
+        });
+        let sub_composer_submit =
+            cx.subscribe(&composer_input, move |this, _, _: &SubmitPrompt, cx| {
+                this.submit_inline_quotes(cx);
+            });
+        let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
+            this.open_image_viewer(
+                OpenImageViewerRequested {
+                    image: ev.image.clone(),
+                    width: ev.width,
+                    height: ev.height,
+                    title: ev.label.clone(),
+                },
+                None,
+                cx,
+            );
+        });
+        let sub_composer_img =
+            cx.subscribe(&composer_input, |this, _, ev: &OpenImageRequested, cx| {
+                this.open_image_viewer(
+                    OpenImageViewerRequested {
+                        image: ev.image.clone(),
+                        width: ev.width,
+                        height: ev.height,
+                        title: ev.label.clone(),
+                    },
+                    None,
+                    cx,
+                );
+            });
+        let sub_obs = Self::observe_quote_peer(
+            draft_id,
+            QuoteInputRole::Inline,
+            &input,
+            composer_input.clone(),
+            cx,
+        );
+        let sub_composer_obs = Self::observe_quote_peer(
+            draft_id,
+            QuoteInputRole::Composer,
+            &composer_input,
+            input.clone(),
+            cx,
+        );
+
+        (
+            input,
+            composer_input,
+            vec![
+                sub_submit,
+                sub_composer_submit,
+                sub_img,
+                sub_composer_img,
+                sub_obs,
+                sub_composer_obs,
+            ],
+            initial_len,
+            initial_lines,
+        )
+    }
+
     pub fn has_sendable_inline_quotes(&self, cx: &App) -> bool {
         self.queue.inline_quote_drafts.iter().any(|d| {
             !d.input.read(cx).parts().is_empty() || !d.composer_input.read(cx).parts().is_empty()
@@ -168,113 +386,8 @@ impl ChatView {
             AuthorRole::User => "User message".into(),
         };
 
-        let input = cx.new(|cx| PromptInput::new("Write a comment…", cx).with_compact(true));
-        let composer_input = cx.new(|cx| PromptInput::new("Write a comment…", cx));
-
-        let sub_submit = cx.subscribe(&input, move |this, _, _: &SubmitPrompt, cx| {
-            this.submit_inline_quotes(cx);
-        });
-        let sub_composer_submit =
-            cx.subscribe(&composer_input, move |this, _, _: &SubmitPrompt, cx| {
-                this.submit_inline_quotes(cx);
-            });
-        let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
-            this.open_image_viewer(
-                OpenImageViewerRequested {
-                    image: ev.image.clone(),
-                    width: ev.width,
-                    height: ev.height,
-                    title: ev.label.clone(),
-                },
-                None,
-                cx,
-            );
-        });
-        let sub_composer_img =
-            cx.subscribe(&composer_input, |this, _, ev: &OpenImageRequested, cx| {
-                this.open_image_viewer(
-                    OpenImageViewerRequested {
-                        image: ev.image.clone(),
-                        width: ev.width,
-                        height: ev.height,
-                        title: ev.label.clone(),
-                    },
-                    None,
-                    cx,
-                );
-            });
-
-        let composer_peer = composer_input.clone();
-        let mut last_zoom_rev = input.read(cx).zoom_revision();
-        let sub_obs = cx.observe(&input, move |this, ent, cx| {
-            let (val, imgs, len, img_count, zoom_rev) = {
-                let inp = ent.read(cx);
-                let val = inp.value().to_string();
-                let imgs = inp.images().to_vec();
-                let len = val.len();
-                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
-                (val, imgs, len, img_count, inp.zoom_revision())
-            };
-            let synced = composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = zoom_rev != last_zoom_rev;
-            last_zoom_rev = zoom_rev;
-            if let Some(d) = this
-                .queue
-                .inline_quote_drafts
-                .iter_mut()
-                .find(|d| d.id == draft_id)
-                && (d.last_content_len != len || d.last_image_count != img_count)
-            {
-                d.last_content_len = len;
-                d.last_image_count = img_count;
-                size_changed = true;
-            }
-            if size_changed {
-                this.pin_scroll_to_visual_top();
-                this.scroll.pending_reveal_inline_quote = Some((item_id, draft_id));
-                this.remeasure_item_by_id(item_id);
-                this.remeasure_composer_row();
-            }
-            if synced || size_changed {
-                cx.notify();
-            }
-        });
-
-        let inline_peer = input.clone();
-        let mut last_composer_zoom_rev = composer_input.read(cx).zoom_revision();
-        let sub_composer_obs = cx.observe(&composer_input, move |this, ent, cx| {
-            let (val, imgs, len, img_count, zoom_rev) = {
-                let inp = ent.read(cx);
-                let val = inp.value().to_string();
-                let imgs = inp.images().to_vec();
-                let len = val.len();
-                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
-                (val, imgs, len, img_count, inp.zoom_revision())
-            };
-            let synced = inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = zoom_rev != last_composer_zoom_rev;
-            last_composer_zoom_rev = zoom_rev;
-            if let Some(d) = this
-                .queue
-                .inline_quote_drafts
-                .iter_mut()
-                .find(|d| d.id == draft_id)
-                && (d.last_content_len != len || d.last_image_count != img_count)
-            {
-                d.last_content_len = len;
-                d.last_image_count = img_count;
-                size_changed = true;
-            }
-            if size_changed {
-                this.scroll.pending_reveal_composer = true;
-                this.remeasure_item_by_id(item_id);
-                this.remeasure_composer_row();
-            }
-            if synced || size_changed {
-                cx.notify();
-            }
-        });
-
+        let (input, composer_input, subscriptions, initial_len, initial_lines) =
+            Self::create_inline_quote_inputs(draft_id, InlineQuoteStyle::Compact, "", cx);
         let focus = input.focus_handle(cx);
         let return_input = input.clone();
         self.queue.inline_quote_drafts.push(InlineQuoteDraft {
@@ -286,19 +399,12 @@ impl ChatView {
             context_text,
             input,
             composer_input,
-            last_content_len: 0,
+            last_content_len: initial_len,
             last_image_count: 0,
-            last_explicit_lines: 0,
+            last_explicit_lines: initial_lines,
             multibuffer: None,
             terminal: None,
-            _subscriptions: vec![
-                sub_submit,
-                sub_composer_submit,
-                sub_img,
-                sub_composer_img,
-                sub_obs,
-                sub_composer_obs,
-            ],
+            _subscriptions: subscriptions,
         });
 
         window.focus(&focus, cx);
@@ -329,6 +435,101 @@ impl ChatView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_external_inline_quote_slot(
+        id_prefix: &'static str,
+        cancel_prefix: &'static str,
+        weak_chat: WeakEntity<Self>,
+        draft_id: u64,
+        slot_input: Entity<PromptInput>,
+        line_h: f32,
+        capture_mb_clear: bool,
+        app: &App,
+    ) -> AnyElement {
+        let theme = ChatTheme::global(app);
+        let danger_fg = theme.danger;
+        let input_for_drop = slot_input.clone();
+        let weak_esc = weak_chat.clone();
+        let weak_action = weak_chat.clone();
+        let weak_close = weak_chat;
+        div()
+            .id((id_prefix, draft_id))
+            .w_full()
+            .rounded(px(4.))
+            .bg(theme.surface)
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
+                cx.stop_propagation();
+                input_for_drop.update(cx, |inp, cx| {
+                    inp.insert_image_paths(paths, window, cx);
+                });
+            })
+            .when(capture_mb_clear, |d| {
+                let weak_action_mb = weak_action.clone();
+                d.capture_action(move |_: &aera_multibuffer::ClearSelection, window, cx| {
+                    cx.stop_propagation();
+                    let _ = weak_action_mb.update(cx, |this, cx| {
+                        this.dismiss_inline_quote(draft_id, Some(window), cx);
+                    });
+                })
+            })
+            .capture_action(move |_: &ClearSelection, window, cx| {
+                cx.stop_propagation();
+                let _ = weak_action.update(cx, |this, cx| {
+                    this.dismiss_inline_quote(draft_id, Some(window), cx);
+                });
+            })
+            .capture_key_down(move |ev: &KeyDownEvent, window, cx| {
+                let mods = &ev.keystroke.modifiers;
+                if ev.keystroke.key == "escape"
+                    && !mods.platform
+                    && !mods.control
+                    && !mods.alt
+                    && !mods.shift
+                {
+                    cx.stop_propagation();
+                    let _ = weak_esc.update(cx, |this, cx| {
+                        this.dismiss_inline_quote(draft_id, Some(window), cx);
+                    });
+                }
+            })
+            .child(
+                div()
+                    .w(px(3.))
+                    .self_stretch()
+                    .my(px(2.))
+                    .flex_shrink_0()
+                    .rounded(px(1.5))
+                    .bg(theme.accent),
+            )
+            .child(div().flex_1().min_w_0().child(slot_input))
+            .child(
+                div()
+                    .id((cancel_prefix, draft_id))
+                    .w(px(line_h))
+                    .h(px(line_h))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(theme.dim)
+                    .hover(move |s| s.text_color(danger_fg))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ = weak_close.update(cx, |this, cx| {
+                            this.dismiss_inline_quote(draft_id, Some(window), cx);
+                        });
+                    })
+                    .child("×"),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn make_multibuffer_inline_quote_render(
         weak_chat: WeakEntity<Self>,
         draft_id: u64,
@@ -336,88 +537,16 @@ impl ChatView {
         line_h: f32,
     ) -> aera_multibuffer::RenderInlineQuoteFn {
         Arc::new(move |_window, app| {
-            let theme = ChatTheme::global(app);
-            let danger_fg = theme.danger;
-            let input_for_drop = slot_input.clone();
-            let weak_esc = weak_chat.clone();
-            let weak_action = weak_chat.clone();
-            let weak_close = weak_chat.clone();
-            div()
-                .id(("mb-inline-quote", draft_id))
-                .w_full()
-                .rounded(px(4.))
-                .bg(theme.surface)
-                .flex()
-                .flex_row()
-                .items_stretch()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
-                    cx.stop_propagation();
-                    input_for_drop.update(cx, |inp, cx| {
-                        inp.insert_image_paths(paths, window, cx);
-                    });
-                })
-                .capture_action({
-                    let weak_action_mb = weak_action.clone();
-                    move |_: &aera_multibuffer::ClearSelection, window, cx| {
-                        cx.stop_propagation();
-                        let _ = weak_action_mb.update(cx, |this, cx| {
-                            this.dismiss_inline_quote(draft_id, Some(window), cx);
-                        });
-                    }
-                })
-                .capture_action(move |_: &ClearSelection, window, cx| {
-                    cx.stop_propagation();
-                    let _ = weak_action.update(cx, |this, cx| {
-                        this.dismiss_inline_quote(draft_id, Some(window), cx);
-                    });
-                })
-                .capture_key_down(move |ev: &KeyDownEvent, window, cx| {
-                    let mods = &ev.keystroke.modifiers;
-                    if ev.keystroke.key == "escape"
-                        && !mods.platform
-                        && !mods.control
-                        && !mods.alt
-                        && !mods.shift
-                    {
-                        cx.stop_propagation();
-                        let _ = weak_esc.update(cx, |this, cx| {
-                            this.dismiss_inline_quote(draft_id, Some(window), cx);
-                        });
-                    }
-                })
-                .child(
-                    div()
-                        .w(px(3.))
-                        .self_stretch()
-                        .my(px(2.))
-                        .flex_shrink_0()
-                        .rounded(px(1.5))
-                        .bg(theme.accent),
-                )
-                .child(div().flex_1().min_w_0().child(slot_input.clone()))
-                .child(
-                    div()
-                        .id(("mb-iq-cancel", draft_id))
-                        .w(px(line_h))
-                        .h(px(line_h))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .text_color(theme.dim)
-                        .hover(move |s| s.text_color(danger_fg))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            let _ = weak_close.update(cx, |this, cx| {
-                                this.dismiss_inline_quote(draft_id, Some(window), cx);
-                            });
-                        })
-                        .child("×"),
-                )
-                .into_any_element()
+            Self::render_external_inline_quote_slot(
+                "mb-inline-quote",
+                "mb-iq-cancel",
+                weak_chat.clone(),
+                draft_id,
+                slot_input.clone(),
+                line_h,
+                true,
+                app,
+            )
         })
     }
 
@@ -428,79 +557,16 @@ impl ChatView {
         line_h: f32,
     ) -> RenderTerminalInlineQuoteSlotFn {
         Arc::new(move |_window, app| {
-            let theme = ChatTheme::global(app);
-            let danger_fg = theme.danger;
-            let input_for_drop = slot_input.clone();
-            let weak_esc = weak_chat.clone();
-            let weak_action = weak_chat.clone();
-            let weak_close = weak_chat.clone();
-            div()
-                .id(("term-inline-quote", draft_id))
-                .w_full()
-                .rounded(px(4.))
-                .bg(theme.surface)
-                .flex()
-                .flex_row()
-                .items_stretch()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
-                    cx.stop_propagation();
-                    input_for_drop.update(cx, |inp, cx| {
-                        inp.insert_image_paths(paths, window, cx);
-                    });
-                })
-                .capture_action(move |_: &ClearSelection, window, cx| {
-                    cx.stop_propagation();
-                    let _ = weak_action.update(cx, |this, cx| {
-                        this.dismiss_inline_quote(draft_id, Some(window), cx);
-                    });
-                })
-                .capture_key_down(move |ev: &KeyDownEvent, window, cx| {
-                    let mods = &ev.keystroke.modifiers;
-                    if ev.keystroke.key == "escape"
-                        && !mods.platform
-                        && !mods.control
-                        && !mods.alt
-                        && !mods.shift
-                    {
-                        cx.stop_propagation();
-                        let _ = weak_esc.update(cx, |this, cx| {
-                            this.dismiss_inline_quote(draft_id, Some(window), cx);
-                        });
-                    }
-                })
-                .child(
-                    div()
-                        .w(px(3.))
-                        .self_stretch()
-                        .my(px(2.))
-                        .flex_shrink_0()
-                        .rounded(px(1.5))
-                        .bg(theme.accent),
-                )
-                .child(div().flex_1().min_w_0().child(slot_input.clone()))
-                .child(
-                    div()
-                        .id(("term-iq-cancel", draft_id))
-                        .w(px(line_h))
-                        .h(px(line_h))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .text_color(theme.dim)
-                        .hover(move |s| s.text_color(danger_fg))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            let _ = weak_close.update(cx, |this, cx| {
-                                this.dismiss_inline_quote(draft_id, Some(window), cx);
-                            });
-                        })
-                        .child("×"),
-                )
-                .into_any_element()
+            Self::render_external_inline_quote_slot(
+                "term-inline-quote",
+                "term-iq-cancel",
+                weak_chat.clone(),
+                draft_id,
+                slot_input.clone(),
+                line_h,
+                false,
+                app,
+            )
         })
     }
 
@@ -535,174 +601,13 @@ impl ChatView {
         self.queue.next_inline_quote_id += 1;
 
         let line_h = req.line_height.max(12.0);
-        let input =
-            cx.new(|cx| PromptInput::new("Write a comment…", cx).with_inline_line_height(line_h));
-        let composer_input = cx.new(|cx| PromptInput::new("Write a comment…", cx));
-
-        if !req.initial_char.is_empty() {
-            input.update(cx, |inp, cx| {
-                inp.insert_text_at_cursor(&req.initial_char, cx);
-            });
-            composer_input.update(cx, |peer, cx| {
-                peer.sync_from_peer(&req.initial_char, &[], cx);
-            });
-        }
-        let initial_len = req.initial_char.len();
-        let initial_lines = req.initial_char.matches('\n').count() + 1;
-
-        let sub_submit = cx.subscribe(&input, move |this, _, _: &SubmitPrompt, cx| {
-            this.submit_inline_quotes(cx);
-        });
-        let sub_composer_submit =
-            cx.subscribe(&composer_input, move |this, _, _: &SubmitPrompt, cx| {
-                this.submit_inline_quotes(cx);
-            });
-        let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
-            this.open_image_viewer(
-                OpenImageViewerRequested {
-                    image: ev.image.clone(),
-                    width: ev.width,
-                    height: ev.height,
-                    title: ev.label.clone(),
-                },
-                None,
+        let (input, composer_input, subscriptions, initial_len, initial_lines) =
+            Self::create_inline_quote_inputs(
+                draft_id,
+                InlineQuoteStyle::LineHeight(line_h),
+                &req.initial_char,
                 cx,
             );
-        });
-        let sub_composer_img =
-            cx.subscribe(&composer_input, |this, _, ev: &OpenImageRequested, cx| {
-                this.open_image_viewer(
-                    OpenImageViewerRequested {
-                        image: ev.image.clone(),
-                        width: ev.width,
-                        height: ev.height,
-                        title: ev.label.clone(),
-                    },
-                    None,
-                    cx,
-                );
-            });
-
-        let composer_peer = composer_input.clone();
-        let mut last_zoom_rev = input.read(cx).zoom_revision();
-        let sub_obs = cx.observe(&input, move |this, ent, cx| {
-            let (val, imgs, len, img_count, explicit_lines, zoom_rev) = {
-                let inp = ent.read(cx);
-                let val = inp.value().to_string();
-                let imgs = inp.images().to_vec();
-                let len = val.len();
-                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
-                let explicit_lines = val.matches('\n').count() + 1;
-                (
-                    val,
-                    imgs,
-                    len,
-                    img_count,
-                    explicit_lines,
-                    inp.zoom_revision(),
-                )
-            };
-            let synced = composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = zoom_rev != last_zoom_rev;
-            last_zoom_rev = zoom_rev;
-            let mut explicit_lines_changed = false;
-            let mut grew = false;
-            let mut term_cb = None;
-            if let Some(d) = this
-                .queue
-                .inline_quote_drafts
-                .iter_mut()
-                .find(|d| d.id == draft_id)
-            {
-                if d.last_explicit_lines != explicit_lines {
-                    grew = explicit_lines > d.last_explicit_lines;
-                    d.last_explicit_lines = explicit_lines;
-                    explicit_lines_changed = true;
-                }
-                if d.last_content_len != len || d.last_image_count != img_count {
-                    d.last_content_len = len;
-                    d.last_image_count = img_count;
-                    size_changed = true;
-                }
-                if explicit_lines_changed
-                    && (grew || img_count == 0)
-                    && let Some(ref term) = d.terminal
-                    && !term.detached
-                {
-                    term_cb = Some((term.slot_id, term.callbacks.set_height.clone()));
-                }
-            }
-            if let Some((slot_id, set_height)) = term_cb {
-                set_height(slot_id, explicit_lines, cx);
-            }
-            if size_changed {
-                this.remeasure_composer_row();
-            }
-            if synced || size_changed {
-                cx.notify();
-            }
-        });
-
-        let inline_peer = input.clone();
-        let mut last_composer_zoom_rev = composer_input.read(cx).zoom_revision();
-        let sub_composer_obs = cx.observe(&composer_input, move |this, ent, cx| {
-            let (val, imgs, len, img_count, explicit_lines, zoom_rev) = {
-                let inp = ent.read(cx);
-                let val = inp.value().to_string();
-                let imgs = inp.images().to_vec();
-                let len = val.len();
-                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
-                let explicit_lines = val.matches('\n').count() + 1;
-                (
-                    val,
-                    imgs,
-                    len,
-                    img_count,
-                    explicit_lines,
-                    inp.zoom_revision(),
-                )
-            };
-            let synced = inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = zoom_rev != last_composer_zoom_rev;
-            last_composer_zoom_rev = zoom_rev;
-            let mut explicit_lines_changed = false;
-            let mut grew = false;
-            let mut term_cb = None;
-            if let Some(d) = this
-                .queue
-                .inline_quote_drafts
-                .iter_mut()
-                .find(|d| d.id == draft_id)
-            {
-                if d.last_explicit_lines != explicit_lines {
-                    grew = explicit_lines > d.last_explicit_lines;
-                    d.last_explicit_lines = explicit_lines;
-                    explicit_lines_changed = true;
-                }
-                if d.last_content_len != len || d.last_image_count != img_count {
-                    d.last_content_len = len;
-                    d.last_image_count = img_count;
-                    size_changed = true;
-                }
-                if explicit_lines_changed
-                    && (grew || img_count == 0)
-                    && let Some(ref term) = d.terminal
-                    && !term.detached
-                {
-                    term_cb = Some((term.slot_id, term.callbacks.set_height.clone()));
-                }
-            }
-            if let Some((slot_id, set_height)) = term_cb {
-                set_height(slot_id, explicit_lines, cx);
-            }
-            if size_changed {
-                this.scroll.pending_reveal_composer = true;
-                this.remeasure_composer_row();
-            }
-            if synced || size_changed {
-                cx.notify();
-            }
-        });
 
         let render_fn = Self::make_terminal_inline_quote_render(
             cx.weak_entity(),
@@ -737,14 +642,7 @@ impl ChatView {
                 detached: false,
                 callbacks,
             }),
-            _subscriptions: vec![
-                sub_submit,
-                sub_composer_submit,
-                sub_img,
-                sub_composer_img,
-                sub_obs,
-                sub_composer_obs,
-            ],
+            _subscriptions: subscriptions,
         });
 
         self.scroll.pending_focus_handle = Some(focus.clone());
@@ -831,186 +729,13 @@ impl ChatView {
         self.queue.next_inline_quote_id += 1;
 
         let line_h = mb_view.read(cx).theme.line_height;
-        let input =
-            cx.new(|cx| PromptInput::new("Write a comment…", cx).with_inline_line_height(line_h));
-        let composer_input = cx.new(|cx| PromptInput::new("Write a comment…", cx));
-
-        if !initial_char.is_empty() {
-            input.update(cx, |inp, cx| inp.insert_text_at_cursor(initial_char, cx));
-            composer_input.update(cx, |peer, cx| {
-                peer.sync_from_peer(initial_char, &[], cx);
-            });
-        }
-        let initial_len = initial_char.len();
-        let initial_lines = initial_char.matches('\n').count() + 1;
-
-        let sub_submit = cx.subscribe(&input, move |this, _, _: &SubmitPrompt, cx| {
-            this.submit_inline_quotes(cx);
-        });
-        let sub_composer_submit =
-            cx.subscribe(&composer_input, move |this, _, _: &SubmitPrompt, cx| {
-                this.submit_inline_quotes(cx);
-            });
-        let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
-            this.open_image_viewer(
-                OpenImageViewerRequested {
-                    image: ev.image.clone(),
-                    width: ev.width,
-                    height: ev.height,
-                    title: ev.label.clone(),
-                },
-                None,
+        let (input, composer_input, subscriptions, initial_len, initial_lines) =
+            Self::create_inline_quote_inputs(
+                draft_id,
+                InlineQuoteStyle::LineHeight(line_h),
+                initial_char,
                 cx,
             );
-        });
-        let sub_composer_img =
-            cx.subscribe(&composer_input, |this, _, ev: &OpenImageRequested, cx| {
-                this.open_image_viewer(
-                    OpenImageViewerRequested {
-                        image: ev.image.clone(),
-                        width: ev.width,
-                        height: ev.height,
-                        title: ev.label.clone(),
-                    },
-                    None,
-                    cx,
-                );
-            });
-
-        let composer_peer = composer_input.clone();
-        let mut last_zoom_rev = input.read(cx).zoom_revision();
-        let sub_obs = cx.observe(&input, move |this, ent, cx| {
-            let (val, imgs, len, img_count, explicit_lines, zoom_rev) = {
-                let inp = ent.read(cx);
-                let val = inp.value().to_string();
-                let imgs = inp.images().to_vec();
-                let len = val.len();
-                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
-                let explicit_lines = val.matches('\n').count() + 1;
-                (
-                    val,
-                    imgs,
-                    len,
-                    img_count,
-                    explicit_lines,
-                    inp.zoom_revision(),
-                )
-            };
-            let synced = composer_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = zoom_rev != last_zoom_rev;
-            last_zoom_rev = zoom_rev;
-            let mut explicit_lines_changed = false;
-            let mut mb_ent = None;
-            let mut cur_item_id = None;
-            if let Some(d) = this
-                .queue
-                .inline_quote_drafts
-                .iter_mut()
-                .find(|d| d.id == draft_id)
-            {
-                mb_ent = d
-                    .multibuffer
-                    .as_ref()
-                    .filter(|mb| !mb.detached)
-                    .and_then(|mb| mb.mb_view.upgrade());
-                cur_item_id = (d.item_id != u64::MAX).then_some(d.item_id);
-                if d.last_explicit_lines != explicit_lines {
-                    d.last_explicit_lines = explicit_lines;
-                    explicit_lines_changed = true;
-                }
-                if d.last_content_len != len || d.last_image_count != img_count {
-                    d.last_content_len = len;
-                    d.last_image_count = img_count;
-                    size_changed = true;
-                }
-            }
-            if size_changed {
-                if explicit_lines_changed && let Some(mb_ent) = mb_ent {
-                    mb_ent.update(cx, |v, cx| {
-                        let cur_h = v.inline_quote_slot_height(draft_id).unwrap_or(1);
-                        if explicit_lines > cur_h || img_count == 0 {
-                            v.set_inline_quote_height(draft_id, explicit_lines, cx);
-                        }
-                    });
-                }
-                if let Some(chat_item_id) = cur_item_id {
-                    this.pin_scroll_to_visual_top();
-                    this.scroll.pending_reveal_inline_quote = Some((chat_item_id, draft_id));
-                    this.remeasure_item_by_id(chat_item_id);
-                }
-                this.remeasure_composer_row();
-            }
-            if synced || size_changed {
-                cx.notify();
-            }
-        });
-
-        let inline_peer = input.clone();
-        let mut last_composer_zoom_rev = composer_input.read(cx).zoom_revision();
-        let sub_composer_obs = cx.observe(&composer_input, move |this, ent, cx| {
-            let (val, imgs, len, img_count, explicit_lines, zoom_rev) = {
-                let inp = ent.read(cx);
-                let val = inp.value().to_string();
-                let imgs = inp.images().to_vec();
-                let len = val.len();
-                let img_count = val.matches(INLINE_IMAGE_MARKER).count();
-                let explicit_lines = val.matches('\n').count() + 1;
-                (
-                    val,
-                    imgs,
-                    len,
-                    img_count,
-                    explicit_lines,
-                    inp.zoom_revision(),
-                )
-            };
-            let synced = inline_peer.update(cx, |peer, cx| peer.sync_from_peer(&val, &imgs, cx));
-            let mut size_changed = zoom_rev != last_composer_zoom_rev;
-            last_composer_zoom_rev = zoom_rev;
-            let mut explicit_lines_changed = false;
-            let mut mb_ent = None;
-            let mut cur_item_id = None;
-            if let Some(d) = this
-                .queue
-                .inline_quote_drafts
-                .iter_mut()
-                .find(|d| d.id == draft_id)
-            {
-                mb_ent = d
-                    .multibuffer
-                    .as_ref()
-                    .filter(|mb| !mb.detached)
-                    .and_then(|mb| mb.mb_view.upgrade());
-                cur_item_id = (d.item_id != u64::MAX).then_some(d.item_id);
-                if d.last_explicit_lines != explicit_lines {
-                    d.last_explicit_lines = explicit_lines;
-                    explicit_lines_changed = true;
-                }
-                if d.last_content_len != len || d.last_image_count != img_count {
-                    d.last_content_len = len;
-                    d.last_image_count = img_count;
-                    size_changed = true;
-                }
-            }
-            if size_changed {
-                if explicit_lines_changed && let Some(mb_ent) = mb_ent {
-                    mb_ent.update(cx, |v, cx| {
-                        let cur_h = v.inline_quote_slot_height(draft_id).unwrap_or(1);
-                        if explicit_lines > cur_h || img_count == 0 {
-                            v.set_inline_quote_height(draft_id, explicit_lines, cx);
-                        }
-                    });
-                }
-                this.scroll.pending_reveal_composer = true;
-                if let Some(chat_item_id) = cur_item_id {
-                    this.remeasure_item_by_id(chat_item_id);
-                }
-                this.remeasure_composer_row();
-            }
-            if synced || size_changed {
-                cx.notify();
-            }
-        });
 
         let render_fn = Self::make_multibuffer_inline_quote_render(
             cx.weak_entity(),
@@ -1086,14 +811,7 @@ impl ChatView {
                 detached: false,
             }),
             terminal: None,
-            _subscriptions: vec![
-                sub_submit,
-                sub_composer_submit,
-                sub_img,
-                sub_composer_img,
-                sub_obs,
-                sub_composer_obs,
-            ],
+            _subscriptions: subscriptions,
         });
 
         self.scroll.pending_focus_handle = Some(focus);
