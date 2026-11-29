@@ -8,7 +8,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, CursorStyle, Entity,
@@ -107,22 +106,6 @@ pub(super) struct SessionContextMenu {
     position: Point<Pixels>,
 }
 
-pub(super) struct AutoHideScrollbar {
-    handle: ScrollHandle,
-    visible: bool,
-    seq: u64,
-}
-
-impl AutoHideScrollbar {
-    pub(super) fn new() -> Self {
-        Self {
-            handle: ScrollHandle::new(),
-            visible: false,
-            seq: 0,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EmptyTab {
     Agents,
@@ -169,11 +152,11 @@ pub struct AgentPanel {
     pub(super) last_selected: Option<usize>,
     pub(super) context_menu: Option<SessionContextMenu>,
     pub(super) sessions_popover: Option<Point<Pixels>>,
-    pub(super) popover_scroll: AutoHideScrollbar,
-    empty_scroll: AutoHideScrollbar,
+    pub(super) popover_scroll: ScrollHandle,
+    empty_scroll: ScrollHandle,
     empty_picker_scroll: ScrollHandle,
-    saved_scroll: AutoHideScrollbar,
-    pub(super) registry_scroll: AutoHideScrollbar,
+    saved_scroll: ScrollHandle,
+    pub(super) registry_scroll: ScrollHandle,
     pub(super) empty_tab: EmptyTab,
     pub(super) registry_search_open: bool,
     pub(super) registry_installed_only: bool,
@@ -186,7 +169,7 @@ pub struct AgentPanel {
     pub(super) profile_name_input: Entity<PromptInput>,
     pub(super) work_in_menu: Option<Point<Pixels>>,
     pub(super) work_in_filter: Entity<PromptInput>,
-    pub(super) work_in_scroll: AutoHideScrollbar,
+    pub(super) work_in_scroll: ScrollHandle,
     selector_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(super) agent_avatar: Arc<Image>,
     _search_sub: Subscription,
@@ -265,11 +248,11 @@ impl AgentPanel {
             last_selected: None,
             context_menu: None,
             sessions_popover: None,
-            popover_scroll: AutoHideScrollbar::new(),
-            empty_scroll: AutoHideScrollbar::new(),
+            popover_scroll: ScrollHandle::new(),
+            empty_scroll: ScrollHandle::new(),
             empty_picker_scroll: ScrollHandle::new(),
-            saved_scroll: AutoHideScrollbar::new(),
-            registry_scroll: AutoHideScrollbar::new(),
+            saved_scroll: ScrollHandle::new(),
+            registry_scroll: ScrollHandle::new(),
             empty_tab: EmptyTab::Agents,
             registry_search_open: false,
             registry_installed_only: false,
@@ -282,7 +265,7 @@ impl AgentPanel {
             profile_name_input,
             work_in_menu: None,
             work_in_filter,
-            work_in_scroll: AutoHideScrollbar::new(),
+            work_in_scroll: ScrollHandle::new(),
             selector_bounds: Rc::new(Cell::new(Bounds::default())),
             agent_avatar: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
@@ -875,67 +858,6 @@ impl AgentPanel {
         }
     }
 
-    pub(super) fn scrollbar_mut(&mut self, kind: SessionListKind) -> &mut AutoHideScrollbar {
-        match kind {
-            SessionListKind::Empty => &mut self.empty_scroll,
-            SessionListKind::Popover => &mut self.popover_scroll,
-        }
-    }
-
-    pub(super) fn flash_saved_scrollbar(&mut self, cx: &mut Context<Self>) {
-        self.flash_auto_scrollbar(|this| &mut this.saved_scroll, cx);
-    }
-
-    pub(super) fn flash_registry_scrollbar(&mut self, cx: &mut Context<Self>) {
-        self.flash_auto_scrollbar(|this| &mut this.registry_scroll, cx);
-    }
-
-    pub(super) fn flash_auto_scrollbar(
-        &mut self,
-        get_sb: fn(&mut Self) -> &mut AutoHideScrollbar,
-        cx: &mut Context<Self>,
-    ) {
-        let sb = get_sb(self);
-        sb.visible = true;
-        sb.seq = sb.seq.wrapping_add(1);
-        let seq = sb.seq;
-        cx.notify();
-        cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(900))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                let sb = get_sb(this);
-                if sb.seq == seq {
-                    sb.visible = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn flash_scrollbar(&mut self, kind: SessionListKind, cx: &mut Context<Self>) {
-        let sb = self.scrollbar_mut(kind);
-        sb.visible = true;
-        sb.seq = sb.seq.wrapping_add(1);
-        let seq = sb.seq;
-        cx.notify();
-        cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(900))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                let sb = this.scrollbar_mut(kind);
-                if sb.seq == seq {
-                    sb.visible = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn render_avatar_with_status(
         avatar: Arc<Image>,
         session_id: usize,
@@ -991,7 +913,7 @@ impl AgentPanel {
         &self,
         kind: SessionListKind,
         highlight_id: Option<usize>,
-        scrollbar: &AutoHideScrollbar,
+        scroll_handle: &ScrollHandle,
         border_color: Hsla,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1140,8 +1062,7 @@ impl AgentPanel {
             })
             .collect();
 
-        let scroll_for_canvas = scrollbar.handle.clone();
-        let show_scrollbar = scrollbar.visible;
+        let scroll_for_canvas = scroll_handle.clone();
         div()
             .relative()
             .w_full()
@@ -1156,16 +1077,17 @@ impl AgentPanel {
                     .w_full()
                     .max_h(px(kind.max_height()))
                     .overflow_y_scroll()
-                    .track_scroll(&scrollbar.handle)
-                    .on_scroll(cx.listener(move |this, _, _, cx| this.flash_scrollbar(kind, cx)))
+                    .track_scroll(scroll_handle)
                     .flex()
                     .flex_col()
                     .gap(px(2.))
                     .children(rows),
             )
-            .when(show_scrollbar, |el| {
-                el.child(render_scrollbar_overlay(scroll_for_canvas, theme.scrollbar))
-            })
+            .child(aera_ui::OverlayScrollbar::scroll(
+                (kind.scroll_id(), 1u32),
+                scroll_for_canvas,
+                theme.scrollbar,
+            ))
     }
 
     pub(super) fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1308,13 +1230,6 @@ pub(super) fn render_tab_label(
                 .text_color(if active { theme.fg } else { theme.dim })
                 .child(label),
         )
-}
-
-pub(super) fn render_scrollbar_overlay(
-    scroll_for_canvas: ScrollHandle,
-    color: Hsla,
-) -> impl IntoElement {
-    aera_ui::render_scroll_overlay(scroll_for_canvas, color)
 }
 
 impl Render for AgentPanel {

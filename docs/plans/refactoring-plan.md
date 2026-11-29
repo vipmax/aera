@@ -151,7 +151,7 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 #### 1.3 `crates/aera-ui` (общие GPUI-примитивы)
 - [x] Вынести `MONOSPACE_FONT` / `monospace_font()` (убраны 6 копий и все захардкоженные `font("Menlo")`).
 - [x] Вынести `compute_vertical_thumb`, `paint_vertical_scrollbar_thumb`, `render_scroll_overlay`, `render_uniform_scrollbar_overlay` и `paint_chevron`.
-- [ ] Вынести `OverlayScrollbarState` (убрать 7 копий полей в `AeraApp` и 5 `AutoHideScrollbar` в `AgentPanel`).
+- [x] Вынести самодостаточный `OverlayScrollbar` элемент в `aera-ui` (убраны все `*_scrollbar_visible`/`*_scrollbar_seq`, `ScrollbarKind` и таймеры в `AeraApp`, `HistoryState`, `ChatView`, `AgentPanel`, `MarkdownPreviewView` и `TerminalPanel`).
 - [ ] Вынести **`VirtualScrollController`** (общая физика плавного скролла, axis-lock, decay, drag/jump по thumb) — разгружает `multibuffer/element` и `terminal/block_element`.
 - [ ] Вынести общие примитивы **rich-text selection** (`SelectableRichText`, `PrepaintReset`, `hit_test_direct`, `hit_test_blocks`, `paint_text_range`) — перевести `aera-markdown-preview` и `aera-agent-chat`.
 - [ ] Отделить базовый **`TextInput`** (без чат-специфичных картинок/зума) в `aera-ui` и перевести 12 полей ввода из `src/`.

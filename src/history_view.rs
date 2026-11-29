@@ -79,8 +79,6 @@ pub struct HistoryState {
     pub search_input: Entity<PromptInput>,
     pub search_task: Option<gpui::Task<()>>,
     pub load_generation: u64,
-    pub scrollbar_visible: bool,
-    pub scrollbar_seq: usize,
     pub popover: Option<CommitDetailPopoverState>,
     pub context_menu: Option<CommitContextMenuState>,
 }
@@ -98,8 +96,6 @@ impl HistoryState {
             search_input,
             search_task: None,
             load_generation: 0,
-            scrollbar_visible: false,
-            scrollbar_seq: 0,
             popover: None,
             context_menu: None,
         }

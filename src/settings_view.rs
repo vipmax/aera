@@ -6,7 +6,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 
-use crate::app::{AeraApp, ScrollbarKind, render_scroll_overlay};
+use crate::app::{AeraApp, OverlayScrollbar};
 use crate::icons::{Icon, render_icon};
 use crate::layout::PanelId;
 use crate::settings::{
@@ -209,17 +209,13 @@ impl AeraApp {
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.settings_scroll_handle)
-                        .on_scroll(cx.listener(|this, _, _, cx| {
-                            this.flash_scrollbar(ScrollbarKind::Settings, cx);
-                        }))
                         .child(list),
                 )
-                .when(self.settings_scrollbar_visible, |container| {
-                    container.child(render_scroll_overlay(
-                        self.settings_scroll_handle.clone(),
-                        theme.foreground.alpha(0.30).into(),
-                    ))
-                })
+                .child(OverlayScrollbar::scroll(
+                    ("settings-scrollbar", panel_id.index()),
+                    self.settings_scroll_handle.clone(),
+                    theme.foreground.alpha(0.30).into(),
+                ))
                 .into_any_element()
         };
 
@@ -664,7 +660,6 @@ impl AeraApp {
                 .track_scroll(&self.settings_theme_scroll_handle)
                 .on_scroll(cx.listener(|this, _, _, cx| {
                     if f32::from(this.settings_theme_scroll_handle.max_offset().y) > 0.5 {
-                        this.flash_scrollbar(ScrollbarKind::SettingsTheme, cx);
                         cx.stop_propagation();
                     }
                 }))
@@ -746,12 +741,11 @@ impl AeraApp {
                     .bg(theme.panel_bg())
                     .overflow_hidden()
                     .child(list)
-                    .when(self.settings_theme_scrollbar_visible, |scroll_box| {
-                        scroll_box.child(render_scroll_overlay(
-                            theme_scroll_handle,
-                            theme.foreground.alpha(0.30).into(),
-                        ))
-                    }),
+                    .child(OverlayScrollbar::scroll(
+                        ("settings-theme-scrollbar", panel_id.index()),
+                        theme_scroll_handle,
+                        theme.foreground.alpha(0.30).into(),
+                    )),
             );
         }
 

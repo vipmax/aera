@@ -3,13 +3,10 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId, FontStyle,
-    FontWeight, GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout,
-    UnderlineStyle, Window, fill, point, px, quad, size,
+    App, Bounds, DispatchPhase, Element, ElementId, FontStyle, FontWeight, GlobalElementId,
+    HighlightStyle, Hsla, InspectorElementId, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, SharedString, StyledText, TextLayout, UnderlineStyle, Window, fill, point, px,
 };
-
-use crate::chat_list::ChatListState;
 
 use crate::chat_search::ChatSearchResults;
 use crate::model::{BlockKind, ChatBlockItem};
@@ -159,28 +156,18 @@ impl Element for PrepaintReset {
 }
 
 pub struct PostListSync {
-    list_state: ChatListState,
-    show_scrollbar: bool,
     on_prepaint: Option<PrepaintCallback>,
 }
 
 impl std::fmt::Debug for PostListSync {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PostListSync")
-            .field("show_scrollbar", &self.show_scrollbar)
-            .finish_non_exhaustive()
+        f.debug_struct("PostListSync").finish_non_exhaustive()
     }
 }
 
 impl PostListSync {
-    pub fn new(
-        list_state: ChatListState,
-        show_scrollbar: bool,
-        on_prepaint: impl FnMut(&mut Window, &mut App) + 'static,
-    ) -> Self {
+    pub fn new(on_prepaint: impl FnMut(&mut Window, &mut App) + 'static) -> Self {
         Self {
-            list_state,
-            show_scrollbar,
             on_prepaint: Some(Box::new(on_prepaint)),
         }
     }
@@ -229,55 +216,9 @@ impl Element for PostListSync {
         _: Bounds<Pixels>,
         (): &mut Self::RequestLayoutState,
         (): &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
+        _window: &mut Window,
+        _cx: &mut App,
     ) {
-        if !self.show_scrollbar {
-            return;
-        }
-        let vp = self.list_state.viewport_bounds();
-        let max_y = self.list_state.max_offset_for_scrollbar().y.max(px(0.));
-        let vp_h = vp.size.height;
-        if max_y > px(1.) && vp_h > px(14.) {
-            let count = self.list_state.item_count();
-            let cur_y = if self.list_state.logical_scroll_top().item_ix >= count {
-                max_y
-            } else {
-                let raw_y = -self.list_state.scroll_px_offset_for_scrollbar().y;
-                if f32::from(raw_y).is_finite() {
-                    raw_y.clamp(px(0.), max_y)
-                } else {
-                    px(0.)
-                }
-            };
-            let max_f: f32 = max_y.into();
-            let vp_f: f32 = vp_h.into();
-            let cur_f: f32 = cur_y.into();
-            if !max_f.is_finite() || !vp_f.is_finite() || !cur_f.is_finite() || vp_f <= 0.0 {
-                return;
-            }
-            let min_thumb = 28.0_f32.min(vp_f);
-            let thumb_h = (vp_f * (vp_f / (max_f + vp_f))).clamp(min_thumb, vp_f);
-            let max_travel = (vp_f - thumb_h).max(0.0);
-            let top_off = if max_f > 0.0 {
-                (cur_f / max_f).clamp(0.0, 1.0) * max_travel
-            } else {
-                0.0
-            };
-            let thumb_bounds = Bounds::new(
-                gpui::point(vp.right() - px(8.), vp.top() + px(top_off)),
-                size(px(6.), px(thumb_h)),
-            );
-            let theme = ChatTheme::global(cx);
-            window.paint_quad(quad(
-                thumb_bounds,
-                Corners::all(px(3.)),
-                theme.scrollbar,
-                Edges::default(),
-                gpui::transparent_black(),
-                BorderStyle::default(),
-            ));
-        }
     }
 }
 

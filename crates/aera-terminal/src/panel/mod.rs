@@ -478,41 +478,6 @@ impl TerminalPanel {
         }
     }
 
-    fn flash_scrollbar(&mut self, is_interactive: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab_mut() else {
-            return;
-        };
-        let tab_id = tab.id;
-        let seq = if is_interactive {
-            tab.interactive_state.scrollbar_visible = true;
-            tab.interactive_state.scrollbar_seq =
-                tab.interactive_state.scrollbar_seq.wrapping_add(1);
-            tab.interactive_state.scrollbar_seq
-        } else {
-            tab.block_view_state.scrollbar_visible = true;
-            tab.block_view_state.scrollbar_seq = tab.block_view_state.scrollbar_seq.wrapping_add(1);
-            tab.block_view_state.scrollbar_seq
-        };
-        cx.notify();
-        cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(900))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    if is_interactive && tab.interactive_state.scrollbar_seq == seq {
-                        tab.interactive_state.scrollbar_visible = false;
-                        cx.notify();
-                    } else if !is_interactive && tab.block_view_state.scrollbar_seq == seq {
-                        tab.block_view_state.scrollbar_visible = false;
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
     /// Renders the tab bar and trailing mode/restart/new-tab actions for `PanelView::header_extra`.
     pub fn render_header_extra(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
@@ -1293,7 +1258,7 @@ impl Render for TerminalPanel {
                     .saturating_add(lines)
                     .clamp(0, isize::try_from(max_scroll).unwrap_or(0));
                 tab.interactive_state.scroll_offset = usize::try_from(next).unwrap_or(0);
-                this.flash_scrollbar(true, cx);
+                cx.notify();
             },
             |this, ev: &MouseDownEvent, window, cx| {
                 let Some(tab) = this.active_tab_mut() else {

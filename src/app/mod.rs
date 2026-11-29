@@ -142,7 +142,7 @@ fn set_menus(cx: &mut App) {
 #[cfg(test)]
 use aera_ui::compute_vertical_thumb;
 
-pub(crate) use aera_ui::{render_scroll_overlay, render_uniform_scrollbar_overlay};
+pub(crate) use aera_ui::OverlayScrollbar;
 
 fn viewport_width(window: &Window) -> f32 {
     f32::from(window.viewport_size().width).max(1.0)
@@ -177,17 +177,6 @@ fn panel_icon(id: PanelId, open: bool) -> Icon {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ScrollbarKind {
-    Changes,
-    Files,
-    History,
-    Settings,
-    SettingsTheme,
-    BranchPopover,
-    ProjectPopover,
-}
-
 struct ReviewState {
     view: Entity<MultiBufferView>,
     file_count: usize,
@@ -213,11 +202,7 @@ pub struct AeraApp {
     pub(crate) settings_shell_input: Entity<PromptInput>,
     pub(crate) settings_theme_picker_open: bool,
     pub(crate) settings_theme_scroll_handle: gpui::ScrollHandle,
-    pub(crate) settings_theme_scrollbar_visible: bool,
-    settings_theme_scrollbar_seq: usize,
     pub(crate) settings_scroll_handle: gpui::ScrollHandle,
-    pub(crate) settings_scrollbar_visible: bool,
-    settings_scrollbar_seq: usize,
     settings_return_state: Option<(PanelId, Option<PanelContent>, bool)>,
     pub(crate) settings_status: Option<SettingsStatusMessage>,
     pub(crate) agent_store: Entity<AgentSessionStore>,
@@ -261,21 +246,13 @@ pub struct AeraApp {
     history: HistoryState,
     changes_search_open: bool,
     changes_search_input: Entity<PromptInput>,
-    changes_scrollbar_visible: bool,
-    changes_scrollbar_seq: usize,
     files_tree: FileTreeState,
     files_search_open: bool,
     files_search_input: Entity<PromptInput>,
     files_search_task: Option<gpui::Task<()>>,
-    files_scrollbar_visible: bool,
-    files_scrollbar_seq: usize,
     manually_opened_files: HashSet<String>,
     branch_scroll_handle: gpui::ScrollHandle,
-    branch_scrollbar_visible: bool,
-    branch_scrollbar_seq: usize,
     recent_projects_scroll_handle: gpui::ScrollHandle,
-    recent_projects_scrollbar_visible: bool,
-    recent_projects_scrollbar_seq: usize,
     repo_watcher: Option<RepoWatcher>,
     watcher_task: Option<gpui::Task<()>>,
     #[cfg(test)]
@@ -617,11 +594,7 @@ impl AeraApp {
             settings_shell_input,
             settings_theme_picker_open: false,
             settings_theme_scroll_handle: gpui::ScrollHandle::new(),
-            settings_theme_scrollbar_visible: false,
-            settings_theme_scrollbar_seq: 0,
             settings_scroll_handle: gpui::ScrollHandle::new(),
-            settings_scrollbar_visible: false,
-            settings_scrollbar_seq: 0,
             settings_return_state: None,
             settings_status: None,
             agent_store,
@@ -665,21 +638,13 @@ impl AeraApp {
             history,
             changes_search_open: false,
             changes_search_input,
-            changes_scrollbar_visible: false,
-            changes_scrollbar_seq: 0,
             files_tree,
             files_search_open: false,
             files_search_input,
             files_search_task: None,
-            files_scrollbar_visible: false,
-            files_scrollbar_seq: 0,
             manually_opened_files: HashSet::new(),
             branch_scroll_handle: gpui::ScrollHandle::new(),
-            branch_scrollbar_visible: false,
-            branch_scrollbar_seq: 0,
             recent_projects_scroll_handle: gpui::ScrollHandle::new(),
-            recent_projects_scrollbar_visible: false,
-            recent_projects_scrollbar_seq: 0,
             repo_watcher,
             watcher_task,
             #[cfg(test)]
@@ -775,11 +740,7 @@ impl AeraApp {
             settings_shell_input: cx.new(|cx| PromptInput::new("Shell...", cx)),
             settings_theme_picker_open: false,
             settings_theme_scroll_handle: gpui::ScrollHandle::new(),
-            settings_theme_scrollbar_visible: false,
-            settings_theme_scrollbar_seq: 0,
             settings_scroll_handle: gpui::ScrollHandle::new(),
-            settings_scrollbar_visible: false,
-            settings_scrollbar_seq: 0,
             settings_return_state: None,
             settings_status: None,
             agent_store,
@@ -823,21 +784,13 @@ impl AeraApp {
             history,
             changes_search_open: false,
             changes_search_input: cx.new(|cx| PromptInput::new("Filter changes...", cx)),
-            changes_scrollbar_visible: false,
-            changes_scrollbar_seq: 0,
             files_tree,
             files_search_open: false,
             files_search_input: cx.new(|cx| PromptInput::new("Filter files...", cx)),
             files_search_task: None,
-            files_scrollbar_visible: false,
-            files_scrollbar_seq: 0,
             manually_opened_files: HashSet::new(),
             branch_scroll_handle: gpui::ScrollHandle::new(),
-            branch_scrollbar_visible: false,
-            branch_scrollbar_seq: 0,
             recent_projects_scroll_handle: gpui::ScrollHandle::new(),
-            recent_projects_scrollbar_visible: false,
-            recent_projects_scrollbar_seq: 0,
             repo_watcher: None,
             watcher_task: None,
             disable_live_file_watcher: true,
@@ -845,84 +798,6 @@ impl AeraApp {
             window_bounds_task: None,
             quit_sub: cx.on_app_quit(|_, _| async {}),
         }
-    }
-
-    pub(crate) fn flash_scrollbar(&mut self, kind: ScrollbarKind, cx: &mut Context<Self>) {
-        let (vis, seq_ref) = match kind {
-            ScrollbarKind::Changes => (
-                &mut self.changes_scrollbar_visible,
-                &mut self.changes_scrollbar_seq,
-            ),
-            ScrollbarKind::Files => (
-                &mut self.files_scrollbar_visible,
-                &mut self.files_scrollbar_seq,
-            ),
-            ScrollbarKind::History => (
-                &mut self.history.scrollbar_visible,
-                &mut self.history.scrollbar_seq,
-            ),
-            ScrollbarKind::Settings => (
-                &mut self.settings_scrollbar_visible,
-                &mut self.settings_scrollbar_seq,
-            ),
-            ScrollbarKind::SettingsTheme => (
-                &mut self.settings_theme_scrollbar_visible,
-                &mut self.settings_theme_scrollbar_seq,
-            ),
-            ScrollbarKind::BranchPopover => (
-                &mut self.branch_scrollbar_visible,
-                &mut self.branch_scrollbar_seq,
-            ),
-            ScrollbarKind::ProjectPopover => (
-                &mut self.recent_projects_scrollbar_visible,
-                &mut self.recent_projects_scrollbar_seq,
-            ),
-        };
-        *vis = true;
-        *seq_ref = seq_ref.wrapping_add(1);
-        let seq = *seq_ref;
-        cx.notify();
-        cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(900))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                let (vis, cur_seq) = match kind {
-                    ScrollbarKind::Changes => (
-                        &mut this.changes_scrollbar_visible,
-                        this.changes_scrollbar_seq,
-                    ),
-                    ScrollbarKind::Files => {
-                        (&mut this.files_scrollbar_visible, this.files_scrollbar_seq)
-                    }
-                    ScrollbarKind::History => (
-                        &mut this.history.scrollbar_visible,
-                        this.history.scrollbar_seq,
-                    ),
-                    ScrollbarKind::Settings => (
-                        &mut this.settings_scrollbar_visible,
-                        this.settings_scrollbar_seq,
-                    ),
-                    ScrollbarKind::SettingsTheme => (
-                        &mut this.settings_theme_scrollbar_visible,
-                        this.settings_theme_scrollbar_seq,
-                    ),
-                    ScrollbarKind::BranchPopover => (
-                        &mut this.branch_scrollbar_visible,
-                        this.branch_scrollbar_seq,
-                    ),
-                    ScrollbarKind::ProjectPopover => (
-                        &mut this.recent_projects_scrollbar_visible,
-                        this.recent_projects_scrollbar_seq,
-                    ),
-                };
-                if cur_seq == seq {
-                    *vis = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     fn handle_panel_event(&mut self, event: PanelEvent, cx: &mut Context<Self>) {

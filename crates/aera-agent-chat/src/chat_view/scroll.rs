@@ -36,37 +36,7 @@ impl ChatView {
         .detach();
     }
 
-    pub(super) fn flash_scrollbar(&mut self, cx: &mut Context<Self>) {
-        self.scrollbar_visible = true;
-        self.scrollbar_seq = self.scrollbar_seq.wrapping_add(1);
-        let seq = self.scrollbar_seq;
-        cx.notify();
-        cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(900))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.scrollbar_seq == seq {
-                    this.scrollbar_visible = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn attach_scroll_handler(&mut self, cx: &mut Context<Self>) {
-        let weak = cx.weak_entity();
-        self.list_state.set_scroll_handler(move |_, _, cx| {
-            let _ = weak.update(cx, super::ChatView::flash_scrollbar);
-        });
-        self.scroll_handler_attached = true;
-    }
-
     pub fn sync_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
-        if !self.scroll_handler_attached {
-            self.attach_scroll_handler(cx);
-        }
         if self.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
             let total = self.model.items.len() + 1;
             let prev_top = self.list_state.logical_scroll_top();
@@ -79,7 +49,6 @@ impl ChatView {
                 .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
             self.list_state = bottom_state;
             self.is_top_aligned = false;
-            self.attach_scroll_handler(cx);
             if follow_tail {
                 self.scroll_to_end();
                 self.pending_reveal_inline_quote = None;
@@ -102,7 +71,6 @@ impl ChatView {
                 .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
             self.is_top_aligned = true;
             self.follow_tail_on_overflow = false;
-            self.attach_scroll_handler(cx);
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
@@ -396,7 +364,6 @@ impl ChatView {
                     .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
             self.is_top_aligned = true;
             self.follow_tail_on_overflow = false;
-            self.scroll_handler_attached = false;
             cx.notify();
             return;
         }

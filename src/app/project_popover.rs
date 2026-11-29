@@ -378,12 +378,6 @@ impl AeraApp {
                                             .max_h(px(240.0))
                                             .overflow_y_scroll()
                                             .track_scroll(&self.recent_projects_scroll_handle)
-                                            .on_scroll(cx.listener(|this, _, _, cx| {
-                                                this.flash_scrollbar(
-                                                    ScrollbarKind::ProjectPopover,
-                                                    cx,
-                                                );
-                                            }))
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
@@ -525,12 +519,11 @@ impl AeraApp {
                                         },
                                     )),
                                     )
-                                    .when(self.recent_projects_scrollbar_visible, |el| {
-                                        el.child(render_scroll_overlay(
-                                            self.recent_projects_scroll_handle.clone(),
-                                            theme.foreground.alpha(0.30).into(),
-                                        ))
-                                    }),
+                                    .child(OverlayScrollbar::scroll(
+                                        "project-popover-scrollbar",
+                                        self.recent_projects_scroll_handle.clone(),
+                                        theme.foreground.alpha(0.30).into(),
+                                    )),
                             )
                     }),
             )

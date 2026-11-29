@@ -264,8 +264,7 @@ pub struct ChatView {
     pub toast: Option<SharedString>,
     pub toast_seq: u64,
     pub(crate) last_escape_at: Option<Instant>,
-    scrollbar_visible: bool,
-    scrollbar_seq: u64,
+
     pub fading_aura_turn: Option<i32>,
     fading_aura_seq: usize,
     pub(crate) config_menu: Option<ConfigMenuState>,
@@ -281,7 +280,7 @@ pub struct ChatView {
     show_titlebar: bool,
     pub(crate) is_top_aligned: bool,
     follow_tail_on_overflow: bool,
-    scroll_handler_attached: bool,
+
     pub is_connecting: bool,
     pub connecting_tick: u8,
     pub(crate) pending_replay_clear: bool,
@@ -395,7 +394,6 @@ impl ChatView {
             self.list_state = ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
                 .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
             self.is_top_aligned = false;
-            self.scroll_handler_attached = false;
         }
         self
     }
@@ -738,8 +736,7 @@ impl ChatView {
             toast: None,
             toast_seq: 0,
             last_escape_at: None,
-            scrollbar_visible: false,
-            scrollbar_seq: 0,
+
             fading_aura_turn: None,
             fading_aura_seq: 0,
             config_menu: None,
@@ -754,7 +751,7 @@ impl ChatView {
             show_titlebar: true,
             is_top_aligned: false,
             follow_tail_on_overflow: false,
-            scroll_handler_attached: false,
+
             is_connecting: false,
             connecting_tick: 0,
             pending_replay_clear: false,
@@ -951,11 +948,29 @@ impl Render for ChatView {
                     .child(chat_list)
                     .child({
                         let weak_sync = cx.weak_entity();
-                        PostListSync::new(
-                            self.list_state.clone(),
-                            self.scrollbar_visible,
-                            move |_, cx| {
-                                let _ = weak_sync.update(cx, ChatView::sync_after_list_prepaint);
+                        PostListSync::new(move |_, cx| {
+                            let _ = weak_sync.update(cx, ChatView::sync_after_list_prepaint);
+                        })
+                    })
+                    .child({
+                        let list_state = self.list_state.clone();
+                        aera_ui::OverlayScrollbar::custom(
+                            "chat-list-scrollbar",
+                            self.theme.scrollbar,
+                            move || {
+                                let max_y = list_state.max_offset_for_scrollbar().y.max(px(0.));
+                                let count = list_state.item_count();
+                                let cur_y = if list_state.logical_scroll_top().item_ix >= count {
+                                    max_y
+                                } else {
+                                    let raw_y = -list_state.scroll_px_offset_for_scrollbar().y;
+                                    if f32::from(raw_y).is_finite() {
+                                        raw_y.clamp(px(0.), max_y)
+                                    } else {
+                                        px(0.)
+                                    }
+                                };
+                                (f32::from(max_y), f32::from(cur_y))
                             },
                         )
                     })

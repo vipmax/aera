@@ -596,7 +596,6 @@ impl AeraApp {
                 .min_h_0()
                 .w_full()
                 .on_scroll(cx.listener(|this, _, _, cx| {
-                    this.flash_scrollbar(ScrollbarKind::History, cx);
                     this.close_commit_detail_popover(cx);
                     this.close_commit_context_menu(cx);
                 }))
@@ -649,12 +648,11 @@ impl AeraApp {
                     .w_full()
                     .track_scroll(scroll_handle),
                 )
-                .when(self.history.scrollbar_visible, |el| {
-                    el.child(render_uniform_scrollbar_overlay(
-                        scroll_for_canvas,
-                        self.theme.foreground.alpha(0.30).into(),
-                    ))
-                })
+                .child(OverlayScrollbar::uniform(
+                    ("history-scrollbar", panel_id.index()),
+                    scroll_for_canvas,
+                    self.theme.foreground.alpha(0.30).into(),
+                ))
                 .into_any_element()
         };
 

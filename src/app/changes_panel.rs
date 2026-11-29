@@ -222,9 +222,6 @@ impl AeraApp {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .on_scroll(cx.listener(|this, _, _, cx| {
-                    this.flash_scrollbar(ScrollbarKind::Changes, cx);
-                }))
                 .child(
                     uniform_list(
                         ("changes-list", panel_id.index()),
@@ -394,12 +391,11 @@ impl AeraApp {
                     .w_full()
                     .track_scroll(scroll_handle),
                 )
-                .when(self.changes_scrollbar_visible, |el| {
-                    el.child(render_uniform_scrollbar_overlay(
-                        scroll_for_canvas,
-                        self.theme.foreground.alpha(0.30).into(),
-                    ))
-                })
+                .child(OverlayScrollbar::uniform(
+                    ("changes-scrollbar", panel_id.index()),
+                    scroll_for_canvas,
+                    self.theme.foreground.alpha(0.30).into(),
+                ))
                 .into_any_element()
         };
 

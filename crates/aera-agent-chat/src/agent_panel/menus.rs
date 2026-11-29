@@ -1,9 +1,7 @@
-use std::time::Duration;
-
 use gpui::{
     Anchor, ClipboardItem, Context, CursorStyle, Focusable as _, FontWeight, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, Point, SharedString,
-    StatefulInteractiveElement, Window, anchored, canvas, deferred, div, prelude::*, px, svg,
+    StatefulInteractiveElement, Window, anchored, deferred, div, prelude::*, px, svg,
 };
 
 use super::{
@@ -136,25 +134,6 @@ impl AgentPanel {
                             )),
                     ),
             ))
-    }
-
-    pub(super) fn flash_work_in_scrollbar(&mut self, cx: &mut Context<Self>) {
-        self.work_in_scroll.visible = true;
-        self.work_in_scroll.seq = self.work_in_scroll.seq.wrapping_add(1);
-        let seq = self.work_in_scroll.seq;
-        cx.notify();
-        cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(900))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.work_in_scroll.seq == seq {
-                    this.work_in_scroll.visible = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     pub(super) fn open_work_in_menu(
@@ -312,10 +291,7 @@ impl AgentPanel {
                                     .w_full()
                                     .max_h(px(176.))
                                     .overflow_y_scroll()
-                                    .track_scroll(&self.work_in_scroll.handle)
-                                    .on_scroll(cx.listener(|this, _, _, cx| {
-                                        this.flash_work_in_scrollbar(cx);
-                                    }))
+                                    .track_scroll(&self.work_in_scroll)
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
@@ -395,61 +371,17 @@ impl AgentPanel {
                                             })
                                     })),
                             )
-                            .when(self.work_in_scroll.visible, |el| {
-                                let scroll_for_canvas = self.work_in_scroll.handle.clone();
-                                el.child(
-                                    canvas(
-                                        |_, _, _| {},
-                                        move |bounds, (), window, _| {
-                                            let max_f =
-                                                f32::from(scroll_for_canvas.max_offset().y);
-                                            let vp_f = f32::from(bounds.size.height);
-                                            if !max_f.is_finite()
-                                                || !vp_f.is_finite()
-                                                || max_f <= 0.5
-                                                || vp_f <= 16.0
-                                            {
-                                                return;
-                                            }
-                                            let raw_cur =
-                                                -f32::from(scroll_for_canvas.offset().y);
-                                            let cur_f = if raw_cur.is_finite() {
-                                                raw_cur.clamp(0.0, max_f)
-                                            } else {
-                                                0.0
-                                            };
-                                            let track_h = (vp_f - 8.0).max(12.0);
-                                            let min_thumb = 24.0_f32.min(track_h);
-                                            let thumb_h = (track_h * (vp_f / (max_f + vp_f)))
-                                                .clamp(min_thumb, track_h);
-                                            let max_travel = (track_h - thumb_h).max(0.0);
-                                            let ratio = cur_f / max_f;
-                                            let top_off = if ratio.is_finite() {
-                                                ratio.clamp(0.0, 1.0)
-                                            } else {
-                                                0.0
-                                            } * max_travel;
-                                            let thumb_bounds = gpui::Bounds::new(
-                                                gpui::point(
-                                                    bounds.right() - px(5.0),
-                                                    bounds.top() + px(4.0 + top_off),
-                                                ),
-                                                gpui::size(px(3.5), px(thumb_h)),
-                                            );
-                                            window.paint_quad(gpui::quad(
-                                                thumb_bounds,
-                                                gpui::Corners::all(px(1.75)),
-                                                scrollbar_color,
-                                                gpui::Edges::default(),
-                                                gpui::transparent_black(),
-                                                gpui::BorderStyle::default(),
-                                            ));
-                                        },
-                                    )
-                                    .absolute()
-                                    .inset_0(),
+                            .child(
+                                aera_ui::OverlayScrollbar::scroll(
+                                    "work-in-scrollbar",
+                                    self.work_in_scroll.clone(),
+                                    scrollbar_color,
                                 )
-                            }),
+                                .thumb_width(3.5)
+                                .inset_right(5.0)
+                                .inset_vertical(4.0)
+                                .min_thumb(24.0),
+                            ),
                     )
                     .child(div().w_full().h(px(1.)).bg(theme.border))
                     .child(

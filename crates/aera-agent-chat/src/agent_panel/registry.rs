@@ -308,10 +308,7 @@ impl AgentPanel {
                             .w_full()
                             .h_full()
                             .min_h_0()
-                            .track_scroll(&self.registry_scroll.handle)
-                            .on_scroll(cx.listener(|this, _, _, cx| {
-                                this.flash_registry_scrollbar(cx);
-                            }))
+                            .track_scroll(&self.registry_scroll)
                             .overflow_y_scroll()
                             .px(px(14.))
                             .pt(px(6.))
@@ -727,12 +724,11 @@ impl AgentPanel {
                                     })
                             })),
                     )
-                    .when(self.registry_scroll.visible, |el| {
-                        el.child(super::render_scrollbar_overlay(
-                            self.registry_scroll.handle.clone(),
-                            scrollbar_color,
-                        ))
-                    }),
+                    .child(aera_ui::OverlayScrollbar::scroll(
+                        "acp-registry-scrollbar",
+                        self.registry_scroll.clone(),
+                        scrollbar_color,
+                    )),
             )
     }
 }

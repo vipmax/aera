@@ -197,14 +197,13 @@ fn running_sessions_list_scrolls_independently_of_empty_picker(cx: &mut TestAppC
 
     let (max_y, offset_y_after_scroll) = window.update(|window, cx| {
         window.refresh();
-        let max_y = panel.read(cx).empty_scroll.handle.max_offset().y;
+        let max_y = panel.read(cx).empty_scroll.max_offset().y;
         panel
             .read(cx)
             .empty_scroll
-            .handle
             .set_offset(gpui::point(px(0.), px(-40.)));
         window.refresh();
-        let offset_y = panel.read(cx).empty_scroll.handle.offset().y;
+        let offset_y = panel.read(cx).empty_scroll.offset().y;
         (max_y, offset_y)
     });
 

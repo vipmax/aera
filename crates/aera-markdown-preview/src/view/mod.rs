@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aera_syntax::{LexerState, SyntaxHighlighter, TokenType, normalize_code_language};
 use gpui::{
@@ -32,7 +32,6 @@ use aera_ui::MONOSPACE_FONT as CODE_FONT;
 
 const KEY_CONTEXT: &str = "MarkdownPreview";
 const SEARCH_KEY_CONTEXT: &str = "MarkdownPreviewSearch";
-const SCROLLBAR_IDLE_MS: u64 = 900;
 
 actions!(
     markdown_preview,
@@ -111,8 +110,6 @@ pub struct MarkdownPreviewView {
     hovered_url: Option<String>,
     copied_code_block: Option<usize>,
     copied_seq: u64,
-    last_scroll_activity: Option<Instant>,
-    scrollbar_seq: u64,
 
     search_open: bool,
     search_query: String,
@@ -168,8 +165,6 @@ impl MarkdownPreviewView {
             hovered_url: None,
             copied_code_block: None,
             copied_seq: 0,
-            last_scroll_activity: None,
-            scrollbar_seq: 0,
             search_open: false,
             search_query: String::new(),
             search_matches: Vec::new(),
@@ -518,24 +513,6 @@ impl MarkdownPreviewView {
 
     fn action_find_prev(&mut self, _: &FindPrev, _: &mut Window, cx: &mut Context<Self>) {
         self.find_prev(cx);
-    }
-
-    fn flash_scrollbar(&mut self, cx: &mut Context<Self>) {
-        self.last_scroll_activity = Some(Instant::now());
-        self.scrollbar_seq = self.scrollbar_seq.wrapping_add(1);
-        let seq = self.scrollbar_seq;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(SCROLLBAR_IDLE_MS))
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                if view.scrollbar_seq == seq {
-                    view.last_scroll_activity = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1725,11 +1702,6 @@ impl MarkdownPreviewView {
                     .child("×"),
             )
     }
-
-    fn render_scrollbar_overlay(&self) -> AnyElement {
-        aera_ui::render_scroll_overlay(self.scroll_handle.clone(), self.theme.scrollbar)
-            .into_any_element()
-    }
 }
 
 impl Render for MarkdownPreviewView {
@@ -1792,8 +1764,6 @@ impl Render for MarkdownPreviewView {
             },
         );
 
-        let show_scrollbar = self.last_scroll_activity.is_some();
-
         div()
             .image_cache(self.image_cache.clone())
             .id("markdown-preview-root")
@@ -1825,9 +1795,6 @@ impl Render for MarkdownPreviewView {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll_handle)
-                            .on_scroll(cx.listener(|this, _, _, cx| {
-                                this.flash_scrollbar(cx);
-                            }))
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                             .cursor(if self.hovered_url.is_some() {
                                 CursorStyle::PointingHand
@@ -1837,9 +1804,11 @@ impl Render for MarkdownPreviewView {
                             .child(frame_setup)
                             .child(doc_column),
                     )
-                    .when(show_scrollbar, |el| {
-                        el.child(self.render_scrollbar_overlay())
-                    })
+                    .child(aera_ui::OverlayScrollbar::scroll(
+                        "markdown-preview-scrollbar",
+                        self.scroll_handle.clone(),
+                        theme.scrollbar,
+                    ))
                     .when_some(self.hovered_url.as_ref(), |el, url| {
                         el.child(
                             div()

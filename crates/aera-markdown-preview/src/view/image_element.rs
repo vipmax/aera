@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 #[allow(clippy::wildcard_imports)]
 use super::*;
 

@@ -107,8 +107,6 @@ pub struct BlockViewState {
     pub suggestions_visible: bool,
     pub user_navigated_suggestions: bool,
     pub last_block_count: usize,
-    pub scrollbar_visible: bool,
-    pub scrollbar_seq: usize,
     pub folder_menu_open: bool,
     pub folder_submenu: Option<FolderSubmenu>,
     pub cached_enclosing: Vec<PathBuf>,

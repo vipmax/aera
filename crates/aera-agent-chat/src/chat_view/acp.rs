@@ -123,8 +123,7 @@ impl ChatView {
             toast: None,
             toast_seq: 0,
             last_escape_at: None,
-            scrollbar_visible: false,
-            scrollbar_seq: 0,
+
             fading_aura_turn: None,
             fading_aura_seq: 0,
             config_menu: None,
@@ -139,7 +138,7 @@ impl ChatView {
             show_titlebar: false,
             is_top_aligned: true,
             follow_tail_on_overflow: false,
-            scroll_handler_attached: false,
+
             is_connecting: true,
             connecting_tick: 0,
             pending_replay_clear: is_resuming,

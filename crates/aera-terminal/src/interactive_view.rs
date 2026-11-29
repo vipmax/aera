@@ -5,17 +5,15 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use crate::color::TerminalTheme;
+use crate::pty::PtySession;
+use crate::screen::{MouseFormat, MouseTrackingMode, TerminalCell, TerminalScreen};
 use gpui::{
     BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Edges,
     FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollEvent, ShapedLine,
     SharedString, Styled, TextAlign, TextRun, Window, canvas, div, fill, point, px, quad, size,
 };
-
-use crate::clamp_finite_f32;
-use crate::color::TerminalTheme;
-use crate::pty::PtySession;
-use crate::screen::{MouseFormat, MouseTrackingMode, TerminalCell, TerminalScreen};
 
 /// Mouse button identifiers for VT/xterm mouse reporting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,8 +110,6 @@ pub struct InteractiveState {
     pub is_selecting: bool,
     pub last_bounds: Bounds<Pixels>,
     pub font_size: f32,
-    pub scrollbar_visible: bool,
-    pub scrollbar_seq: usize,
     pub pressed_button: Option<TermMouseButton>,
     pub scroll_remainder_px: f32,
     pub row_shape_cache: RowShapeCache,
@@ -128,8 +124,6 @@ impl Default for InteractiveState {
             is_selecting: false,
             last_bounds: Bounds::default(),
             font_size: 12.0,
-            scrollbar_visible: false,
-            scrollbar_seq: 0,
             pressed_button: None,
             scroll_remainder_px: 0.0,
             row_shape_cache: Rc::new(RefCell::new(Vec::new())),
@@ -350,7 +344,7 @@ pub fn render_interactive_terminal<V: 'static>(
         screen.scrollback.len()
     };
     let scroll_offset = state.scroll_offset;
-    let scrollbar_visible = state.scrollbar_visible;
+    let line_height_f = line_height;
     let term_font = aera_ui::monospace_font();
     let mut prepared_rows: Vec<PreparedGridRow> = Vec::with_capacity(visible_rows);
 
@@ -526,42 +520,29 @@ pub fn render_interactive_terminal<V: 'static>(
                             }
                         }
                     });
-
-                    if !scrollbar_visible || scrollback_len == 0 {
-                        return;
-                    }
-                    let vp_f = f32::from(bounds.size.height);
-                    if !vp_f.is_finite() || vp_f <= 16.0 {
-                        return;
-                    }
-                    let total = (scrollback_len + visible_rows) as f32;
-                    let track_h = (vp_f - 8.0).max(12.0);
-                    let min_thumb = 24.0_f32.min(track_h);
-                    let raw_thumb = if total > 0.0 {
-                        track_h * (visible_rows as f32 / total)
-                    } else {
-                        track_h
-                    };
-                    let thumb_h = clamp_finite_f32(raw_thumb, min_thumb, track_h);
-                    let max_travel = (track_h - thumb_h).max(0.0);
-                    let scroll_ratio = scroll_offset as f32 / scrollback_len as f32;
-                    let ratio = 1.0 - clamp_finite_f32(scroll_ratio, 0.0, 1.0);
-                    let top_off = ratio * max_travel;
-                    let thumb_bounds = Bounds::new(
-                        point(bounds.right() - px(6.0), bounds.top() + px(4.0 + top_off)),
-                        size(px(4.0), px(thumb_h)),
-                    );
-                    window.paint_quad(quad(
-                        thumb_bounds,
-                        Corners::all(px(2.0)),
-                        gpui::hsla(0.0, 0.0, 0.75, 0.35),
-                        Edges::default(),
-                        gpui::transparent_black(),
-                        BorderStyle::default(),
-                    ));
                 },
             )
             .size_full(),
+        )
+        .child(
+            aera_ui::OverlayScrollbar::custom(
+                ("interactive-term-sb", id_seed),
+                gpui::hsla(0.0, 0.0, 0.75, 0.35),
+                move || {
+                    if scrollback_len == 0 {
+                        (0.0, 0.0)
+                    } else {
+                        let max_f = (scrollback_len as f32) * line_height_f;
+                        let cur_f =
+                            (scrollback_len.saturating_sub(scroll_offset) as f32) * line_height_f;
+                        (max_f, cur_f)
+                    }
+                },
+            )
+            .thumb_width(4.0)
+            .inset_right(6.0)
+            .inset_vertical(4.0)
+            .min_thumb(24.0),
         )
 }
 

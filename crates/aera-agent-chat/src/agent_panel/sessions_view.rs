@@ -109,10 +109,7 @@ impl AgentPanel {
             .h_full()
             .min_h_0()
             .overflow_y_scroll()
-            .track_scroll(&self.saved_scroll.handle)
-            .on_scroll(cx.listener(|this, _, _, cx| {
-                this.flash_saved_scrollbar(cx);
-            }))
+            .track_scroll(&self.saved_scroll)
             .flex()
             .flex_col()
             .gap(px(4.));
@@ -543,12 +540,11 @@ impl AgentPanel {
                     .flex_1()
                     .min_h_0()
                     .child(list)
-                    .when(self.saved_scroll.visible, |el| {
-                        el.child(render_scrollbar_overlay(
-                            self.saved_scroll.handle.clone(),
-                            theme.scrollbar,
-                        ))
-                    }),
+                    .child(aera_ui::OverlayScrollbar::scroll(
+                        "saved-sessions-scrollbar",
+                        self.saved_scroll.clone(),
+                        theme.scrollbar,
+                    )),
             )
     }
 }
