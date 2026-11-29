@@ -127,17 +127,21 @@ impl BlockViewState {
         self.folder_submenu = None;
         if self.folder_menu_open {
             self.cached_enclosing = cwd.ancestors().skip(1).map(Path::to_path_buf).collect();
-            let mut subs = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(cwd) {
-                for entry in entries.filter_map(Result::ok) {
-                    if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                        subs.push(entry.path());
-                    }
+            self.cached_subfolders.clear();
+        }
+    }
+
+    pub(crate) fn list_subfolders(cwd: &Path) -> Vec<PathBuf> {
+        let mut subs = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(cwd) {
+            for entry in entries.filter_map(Result::ok) {
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    subs.push(entry.path());
                 }
             }
-            subs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-            self.cached_subfolders = subs;
         }
+        subs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        subs
     }
     /// Returns extracted quote metadata and typed character if output selection is armed
     /// for type-to-quote and `event` is a printable non-whitespace key.

@@ -3,10 +3,11 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use aera_ui::{SubmitPrompt, TextInput};
 use gpui::{
-    AnyElement, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, ScrollEvent, Styled, Svg, Window, div,
+    AnyElement, AppContext as _, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollEvent, Styled, Svg, Window, div,
     prelude::FluentBuilder as _, px, svg,
 };
 
@@ -29,11 +30,12 @@ use crate::block_session::{BlockTerminalSession, folder_display_name};
 use crate::block_view::{BlockViewState, FolderMenuAction, SearchAction, render_block_terminal};
 use crate::color::TerminalTheme;
 use crate::interactive_view::{
-    InteractiveState, TermMouseButton, TermMouseEventType, copy_selection_to_clipboard,
-    encode_key_event, encode_mouse_event, paste_from_clipboard, render_interactive_terminal,
+    InteractiveState, copy_selection_to_clipboard, paste_from_clipboard,
+    render_interactive_terminal,
 };
 use crate::pty::{PtyEvent, PtySession};
 use crate::screen::{MouseTrackingMode, TerminalScreen};
+use crate::vt_input::{TermMouseButton, TermMouseEventType, encode_key_event, encode_mouse_event};
 
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -102,8 +104,9 @@ pub struct TerminalPanel {
     pub inline_quote_enabled: bool,
     pub pending_inline_focus: Option<FocusHandle>,
     renaming_tab_id: Option<u64>,
-    rename_text: String,
-    rename_focus: FocusHandle,
+    rename_input: gpui::Entity<TextInput>,
+    #[expect(dead_code, reason = "kept alive for tab rename submit subscription")]
+    rename_sub: gpui::Subscription,
 }
 
 impl std::fmt::Debug for TerminalPanel {
@@ -128,6 +131,10 @@ impl TerminalPanel {
     ) -> Self {
         let initial_tab = TerminalTab::new_with_options(working_dir.clone(), &options, cx);
         let active_tab_id = initial_tab.id;
+        let rename_input = cx.new(|cx| TextInput::new("", cx).with_compact(true));
+        let rename_sub = cx.subscribe(&rename_input, |this, _, _: &SubmitPrompt, cx| {
+            this.commit_rename(cx);
+        });
         Self {
             tabs: vec![initial_tab],
             active_tab_id,
@@ -138,8 +145,8 @@ impl TerminalPanel {
             inline_quote_enabled: false,
             pending_inline_focus: None,
             renaming_tab_id: None,
-            rename_text: String::new(),
-            rename_focus: cx.focus_handle(),
+            rename_input,
+            rename_sub,
         }
     }
 
@@ -468,7 +475,7 @@ impl TerminalPanel {
         if let Some(id) = self.renaming_tab_id.take()
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
         {
-            let trimmed = self.rename_text.trim().to_owned();
+            let trimmed = self.rename_input.read(cx).value().trim().to_owned();
             tab.custom_title = if trimmed.is_empty() {
                 None
             } else {
@@ -515,40 +522,21 @@ impl TerminalPanel {
             let label_el = if is_renaming {
                 div()
                     .id(("term-rename", tab_id))
-                    .min_w(px(40.0))
+                    .w(px(110.0))
                     .max_w(px(140.0))
                     .text_size(px(11.0))
                     .line_height(px(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .track_focus(&self.rename_focus)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                        match ev.keystroke.key.as_str() {
-                            "enter" => this.commit_rename(cx),
-                            "escape" => {
-                                this.renaming_tab_id = None;
-                                cx.notify();
-                            }
-                            "backspace" => {
-                                this.rename_text.pop();
-                                cx.notify();
-                            }
-                            "space" => {
-                                this.rename_text.push(' ');
-                                cx.notify();
-                            }
-                            _ => {
-                                if let Some(ch) = &ev.keystroke.key_char
-                                    && !ev.keystroke.modifiers.platform
-                                    && !ev.keystroke.modifiers.control
-                                {
-                                    this.rename_text.push_str(ch);
-                                    cx.notify();
-                                }
-                            }
+                        if ev.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.renaming_tab_id = None;
+                            cx.notify();
                         }
                     }))
-                    .child(format!("{}|", self.rename_text))
+                    .child(self.rename_input.clone())
                     .into_any_element()
             } else {
                 div()
@@ -597,13 +585,18 @@ impl TerminalPanel {
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                         if ev.click_count == 2 {
                             this.active_tab_id = tab_id;
-                            this.rename_text = this
+                            let initial_title = this
                                 .tabs
                                 .iter()
                                 .find(|t| t.id == tab_id)
                                 .map_or_else(String::new, TerminalTab::display_title);
+                            this.rename_input.update(cx, |input, cx| {
+                                input.set_value(initial_title, cx);
+                                input.select_all_text(cx);
+                            });
                             this.renaming_tab_id = Some(tab_id);
-                            window.focus(&this.rename_focus, cx);
+                            let focus = this.rename_input.focus_handle(cx);
+                            window.focus(&focus, cx);
                             cx.notify();
                         } else {
                             this.commit_rename(cx);
@@ -980,7 +973,32 @@ impl Render for TerminalPanel {
                         FolderMenuAction::ToggleMenu => {
                             let cwd = tab.block_session.current_directory.clone();
                             tab.block_view_state.toggle_folder_menu(&cwd);
+                            let opened = tab.block_view_state.folder_menu_open;
                             cx.notify();
+                            if opened {
+                                cx.spawn(async move |weak, cx| {
+                                    let scan_dir = cwd.clone();
+                                    let subs = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            crate::block_view::BlockViewState::list_subfolders(
+                                                &scan_dir,
+                                            )
+                                        })
+                                        .await;
+                                    let _ = weak.update(cx, |this, cx| {
+                                        if let Some(tab) =
+                                            this.tabs.iter_mut().find(|t| t.id == tab_id)
+                                            && tab.block_view_state.folder_menu_open
+                                            && tab.block_session.current_directory == cwd
+                                        {
+                                            tab.block_view_state.cached_subfolders = subs;
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
                         }
                         FolderMenuAction::CloseMenu => {
                             tab.block_view_state.folder_menu_open = false;

@@ -33,27 +33,21 @@ pub(super) fn extract_full_path(
     None
 }
 
-pub(super) fn maybe_apply_snapshot_diff(
+pub(super) fn apply_snapshot_diff(
     item: &mut ChatBlockItem,
-    snapshot: Option<(std::path::PathBuf, Option<String>)>,
-) {
-    if !item.tool_diffs.is_empty() {
-        return;
-    }
-    let Some((path, old_text)) = snapshot else {
-        return;
-    };
-    let Ok(new_text) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    if old_text.as_deref() == Some(new_text.as_str()) {
-        return;
+    path: &std::path::Path,
+    old_text: Option<String>,
+    new_text: String,
+) -> bool {
+    if !item.tool_diffs.is_empty() || old_text.as_deref() == Some(new_text.as_str()) {
+        return false;
     }
     item.tool_diffs = vec![ToolDiff::new(
         path.to_string_lossy().to_string(),
         old_text,
         new_text,
     )];
+    true
 }
 
 #[allow(clippy::needless_pass_by_value)]

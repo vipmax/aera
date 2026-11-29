@@ -94,6 +94,7 @@ pub fn init(cx: &mut App) {
     aera_agent_chat::init(cx);
     aera_multibuffer::init(cx);
     aera_markdown_preview::init(cx);
+    aera_terminal::init(cx);
     bind_keys(cx);
     set_menus(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());

@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use vte::{Params, Perform};
 
-use crate::color::TerminalColor;
+use crate::color::{CellAttributes, TerminalColor, apply_sgr_params};
 
 /// A styled run of text within a terminal block line, indexed as a UTF-8 byte range in [`BlockLine::raw_text`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,9 +56,7 @@ impl BlockLine {
 struct StyleState {
     fg: TerminalColor,
     bg: TerminalColor,
-    bold: bool,
-    italic: bool,
-    underline: bool,
+    attrs: CellAttributes,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +135,7 @@ impl AnsiOutputParser {
     }
 
     /// Returns all completed lines plus the current in-progress line if non-empty.
+    #[cfg(test)]
     pub fn snapshot_lines(&self) -> Vec<BlockLine> {
         let mut out = self.state.completed_lines.clone();
         if !self.state.current_row.is_empty() {
@@ -157,9 +156,9 @@ impl ParserState {
             if let Some(last) = spans.last_mut()
                 && last.fg == sc.style.fg
                 && last.bg == sc.style.bg
-                && last.bold == sc.style.bold
-                && last.italic == sc.style.italic
-                && last.underline == sc.style.underline
+                && last.bold == sc.style.attrs.bold
+                && last.italic == sc.style.attrs.italic
+                && last.underline == sc.style.attrs.underline
             {
                 last.range.end = byte_end;
             } else {
@@ -167,9 +166,9 @@ impl ParserState {
                     range: byte_start..byte_end,
                     fg: sc.style.fg,
                     bg: sc.style.bg,
-                    bold: sc.style.bold,
-                    italic: sc.style.italic,
-                    underline: sc.style.underline,
+                    bold: sc.style.attrs.bold,
+                    italic: sc.style.attrs.italic,
+                    underline: sc.style.attrs.underline,
                 });
             }
         }
@@ -184,73 +183,12 @@ impl ParserState {
     }
 
     fn apply_sgr(&mut self, params: &Params) {
-        if params.is_empty() {
-            self.style = StyleState::default();
-            return;
-        }
-        let mut iter = params.iter();
-        while let Some(param) = iter.next() {
-            let code = param[0];
-            match code {
-                0 => self.style = StyleState::default(),
-                1 => self.style.bold = true,
-                3 => self.style.italic = true,
-                4 => self.style.underline = true,
-                22 => self.style.bold = false,
-                23 => self.style.italic = false,
-                24 => self.style.underline = false,
-                30..=37 => {
-                    self.style.fg = TerminalColor::Indexed(u8::try_from(code - 30).unwrap_or(7));
-                }
-                38 => {
-                    if let Some(c) = Self::parse_ext(&mut iter) {
-                        self.style.fg = c;
-                    }
-                }
-                39 => self.style.fg = TerminalColor::Default,
-                40..=47 => {
-                    self.style.bg = TerminalColor::Indexed(u8::try_from(code - 40).unwrap_or(0));
-                }
-                48 => {
-                    if let Some(c) = Self::parse_ext(&mut iter) {
-                        self.style.bg = c;
-                    }
-                }
-                49 => self.style.bg = TerminalColor::Default,
-                90..=97 => {
-                    self.style.fg =
-                        TerminalColor::Indexed(u8::try_from(code - 90 + 8).unwrap_or(15));
-                }
-                100..=107 => {
-                    self.style.bg =
-                        TerminalColor::Indexed(u8::try_from(code - 100 + 8).unwrap_or(8));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn parse_ext<'a>(iter: &mut impl Iterator<Item = &'a [u16]>) -> Option<TerminalColor> {
-        let mode = iter.next()?[0];
-        match mode {
-            5 => {
-                let idx = iter.next()?[0];
-                Some(TerminalColor::Indexed(
-                    u8::try_from(idx.min(255)).unwrap_or(0),
-                ))
-            }
-            2 => {
-                let r = iter.next()?[0];
-                let g = iter.next()?[0];
-                let b = iter.next()?[0];
-                Some(TerminalColor::Rgb(
-                    u8::try_from(r.min(255)).unwrap_or(0),
-                    u8::try_from(g.min(255)).unwrap_or(0),
-                    u8::try_from(b.min(255)).unwrap_or(0),
-                ))
-            }
-            _ => None,
-        }
+        apply_sgr_params(
+            &mut self.style.fg,
+            &mut self.style.bg,
+            &mut self.style.attrs,
+            params,
+        );
     }
 }
 

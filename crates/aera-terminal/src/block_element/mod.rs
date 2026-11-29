@@ -269,7 +269,9 @@ pub use layout::{
     BlockRange, BlockRangesCache, compute_block_ranges_with_slots, line_idx_for_body_y,
     line_y_offset_in_block, slot_y_offset_in_block,
 };
-pub use scroll_state::{TerminalScrollState, TerminalSearchMatch};
+pub use scroll_state::TerminalScrollState;
+#[cfg(test)]
+pub use scroll_state::TerminalSearchMatch;
 
 pub struct PreparedTerminalSlot {
     pub bounds: Bounds<Pixels>,

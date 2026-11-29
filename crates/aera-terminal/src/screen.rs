@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 
 use vte::{Params, Perform};
 
-use crate::color::TerminalColor;
+pub use crate::color::CellAttributes;
+use crate::color::{TerminalColor, apply_sgr_params};
 
 const MAX_SCROLLBACK: usize = 5000;
 
@@ -25,17 +26,6 @@ pub enum MouseFormat {
     #[default]
     X10,
     Sgr, // ?1006
-}
-
-/// Character cell attributes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct CellAttributes {
-    pub bold: bool,
-    pub dim: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub inverse: bool,
-    pub strikethrough: bool,
 }
 
 /// A single character cell on the terminal screen.
@@ -373,119 +363,12 @@ impl TerminalScreen {
     }
 
     fn apply_sgr(&mut self, params: &Params) {
-        let mut iter = params.iter();
-        if params.is_empty() {
-            self.reset_sgr();
-            return;
-        }
-        while let Some(param) = iter.next() {
-            let code = param[0];
-            match code {
-                0 => self.reset_sgr(),
-                1 => self.current_attrs.bold = true,
-                2 => self.current_attrs.dim = true,
-                3 => self.current_attrs.italic = true,
-                4 => {
-                    self.current_attrs.underline = !(param.len() > 1 && param[1] == 0);
-                }
-                7 => self.current_attrs.inverse = true,
-                9 => self.current_attrs.strikethrough = true,
-                22 => {
-                    self.current_attrs.bold = false;
-                    self.current_attrs.dim = false;
-                }
-                23 => self.current_attrs.italic = false,
-                24 => self.current_attrs.underline = false,
-                27 => self.current_attrs.inverse = false,
-                29 => self.current_attrs.strikethrough = false,
-                30..=37 => {
-                    self.current_fg = TerminalColor::Indexed(u8::try_from(code - 30).unwrap_or(7));
-                }
-                38 => {
-                    if let Some(color) = if param.len() > 1 {
-                        Self::parse_extended_color_subparams(param)
-                    } else {
-                        Self::parse_extended_color(&mut iter)
-                    } {
-                        self.current_fg = color;
-                    }
-                }
-                39 => self.current_fg = TerminalColor::Default,
-                40..=47 => {
-                    self.current_bg = TerminalColor::Indexed(u8::try_from(code - 40).unwrap_or(0));
-                }
-                48 => {
-                    if let Some(color) = if param.len() > 1 {
-                        Self::parse_extended_color_subparams(param)
-                    } else {
-                        Self::parse_extended_color(&mut iter)
-                    } {
-                        self.current_bg = color;
-                    }
-                }
-                49 => self.current_bg = TerminalColor::Default,
-                90..=97 => {
-                    self.current_fg =
-                        TerminalColor::Indexed(u8::try_from(code - 90 + 8).unwrap_or(15));
-                }
-                100..=107 => {
-                    self.current_bg =
-                        TerminalColor::Indexed(u8::try_from(code - 100 + 8).unwrap_or(8));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn parse_extended_color_subparams(sub: &[u16]) -> Option<TerminalColor> {
-        let mode = *sub.get(1)?;
-        match mode {
-            5 => {
-                let idx = *sub.get(2)?;
-                Some(TerminalColor::Indexed(
-                    u8::try_from(idx.min(255)).unwrap_or(0),
-                ))
-            }
-            2 => {
-                // ITU T.416 allows either 38:2:cs:r:g:b (len >= 6) or 38:2:r:g:b (len == 5)
-                let (r, g, b) = if sub.len() >= 6 {
-                    (*sub.get(3)?, *sub.get(4)?, *sub.get(5)?)
-                } else {
-                    (*sub.get(2)?, *sub.get(3)?, *sub.get(4)?)
-                };
-                Some(TerminalColor::Rgb(
-                    u8::try_from(r.min(255)).unwrap_or(0),
-                    u8::try_from(g.min(255)).unwrap_or(0),
-                    u8::try_from(b.min(255)).unwrap_or(0),
-                ))
-            }
-            _ => None,
-        }
-    }
-
-    fn parse_extended_color<'a>(
-        iter: &mut impl Iterator<Item = &'a [u16]>,
-    ) -> Option<TerminalColor> {
-        let mode = iter.next()?[0];
-        match mode {
-            5 => {
-                let idx = iter.next()?[0];
-                Some(TerminalColor::Indexed(
-                    u8::try_from(idx.min(255)).unwrap_or(0),
-                ))
-            }
-            2 => {
-                let r = iter.next()?[0];
-                let g = iter.next()?[0];
-                let b = iter.next()?[0];
-                Some(TerminalColor::Rgb(
-                    u8::try_from(r.min(255)).unwrap_or(0),
-                    u8::try_from(g.min(255)).unwrap_or(0),
-                    u8::try_from(b.min(255)).unwrap_or(0),
-                ))
-            }
-            _ => None,
-        }
+        apply_sgr_params(
+            &mut self.current_fg,
+            &mut self.current_bg,
+            &mut self.current_attrs,
+            params,
+        );
     }
 
     fn reset_sgr(&mut self) {

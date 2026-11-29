@@ -3,30 +3,26 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use aera_terminal::ansi::{AnsiOutputParser, BlockLine};
+use crate::ansi::{AnsiOutputParser, BlockLine};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use aera_terminal::block_element::{
+use crate::block_element::{
     BODY_PAD_BOTTOM, BODY_PAD_TOP, BORDER_HEIGHT, HEADER_HEIGHT, LINE_HEIGHT,
     TerminalInlineQuoteBlock, TerminalInlineQuoteSlot, TerminalPoint, TerminalQuoteHighlightRange,
     TerminalScrollState, TerminalSelection, compute_block_ranges_with_slots, line_idx_for_body_y,
     line_y_offset_in_block, slot_y_offset_in_block, word_range_at,
 };
-use aera_terminal::block_session::{
-    BlockStatus, BlockTerminalSession, TerminalBlock, Utf8ChunkDecoder,
-};
-use aera_terminal::block_view::BlockViewState;
-use aera_terminal::color::TerminalColor;
-use aera_terminal::color::TerminalTheme;
-use aera_terminal::completion::{CompletionKind, complete};
-use aera_terminal::interactive_view::{
-    TermMouseButton, TermMouseEventType, encode_key_event, encode_mouse_event,
-};
-use aera_terminal::panel::{TerminalPanel, TerminalPanelEvent};
-use aera_terminal::pty::PtyEvent;
-use aera_terminal::screen::{MouseFormat, TerminalScreen};
+use crate::block_session::{BlockStatus, BlockTerminalSession, TerminalBlock, Utf8ChunkDecoder};
+use crate::block_view::BlockViewState;
+use crate::color::TerminalColor;
+use crate::color::TerminalTheme;
+use crate::completion::{CompletionKind, complete};
+use crate::panel::{TerminalPanel, TerminalPanelEvent};
+use crate::pty::PtyEvent;
+use crate::screen::{MouseFormat, TerminalScreen};
+use crate::vt_input::{TermMouseButton, TermMouseEventType, encode_key_event, encode_mouse_event};
 use gpui::{
     AppContext as _, IntoElement as _, KeyDownEvent, Keystroke, Modifiers, TestAppContext, div,
 };
@@ -306,10 +302,7 @@ fn completion_covers_history_and_filesystem_paths() {
 
     let (path_items, path_from) = complete("ls src/", Path::new("."), &[]);
     assert_eq!(path_from, 3);
-    assert_ne!(
-        path_items,
-        [] as [aera_terminal::completion::CompletionItem; 0]
-    );
+    assert_ne!(path_items, [] as [crate::completion::CompletionItem; 0]);
 }
 
 #[test]
@@ -641,7 +634,7 @@ fn terminal_search_finds_navigates_and_skips_collapsed() {
     assert!(!state.search_open);
     assert_eq!(
         state.search_matches,
-        [] as [aera_terminal::block_element::TerminalSearchMatch; 0]
+        [] as [crate::block_element::TerminalSearchMatch; 0]
     );
 }
 
@@ -1130,7 +1123,7 @@ fn terminal_panel_inline_quote_lifecycle_and_removal_events(cx: &mut TestAppCont
 
     // Restarting active tab removes slot & emits InlineQuoteSlotsRemoved
     cx.update(|cx| {
-        panel.update(cx, aera_terminal::TerminalPanel::restart_active);
+        panel.update(cx, crate::TerminalPanel::restart_active);
         assert_eq!(panel.read(cx).inline_quote_slot_height(77), None);
     });
     assert_eq!(*removed_ids.borrow(), vec![77]);

@@ -286,6 +286,39 @@ impl ContextUsage {
     }
 }
 
+/// Deferred filesystem snapshot read requested by [`ChatSessionModel`].
+#[derive(Clone, Debug)]
+pub enum PendingSnapshotOp {
+    CaptureBefore {
+        tool_id: String,
+        path: std::path::PathBuf,
+    },
+    CaptureAfter {
+        tool_id: String,
+        path: std::path::PathBuf,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum EditSnapshotSlot {
+    LoadingBefore {
+        path: std::path::PathBuf,
+        pending_after: Option<String>,
+    },
+    ReadyBefore {
+        path: std::path::PathBuf,
+        before: Option<String>,
+    },
+}
+
+impl EditSnapshotSlot {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::LoadingBefore { path, .. } | Self::ReadyBefore { path, .. } => path,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ChatSessionModel {
     pub items: Vec<ChatBlockItem>,
@@ -313,7 +346,8 @@ pub struct ChatSessionModel {
     collapsed_groups: HashMap<i32, Vec<ChatBlockItem>>,
 
     tool_index_by_id: HashMap<String, usize>,
-    pending_edit_snapshots: HashMap<String, (std::path::PathBuf, Option<String>)>,
+    pending_edit_snapshots: HashMap<String, EditSnapshotSlot>,
+    pending_snapshot_ops: Vec<PendingSnapshotOp>,
     pending_fs_writes: Vec<(String, Option<String>, String)>,
     pub stress_batch: usize,
     pub stream_seq: u32,
@@ -348,6 +382,7 @@ impl Default for ChatSessionModel {
             collapsed_groups: HashMap::new(),
             tool_index_by_id: HashMap::new(),
             pending_edit_snapshots: HashMap::new(),
+            pending_snapshot_ops: Vec::new(),
             pending_fs_writes: Vec::new(),
             stress_batch: 3,
             stream_seq: 1,
@@ -368,8 +403,8 @@ mod tests;
 mod tool_extract;
 
 use tool_extract::{
-    apply_tool_update_fields, extract_full_path, extract_text_from_block, extract_tool_diffs,
-    format_tool_detail, maybe_apply_snapshot_diff, pluralize_group_category, resolve_tool_title,
+    apply_snapshot_diff, apply_tool_update_fields, extract_full_path, extract_text_from_block,
+    extract_tool_diffs, format_tool_detail, pluralize_group_category, resolve_tool_title,
     short_file_label, tool_kind_badge, tool_kind_group_label, tool_status_str,
 };
 
@@ -434,6 +469,8 @@ impl ChatSessionModel {
         self.next_group_id = 1;
         self.collapsed_groups.clear();
         self.tool_index_by_id.clear();
+        self.pending_edit_snapshots.clear();
+        self.pending_snapshot_ops.clear();
         self.is_streaming = false;
         self.loading_placeholder_idx = None;
         ListOp::Reset(0)

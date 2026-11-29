@@ -180,7 +180,7 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 
 #### 3.1 `model.rs` (3 701 LOC) → `model/`
 - [x] Разбить на `model/{mod,acp_reducer,tool_extract,snapshots,tests}.rs`.
-- [ ] **Убрать синхронный `std::fs::read_to_string`** из `apply_acp_notification` и `maybe_apply_snapshot_diff` — вынести чтение файлов в асинхронную задачу.
+- [x] **Убрать синхронный `std::fs::read_to_string`** из `apply_acp_notification` / `tool_extract` (плюс `acp_client` -> `tokio::fs`, аватары/удаление профиля в `store.rs` и `list_subfolders` в `aera-terminal` перенесены в `background_executor`).
 - [ ] Отвязать `ChatSessionModel::default()` от `acp_mock` и (опционально) заменить перегруженные поля `ChatBlockItem` на `BlockPayload`.
 
 #### 3.2 `text_input.rs` (2 629 LOC) и `selection.rs` (1 778 LOC)
@@ -212,7 +212,7 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 - [x] `block_element.rs` (2 974 LOC) → `block_element/{mod,scroll_state,layout,helpers}.rs`.
 - [x] `block_view.rs` (2 083 LOC) → `block_view/{mod,folder_menu,input_element}.rs`.
 - [x] `panel.rs` (1 719 LOC) → `panel/{mod,tab}.rs`.
-- [ ] Добавить `aera_terminal::init(cx)` + GPUI `actions!`, вынести `vt_input.rs` из `interactive_view.rs`, объединить парсинг SGR между `ansi.rs` и `screen.rs`.
+- [x] Закрыть публичные модули в `aera-terminal/src/lib.rs`, добавить `aera_terminal::init(cx)`, перевести переименование вкладок на `aera_ui::TextInput`, вынести `vt_input.rs` из `interactive_view.rs`, объединить парсинг SGR в `color.rs` (`apply_sgr_params`) для `ansi.rs` и `screen.rs`.
 
 #### 4.3 `crates/aera-markdown-preview` (4 793 LOC)
 - [x] `view.rs` (2 805 LOC) → `view/{mod,image_element,links,tests}.rs`.

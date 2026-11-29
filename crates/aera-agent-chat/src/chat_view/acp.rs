@@ -71,6 +71,43 @@ impl ChatView {
         )
     }
 
+    fn drain_pending_snapshot_ops(&mut self, cx: &mut Context<Self>) {
+        let pending = self.model.take_pending_snapshot_ops();
+        for op in pending {
+            cx.spawn(async move |this, cx| {
+                let (is_after, tool_id, text) = match op {
+                    crate::model::PendingSnapshotOp::CaptureBefore { tool_id, path } => {
+                        let text = cx
+                            .background_executor()
+                            .spawn(async move { std::fs::read_to_string(&path).ok() })
+                            .await;
+                        (false, tool_id, text)
+                    }
+                    crate::model::PendingSnapshotOp::CaptureAfter { tool_id, path } => {
+                        let text = cx
+                            .background_executor()
+                            .spawn(async move { std::fs::read_to_string(&path).ok() })
+                            .await;
+                        (true, tool_id, text)
+                    }
+                };
+                let _ = this.update(cx, |view, cx| {
+                    let ops = if is_after {
+                        view.model.apply_snapshot_after(&tool_id, text)
+                    } else {
+                        view.model.apply_snapshot_before(&tool_id, text)
+                    };
+                    if !ops.is_empty() {
+                        view.apply_ops(ops);
+                        view.schedule_live_turn_diff(cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
     pub(crate) fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
         match event {
             AcpEvent::Connected {
@@ -175,6 +212,7 @@ impl ChatView {
                         for notif in std::mem::take(&mut self.acp.replay_buffer) {
                             let _ = self.model.apply_acp_notification(notif);
                         }
+                        let _ = self.model.take_pending_snapshot_ops();
                         self.model.restore_tool_diffs(&saved_diffs);
                         self.model.restore_user_images(&saved_user_images);
                         self.model.restore_user_checkpoints(&saved_checkpoints);
@@ -275,6 +313,7 @@ impl ChatView {
                             let ops = self.model.apply_acp_notification(notif);
                             self.apply_ops(ops);
                         }
+                        self.drain_pending_snapshot_ops(cx);
                     }
                 }
                 self.sync_input_placeholder(cx);
@@ -292,6 +331,7 @@ impl ChatView {
                 );
                 let ops = self.model.apply_acp_notification(notif);
                 self.apply_ops(ops);
+                self.drain_pending_snapshot_ops(cx);
                 if is_tool_event {
                     self.schedule_live_turn_diff(cx);
                 }

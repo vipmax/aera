@@ -541,7 +541,18 @@ impl ChatView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(10.))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(p) = &mut this.avatars.popover
+                                            && p.show_profile_menu
+                                        {
+                                            p.show_profile_menu = false;
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(tabs_row)
                                 .child(body)
@@ -662,6 +673,9 @@ impl ChatView {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(4.))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(p) = &mut this.avatars.popover {
                                             p.show_profile_menu = !p.show_profile_menu;
@@ -736,22 +750,31 @@ impl ChatView {
                                     })
                                     .collect();
                                 d.child(
-                                    div()
-                                        .id("avatar-profile-menu")
-                                        .absolute()
-                                        .top(px(28.))
-                                        .right_0()
-                                        .w(px(190.))
-                                        .p(px(4.))
-                                        .rounded(px(8.))
-                                        .bg(theme.bg)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .shadow_lg()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .children(items),
+                                    deferred(
+                                        div()
+                                            .id("avatar-profile-menu")
+                                            .occlude()
+                                            .absolute()
+                                            .top(px(28.))
+                                            .right_0()
+                                            .w(px(200.))
+                                            .max_h(px(220.))
+                                            .overflow_y_scroll()
+                                            .p(px(4.))
+                                            .rounded(px(8.))
+                                            .bg(theme.bg)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .shadow_lg()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .children(items),
+                                    )
+                                    .with_priority(1),
                                 )
                             }),
                     )

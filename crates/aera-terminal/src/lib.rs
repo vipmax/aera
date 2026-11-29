@@ -1,15 +1,18 @@
 //! Integrated terminal component for Aera: `MultiBuffer` block mode and Interactive PTY mode.
 
-pub mod ansi;
-pub mod block_element;
-pub mod block_session;
-pub mod block_view;
-pub mod color;
-pub mod completion;
-pub mod interactive_view;
-pub mod panel;
-pub mod pty;
-pub mod screen;
+mod ansi;
+mod block_element;
+mod block_session;
+mod block_view;
+mod color;
+mod completion;
+mod interactive_view;
+mod panel;
+mod pty;
+mod screen;
+#[cfg(test)]
+mod tests;
+mod vt_input;
 
 pub use block_element::{
     LINE_HEIGHT, RenderTerminalInlineQuoteFn, TerminalInlineQuoteBlock, TerminalInlineQuoteSlot,
@@ -19,6 +22,11 @@ pub use color::TerminalTheme;
 pub use panel::{TerminalDisplayMode, TerminalOptions, TerminalPanel, TerminalPanelEvent};
 
 pub(crate) use aera_text::{clamp_finite_f32, clamp_finite_f64};
+
+/// Registers key bindings required by `aera_terminal` components.
+pub fn init(cx: &mut gpui::App) {
+    aera_ui::init(cx);
+}
 
 #[cfg(test)]
 mod scroll_clamp_tests {

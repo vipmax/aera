@@ -76,7 +76,7 @@ pub struct HistoryState {
     pub has_more: bool,
     pub graph_visible: bool,
     pub search_open: bool,
-    pub search_input: Entity<TextInput>, 
+    pub search_input: Entity<TextInput>,
     pub search_task: Option<gpui::Task<()>>,
     pub load_generation: u64,
     pub popover: Option<CommitDetailPopoverState>,

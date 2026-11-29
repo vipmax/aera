@@ -1017,36 +1017,85 @@ impl AgentSessionStore {
             }
             AvatarSettingsChanged::UserPath(path) => {
                 self.save_setting("avatar:user:path".to_string(), path.clone());
-                let bytes = if path.is_empty() {
-                    ChatView::default_user_avatar_bytes().to_vec()
+                if path.is_empty() {
+                    let bytes = ChatView::default_user_avatar_bytes().to_vec();
+                    for sess in &self.sessions {
+                        let b = bytes.clone();
+                        sess.chat
+                            .update(cx, |chat, cx| chat.apply_custom_avatars(Some(b), None, cx));
+                    }
                 } else {
-                    std::fs::read(path)
-                        .unwrap_or_else(|_| ChatView::default_user_avatar_bytes().to_vec())
-                };
-                for sess in &self.sessions {
-                    let b = bytes.clone();
-                    sess.chat
-                        .update(cx, |chat, cx| chat.apply_custom_avatars(Some(b), None, cx));
+                    let read_path = PathBuf::from(path);
+                    cx.spawn(async move |this, cx| {
+                        let expected = read_path.clone();
+                        let loaded = cx
+                            .background_executor()
+                            .spawn(async move { std::fs::read(&read_path).ok() })
+                            .await;
+                        let _ = this.update(cx, |store, cx| {
+                            if store.saved_user_avatar_path().as_deref() != Some(expected.as_path())
+                            {
+                                return;
+                            }
+                            let bytes = loaded
+                                .unwrap_or_else(|| ChatView::default_user_avatar_bytes().to_vec());
+                            for sess in &store.sessions {
+                                let b = bytes.clone();
+                                sess.chat.update(cx, |chat, cx| {
+                                    chat.apply_custom_avatars(Some(b), None, cx);
+                                });
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
             AvatarSettingsChanged::AgentPath { agent_id, path } => {
                 self.save_setting(format!("avatar:agent:{agent_id}:path"), path.clone());
-                let bytes = if path.is_empty() {
-                    ChatView::default_agent_avatar_bytes().to_vec()
-                } else {
-                    std::fs::read(path)
-                        .unwrap_or_else(|_| ChatView::default_agent_avatar_bytes().to_vec())
-                };
                 let new_paths = self.saved_agent_avatar_paths();
-                for sess in &self.sessions {
-                    let b = bytes.clone();
-                    let paths = new_paths.clone();
-                    sess.chat.update(cx, |chat, cx| {
-                        chat.avatars.saved_agent_paths = paths;
-                        if chat.avatars.agent_id == *agent_id {
-                            chat.apply_custom_avatars(None, Some(b), cx);
-                        }
-                    });
+                if path.is_empty() {
+                    let bytes = ChatView::default_agent_avatar_bytes().to_vec();
+                    for sess in &self.sessions {
+                        let b = bytes.clone();
+                        let paths = new_paths.clone();
+                        sess.chat.update(cx, |chat, cx| {
+                            chat.avatars.saved_agent_paths = paths;
+                            if chat.avatars.agent_id == *agent_id {
+                                chat.apply_custom_avatars(None, Some(b), cx);
+                            }
+                        });
+                    }
+                } else {
+                    let agent_id = agent_id.clone();
+                    let read_path = PathBuf::from(path);
+                    cx.spawn(async move |this, cx| {
+                        let expected = read_path.clone();
+                        let loaded = cx
+                            .background_executor()
+                            .spawn(async move { std::fs::read(&read_path).ok() })
+                            .await;
+                        let _ = this.update(cx, |store, cx| {
+                            let latest_paths = store.saved_agent_avatar_paths();
+                            if latest_paths.get(&agent_id).map(PathBuf::as_path)
+                                != Some(expected.as_path())
+                            {
+                                return;
+                            }
+                            let bytes = loaded
+                                .unwrap_or_else(|| ChatView::default_agent_avatar_bytes().to_vec());
+                            for sess in &store.sessions {
+                                let b = bytes.clone();
+                                let paths = latest_paths.clone();
+                                sess.chat.update(cx, |chat, cx| {
+                                    chat.avatars.saved_agent_paths = paths;
+                                    if chat.avatars.agent_id == agent_id {
+                                        chat.apply_custom_avatars(None, Some(b), cx);
+                                    }
+                                });
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
         }
@@ -1517,9 +1566,11 @@ impl AgentSessionStore {
             .map(InstalledAgent::root_agent_id);
 
         let profile_dir = base_profiles_dir().join(agent_id);
-        if profile_dir.exists() {
-            let _ = std::fs::remove_dir_all(&profile_dir);
-        }
+        cx.background_executor()
+            .spawn(async move {
+                let _ = std::fs::remove_dir_all(&profile_dir);
+            })
+            .detach();
 
         let remaining_with_same_root = root_id.as_ref().is_some_and(|root| {
             self.installed_agents

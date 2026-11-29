@@ -1,10 +1,10 @@
 use super::{
-    AuthorRole, BlockKind, ChatBlockItem, ChatSessionModel, ContentBlock, ContextUsage, ListOp,
-    PersistedImage, PlanEntryStatus, PlanLine, PromptPart, SessionNotification, SessionUpdate,
-    ToolCallStatus, ToolDiff, apply_tool_update_fields, encode_base64, extract_full_path,
-    extract_text_from_block, extract_tool_diffs, format_tool_detail, maybe_apply_snapshot_diff,
-    paths_match_loose, resolve_tool_title, split_markdown_blocks, tool_kind_badge,
-    tool_kind_group_label, tool_status_str,
+    AuthorRole, BlockKind, ChatBlockItem, ChatSessionModel, ContentBlock, ContextUsage,
+    EditSnapshotSlot, ListOp, PendingSnapshotOp, PersistedImage, PlanEntryStatus, PlanLine,
+    PromptPart, SessionNotification, SessionUpdate, ToolCallStatus, ToolDiff, apply_snapshot_diff,
+    apply_tool_update_fields, encode_base64, extract_full_path, extract_text_from_block,
+    extract_tool_diffs, format_tool_detail, paths_match_loose, resolve_tool_title,
+    split_markdown_blocks, tool_kind_badge, tool_kind_group_label, tool_status_str,
 };
 
 impl ChatSessionModel {
@@ -498,6 +498,88 @@ impl ChatSessionModel {
         ops
     }
 
+    /// Drains any deferred file snapshot reads scheduled during notification reduction.
+    pub fn take_pending_snapshot_ops(&mut self) -> Vec<PendingSnapshotOp> {
+        std::mem::take(&mut self.pending_snapshot_ops)
+    }
+
+    fn commit_snapshot_diff(
+        &mut self,
+        tool_id: &str,
+        path: &std::path::Path,
+        old_text: Option<String>,
+        new_text: String,
+    ) -> Vec<ListOp> {
+        let mut ops = Vec::new();
+        if let Some(&idx) = self.tool_index_by_id.get(tool_id)
+            && let Some(item) = self.items.get_mut(idx)
+            && apply_snapshot_diff(item, path, old_text.clone(), new_text.clone())
+        {
+            ops.push(ListOp::Remeasure(idx..idx + 1));
+            return ops;
+        }
+        if let Some(item) = self
+            .collapsed_groups
+            .values_mut()
+            .find_map(|children| children.iter_mut().find(|c| c.tool_id == tool_id))
+        {
+            apply_snapshot_diff(item, path, old_text, new_text);
+        }
+        ops
+    }
+
+    /// Completes a background pre-edit file read for `tool_id`.
+    pub fn apply_snapshot_before(&mut self, tool_id: &str, before: Option<String>) -> Vec<ListOp> {
+        let Some(slot) = self.pending_edit_snapshots.remove(tool_id) else {
+            return Vec::new();
+        };
+        match slot {
+            EditSnapshotSlot::LoadingBefore {
+                path,
+                pending_after: Some(after),
+            } => self.commit_snapshot_diff(tool_id, &path, before, after),
+            EditSnapshotSlot::LoadingBefore {
+                path,
+                pending_after: None,
+            } => {
+                self.pending_edit_snapshots.insert(
+                    tool_id.to_string(),
+                    EditSnapshotSlot::ReadyBefore { path, before },
+                );
+                Vec::new()
+            }
+            other @ EditSnapshotSlot::ReadyBefore { .. } => {
+                self.pending_edit_snapshots
+                    .insert(tool_id.to_string(), other);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Completes a background post-edit file read for `tool_id`.
+    pub fn apply_snapshot_after(&mut self, tool_id: &str, after: Option<String>) -> Vec<ListOp> {
+        let Some(after) = after else {
+            self.pending_edit_snapshots.remove(tool_id);
+            return Vec::new();
+        };
+        match self.pending_edit_snapshots.get_mut(tool_id) {
+            Some(EditSnapshotSlot::LoadingBefore { pending_after, .. }) => {
+                *pending_after = Some(after);
+                Vec::new()
+            }
+            Some(EditSnapshotSlot::ReadyBefore { .. }) => {
+                if let Some(EditSnapshotSlot::ReadyBefore { path, before }) =
+                    self.pending_edit_snapshots.remove(tool_id)
+                {
+                    self.commit_snapshot_diff(tool_id, &path, before, after)
+                } else {
+                    Vec::new()
+                }
+            }
+            None => Vec::new(),
+        }
+    }
+
     pub fn apply_acp_notification(&mut self, notif: SessionNotification) -> Vec<ListOp> {
         let mut ops = Vec::new();
         match notif.update {
@@ -663,9 +745,18 @@ impl ChatSessionModel {
                         && let Some(full_path) =
                             extract_full_path(&tc.locations, tc.raw_input.as_ref())
                     {
-                        let before = std::fs::read_to_string(&full_path).ok();
-                        self.pending_edit_snapshots
-                            .insert(tool_id.clone(), (full_path, before));
+                        self.pending_edit_snapshots.insert(
+                            tool_id.clone(),
+                            EditSnapshotSlot::LoadingBefore {
+                                path: full_path.clone(),
+                                pending_after: None,
+                            },
+                        );
+                        self.pending_snapshot_ops
+                            .push(PendingSnapshotOp::CaptureBefore {
+                                tool_id: tool_id.clone(),
+                                path: full_path,
+                            });
                     }
                 }
                 let id = self.alloc_id();
@@ -755,23 +846,43 @@ impl ChatSessionModel {
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 let tool_id = update.tool_call_id.0.to_string();
-                let snapshot = if matches!(update.fields.status, Some(ToolCallStatus::Completed)) {
-                    self.pending_edit_snapshots.remove(&tool_id)
-                } else {
-                    None
-                };
+                let completed = matches!(update.fields.status, Some(ToolCallStatus::Completed));
                 if let Some(&idx) = self.tool_index_by_id.get(&tool_id)
                     && let Some(item) = self.items.get_mut(idx)
                 {
                     apply_tool_update_fields(item, update.fields);
-                    maybe_apply_snapshot_diff(item, snapshot);
+                    if completed {
+                        if item.tool_diffs.is_empty()
+                            && let Some(slot) = self.pending_edit_snapshots.get(&tool_id)
+                        {
+                            self.pending_snapshot_ops
+                                .push(PendingSnapshotOp::CaptureAfter {
+                                    tool_id: tool_id.clone(),
+                                    path: slot.path().to_path_buf(),
+                                });
+                        } else {
+                            self.pending_edit_snapshots.remove(&tool_id);
+                        }
+                    }
                     ops.push(ListOp::Remeasure(idx..idx + 1));
                     return ops;
                 }
                 for children in self.collapsed_groups.values_mut() {
                     if let Some(item) = children.iter_mut().find(|c| c.tool_id == tool_id) {
                         apply_tool_update_fields(item, update.fields);
-                        maybe_apply_snapshot_diff(item, snapshot);
+                        if completed {
+                            if item.tool_diffs.is_empty()
+                                && let Some(slot) = self.pending_edit_snapshots.get(&tool_id)
+                            {
+                                self.pending_snapshot_ops
+                                    .push(PendingSnapshotOp::CaptureAfter {
+                                        tool_id: tool_id.clone(),
+                                        path: slot.path().to_path_buf(),
+                                    });
+                            } else {
+                                self.pending_edit_snapshots.remove(&tool_id);
+                            }
+                        }
                         break;
                     }
                 }

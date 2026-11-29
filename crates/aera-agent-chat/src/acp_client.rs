@@ -229,7 +229,7 @@ pub async fn run_acp_connection(
         )
         .on_receive_request(
             async move |request: ReadTextFileRequest, responder, _cx| {
-                let raw = std::fs::read_to_string(&request.path).map_err(|err| {
+                let raw = tokio::fs::read_to_string(&request.path).await.map_err(|err| {
                     agent_client_protocol::Error::internal_error()
                         .data(format!("Failed to read {}: {err}", request.path.display()))
                 })?;
@@ -240,13 +240,13 @@ pub async fn run_acp_connection(
         )
         .on_receive_request(
             async move |request: WriteTextFileRequest, responder, _cx| {
-                let old_text = std::fs::read_to_string(&request.path).ok();
+                let old_text = tokio::fs::read_to_string(&request.path).await.ok();
                 if let Some(parent) = request.path.parent()
                     && !parent.as_os_str().is_empty()
                 {
-                    let _ = std::fs::create_dir_all(parent);
+                    let _ = tokio::fs::create_dir_all(parent).await;
                 }
-                std::fs::write(&request.path, &request.content).map_err(|err| {
+                tokio::fs::write(&request.path, &request.content).await.map_err(|err| {
                     agent_client_protocol::Error::internal_error()
                         .data(format!("Failed to write {}: {err}", request.path.display()))
                 })?;
