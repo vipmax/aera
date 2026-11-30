@@ -44,7 +44,7 @@ pub fn parse_markdown_inline_with_links_streaming(
         bold_color,
         defaults.info,
         defaults.success,
-        defaults.control,
+        None,
         allow_incomplete_links,
     )
 }
@@ -55,7 +55,7 @@ pub fn parse_markdown_inline_with_links_streaming_themed(
     bold_color: Hsla,
     link_color: Hsla,
     code_color: Hsla,
-    code_bg: Hsla,
+    code_bg: Option<Hsla>,
     allow_incomplete_links: bool,
 ) -> (String, HighlightRuns, Vec<MarkdownLink>) {
     let mut trimmed = src.trim_end();
@@ -83,7 +83,7 @@ pub fn parse_inline_fragment_themed(
     bold_color: Hsla,
     link_color: Hsla,
     code_color: Hsla,
-    code_bg: Hsla,
+    code_bg: Option<Hsla>,
     allow_incomplete_links: bool,
 ) -> (String, HighlightRuns, Vec<MarkdownLink>) {
     let trimmed = src.trim_end();
@@ -143,7 +143,7 @@ pub fn build_table_layout(
     bold_color: Hsla,
     link_color: Hsla,
     code_color: Hsla,
-    code_bg: Hsla,
+    code_bg: Option<Hsla>,
     allow_incomplete_links: bool,
 ) -> Option<ParsedTableLayout> {
     let parsed = super::parse_table_block(markdown)?;
@@ -263,7 +263,7 @@ struct InlineParseCtx {
     bold_color: Hsla,
     link_color: Hsla,
     code_color: Hsla,
-    code_bg: Hsla,
+    code_bg: Option<Hsla>,
     bold: bool,
     italic: bool,
     allow_incomplete_links: bool,
@@ -398,7 +398,7 @@ fn parse_inline_span(
                     start..end,
                     HighlightStyle {
                         color: Some(ctx.code_color),
-                        background_color: Some(ctx.code_bg),
+                        background_color: ctx.code_bg,
                         font_weight,
                         font_style,
                         ..Default::default()
@@ -534,5 +534,13 @@ mod tests {
             true,
         );
         assert_eq!(plain_space, with_space);
+    }
+
+    #[test]
+    fn inline_code_has_no_background_color_by_default() {
+        let (_plain, hl, _links) =
+            parse_markdown_inline_with_links("Use `purple` here", gpui::black(), gpui::black());
+        assert_eq!(hl.len(), 1);
+        assert_eq!(hl[0].1.background_color, None);
     }
 }

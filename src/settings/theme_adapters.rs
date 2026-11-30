@@ -1,6 +1,17 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+fn color_chroma(c: gpui::Rgba) -> f32 {
+    c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b)
+}
+
+fn color_distance(a: gpui::Rgba, b: gpui::Rgba) -> f32 {
+    (a.r - b.r)
+        .abs()
+        .max((a.g - b.g).abs())
+        .max((a.b - b.b).abs())
+}
+
 pub(super) fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     aera_text::clamp_finite_f32_or(value, min, max, fallback)
 }
@@ -160,6 +171,26 @@ pub fn chat_theme_from(theme: &Theme, mb_theme: Arc<MultiBufferTheme>) -> ChatTh
     } else {
         theme.accent.blend(theme.foreground.alpha(0.14))
     };
+    let info_color = if color_distance(theme.diff_modified_gutter, theme.accent) < 0.05
+        && theme.diff_modified_gutter.r > theme.diff_modified_gutter.b
+    {
+        if theme.is_dark {
+            gpui::rgb(0x7DD3FC)
+        } else {
+            gpui::rgb(0x0284C7)
+        }
+    } else {
+        theme.diff_modified_gutter
+    };
+    let purple_color = if color_chroma(theme.keyword) < 0.08 {
+        if theme.is_dark {
+            gpui::rgb(0xC084FC)
+        } else {
+            gpui::rgb(0x7C3AED)
+        }
+    } else {
+        theme.keyword
+    };
 
     ChatTheme {
         is_dark: theme.is_dark,
@@ -237,19 +268,15 @@ pub fn chat_theme_from(theme: &Theme, mb_theme: Arc<MultiBufferTheme>) -> ChatTh
                     .alpha(if theme.is_dark { 0.36 } else { 0.30 }),
             )
             .into(),
-        info: theme.diff_modified_gutter.into(),
+        info: info_color.into(),
         info_bg: theme
             .background
-            .blend(
-                theme
-                    .diff_modified_gutter
-                    .alpha(if theme.is_dark { 0.16 } else { 0.12 }),
-            )
+            .blend(info_color.alpha(if theme.is_dark { 0.16 } else { 0.12 }))
             .into(),
-        purple: theme.keyword.into(),
+        purple: purple_color.into(),
         purple_bg: theme
             .background
-            .blend(theme.keyword.alpha(if theme.is_dark { 0.16 } else { 0.12 }))
+            .blend(purple_color.alpha(if theme.is_dark { 0.16 } else { 0.12 }))
             .into(),
         search_match_bg: theme
             .accent

@@ -494,6 +494,13 @@ impl AeraApp {
             },
         )
         .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::OpenFileRequested, cx| {
+                this.open_chat_file_link_in_multibuffer(&ev.path, ev.line, cx);
+            },
+        )
+        .detach();
 
         let repo_root = project_path.as_deref().and_then(crate::git::find_repo_root);
         let mut empty_mb = MultiBuffer::new();
@@ -800,6 +807,13 @@ impl AeraApp {
             &agent_store,
             |this, _, ev: &aera_agent_chat::PreviewMarkdownRequested, cx| {
                 this.open_markdown_preview_by_rel_path(&ev.path, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::OpenFileRequested, cx| {
+                this.open_chat_file_link_in_multibuffer(&ev.path, ev.line, cx);
             },
         )
         .detach();

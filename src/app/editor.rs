@@ -938,6 +938,37 @@ impl AeraApp {
         self.open_file_in_multibuffer_at(full_path, rel_path, None, cx);
     }
 
+    pub(super) fn open_chat_file_link_in_multibuffer(
+        &mut self,
+        raw_path: &str,
+        target_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(full_path) = resolve_chat_file_path(
+            raw_path,
+            self.repo_root.as_deref(),
+            self.project_path.as_deref(),
+            self.files.tree.root_dir(),
+        ) else {
+            return;
+        };
+        let rel_path = relative_display_path(
+            &full_path,
+            self.repo_root.as_deref(),
+            self.project_path.as_deref(),
+            self.files.tree.root_dir(),
+        );
+        let already_in_mb = self
+            .multi_buffer
+            .excerpts
+            .iter()
+            .any(|ex| ex.file_path.as_ref() == rel_path);
+        if !already_in_mb && !full_path.is_file() {
+            return;
+        }
+        self.open_file_in_multibuffer_at(&full_path, &rel_path, target_line, cx);
+    }
+
     pub(super) fn open_file_in_multibuffer_at(
         &mut self,
         full_path: &Path,
@@ -962,10 +993,15 @@ impl AeraApp {
         self.slots[idx].markdown_preview = None;
         self.slots[idx].markdown_preview_generation =
             self.slots[idx].markdown_preview_generation.wrapping_add(1);
+        if let Some(gs) = self.slots[idx].global_search.as_mut() {
+            gs.active = false;
+        }
         self.files.tree.selected_file_path = Some(rel_path.to_string());
         self.review_state = None;
         self.last_focused_editor_panel = Some(panel_id);
-        if self.workspace.panel(panel_id).content != Some(PanelContent::Editor) {
+        if self.workspace.panel(panel_id).content == Some(PanelContent::Editor) {
+            self.ensure_panel_entity(panel_id, PanelContent::Editor, cx);
+        } else {
             self.select_panel_content(panel_id, PanelContent::Editor, cx);
         }
         if !self.workspace.panel(panel_id).visible {
@@ -1253,5 +1289,103 @@ fn preserve_dirty_files_on_snapshot(
             .filter_map(|ex| old_multi_buffer.buffer(ex.buffer_id).cloned())
             .collect();
         next_multi_buffer.replace_file(&rel_path, carried_buffers, carried_excerpts);
+    }
+}
+
+pub(super) fn resolve_chat_file_path(
+    raw_path: &str,
+    repo_root: Option<&Path>,
+    project_path: Option<&Path>,
+    files_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    let bases = [repo_root, project_path, files_root];
+    if candidate.is_absolute() {
+        let normalized = normalize_chat_path(candidate);
+        if normalized.is_file() {
+            return Some(normalized);
+        }
+        if let Some(stripped) = trimmed.strip_prefix('/') {
+            for base in bases.into_iter().flatten() {
+                let joined = normalize_chat_path(&base.join(stripped));
+                if joined.is_file() {
+                    return Some(joined);
+                }
+            }
+        }
+        return Some(normalized);
+    }
+    for base in bases.into_iter().flatten() {
+        let joined = normalize_chat_path(&base.join(candidate));
+        if joined.is_file() {
+            return Some(joined);
+        }
+    }
+    bases
+        .into_iter()
+        .flatten()
+        .next()
+        .map(|base| normalize_chat_path(&base.join(candidate)))
+        .or_else(|| Some(normalize_chat_path(candidate)))
+}
+
+fn normalize_chat_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    out.push(comp);
+                }
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{normalize_chat_path, resolve_chat_file_path};
+
+    #[test]
+    fn normalize_chat_path_preserves_parent_dirs_and_root() {
+        assert_eq!(
+            normalize_chat_path(Path::new("../../src/lib.rs")),
+            PathBuf::from("../../src/lib.rs")
+        );
+        assert_eq!(
+            normalize_chat_path(Path::new("a/../../b/./c")),
+            PathBuf::from("../b/c")
+        );
+        assert_eq!(
+            normalize_chat_path(Path::new("/../foo/bar/../baz")),
+            PathBuf::from("/foo/baz")
+        );
+        assert_eq!(
+            normalize_chat_path(Path::new("/a/b/../../..")),
+            PathBuf::from("/")
+        );
+    }
+
+    #[test]
+    fn resolve_chat_file_path_keeps_relative_parent_dirs_without_bases() {
+        assert_eq!(
+            resolve_chat_file_path("../../src/lib.rs", None, None, None),
+            Some(PathBuf::from("../../src/lib.rs"))
+        );
     }
 }

@@ -244,6 +244,14 @@ fn chat_theme_from_builds_valid_themes_for_all_palettes() {
         assert_ne!(chat.accent, chat.accent_fg, "{}", theme.id);
         assert!(chat.scrollbar.a > 0.1, "{}", theme.id);
         assert_eq!(chat.syntax.bg_editor, mb.bg_editor, "{}", theme.id);
+        assert!(
+            chat.purple.s > 0.15,
+            "tool pill color should be saturated for {}",
+            theme.id
+        );
+        if theme.id == "vesper" {
+            assert_ne!(chat.info, chat.accent);
+        }
     }
 }
 

@@ -412,7 +412,7 @@ impl ChatView {
             bold_color,
             self.theme.info,
             self.theme.success,
-            self.theme.control,
+            None,
             allow_incomplete_links,
         );
         let plain: SharedString = plain_str.into();
@@ -497,7 +497,7 @@ impl ChatView {
             bold_color,
             self.theme.info,
             self.theme.success,
-            self.theme.control,
+            None,
             allow_incomplete_links,
         )?;
 

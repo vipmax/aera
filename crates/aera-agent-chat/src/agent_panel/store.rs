@@ -15,7 +15,8 @@ use crate::acp_registry::{
 };
 use crate::chat_view::{
     AvatarSettingsChanged, ChatLayoutWidths, ChatView, ConfigMenuOpened, ConfigOptionSelected,
-    PreviewMarkdownRequested, RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged,
+    OpenFileRequested, PreviewMarkdownRequested, RenderFileIconFn, ReviewDiffsRequested,
+    WorkingTreeChanged,
 };
 use crate::image_viewer::OpenImageViewerRequested;
 use crate::model::AuthorRole;
@@ -232,6 +233,7 @@ impl EventEmitter<ConfigMenuOpened> for AgentSessionStore {}
 impl EventEmitter<ReviewDiffsRequested> for AgentSessionStore {}
 impl EventEmitter<WorkingTreeChanged> for AgentSessionStore {}
 impl EventEmitter<PreviewMarkdownRequested> for AgentSessionStore {}
+impl EventEmitter<OpenFileRequested> for AgentSessionStore {}
 impl EventEmitter<OpenImageViewerRequested> for AgentSessionStore {}
 
 impl AgentSessionStore {
@@ -1133,6 +1135,9 @@ impl AgentSessionStore {
         let sub_md = cx.subscribe(chat, |_, _, ev: &PreviewMarkdownRequested, cx| {
             cx.emit(ev.clone());
         });
+        let sub_file = cx.subscribe(chat, |_, _, ev: &OpenFileRequested, cx| {
+            cx.emit(ev.clone());
+        });
         self.chat_subscriptions.extend([
             (id, sub),
             (id, sub_cfg),
@@ -1142,6 +1147,7 @@ impl AgentSessionStore {
             (id, sub_wt),
             (id, sub_img),
             (id, sub_md),
+            (id, sub_file),
         ]);
     }
 

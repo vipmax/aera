@@ -315,7 +315,7 @@ pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
                 gpui::black(),
                 defaults.info,
                 defaults.success,
-                defaults.control,
+                None,
                 false,
             ) {
                 Some(layout.plain_text)
@@ -438,6 +438,22 @@ pub fn hit_test_direct(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
                 item_id: blk.item_id,
                 offset: blk.base_offset + clamp_char_boundary(&blk.plain, idx),
             });
+        }
+    }
+    None
+}
+
+pub fn hit_test_link(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Option<String> {
+    for blk in blocks {
+        if blk.bounds.contains(&pos)
+            && !blk.links.is_empty()
+            && let Ok(idx) = blk.layout.index_for_position(pos)
+            && let Some(link) = blk
+                .links
+                .iter()
+                .find(|l| idx >= l.range.start && idx < l.range.end)
+        {
+            return Some(link.url.clone());
         }
     }
     None
@@ -606,7 +622,7 @@ mod tests {
             gpui::black(),
             gpui::black(),
             gpui::black(),
-            gpui::black(),
+            None,
             false,
         )
         .expect("table layout");

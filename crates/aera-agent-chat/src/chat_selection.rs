@@ -2,9 +2,10 @@ use std::time::Duration;
 
 use gpui::{ClipboardItem, Context, MouseDownEvent, MouseMoveEvent, Pixels, Point, Window, px};
 
-use crate::chat_view::{ChatView, ClearSelection, CopySelection};
+use crate::chat_view::{ChatView, ClearSelection, CopySelection, OpenFileRequested};
 use crate::selection::{
-    ChatSelection, TextAnchor, hit_test_blocks, hit_test_direct, plain_text_for_item, word_range_at,
+    ChatSelection, TextAnchor, hit_test_blocks, hit_test_direct, hit_test_link,
+    plain_text_for_item, word_range_at,
 };
 
 #[derive(Clone, Copy)]
@@ -17,6 +18,137 @@ pub(crate) enum SelectionMode {
     Block {
         base_item_id: u64,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChatLinkTarget {
+    File { path: String, line: Option<usize> },
+    External(String),
+}
+
+pub(crate) fn classify_chat_link(url: &str) -> Option<ChatLinkTarget> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let raw = rest
+            .strip_prefix("localhost")
+            .filter(|s| s.starts_with('/'))
+            .unwrap_or(rest);
+        return parse_file_target(raw).map(|(path, line)| ChatLinkTarget::File { path, line });
+    }
+    if has_external_scheme(trimmed) {
+        return Some(ChatLinkTarget::External(trimmed.to_string()));
+    }
+    parse_file_target(trimmed).map(|(path, line)| ChatLinkTarget::File { path, line })
+}
+
+fn parse_file_target(raw: &str) -> Option<(String, Option<usize>)> {
+    let (path_part, fragment) = match raw.split_once('#') {
+        Some((p, frag)) => (p, Some(frag)),
+        None => (raw, None),
+    };
+    let (path_part, colon_line) = split_colon_line_suffix(path_part);
+    let line = colon_line.or_else(|| fragment.and_then(parse_line_fragment));
+    let decoded = percent_decode(path_part);
+    if decoded.is_empty() {
+        None
+    } else {
+        Some((decoded, line))
+    }
+}
+
+fn has_external_scheme(s: &str) -> bool {
+    if s.contains("://") {
+        return true;
+    }
+    let Some((prefix, rest)) = s.split_once(':') else {
+        return false;
+    };
+    if prefix.len() < 2
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let before_frag = rest.split_once('#').map_or(rest, |(p, _)| p);
+    !is_line_col_suffix(before_frag)
+}
+
+fn is_line_col_suffix(s: &str) -> bool {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let Some((line, col)) = s.split_once(':') else {
+        return false;
+    };
+    !line.is_empty()
+        && !col.is_empty()
+        && line.bytes().all(|b| b.is_ascii_digit())
+        && col.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn split_colon_line_suffix(path: &str) -> (&str, Option<usize>) {
+    let Some((prefix, tail)) = path.rsplit_once(':') else {
+        return (path, None);
+    };
+    if prefix.is_empty() {
+        return (path, None);
+    }
+    if let Some((prefix2, line_str)) = prefix.rsplit_once(':')
+        && !prefix2.is_empty()
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(line) = line_str.parse::<usize>()
+        && line > 0
+    {
+        return (prefix2, Some(line));
+    }
+    if let Ok(line) = tail.parse::<usize>()
+        && line > 0
+    {
+        return (prefix, Some(line));
+    }
+    (path, None)
+}
+
+fn parse_line_fragment(frag: &str) -> Option<usize> {
+    let first = frag.split('-').next()?.trim();
+    let digits = first
+        .strip_prefix('L')
+        .or_else(|| first.strip_prefix('l'))
+        .unwrap_or(first);
+    digits.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 impl ChatView {
@@ -363,6 +495,18 @@ impl ChatView {
 
     pub fn handle_global_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !self.selection_state.is_selecting {
+            let vp = self.list_state.viewport_bounds();
+            let in_viewport = f32::from(vp.size.height) <= 0.0 || vp.contains(&ev.position);
+            let hovered = if in_viewport {
+                let blocks = self.selection_state.rendered_texts.borrow();
+                hit_test_link(&blocks, ev.position)
+            } else {
+                None
+            };
+            if self.selection_state.hovered_link != hovered {
+                self.selection_state.hovered_link = hovered;
+                cx.notify();
+            }
             return;
         }
         if !ev.dragging() {
@@ -390,7 +534,7 @@ impl ChatView {
         cx.notify();
     }
 
-    pub fn handle_global_mouse_up(&mut self, cx: &mut Context<Self>) {
+    pub fn handle_global_mouse_up(&mut self, release_pos: Point<Pixels>, cx: &mut Context<Self>) {
         if !self.selection_state.is_selecting {
             return;
         }
@@ -399,27 +543,23 @@ impl ChatView {
                 return None;
             }
             let blocks = self.selection_state.rendered_texts.borrow();
-            blocks.iter().find_map(|block| {
-                if block.item_id != sel.anchor.item_id {
-                    return None;
-                }
-                let seg_end = block.base_offset + block.plain.len();
-                if sel.anchor.offset < block.base_offset || sel.anchor.offset > seg_end {
-                    return None;
-                }
-                let local_offset = sel.anchor.offset - block.base_offset;
-                block
-                    .links
-                    .iter()
-                    .find(|link| link.range.contains(&local_offset))
-                    .map(|link| link.url.clone())
-            })
+            let release_hit = hit_test_direct(&blocks, release_pos)?;
+            if release_hit != sel.anchor {
+                return None;
+            }
+            hit_test_link(&blocks, release_pos)
         });
         self.finish_selection(cx);
-        if let Some(url) = clicked_url
-            && !url.starts_with("file://")
-        {
-            cx.open_url(&url);
+        if let Some(url) = clicked_url {
+            match classify_chat_link(&url) {
+                Some(ChatLinkTarget::File { path, line }) => {
+                    cx.emit(OpenFileRequested { path, line });
+                }
+                Some(ChatLinkTarget::External(external_url)) => {
+                    cx.open_url(&external_url);
+                }
+                None => {}
+            }
         }
     }
 }
@@ -444,7 +584,7 @@ fn clamp_hit_y(pos_y: Pixels, vp_top: Pixels, vp_bottom: Pixels) -> Pixels {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_hit_y;
+    use super::{ChatLinkTarget, clamp_hit_y, classify_chat_link};
     use gpui::px;
 
     #[test]
@@ -453,5 +593,63 @@ mod tests {
         assert_eq!(clamp_hit_y(px(50.0), px(10.0), px(11.0)), px(12.0));
         assert_eq!(clamp_hit_y(px(f32::NAN), px(10.0), px(100.0)), px(12.0));
         assert_eq!(clamp_hit_y(px(50.0), px(f32::NAN), px(f32::NAN)), px(0.0));
+    }
+
+    #[test]
+    fn classify_chat_link_parses_file_urls_line_ranges_and_external_urls() {
+        assert_eq!(
+            classify_chat_link(
+                "file:///Users/max/dev/aera/aera-rust/src/settings/theme_adapters.rs#L171-L192"
+            ),
+            Some(ChatLinkTarget::File {
+                path: "/Users/max/dev/aera/aera-rust/src/settings/theme_adapters.rs".to_string(),
+                line: Some(171),
+            })
+        );
+        assert_eq!(
+            classify_chat_link("file://localhost/tmp/my%20file.rs#L42"),
+            Some(ChatLinkTarget::File {
+                path: "/tmp/my file.rs".to_string(),
+                line: Some(42),
+            })
+        );
+        assert_eq!(
+            classify_chat_link("file:///tmp/notes.rs:88:4"),
+            Some(ChatLinkTarget::File {
+                path: "/tmp/notes.rs".to_string(),
+                line: Some(88),
+            })
+        );
+        assert_eq!(
+            classify_chat_link("src/app/editor.rs#12"),
+            Some(ChatLinkTarget::File {
+                path: "src/app/editor.rs".to_string(),
+                line: Some(12),
+            })
+        );
+        assert_eq!(
+            classify_chat_link("Makefile:15"),
+            Some(ChatLinkTarget::File {
+                path: "Makefile".to_string(),
+                line: Some(15),
+            })
+        );
+        assert_eq!(
+            classify_chat_link("https://example.com/docs#L10"),
+            Some(ChatLinkTarget::External(
+                "https://example.com/docs#L10".to_string()
+            ))
+        );
+        assert_eq!(
+            classify_chat_link("mailto:user@example.com"),
+            Some(ChatLinkTarget::External(
+                "mailto:user@example.com".to_string()
+            ))
+        );
+        assert_eq!(
+            classify_chat_link("conversation://1234"),
+            Some(ChatLinkTarget::External("conversation://1234".to_string()))
+        );
+        assert_eq!(classify_chat_link("#section"), None);
     }
 }

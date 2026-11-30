@@ -168,6 +168,14 @@ pub struct PreviewMarkdownRequested {
 
 impl EventEmitter<PreviewMarkdownRequested> for ChatView {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenFileRequested {
+    pub path: String,
+    pub line: Option<usize>,
+}
+
+impl EventEmitter<OpenFileRequested> for ChatView {}
+
 impl EventEmitter<OpenImageViewerRequested> for ChatView {}
 
 #[derive(Clone, Debug)]
@@ -267,6 +275,7 @@ pub(crate) struct ChatSelectionState {
     pub(crate) mode: SelectionMode,
     pub(crate) is_selecting: bool,
     pub(crate) drag_pos: Option<Point<Pixels>>,
+    pub(crate) hovered_link: Option<String>,
     pub(crate) rendered_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
     pub(crate) rendered_row_bounds: RenderedRowBounds,
     pub(crate) rendered_inline_quote_bounds: QuoteBoundsRegistry,
@@ -812,6 +821,7 @@ impl ChatView {
                 mode: SelectionMode::Char,
                 is_selecting: false,
                 drag_pos: None,
+                hovered_link: None,
                 rendered_texts: Rc::new(RefCell::new(Vec::new())),
                 rendered_row_bounds: Rc::new(RefCell::new(Vec::new())),
                 rendered_inline_quote_bounds: Rc::new(RefCell::new(Vec::new())),
@@ -1020,6 +1030,11 @@ impl Render for ChatView {
                     .on_action(cx.listener(Self::find_prev))
                     .on_key_down(cx.listener(Self::on_chat_key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
+                    .when(
+                        !self.selection_state.is_selecting
+                            && self.selection_state.hovered_link.is_some(),
+                        |d| d.cursor(CursorStyle::PointingHand),
+                    )
                     .relative()
                     .flex_1()
                     .min_w_0()
@@ -1036,8 +1051,10 @@ impl Render for ChatView {
                                 let _ = weak_move
                                     .update(cx, |this, cx| this.handle_global_mouse_move(ev, cx));
                             },
-                            move |_, _, cx| {
-                                let _ = weak_up.update(cx, ChatView::handle_global_mouse_up);
+                            move |ev, _, cx| {
+                                let pos = ev.position;
+                                let _ = weak_up
+                                    .update(cx, |this, cx| this.handle_global_mouse_up(pos, cx));
                             },
                         )
                     })

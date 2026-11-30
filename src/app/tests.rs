@@ -1489,3 +1489,79 @@ fn two_editor_panels_sync_lazy_excerpt_expansion_across_panels(cx: &mut gpui::Te
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn clicking_chat_file_link_opens_file_in_multibuffer_and_scrolls_to_line(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-chat-link-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let nested = dir.join("src");
+    std::fs::create_dir_all(&nested).expect("temp dir");
+    let file_path = nested.join("sample.rs");
+    let content = (1..=160)
+        .map(|i| format!("// line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&file_path, content).expect("write sample.rs");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
+        if !app.workspace.panel(PanelId::Center).visible {
+            app.workspace.toggle(PanelId::Center);
+        }
+        app
+    });
+    cx.run_until_parked();
+
+    app.update(cx, |app, cx| {
+        app.agent_store.update(cx, |_, cx| {
+            cx.emit(aera_agent_chat::OpenFileRequested {
+                path: file_path.to_string_lossy().to_string(),
+                line: Some(120),
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    app.read_with(cx, |app, cx| {
+        assert!(
+            app.multi_buffer
+                .excerpts
+                .iter()
+                .any(|ex| ex.file_path.as_ref() == "src/sample.rs"),
+            "file link should open src/sample.rs in multi_buffer"
+        );
+        let editor_panel = PanelId::ALL
+            .into_iter()
+            .find(|&id| {
+                app.workspace.panel(id).visible
+                    && app.workspace.panel(id).content == Some(PanelContent::Editor)
+            })
+            .expect("visible editor panel");
+        let editor = app.slots[editor_panel.index()]
+            .editor
+            .as_ref()
+            .expect("editor entity");
+        let scroll_y = editor.read(cx).current_scroll_y;
+        assert!(
+            scroll_y > 1000.0,
+            "editor should scroll near line 120, got scroll_y={scroll_y}"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -38,8 +38,8 @@ pub use blocks_ui::build_review_display_map;
 pub use chat_view::{
     CHAT_CONTENT_WIDTH_STEP, ChatLayoutWidths, ChatView, DEFAULT_CUSTOM_CHAT_TEXT_WIDTH,
     DEFAULT_CUSTOM_CHAT_TOOL_WIDTH, MAX_CHAT_CONTENT_WIDTH, MIN_CHAT_CONTENT_WIDTH,
-    PreviewMarkdownRequested, RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged,
-    clamp_optional_chat_width,
+    OpenFileRequested, PreviewMarkdownRequested, RenderFileIconFn, ReviewDiffsRequested,
+    WorkingTreeChanged, clamp_optional_chat_width,
 };
 pub use image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested, ZoomMode};
 pub use model::{

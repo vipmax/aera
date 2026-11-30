@@ -884,3 +884,110 @@ fn test_queue_auto_dispatch_preserves_scrolled_up_position(cx: &mut TestAppConte
         );
     });
 }
+
+#[gpui::test]
+fn test_clicking_file_link_emits_open_file_requested_and_ignores_empty_gap(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::acp_client::AcpEvent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
+    };
+    use gpui::MouseButton;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+    let emitted: Rc<RefCell<Vec<crate::OpenFileRequested>>> = Rc::new(RefCell::new(Vec::new()));
+    let emitted_cb = emitted.clone();
+    cx.update(|window, cx| {
+        cx.subscribe(&view, move |_, ev: &crate::OpenFileRequested, _| {
+            emitted_cb.borrow_mut().push(ev.clone());
+        })
+        .detach();
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("show link", cx);
+            });
+            v.submit_input(cx);
+            let sid = v.model.session_id.clone();
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(
+                            "[theme_adapters.rs](file:///tmp/demo/theme_adapters.rs#L171-L192)",
+                        ),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let (link_pos, gap_pos) = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let blocks = v.selection_state.rendered_texts.borrow();
+        let blk = blocks
+            .iter()
+            .rev()
+            .find(|b| {
+                b.links
+                    .iter()
+                    .any(|l| l.url == "file:///tmp/demo/theme_adapters.rs#L171-L192")
+            })
+            .expect("rendered link block");
+        let link = &blk.links[0];
+        let mut mid = link.range.start + (link.range.len() / 2);
+        while !blk.plain.is_char_boundary(mid) {
+            mid += 1;
+        }
+        let pos = blk
+            .layout
+            .position_for_index(mid)
+            .expect("link glyph position");
+        let link_point = gpui::point(pos.x + px(2.0), pos.y + px(8.0));
+        let gap_point = gpui::point(blk.bounds.left() + px(2.0), blk.bounds.top() - px(6.0));
+        (link_point, gap_point)
+    });
+
+    // Clicking empty space above the block must not falsely trigger the link at offset 0.
+    cx.simulate_mouse_down(gap_pos, MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_up(gap_pos, MouseButton::Left, gpui::Modifiers::default());
+    assert!(emitted.borrow().is_empty());
+
+    // Hovering directly over the link sets hovered_link, and clicking emits OpenFileRequested.
+    cx.simulate_mouse_move(link_pos, None, gpui::Modifiers::default());
+    assert_eq!(
+        view.read_with(cx, |v, _| v.selection_state.hovered_link.clone()),
+        Some("file:///tmp/demo/theme_adapters.rs#L171-L192".to_string())
+    );
+    cx.simulate_mouse_down(link_pos, MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_up(link_pos, MouseButton::Left, gpui::Modifiers::default());
+    assert_eq!(
+        *emitted.borrow(),
+        vec![crate::OpenFileRequested {
+            path: "/tmp/demo/theme_adapters.rs".to_string(),
+            line: Some(171),
+        }]
+    );
+}
