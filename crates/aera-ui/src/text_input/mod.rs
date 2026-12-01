@@ -732,6 +732,22 @@ impl TextInput {
         cx.notify();
     }
 
+    #[inline]
+    fn effective_line_height(&self) -> Pixels {
+        px(if self.compact { 18. } else { 20. })
+    }
+
+    /// Returns the cached prepainted text segment layout, if available.
+    pub fn segment_layout(&self) -> Option<&TextSegmentLayout> {
+        self.segment_layout.as_ref()
+    }
+
+    /// Returns the current selected UTF-8 byte range.
+    pub fn selected_range(&self) -> Range<usize> {
+        self.core.selected_range.clone()
+    }
+
+    #[inline]
     fn layouts_slice(&self) -> &[TextSegmentLayout] {
         self.segment_layout.as_slice()
     }
@@ -784,8 +800,8 @@ impl TextInput {
         self.move_to(target, cx);
     }
 
-    fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
-        let line_height = window.line_height();
+    fn up(&mut self, _: &Up, _window: &mut Window, cx: &mut Context<Self>) {
+        let line_height = self.effective_line_height();
         let cur = self.core.cursor_offset();
         if let Some((cur_x, cur_y)) =
             cursor_screen_pos_in_segments(self.layouts_slice(), cur, line_height)
@@ -803,8 +819,8 @@ impl TextInput {
         }
     }
 
-    fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
-        let line_height = window.line_height();
+    fn down(&mut self, _: &Down, _window: &mut Window, cx: &mut Context<Self>) {
+        let line_height = self.effective_line_height();
         let cur = self.core.cursor_offset();
         if let Some((cur_x, cur_y)) =
             cursor_screen_pos_in_segments(self.layouts_slice(), cur, line_height)
@@ -986,7 +1002,7 @@ impl TextInput {
             &self.core.content,
             self.layouts_slice(),
             event.position,
-            window.line_height(),
+            self.effective_line_height(),
         );
         self.core
             .begin_mouse_selection(idx, event.click_count, event.modifiers.shift);
@@ -1000,7 +1016,7 @@ impl TextInput {
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.core.is_selecting {
@@ -1008,7 +1024,7 @@ impl TextInput {
                 &self.core.content,
                 self.layouts_slice(),
                 event.position,
-                window.line_height(),
+                self.effective_line_height(),
             );
             self.core.drag_mouse_selection(idx);
             cx.notify();
@@ -1101,11 +1117,15 @@ impl EntityInputHandler for TextInput {
         &mut self,
         range_utf16: Range<usize>,
         _bounds: Bounds<Pixels>,
-        window: &mut Window,
+        _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.core.range_from_utf16(&range_utf16);
-        let line_height = window.line_height();
+        let line_height = self
+            .segment_layout
+            .as_ref()
+            .filter(|s| s.line_height > px(0.))
+            .map_or_else(|| self.effective_line_height(), |s| s.line_height);
         let (x, y) = cursor_screen_pos_in_segments(self.layouts_slice(), range.start, line_height)?;
         Some(Bounds::new(point(x, y), size(px(2.), line_height)))
     }
@@ -1113,14 +1133,14 @@ impl EntityInputHandler for TextInput {
     fn character_index_for_point(
         &mut self,
         point: gpui::Point<Pixels>,
-        window: &mut Window,
+        _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let offset = index_for_segment_mouse_position(
             &self.core.content,
             self.layouts_slice(),
             point,
-            window.line_height(),
+            self.effective_line_height(),
         );
         Some(self.core.offset_to_utf16(offset))
     }
@@ -1188,12 +1208,14 @@ impl Element for PlainTextElement {
             )
         };
         let lines = std::sync::Arc::clone(&prepaint.lines);
+        let line_height = prepaint.line_height;
         self.input.update(cx, |inp, _| {
             let range = 0..inp.core.content.len();
             inp.segment_layout = Some(TextSegmentLayout {
                 range,
                 lines,
                 bounds,
+                line_height,
             });
         });
         prepaint
@@ -1272,7 +1294,7 @@ impl Render for TextInput {
             .pb(px(if self.compact { 1. } else { 6. }))
             .px(px(if self.compact { 2. } else { 6. }))
             .text_size(px(if self.compact { 12. } else { 13.5 }))
-            .line_height(px(if self.compact { 18. } else { 20. }))
+            .line_height(self.effective_line_height())
             .child(PlainTextElement {
                 input: cx.entity().clone(),
             })

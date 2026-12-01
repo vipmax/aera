@@ -17,6 +17,7 @@ pub struct TextSegmentLayout {
     pub range: Range<usize>,
     pub lines: Arc<Vec<WrappedLine>>,
     pub bounds: Bounds<Pixels>,
+    pub line_height: Pixels,
 }
 
 /// Output produced during `Element::prepaint` for a single text segment.
@@ -24,6 +25,7 @@ pub struct PrepaintTextSegment {
     pub lines: Arc<Vec<WrappedLine>>,
     pub cursor: Option<PaintQuad>,
     pub selections: Vec<PaintQuad>,
+    pub line_height: Pixels,
 }
 
 impl std::fmt::Debug for PrepaintTextSegment {
@@ -32,6 +34,7 @@ impl std::fmt::Debug for PrepaintTextSegment {
             .field("lines", &self.lines.len())
             .field("has_cursor", &self.cursor.is_some())
             .field("selections", &self.selections.len())
+            .field("line_height", &self.line_height)
             .finish()
     }
 }
@@ -302,6 +305,7 @@ pub fn prepaint_text_segment(
         lines: Arc::new(shaped),
         cursor,
         selections,
+        line_height,
     }
 }
 
@@ -356,21 +360,36 @@ pub fn index_for_segment_mouse_position(
     content: &str,
     layouts: &[TextSegmentLayout],
     pos: Point<Pixels>,
-    line_height: Pixels,
+    fallback_line_height: Pixels,
 ) -> usize {
     if content.is_empty() {
         return 0;
     }
-    for seg in layouts {
-        if pos.y >= seg.bounds.top() && pos.y <= seg.bounds.bottom() {
+    for (seg_ix, seg) in layouts.iter().enumerate() {
+        if pos.y < seg.bounds.top() {
+            return if seg_ix == 0 { 0 } else { seg.range.start };
+        }
+        if pos.y <= seg.bounds.bottom() {
+            if seg.lines.is_empty() {
+                return seg.range.start;
+            }
+            let line_height = if seg.line_height > px(0.) {
+                seg.line_height
+            } else {
+                fallback_line_height
+            };
             let rel_y = (pos.y - seg.bounds.top()).max(px(0.));
             let rel_x = (pos.x - seg.bounds.left()).max(px(0.));
             let mut cur_y = px(0.);
             let mut byte_acc = seg.range.start;
+            let last_ix = seg.lines.len() - 1;
             for (ix, line) in seg.lines.iter().enumerate() {
-                let h = line.size(line_height).height;
-                if rel_y <= cur_y + h || ix + 1 == seg.lines.len() {
-                    let local_y = (rel_y - cur_y).clamp(px(0.), h);
+                let h = line.size(line_height).height.max(line_height);
+                if rel_y < cur_y + h || ix == last_ix {
+                    // Keep `local_y` strictly inside `[0, h)` so GPUI's `(y / line_height) as usize`
+                    // never steps past the last wrap boundary on an exact bottom-edge hit.
+                    let max_local_y = (h - px(0.001)).max(px(0.));
+                    let local_y = (rel_y - cur_y).clamp(px(0.), max_local_y);
                     let local_ix =
                         match line.closest_index_for_position(point(rel_x, local_y), line_height) {
                             Ok(i) | Err(i) => i,
@@ -382,11 +401,6 @@ pub fn index_for_segment_mouse_position(
             }
         }
     }
-    if let Some(first) = layouts.first()
-        && pos.y < first.bounds.top()
-    {
-        return 0;
-    }
     content.len()
 }
 
@@ -394,10 +408,15 @@ pub fn index_for_segment_mouse_position(
 pub fn cursor_screen_pos_in_segments(
     layouts: &[TextSegmentLayout],
     offset: usize,
-    line_height: Pixels,
+    fallback_line_height: Pixels,
 ) -> Option<(Pixels, Pixels)> {
     for seg in layouts {
         if offset >= seg.range.start && offset <= seg.range.end {
+            let line_height = if seg.line_height > px(0.) {
+                seg.line_height
+            } else {
+                fallback_line_height
+            };
             let mut cur_y = seg.bounds.top();
             let mut byte_acc = seg.range.start;
             for line in seg.lines.iter() {
@@ -409,7 +428,7 @@ pub fn cursor_screen_pos_in_segments(
                         .unwrap_or_default();
                     return Some((seg.bounds.left() + pt.x, cur_y + pt.y));
                 }
-                cur_y += line.size(line_height).height;
+                cur_y += line.size(line_height).height.max(line_height);
                 byte_acc += line.len() + 1;
             }
             return Some((seg.bounds.left(), seg.bounds.top()));

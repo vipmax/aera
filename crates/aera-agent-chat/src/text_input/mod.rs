@@ -134,6 +134,13 @@ impl PromptInput {
         }
     }
 
+    #[inline]
+    pub(crate) fn effective_line_height(&self) -> Pixels {
+        px(self
+            .inline_line_height
+            .unwrap_or(if self.compact { 18. } else { 20. }))
+    }
+
     pub fn layout_revision(&self) -> u64 {
         self.layout_revision
     }
@@ -559,8 +566,8 @@ impl PromptInput {
         self.move_to(target, cx);
     }
 
-    fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
-        let line_height = window.line_height();
+    fn up(&mut self, _: &Up, _window: &mut Window, cx: &mut Context<Self>) {
+        let line_height = self.effective_line_height();
         let cur = self.core.cursor_offset();
         if let Some((cur_x, cur_y)) =
             cursor_screen_pos_in_segments(&self.segment_layouts, cur, line_height)
@@ -578,8 +585,8 @@ impl PromptInput {
         }
     }
 
-    fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
-        let line_height = window.line_height();
+    fn down(&mut self, _: &Down, _window: &mut Window, cx: &mut Context<Self>) {
+        let line_height = self.effective_line_height();
         let cur = self.core.cursor_offset();
         if let Some((cur_x, cur_y)) =
             cursor_screen_pos_in_segments(&self.segment_layouts, cur, line_height)
@@ -820,7 +827,7 @@ impl PromptInput {
             &self.core.content,
             &self.segment_layouts,
             event.position,
-            window.line_height(),
+            self.effective_line_height(),
         );
         self.core
             .begin_mouse_selection(idx, event.click_count, event.modifiers.shift);
@@ -834,7 +841,7 @@ impl PromptInput {
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.core.is_selecting {
@@ -842,7 +849,7 @@ impl PromptInput {
                 &self.core.content,
                 &self.segment_layouts,
                 event.position,
-                window.line_height(),
+                self.effective_line_height(),
             );
             self.core.drag_mouse_selection(idx);
             cx.notify();
@@ -941,11 +948,15 @@ impl EntityInputHandler for PromptInput {
         &mut self,
         range_utf16: Range<usize>,
         _bounds: Bounds<Pixels>,
-        window: &mut Window,
+        _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.core.range_from_utf16(&range_utf16);
-        let line_height = window.line_height();
+        let line_height = self
+            .segment_layouts
+            .first()
+            .filter(|s| s.line_height > px(0.))
+            .map_or_else(|| self.effective_line_height(), |s| s.line_height);
         let (x, y) =
             cursor_screen_pos_in_segments(&self.segment_layouts, range.start, line_height)?;
         Some(Bounds::new(point(x, y), size(px(2.), line_height)))
@@ -954,14 +965,14 @@ impl EntityInputHandler for PromptInput {
     fn character_index_for_point(
         &mut self,
         point: gpui::Point<Pixels>,
-        window: &mut Window,
+        _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let offset = index_for_segment_mouse_position(
             &self.core.content,
             &self.segment_layouts,
             point,
-            window.line_height(),
+            self.effective_line_height(),
         );
         Some(self.core.offset_to_utf16(offset))
     }
@@ -974,6 +985,7 @@ impl Render for PromptInput {
         let is_empty = self.core.content.is_empty();
         let avail_w = self.avail_image_width();
         let viewport_width = Rc::clone(&self.viewport_width);
+        let line_height = self.effective_line_height();
         let mut children: Vec<gpui::AnyElement> = Vec::new();
         let mut text_slot = 0usize;
 
@@ -1129,6 +1141,8 @@ impl Render for PromptInput {
             }
         }
 
+        self.segment_layouts.truncate(text_slot);
+
         div()
             .id("prompt-input")
             .relative()
@@ -1199,11 +1213,7 @@ impl Render for PromptInput {
             } else {
                 13.5
             }))
-            .line_height(px(self.inline_line_height.unwrap_or(if self.compact {
-                18.
-            } else {
-                20.
-            })))
+            .line_height(line_height)
             .flex()
             .flex_col()
             .gap(px(if self.inline_line_height.is_some() {

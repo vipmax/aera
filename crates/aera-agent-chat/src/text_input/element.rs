@@ -90,6 +90,7 @@ impl Element for TextSegmentElement {
 
         let seg_range = self.byte_range.clone();
         let lines = Arc::clone(&prepaint.lines);
+        let line_height = prepaint.line_height;
         let slot = self.segment_slot;
         self.input.update(cx, |inp, _| {
             while inp.segment_layouts.len() <= slot {
@@ -97,12 +98,14 @@ impl Element for TextSegmentElement {
                     range: 0..0,
                     lines: Arc::new(Vec::new()),
                     bounds: Bounds::default(),
+                    line_height,
                 });
             }
             inp.segment_layouts[slot] = TextSegmentLayout {
                 range: seg_range,
                 lines,
                 bounds,
+                line_height,
             };
         });
 
