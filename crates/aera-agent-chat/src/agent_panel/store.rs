@@ -690,6 +690,14 @@ impl AgentSessionStore {
             )
         };
 
+        let has_changes = message_count != sess.last_persisted_count
+            || metadata_rev != sess.last_persisted_revision;
+        let updated_at = if has_changes {
+            unix_now_secs()
+        } else {
+            sess.updated_at
+        };
+
         let mut record = SavedAgentSession {
             id: persistent_id.clone(),
             agent_id,
@@ -701,9 +709,10 @@ impl AgentSessionStore {
             prompt_count,
             items_json,
             created_at: sess.created_at,
-            updated_at: unix_now_secs(),
+            updated_at,
         };
 
+        self.sessions[ix].updated_at = updated_at;
         self.sessions[ix].last_persisted_count = message_count;
         self.sessions[ix].last_persisted_revision = metadata_rev;
         if let Some(cb) = &self.session_persistence {
@@ -718,23 +727,32 @@ impl AgentSessionStore {
             || project_cwds.iter().any(|c| c == &record.cwd)
         {
             self.saved_sessions.retain(|s| s.id != record.id);
-            self.saved_sessions.insert(0, record);
+            let insert_ix = self
+                .saved_sessions
+                .iter()
+                .position(|s| s.updated_at <= record.updated_at)
+                .unwrap_or(self.saved_sessions.len());
+            self.saved_sessions.insert(insert_ix, record);
         }
+    }
+
+    fn is_session_dirty(sess: &AgentSession, cx: &Context<Self>) -> bool {
+        if sess.persistent_id.is_none() {
+            return false;
+        }
+        let model = &sess.chat.read(cx).model;
+        let count = model.items.iter().filter(|item| !item.is_loading()).count();
+        count > 0
+            && (count != sess.last_persisted_count
+                || model.metadata_revision != sess.last_persisted_revision)
     }
 
     pub fn persist_pending_sessions(&mut self, cx: &mut Context<Self>) {
         let dirty_ids: Vec<usize> = self
             .sessions
             .iter()
-            .filter_map(|s| {
-                let model = &s.chat.read(cx).model;
-                let count = model.items.iter().filter(|item| !item.is_loading()).count();
-                (s.persistent_id.is_some()
-                    && count > 0
-                    && (count != s.last_persisted_count
-                        || model.metadata_revision != s.last_persisted_revision))
-                    .then_some(s.id)
-            })
+            .filter(|s| Self::is_session_dirty(s, cx))
+            .map(|s| s.id)
             .collect();
         for id in dirty_ids {
             self.persist_session_by_id(id, cx);
@@ -1444,7 +1462,13 @@ impl AgentSessionStore {
 
     /// Stops and removes a running session by id.
     pub fn close_session(&mut self, id: usize, cx: &mut Context<Self>) {
-        self.persist_session_by_id(id, cx);
+        if self
+            .sessions
+            .iter()
+            .any(|s| s.id == id && Self::is_session_dirty(s, cx))
+        {
+            self.persist_session_by_id(id, cx);
+        }
         if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
             let chat = session.chat.clone();
             chat.update(cx, |view, _| view.shutdown());

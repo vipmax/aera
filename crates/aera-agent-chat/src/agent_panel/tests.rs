@@ -686,3 +686,184 @@ fn store_external_image_viewer_propagates_and_forwards_requests(cx: &mut TestApp
     assert_eq!(captured.len(), 1);
     assert_eq!((captured[0].width, captured[0].height), (640, 480));
 }
+
+#[gpui::test]
+fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    cx.update(crate::init);
+
+    let mut older_model = crate::model::ChatSessionModel::default();
+    let _ = older_model.begin_user_and_agent_turn("older prompt");
+    let _ = older_model.finish_acp_turn("end_turn");
+    let older_json = older_model.serialize_items();
+    let older_msg_count = older_model
+        .items
+        .iter()
+        .filter(|item| !item.is_loading())
+        .count();
+
+    let mut newer_model = crate::model::ChatSessionModel::default();
+    let _ = newer_model.begin_user_and_agent_turn("newer prompt");
+    let _ = newer_model.finish_acp_turn("end_turn");
+    let newer_json = newer_model.serialize_items();
+    let newer_msg_count = newer_model
+        .items
+        .iter()
+        .filter(|item| !item.is_loading())
+        .count();
+
+    let saved_store = Arc::new(Mutex::new(vec![
+        SavedAgentSession {
+            id: "newer-id".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock Agent".to_string(),
+            profile: "Default".to_string(),
+            cwd: String::new(),
+            title: "newer prompt".to_string(),
+            message_count: newer_msg_count,
+            prompt_count: 1,
+            items_json: newer_json,
+            created_at: 2000,
+            updated_at: 2000,
+        },
+        SavedAgentSession {
+            id: "older-id".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock Agent".to_string(),
+            profile: "Default".to_string(),
+            cwd: String::new(),
+            title: "older prompt".to_string(),
+            message_count: older_msg_count,
+            prompt_count: 1,
+            items_json: older_json,
+            created_at: 1000,
+            updated_at: 1000,
+        },
+    ]));
+    let save_calls = Arc::new(AtomicUsize::new(0));
+    let saved_for_load = Arc::clone(&saved_store);
+    let saved_for_items = Arc::clone(&saved_store);
+    let saved_for_search = Arc::clone(&saved_store);
+    let saved_for_save = Arc::clone(&saved_store);
+    let save_calls_ref = Arc::clone(&save_calls);
+    let saved_for_delete = Arc::clone(&saved_store);
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.set_session_persistence(
+            SessionPersistenceCallbacks {
+                load: Arc::new(move |_| {
+                    saved_for_load
+                        .lock()
+                        .expect("load")
+                        .iter()
+                        .map(|rec| {
+                            let mut meta = rec.clone();
+                            meta.items_json = String::new();
+                            meta
+                        })
+                        .collect()
+                }),
+                load_items: Arc::new(move |id| {
+                    saved_for_items
+                        .lock()
+                        .expect("load_items")
+                        .iter()
+                        .find(|x| x.id == id)
+                        .map(|x| x.items_json.clone())
+                }),
+                search_snippets: Arc::new(move |_, _| Vec::new()),
+                save: Arc::new(move |rec| {
+                    save_calls_ref.fetch_add(1, Ordering::Relaxed);
+                    let mut guard = saved_for_save.lock().expect("save");
+                    guard.retain(|x| x.id != rec.id);
+                    guard.push(rec.clone());
+                    guard.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+                }),
+                delete: Arc::new(move |id| {
+                    saved_for_delete
+                        .lock()
+                        .expect("delete")
+                        .retain(|x| x.id != id);
+                }),
+            },
+            cx,
+        );
+        let _ = &saved_for_search;
+        s
+    });
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    window.update(|window, cx| {
+        let older_saved = store.read(cx).saved_sessions()[1].clone();
+        assert_eq!(older_saved.id, "older-id");
+        let restored_id = store.update(cx, |store, cx| {
+            store.restore_saved_session(&older_saved, window, cx)
+        });
+
+        // Direct persist_session_by_id on an unchanged restored session must also keep
+        // `updated_at` and list ordering intact.
+        store.update(cx, |store, cx| {
+            store.persist_session_by_id(restored_id, cx);
+        });
+        let ids_after_noop_persist: Vec<&str> = store
+            .read(cx)
+            .saved_sessions()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids_after_noop_persist, vec!["newer-id", "older-id"]);
+        assert_eq!(store.read(cx).saved_sessions()[1].updated_at, 1000);
+
+        let saves_before_close = save_calls.load(Ordering::Relaxed);
+        panel.update(cx, |panel, cx| {
+            panel.handle_close_running_session_click(restored_id, cx);
+            panel.handle_close_running_session_click(restored_id, cx);
+        });
+        assert_eq!(
+            save_calls.load(Ordering::Relaxed),
+            saves_before_close,
+            "closing an unchanged session must not re-persist or bump updated_at"
+        );
+        let ids_after_close: Vec<&str> = store
+            .read(cx)
+            .saved_sessions()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids_after_close, vec!["newer-id", "older-id"]);
+        assert_eq!(store.read(cx).saved_sessions()[1].updated_at, 1000);
+
+        // When a restored older session actually gets new activity and closes, it DOES
+        // persist and legitimately moves to the top.
+        let older_saved = store.read(cx).saved_sessions()[1].clone();
+        let active_id = store.update(cx, |store, cx| {
+            store.restore_saved_session(&older_saved, window, cx)
+        });
+        let chat = store
+            .read(cx)
+            .get(active_id)
+            .expect("restored")
+            .chat
+            .clone();
+        chat.update(cx, |chat, cx| {
+            chat.input_state
+                .update(cx, |input, cx| input.set_value("new follow-up", cx));
+            chat.submit_input(cx);
+            chat.cancel_turn(cx);
+        });
+        panel.update(cx, |panel, cx| {
+            panel.close_session(active_id, cx);
+        });
+        let ids_after_dirty_close: Vec<&str> = store
+            .read(cx)
+            .saved_sessions()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids_after_dirty_close, vec!["older-id", "newer-id"]);
+        assert!(store.read(cx).saved_sessions()[0].updated_at > 2000);
+    });
+}

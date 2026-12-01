@@ -215,8 +215,10 @@ impl ChatView {
                         let _ = self.model.take_pending_snapshot_ops();
                         self.model.restore_tool_diffs(&saved_diffs);
                         self.model.restore_user_images(&saved_user_images);
+                        let prev_rev = self.model.metadata_revision;
                         self.model.restore_user_checkpoints(&saved_checkpoints);
                         self.model.restore_edited_files(&saved_edited_files);
+                        self.model.metadata_revision = prev_rev;
                         let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
                         if !saved_draft_keys.is_empty()
                             || self
