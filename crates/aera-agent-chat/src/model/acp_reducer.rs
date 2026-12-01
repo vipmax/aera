@@ -21,23 +21,7 @@ impl ChatSessionModel {
     }
 
     pub fn is_tool_group_active(&self, group_id: i32) -> bool {
-        if !self.is_streaming {
-            return false;
-        }
-        if self.active_group_id == Some(group_id) {
-            return true;
-        }
-        if let Some(children) = self.collapsed_groups.get(&group_id) {
-            return children.iter().any(|c| {
-                c.as_tool_call()
-                    .is_some_and(|t| t.status == ToolStatus::InProgress)
-            });
-        }
-        self.items.iter().any(|c| {
-            c.group_id == group_id
-                && c.as_tool_call()
-                    .is_some_and(|t| t.status == ToolStatus::InProgress)
-        })
+        self.is_streaming && self.active_group_id == Some(group_id)
     }
 
     pub fn turn_has_tool_calls(&self, turn_id: i32) -> bool {
