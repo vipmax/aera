@@ -31,6 +31,7 @@ mod ui_tests;
 
 use gpui::App;
 
+pub use acp_client::{AgentSystemPromptConfig, AgentSystemPromptMode};
 pub use agent_panel::{
     AgentPanel, AgentSessionStore, SavedAgentSession, SessionPersistenceCallbacks, WorktreeOption,
 };

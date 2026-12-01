@@ -1,17 +1,6 @@
 use super::*;
 
 impl AeraApp {
-    pub(super) fn settings_panel_slot(&self) -> Option<PanelId> {
-        PanelId::ALL
-            .into_iter()
-            .find(|&id| self.workspace.panel(id).content == Some(PanelContent::Settings))
-    }
-
-    pub(super) fn is_settings_panel_visible(&self) -> bool {
-        self.settings_panel_slot()
-            .is_some_and(|id| self.workspace.panel(id).visible)
-    }
-
     pub(super) fn focus_settings_search(
         &self,
         window: Option<&mut Window>,
@@ -25,88 +14,28 @@ impl AeraApp {
         }
     }
 
-    pub(super) fn open_or_focus_settings_panel(
+    pub(crate) fn toggle_settings_popup(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = self.settings_panel_slot() {
-            if !self.workspace.panel(id).visible {
-                self.workspace.toggle(id);
-                self.workspace.save();
-            }
+        self.project_popover.open = false;
+        self.project_popover.error = None;
+        self.branch_popover.open = false;
+        self.branch_popover.new_worktree_open = false;
+        self.branch_popover.worktree_error = None;
+        self.settings_ui.popup_open = !self.settings_ui.popup_open;
+        if self.settings_ui.popup_open {
             self.focus_settings_search(window, cx);
-            cx.notify();
-            return;
         }
-        self.open_settings_in_best_slot(window, cx);
-    }
-
-    pub(super) fn toggle_settings_panel(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(id) = self.settings_panel_slot() {
-            if self.workspace.panel(id).visible {
-                if let Some((ret_id, prev_content, prev_visible)) =
-                    self.settings_ui.return_state.take()
-                    && ret_id == id
-                {
-                    match prev_content {
-                        Some(prev) => self.select_panel_content(id, prev, cx),
-                        None => self.workspace.clear_content(id),
-                    }
-                    if self.workspace.panel(id).visible != prev_visible {
-                        self.workspace.toggle(id);
-                    }
-                } else {
-                    self.workspace.clear_content(id);
-                }
-                self.workspace.save();
-                cx.notify();
-                return;
-            }
-            self.workspace.toggle(id);
-            self.workspace.save();
-            self.focus_settings_search(window, cx);
-            cx.notify();
-            return;
-        }
-        self.open_settings_in_best_slot(window, cx);
-    }
-
-    pub(super) fn open_settings_in_best_slot(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let slot = PanelId::ALL
-            .into_iter()
-            .filter(|&id| {
-                self.workspace.panel(id).visible && self.workspace.panel(id).content.is_none()
-            })
-            .min_by_key(|id| match id {
-                PanelId::Center => 0,
-                PanelId::Right => 1,
-                PanelId::Left => 2,
-            })
-            .or_else(|| {
-                [PanelId::Center, PanelId::Right, PanelId::Left]
-                    .into_iter()
-                    .find(|&id| self.workspace.panel(id).content.is_none())
-            })
-            .unwrap_or(PanelId::Center);
-
-        let prev_panel = self.workspace.panel(slot);
-        self.settings_ui.return_state = Some((slot, prev_panel.content, prev_panel.visible));
-        self.select_panel_content(slot, PanelContent::Settings, cx);
-        if !self.workspace.panel(slot).visible {
-            self.workspace.toggle(slot);
-        }
-        self.workspace.save();
-        self.focus_settings_search(window, cx);
         cx.notify();
+    }
+
+    pub(crate) fn close_settings_popup(&mut self, cx: &mut Context<Self>) {
+        if self.settings_ui.popup_open {
+            self.settings_ui.popup_open = false;
+            cx.notify();
+        }
     }
 
     pub(crate) fn update_settings(
@@ -163,6 +92,7 @@ impl AeraApp {
         let chat_theme = chat_theme_from(self.theme, mb_theme);
         ChatTheme::set_global(chat_theme.clone(), cx);
         let layout_widths = self.settings.chat_layout_widths();
+        let system_prompt = self.settings.agent_system_prompt_config();
         if let Some(viewer) = &self.image_viewer {
             let theme_for_viewer = chat_theme.clone();
             viewer.update(cx, |v, cx| v.set_theme(theme_for_viewer, cx));
@@ -170,6 +100,7 @@ impl AeraApp {
         self.agent_store.update(cx, |store, cx| {
             store.set_theme(chat_theme, cx);
             store.set_layout_widths(layout_widths, cx);
+            store.set_system_prompt(system_prompt, cx);
         });
 
         let term_theme = terminal_theme_from(self.theme);
@@ -222,6 +153,9 @@ impl AeraApp {
         self.settings_ui.status = None;
         self.settings_ui
             .shell_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.settings_ui
+            .system_prompt_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.agent_store.update(cx, |store, cx| {
             store.set_avatar_size(aera_agent_chat::avatar_settings::DEFAULT_AVATAR_SIZE, cx);
@@ -344,6 +278,10 @@ impl AeraApp {
         self.settings_ui
             .shell_input
             .update(cx, |input, cx| input.set_value(shell, cx));
+        let system_prompt = self.settings.agent_system_prompt.clone();
+        self.settings_ui
+            .system_prompt_input
+            .update(cx, |input, cx| input.set_value(system_prompt, cx));
         if let Some(avatar_size) = bundle.agent_avatar_size {
             self.agent_store.update(cx, |store, cx| {
                 store.set_avatar_size(avatar_size, cx);
@@ -470,6 +408,35 @@ impl AeraApp {
         });
     }
 
+    pub(crate) fn set_agent_system_prompt_mode(
+        &mut self,
+        mode: aera_agent_chat::AgentSystemPromptMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings(cx, |s| s.agent_system_prompt_mode = mode);
+    }
+
+    pub(crate) fn apply_agent_system_prompt_from_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self
+            .settings_ui
+            .system_prompt_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.settings_ui
+            .system_prompt_input
+            .update(cx, |input, cx| input.set_value(raw.clone(), cx));
+        self.update_settings(cx, |s| s.agent_system_prompt = raw);
+    }
+
+    pub(crate) fn clear_agent_system_prompt(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui
+            .system_prompt_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.update_settings(cx, |s| s.agent_system_prompt.clear());
+    }
+
     pub(crate) fn toggle_restore_last_project(&mut self, cx: &mut Context<Self>) {
         self.update_settings(cx, |s| s.restore_last_project = !s.restore_last_project);
     }
@@ -480,7 +447,7 @@ impl AeraApp {
 
     pub(super) fn render_settings_button(&self, cx: &mut Context<Self>) -> IconButton {
         let theme = self.theme;
-        let open = self.is_settings_panel_visible();
+        let open = self.settings_ui.popup_open;
         let color = if open {
             theme.accent
         } else {
@@ -492,10 +459,11 @@ impl AeraApp {
             Icon::Settings,
             color,
             theme,
-            cx.listener(|this, _, window, cx| this.toggle_settings_panel(Some(window), cx)),
+            cx.listener(|this, _, window, cx| this.toggle_settings_popup(Some(window), cx)),
         )
         .icon_size(14.5)
         .frame(22.0, 22.0, 5.0)
+        .tooltip("Settings (⌘,)", theme)
     }
 }
 

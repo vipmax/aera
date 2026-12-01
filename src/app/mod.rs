@@ -270,13 +270,15 @@ impl std::ops::IndexMut<usize> for PanelSlots {
 }
 
 pub(crate) struct SettingsUiState {
+    pub(crate) popup_open: bool,
     pub(crate) search_open: bool,
     pub(crate) search_input: Entity<TextInput>,
     pub(crate) shell_input: Entity<TextInput>,
+    pub(crate) system_prompt_input: Entity<TextInput>,
+    pub(crate) system_prompt_scroll_handle: gpui::ScrollHandle,
     pub(crate) theme_picker_open: bool,
     pub(crate) theme_scroll_handle: gpui::ScrollHandle,
     pub(crate) scroll_handle: gpui::ScrollHandle,
-    pub(crate) return_state: Option<(PanelId, Option<PanelContent>, bool)>,
     pub(crate) status: Option<SettingsStatusMessage>,
 }
 
@@ -520,10 +522,12 @@ impl AeraApp {
         let chat_theme = chat_theme_from(theme, multibuffer_theme.clone());
         ChatTheme::set_global(chat_theme.clone(), cx);
         let layout_widths = settings.chat_layout_widths();
+        let system_prompt = settings.agent_system_prompt_config();
         agent_store.update(cx, |store, cx| {
             store.set_external_image_viewer(true, cx);
             store.set_theme(chat_theme, cx);
             store.set_layout_widths(layout_widths, cx);
+            store.set_system_prompt(system_prompt, cx);
         });
 
         let mut repo_watcher = None;
@@ -652,6 +656,28 @@ impl AeraApp {
         })
         .detach();
 
+        let settings_system_prompt_input = cx.new(|cx| {
+            TextInput::new(
+                "Global instructions for ACP agents... (Shift+Enter for newline)",
+                cx,
+            )
+            .with_compact(true)
+        });
+        if !settings.agent_system_prompt.is_empty() {
+            let initial_prompt = settings.agent_system_prompt.clone();
+            settings_system_prompt_input
+                .update(cx, |input, cx| input.set_value(initial_prompt, cx));
+        }
+        cx.observe(&settings_system_prompt_input, |_, _, cx| cx.notify())
+            .detach();
+        cx.subscribe(
+            &settings_system_prompt_input,
+            |this, _, _: &SubmitPrompt, cx| {
+                this.apply_agent_system_prompt_from_input(cx);
+            },
+        )
+        .detach();
+
         let db_for_bounds = db.clone();
         let window_bounds_sub = cx.observe_window_bounds(window, move |this, window, cx| {
             if window.is_fullscreen() || !this.settings.remember_window_bounds {
@@ -686,13 +712,15 @@ impl AeraApp {
             theme,
             settings,
             settings_ui: SettingsUiState {
+                popup_open: false,
                 search_open: false,
                 search_input: settings_search_input,
                 shell_input: settings_shell_input,
+                system_prompt_input: settings_system_prompt_input,
+                system_prompt_scroll_handle: gpui::ScrollHandle::new(),
                 theme_picker_open: false,
                 theme_scroll_handle: gpui::ScrollHandle::new(),
                 scroll_handle: gpui::ScrollHandle::new(),
-                return_state: None,
                 status: None,
             },
             agent_store,
@@ -846,13 +874,15 @@ impl AeraApp {
             theme,
             settings,
             settings_ui: SettingsUiState {
+                popup_open: false,
                 search_open: false,
                 search_input: cx.new(|cx| TextInput::new("Search settings...", cx)),
                 shell_input: cx.new(|cx| TextInput::new("Shell...", cx)),
+                system_prompt_input: cx.new(|cx| TextInput::new("System prompt...", cx)),
+                system_prompt_scroll_handle: gpui::ScrollHandle::new(),
                 theme_picker_open: false,
                 theme_scroll_handle: gpui::ScrollHandle::new(),
                 scroll_handle: gpui::ScrollHandle::new(),
-                return_state: None,
                 status: None,
             },
             agent_store,
@@ -927,14 +957,6 @@ impl AeraApp {
     fn handle_panel_event(&mut self, event: PanelEvent, cx: &mut Context<Self>) {
         match event {
             PanelEvent::SelectContent { panel, content } => {
-                if content != PanelContent::Settings
-                    && self
-                        .settings_ui
-                        .return_state
-                        .is_some_and(|(id, _, _)| id == panel)
-                {
-                    self.settings_ui.return_state = None;
-                }
                 if content != PanelContent::Editor {
                     self.slots[panel].clear_markdown_preview();
                     if self.last_focused_editor_panel == Some(panel) {
@@ -945,13 +967,6 @@ impl AeraApp {
                 self.workspace.save();
             }
             PanelEvent::ClearContent(panel) => {
-                if self
-                    .settings_ui
-                    .return_state
-                    .is_some_and(|(id, _, _)| id == panel)
-                {
-                    self.settings_ui.return_state = None;
-                }
                 self.slots[panel].clear_markdown_preview();
                 if self.last_focused_editor_panel == Some(panel) {
                     self.last_focused_editor_panel = None;
@@ -1196,6 +1211,41 @@ impl Render for AeraApp {
                             window.focus(&this.focus_handle, cx);
                         }
                         cx.stop_propagation();
+                    } else if this.settings_ui.popup_open {
+                        let search_focused = this.settings_ui.search_open
+                            && this
+                                .settings_ui
+                                .search_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(window);
+                        if search_focused {
+                            if this.settings_ui.search_input.read(cx).value().is_empty() {
+                                this.toggle_settings_search(window, cx);
+                                window.focus(&this.focus_handle, cx);
+                            } else {
+                                this.clear_settings_search(Some(window), cx);
+                            }
+                        } else {
+                            let had_focus = search_focused
+                                || this
+                                    .settings_ui
+                                    .shell_input
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .is_focused(window)
+                                || this
+                                    .settings_ui
+                                    .system_prompt_input
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .is_focused(window);
+                            this.close_settings_popup(cx);
+                            if had_focus {
+                                window.focus(&this.focus_handle, cx);
+                            }
+                        }
+                        cx.stop_propagation();
                     } else if this.file_context_menu.is_some() {
                         this.close_file_context_menu(cx);
                         cx.stop_propagation();
@@ -1270,7 +1320,7 @@ impl Render for AeraApp {
                 this.toggle_global_search(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.open_or_focus_settings_panel(Some(window), cx);
+                this.toggle_settings_popup(Some(window), cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleMarkdownPreview, window, cx| {
                 this.toggle_markdown_preview(Some(window), cx);
@@ -1298,6 +1348,14 @@ impl Render for AeraApp {
             })
             .when(self.branch_popover.open, |root| {
                 root.child(self.render_branch_popover(toolbar_left_inset, cx))
+            })
+            .when(self.settings_ui.popup_open, |root| {
+                root.child(self.render_settings_popup(
+                    toolbar_left_inset,
+                    TOOLBAR_HEIGHT,
+                    window,
+                    cx,
+                ))
             })
             .when_some(popover_element, gpui::ParentElement::child)
             .when_some(context_menu_element, gpui::ParentElement::child)

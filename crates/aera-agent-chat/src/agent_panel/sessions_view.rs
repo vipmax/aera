@@ -75,7 +75,10 @@ impl AgentPanel {
             all_saved
                 .iter()
                 .filter_map(|item| {
-                    let meta_match = item.title.to_lowercase().contains(&query)
+                    let display_title = crate::model::clean_saved_session_title(&item.title);
+                    let meta_match = display_title
+                        .as_deref()
+                        .is_some_and(|t| t.to_lowercase().contains(&query))
                         || item.agent_name.to_lowercase().contains(&query)
                         || item.profile.to_lowercase().contains(&query)
                         || item.id.to_lowercase().contains(&query);
@@ -215,7 +218,12 @@ impl AgentPanel {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
                                     .truncate()
-                                    .child(item.title),
+                                    .child(
+                                        crate::model::clean_saved_session_title(&item.title)
+                                            .unwrap_or_else(|| {
+                                                format!("{} · {short_id}", item.agent_name)
+                                            }),
+                                    ),
                             )
                             .when_some(snippet, |d, snip| {
                                 d.child(

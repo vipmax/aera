@@ -4,7 +4,8 @@ use super::{
     PromptPart, SessionNotification, SessionUpdate, ToolCallStatus, ToolDiff, apply_snapshot_diff,
     apply_tool_update_fields, encode_base64, extract_full_path, extract_text_from_block,
     extract_tool_diffs, format_tool_detail, paths_match_loose, resolve_tool_title,
-    split_markdown_blocks, tool_kind_badge, tool_kind_group_label, tool_status_str,
+    split_markdown_blocks, strip_injected_system_instructions, tool_kind_badge,
+    tool_kind_group_label, tool_status_str,
 };
 
 impl ChatSessionModel {
@@ -688,14 +689,21 @@ impl ChatSessionModel {
         let mut ops = Vec::new();
         match notif.update {
             SessionUpdate::UserMessageChunk(chunk) => {
-                self.finish_active_thought(&mut ops);
-                self.begin_turn(AuthorRole::User);
-                self.clear_active_tool_group();
                 if let ContentBlock::Image(img) = &chunk.content {
+                    self.finish_active_thought(&mut ops);
+                    self.begin_turn(AuthorRole::User);
+                    self.clear_active_tool_group();
                     let item = self.make_image_block(AuthorRole::User, &img.data, &img.mime_type);
                     self.push_block(item, &mut ops);
                 } else {
-                    let text = extract_text_from_block(&chunk.content);
+                    let raw = extract_text_from_block(&chunk.content);
+                    let text = strip_injected_system_instructions(&raw);
+                    if text.trim().is_empty() {
+                        return ops;
+                    }
+                    self.finish_active_thought(&mut ops);
+                    self.begin_turn(AuthorRole::User);
+                    self.clear_active_tool_group();
                     for block in split_markdown_blocks(&text) {
                         let item = self.make_text_block(AuthorRole::User, block);
                         self.push_block(item, &mut ops);

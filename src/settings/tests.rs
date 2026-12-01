@@ -12,6 +12,8 @@ fn defaults_and_clamping_handle_invalid_inputs() {
         history_show_graph: false,
         agent_chat_text_width: Some(120.0),
         agent_chat_tool_width: Some(f32::NAN),
+        agent_system_prompt: "  Be concise.\nUse Rust.  ".to_string(),
+        agent_system_prompt_mode: AgentSystemPromptMode::Override,
         restore_last_project: false,
         remember_window_bounds: true,
     }
@@ -27,6 +29,14 @@ fn defaults_and_clamping_handle_invalid_inputs() {
         Some(aera_agent_chat::MIN_CHAT_CONTENT_WIDTH)
     );
     assert_eq!(bad.agent_chat_tool_width, None);
+    assert_eq!(bad.agent_system_prompt, "Be concise.\nUse Rust.");
+    assert_eq!(
+        bad.agent_system_prompt_config(),
+        Some(AgentSystemPromptConfig {
+            text: "Be concise.\nUse Rust.".to_string(),
+            mode: AgentSystemPromptMode::Override,
+        })
+    );
 }
 
 #[test]
@@ -36,6 +46,12 @@ fn partial_json_deserializes_with_defaults() {
         .clamped();
     assert_eq!(parsed.theme_id, "dracula");
     assert_eq!(parsed.editor_font_size, DEFAULT_FONT_SIZE);
+    assert_eq!(parsed.agent_system_prompt, "");
+    assert_eq!(
+        parsed.agent_system_prompt_mode,
+        AgentSystemPromptMode::Append
+    );
+    assert_eq!(parsed.agent_system_prompt_config(), None);
     assert!(parsed.restore_last_project);
 }
 
@@ -55,6 +71,8 @@ fn saves_and_loads_from_sqlite() {
         history_show_graph: false,
         agent_chat_text_width: Some(680.0),
         agent_chat_tool_width: Some(960.0),
+        agent_system_prompt: "Always write unit tests.".to_string(),
+        agent_system_prompt_mode: AgentSystemPromptMode::Override,
         restore_last_project: false,
         remember_window_bounds: false,
     };
@@ -82,6 +100,10 @@ fn search_filters_by_keywords_and_theme_names() {
     let shell = filter_settings("zsh");
     assert_eq!(shell.len(), 1);
     assert_eq!(shell[0].id, SettingId::TerminalShell);
+
+    let sys_prompt = filter_settings("system prompt");
+    assert_eq!(sys_prompt.len(), 1);
+    assert_eq!(sys_prompt[0].id, SettingId::AgentSystemPrompt);
 
     assert!(filter_settings("zzzz_no_such_setting_xyz").is_empty());
 }
@@ -112,6 +134,8 @@ fn yaml_round_trip_preserves_all_settings() {
         history_show_graph: false,
         agent_chat_text_width: Some(740.0),
         agent_chat_tool_width: None,
+        agent_system_prompt: "Line 1\nLine 2".to_string(),
+        agent_system_prompt_mode: AgentSystemPromptMode::Override,
         restore_last_project: false,
         remember_window_bounds: true,
     };
@@ -156,6 +180,30 @@ fn yaml_import_rejects_invalid_syntax_unknown_theme_and_empty_input() {
     assert!(AppSettings::from_yaml("editor_font_size: abc\n").is_err());
     assert!(AppSettings::from_yaml("history_show_graph: maybe\n").is_err());
     assert!(AppSettings::from_yaml("terminal_default_mode: weird\n").is_err());
+    assert!(AppSettings::from_yaml("agent_system_prompt_mode: replace\n").is_err());
+}
+
+#[test]
+fn yaml_import_parses_agent_system_prompt_and_mode() {
+    let yaml = "agent_system_prompt: \"  Follow AGENTS.md\\nKeep diffs minimal  \"\nagent_system_prompt_mode: override\n";
+    let parsed = AppSettings::from_yaml(yaml).expect("parse system prompt yaml");
+    assert_eq!(
+        parsed.settings.agent_system_prompt,
+        "Follow AGENTS.md\nKeep diffs minimal"
+    );
+    assert_eq!(
+        parsed.settings.agent_system_prompt_mode,
+        AgentSystemPromptMode::Override
+    );
+
+    let cleared =
+        AppSettings::from_yaml("agent_system_prompt: null\nagent_system_prompt_mode: append\n")
+            .expect("parse null system prompt");
+    assert_eq!(cleared.settings.agent_system_prompt, "");
+    assert_eq!(
+        cleared.settings.agent_system_prompt_mode,
+        AgentSystemPromptMode::Append
+    );
 }
 
 #[test]

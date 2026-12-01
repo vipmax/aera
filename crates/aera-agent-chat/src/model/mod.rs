@@ -744,6 +744,44 @@ fn snippet_from_text(text: &str, query_lower: &str) -> Option<String> {
 
 pub use aera_text::{decode_base64, encode_base64};
 
+const SYSTEM_INSTRUCTIONS_OPEN: &str = "<system-instructions>";
+const SYSTEM_INSTRUCTIONS_CLOSE: &str = "</system-instructions>";
+
+/// Strips leading `<system-instructions>...</system-instructions>` blocks injected
+/// as an ACP fallback when an agent does not support native system prompts.
+pub(crate) fn strip_injected_system_instructions(text: &str) -> String {
+    let mut rest = text;
+    let mut stripped_any = false;
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(after_open) = trimmed.strip_prefix(SYSTEM_INSTRUCTIONS_OPEN)
+            && let Some(close_idx) = after_open.find(SYSTEM_INSTRUCTIONS_CLOSE)
+        {
+            rest = &after_open[close_idx + SYSTEM_INSTRUCTIONS_CLOSE.len()..];
+            stripped_any = true;
+            continue;
+        }
+        break;
+    }
+    if stripped_any {
+        rest.trim_start().to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Sanitizes a persisted session title, dropping leading `<system-instructions>`
+/// blocks (including truncated unclosed tags from legacy DB entries).
+pub(crate) fn clean_saved_session_title(raw_title: &str) -> Option<String> {
+    let stripped = strip_injected_system_instructions(raw_title);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() || trimmed.starts_with(SYSTEM_INSTRUCTIONS_OPEN) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn image_format_from_mime_and_bytes(mime_type: &str, bytes: &[u8]) -> gpui::ImageFormat {
     let mime_base = mime_type
         .split(';')

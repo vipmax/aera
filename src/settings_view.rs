@@ -1,9 +1,10 @@
-//! Settings panel UI: live search, theme picker, typography, terminal, history, agent & workspace controls.
+//! Settings UI: live search, theme picker, typography, terminal, history, agent & workspace controls.
 
+use aera_agent_chat::AgentSystemPromptMode;
 use gpui::{
-    AnyElement, Context, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Rgba, SharedString, StatefulInteractiveElement as _, Styled, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, Context, CursorStyle, Div, Focusable as _, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Rgba, SharedString, StatefulInteractiveElement as _,
+    Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::app::{AeraApp, OverlayScrollbar};
@@ -16,6 +17,8 @@ use crate::settings::{
 };
 use crate::theme::Theme;
 use crate::widgets::IconButton;
+
+const SETTINGS_POPUP_SCOPE_ID: usize = 99;
 
 impl AeraApp {
     pub(crate) fn render_settings_header_extra(
@@ -70,132 +73,269 @@ impl AeraApp {
             })
     }
 
+    pub(crate) fn render_settings_popup(
+        &self,
+        left_inset: f32,
+        toolbar_height: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let scope_id = SETTINGS_POPUP_SCOPE_ID;
+        let border_color = theme.gutter_foreground.alpha(0.24);
+        let is_default = self.settings == AppSettings::default();
+        let query = self.settings_ui.search_input.read(cx).value().to_string();
+        let trimmed_query = query.trim();
+        let filtered = filter_settings(trimmed_query);
+
+        let raw_width = f32::from(window.viewport_size().width);
+        let raw_height = f32::from(window.viewport_size().height);
+        let viewport_width = if raw_width.is_finite() {
+            raw_width.max(320.0)
+        } else {
+            1280.0
+        };
+        let viewport_height = if raw_height.is_finite() {
+            raw_height.max(240.0)
+        } else {
+            800.0
+        };
+        let popup_w = (viewport_width - 24.0).clamp(280.0, 460.0);
+        let max_left = (viewport_width - popup_w - 12.0).max(8.0);
+        let popup_left = (left_inset + 62.0).clamp(8.0, max_left);
+        let search_open = self.settings_ui.search_open;
+        let search_color = if search_open {
+            theme.accent
+        } else {
+            theme.gutter_foreground
+        };
+        let scroll_max_h =
+            (viewport_height - toolbar_height - if search_open { 132.0 } else { 96.0 })
+                .clamp(160.0, 560.0);
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(render_icon(Icon::Settings, 13.0, theme.accent))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.gutter_foreground)
+                            .child("SETTINGS"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        IconButton::new(
+                            ("settings-search", scope_id),
+                            Icon::Search,
+                            search_color,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_settings_search(window, cx);
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0)
+                        .tooltip("Search settings", theme),
+                    )
+                    .when(!is_default, |row| {
+                        row.child(
+                            IconButton::new(
+                                ("settings-reset-all", scope_id),
+                                Icon::Reset,
+                                theme.gutter_foreground,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.reset_all_settings(cx);
+                                }),
+                            )
+                            .icon_size(13.0)
+                            .frame(22.0, 22.0, 5.0)
+                            .tooltip("Reset all settings", theme),
+                        )
+                    })
+                    .child(
+                        IconButton::new(
+                            ("settings-popup-close", scope_id),
+                            Icon::Close,
+                            theme.fold_placeholder_foreground,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_settings_popup(cx);
+                            }),
+                        )
+                        .icon_size(12.0)
+                        .frame(22.0, 22.0, 5.0)
+                        .tooltip("Close (Esc)", theme),
+                    ),
+            );
+
+        let search_bar = search_open.then(|| {
+            div()
+                .w_full()
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(7.0))
+                .bg(theme.row_alt_bg())
+                .border_1()
+                .border_color(border_color)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(render_icon(Icon::Search, 12.0, theme.gutter_foreground))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.settings_ui.search_input.clone()),
+                )
+                .child(
+                    IconButton::new(
+                        ("settings-search-close", scope_id),
+                        Icon::Close,
+                        theme.fold_placeholder_foreground,
+                        theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.toggle_settings_search(window, cx);
+                        }),
+                    )
+                    .icon_size(11.0)
+                    .frame(18.0, 18.0, 4.0)
+                    .tooltip("Close search", theme),
+                )
+        });
+
+        let status_banner = self.render_settings_status_banner(scope_id, cx);
+
+        let body: AnyElement = if filtered.is_empty() {
+            self.render_settings_empty_state(scope_id, trimmed_query, cx)
+        } else {
+            let list = self
+                .render_settings_list(scope_id, &filtered, trimmed_query, cx)
+                .py_0p5();
+            div()
+                .relative()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(("settings-scroll", scope_id))
+                        .w_full()
+                        .max_h(px(scroll_max_h))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.settings_ui.scroll_handle)
+                        .child(list),
+                )
+                .child(OverlayScrollbar::scroll(
+                    ("settings-scrollbar", scope_id),
+                    self.settings_ui.scroll_handle.clone(),
+                    theme.foreground.alpha(0.30).into(),
+                ))
+                .into_any_element()
+        };
+
+        div()
+            .id("settings-popup-backdrop")
+            .absolute()
+            .top(px(toolbar_height))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_settings_popup(cx)),
+            )
+            .child(
+                div()
+                    .id("settings-popup-card")
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(popup_left))
+                    .w(px(popup_w))
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(theme.panel_header_bg())
+                    .border_1()
+                    .border_color(border_color)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(header)
+                    .when_some(search_bar, gpui::ParentElement::child)
+                    .when_some(status_banner, gpui::ParentElement::child)
+                    .child(body),
+            )
+    }
+
     pub(crate) fn render_settings_panel(
         &self,
         panel_id: PanelId,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
-        let border_color = theme.gutter_foreground.alpha(0.22);
+        let scope_id = panel_id.index();
         let query = self.settings_ui.search_input.read(cx).value().to_string();
         let trimmed_query = query.trim();
         let filtered = filter_settings(trimmed_query);
 
         let search_bar = self.settings_ui.search_open.then(|| {
-            div()
-                .w_full()
-                .px_2()
-                .py_1p5()
-                .border_b_1()
-                .border_color(border_color)
-                .child(
-                    div()
-                        .w_full()
-                        .min_h(px(28.0))
-                        .px_2()
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(theme.row_alt_bg())
-                        .border_1()
-                        .border_color(border_color)
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(render_icon(Icon::Search, 12.0, theme.gutter_foreground))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.settings_ui.search_input.clone()),
+            div().w_full().px_2().py_1p5().child(
+                div()
+                    .w_full()
+                    .min_h(px(28.0))
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(theme.row_alt_bg())
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(render_icon(Icon::Search, 12.0, theme.gutter_foreground))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.settings_ui.search_input.clone()),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("settings-search-close", scope_id),
+                            Icon::Close,
+                            theme.fold_placeholder_foreground,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_settings_search(window, cx);
+                            }),
                         )
-                        .child(
-                            IconButton::new(
-                                ("settings-search-close", panel_id.index()),
-                                Icon::Close,
-                                theme.fold_placeholder_foreground,
-                                theme,
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_settings_search(window, cx);
-                                }),
-                            )
-                            .icon_size(11.0)
-                            .frame(18.0, 18.0, 4.0),
-                        ),
-                )
+                        .icon_size(11.0)
+                        .frame(18.0, 18.0, 4.0),
+                    ),
+            )
         });
 
         let content_body: AnyElement = if filtered.is_empty() {
-            div()
-                .flex_1()
-                .w_full()
-                .px_4()
-                .py_8()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2p5()
-                .child(render_icon(
-                    Icon::Search,
-                    24.0,
-                    theme.gutter_foreground.alpha(0.6),
-                ))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.gutter_foreground)
-                        .text_center()
-                        .child(format!("No settings match \"{trimmed_query}\"")),
-                )
-                .child(
-                    div()
-                        .id(("settings-empty-clear", panel_id.index()))
-                        .px_3()
-                        .py_1()
-                        .rounded(px(6.0))
-                        .bg(theme.button_bg())
-                        .border_1()
-                        .border_color(theme.card_border())
-                        .cursor(CursorStyle::PointingHand)
-                        .hover(|s| s.bg(theme.button_hover_bg()))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.clear_settings_search(Some(window), cx);
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .child("Clear search"),
-                        ),
-                )
-                .into_any_element()
+            self.render_settings_empty_state(scope_id, trimmed_query, cx)
         } else {
-            let mut list = div().w_full().px_2p5().py_2p5().flex().flex_col().gap_3();
-
-            for category in SettingCategory::ALL {
-                let items: Vec<&SettingDescriptor> = filtered
-                    .iter()
-                    .copied()
-                    .filter(|d| d.category == category)
-                    .collect();
-                if items.is_empty() {
-                    continue;
-                }
-                let mut section = div().w_full().flex().flex_col().gap_1p5().child(
-                    div()
-                        .px_1()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.gutter_foreground)
-                        .child(category.label().to_ascii_uppercase()),
-                );
-                for desc in items {
-                    section =
-                        section.child(self.render_setting_card(panel_id, desc, trimmed_query, cx));
-                }
-                list = list.child(section);
-            }
+            let list = self
+                .render_settings_list(scope_id, &filtered, trimmed_query, cx)
+                .px_2p5()
+                .py_2p5();
 
             div()
                 .relative()
@@ -205,41 +345,103 @@ impl AeraApp {
                 .overflow_hidden()
                 .child(
                     div()
-                        .id(("settings-scroll", panel_id.index()))
+                        .id(("settings-scroll", scope_id))
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.settings_ui.scroll_handle)
                         .child(list),
                 )
                 .child(OverlayScrollbar::scroll(
-                    ("settings-scrollbar", panel_id.index()),
+                    ("settings-scrollbar", scope_id),
                     self.settings_ui.scroll_handle.clone(),
                     theme.foreground.alpha(0.30).into(),
                 ))
                 .into_any_element()
         };
 
-        let status_banner = self.settings_ui.status.as_ref().map(|status| {
-            let (bg, border, fg) = if status.is_error {
-                (
-                    theme.diff_deleted_background,
-                    theme.diff_deleted_gutter.alpha(0.35),
-                    theme.diff_deleted_gutter,
-                )
+        let status_banner = self.render_settings_status_banner(scope_id, cx);
+
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(theme.panel_bg())
+            .when_some(search_bar, gpui::ParentElement::child)
+            .when_some(status_banner, gpui::ParentElement::child)
+            .child(content_body)
+    }
+
+    fn render_settings_empty_state(
+        &self,
+        scope_id: usize,
+        trimmed_query: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        div()
+            .flex_1()
+            .w_full()
+            .px_4()
+            .py_8()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2p5()
+            .child(render_icon(
+                Icon::Search,
+                24.0,
+                theme.gutter_foreground.alpha(0.6),
+            ))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.gutter_foreground)
+                    .text_center()
+                    .child(format!("No settings match \"{trimmed_query}\"")),
+            )
+            .child(
+                div()
+                    .id(("settings-empty-clear", scope_id))
+                    .px_3()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(theme.button_bg())
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(theme.button_hover_bg()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_settings_search(Some(window), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Clear search"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_status_banner(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let theme = self.theme;
+        self.settings_ui.status.as_ref().map(|status| {
+            let (bg, fg) = if status.is_error {
+                (theme.diff_deleted_background, theme.diff_deleted_gutter)
             } else {
-                (
-                    theme.diff_added_background,
-                    theme.diff_added_gutter.alpha(0.35),
-                    theme.diff_added_gutter,
-                )
+                (theme.diff_added_background, theme.diff_added_gutter)
             };
             div()
                 .w_full()
                 .px_2p5()
                 .py_1p5()
+                .rounded(px(6.0))
                 .bg(bg)
-                .border_b_1()
-                .border_color(border)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -255,7 +457,7 @@ impl AeraApp {
                 )
                 .child(
                     IconButton::new(
-                        ("settings-status-dismiss", panel_id.index()),
+                        ("settings-status-dismiss", scope_id),
                         Icon::Close,
                         fg,
                         theme,
@@ -264,22 +466,49 @@ impl AeraApp {
                     .icon_size(10.0)
                     .frame(16.0, 16.0, 4.0),
                 )
-        });
+        })
+    }
 
-        div()
-            .size_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(theme.panel_bg())
-            .when_some(search_bar, gpui::ParentElement::child)
-            .when_some(status_banner, gpui::ParentElement::child)
-            .child(content_body)
+    fn render_settings_list(
+        &self,
+        scope_id: usize,
+        filtered: &[&'static SettingDescriptor],
+        trimmed_query: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let mut list = div().w_full().flex().flex_col().gap_3();
+
+        for category in SettingCategory::ALL {
+            let items: Vec<&SettingDescriptor> = filtered
+                .iter()
+                .copied()
+                .filter(|d| d.category == category)
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+            let mut section = div().w_full().flex().flex_col().gap_1p5().child(
+                div()
+                    .px_1()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.gutter_foreground)
+                    .child(category.label().to_ascii_uppercase()),
+            );
+            for desc in items {
+                section =
+                    section.child(self.render_setting_card(scope_id, desc, trimmed_query, cx));
+            }
+            list = list.child(section);
+        }
+
+        list
     }
 
     fn render_setting_card(
         &self,
-        panel_id: PanelId,
+        scope_id: usize,
         desc: &SettingDescriptor,
         query: &str,
         cx: &mut Context<Self>,
@@ -290,8 +519,6 @@ impl AeraApp {
             .p_2p5()
             .rounded(px(8.0))
             .bg(theme.card_bg())
-            .border_1()
-            .border_color(theme.card_border())
             .flex()
             .flex_col()
             .gap_2();
@@ -320,14 +547,14 @@ impl AeraApp {
         match desc.id {
             SettingId::Theme => card
                 .child(header)
-                .child(self.render_theme_setting(panel_id, query, cx))
+                .child(self.render_theme_setting(scope_id, query, cx))
                 .into_any_element(),
 
             SettingId::EditorFontSize => self
                 .render_stepper_card(
                     card,
                     header,
-                    ("editor-font-size", panel_id.index()),
+                    ("editor-font-size", scope_id),
                     format!("{:.0} px", self.settings.editor_font_size),
                     self.settings.editor_font_size > MIN_FONT_SIZE,
                     self.settings.editor_font_size < MAX_FONT_SIZE,
@@ -345,7 +572,7 @@ impl AeraApp {
                 self.render_stepper_card(
                     card,
                     header,
-                    ("editor-line-height", panel_id.index()),
+                    ("editor-line-height", scope_id),
                     format!("{:.0} px", self.settings.editor_line_height),
                     self.settings.editor_line_height > min_lh,
                     self.settings.editor_line_height < MAX_LINE_HEIGHT,
@@ -363,7 +590,7 @@ impl AeraApp {
                 .render_stepper_card(
                     card,
                     header,
-                    ("terminal-font-size", panel_id.index()),
+                    ("terminal-font-size", scope_id),
                     format!("{:.0} px", self.settings.terminal_font_size),
                     self.settings.terminal_font_size > MIN_FONT_SIZE,
                     self.settings.terminal_font_size < MAX_FONT_SIZE,
@@ -378,12 +605,12 @@ impl AeraApp {
 
             SettingId::TerminalDefaultMode => card
                 .child(header)
-                .child(self.render_terminal_mode_control(panel_id, cx))
+                .child(self.render_terminal_mode_control(scope_id, cx))
                 .into_any_element(),
 
             SettingId::TerminalShell => card
                 .child(header)
-                .child(self.render_terminal_shell_control(panel_id, cx))
+                .child(self.render_terminal_shell_control(scope_id, cx))
                 .into_any_element(),
 
             SettingId::HistoryShowGraph => card
@@ -396,7 +623,7 @@ impl AeraApp {
                         .gap_3()
                         .child(div().flex_1().min_w_0().child(header))
                         .child(self.render_toggle_switch(
-                            ("toggle-history-graph", panel_id.index()),
+                            ("toggle-history-graph", scope_id),
                             self.settings.history_show_graph,
                             cx.listener(|this, _, _, cx| this.toggle_history_show_graph(cx)),
                         )),
@@ -408,7 +635,7 @@ impl AeraApp {
                 self.render_stepper_card(
                     card,
                     header,
-                    ("agent-avatar-size", panel_id.index()),
+                    ("agent-avatar-size", scope_id),
                     format!("{avatar_size:.0} px"),
                     avatar_size > aera_agent_chat::avatar_settings::MIN_AVATAR_SIZE,
                     avatar_size < aera_agent_chat::avatar_settings::MAX_AVATAR_SIZE,
@@ -433,7 +660,7 @@ impl AeraApp {
                 .render_width_card(
                     card,
                     header,
-                    ("agent-chat-text-width", panel_id.index()),
+                    ("agent-chat-text-width", scope_id),
                     self.settings.agent_chat_text_width,
                     cx.listener(|this, _, _, cx| {
                         this.step_agent_chat_text_width(
@@ -455,7 +682,7 @@ impl AeraApp {
                 .render_width_card(
                     card,
                     header,
-                    ("agent-chat-tool-width", panel_id.index()),
+                    ("agent-chat-tool-width", scope_id),
                     self.settings.agent_chat_tool_width,
                     cx.listener(|this, _, _, cx| {
                         this.step_agent_chat_tool_width(
@@ -473,6 +700,11 @@ impl AeraApp {
                 )
                 .into_any_element(),
 
+            SettingId::AgentSystemPrompt => card
+                .child(header)
+                .child(self.render_agent_system_prompt_control(scope_id, cx))
+                .into_any_element(),
+
             SettingId::RestoreLastProject => card
                 .child(
                     div()
@@ -483,7 +715,7 @@ impl AeraApp {
                         .gap_3()
                         .child(div().flex_1().min_w_0().child(header))
                         .child(self.render_toggle_switch(
-                            ("toggle-restore-project", panel_id.index()),
+                            ("toggle-restore-project", scope_id),
                             self.settings.restore_last_project,
                             cx.listener(|this, _, _, cx| this.toggle_restore_last_project(cx)),
                         )),
@@ -500,7 +732,7 @@ impl AeraApp {
                         .gap_3()
                         .child(div().flex_1().min_w_0().child(header))
                         .child(self.render_toggle_switch(
-                            ("toggle-window-bounds", panel_id.index()),
+                            ("toggle-window-bounds", scope_id),
                             self.settings.remember_window_bounds,
                             cx.listener(|this, _, _, cx| this.toggle_remember_window_bounds(cx)),
                         )),
@@ -509,7 +741,7 @@ impl AeraApp {
 
             SettingId::YamlConfig => card
                 .child(header)
-                .child(self.render_yaml_actions(panel_id, cx))
+                .child(self.render_yaml_actions(scope_id, cx))
                 .into_any_element(),
 
             SettingId::KeyboardShortcuts => card
@@ -519,7 +751,7 @@ impl AeraApp {
         }
     }
 
-    fn render_yaml_actions(&self, panel_id: PanelId, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_yaml_actions(&self, scope_id: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         div()
             .w_full()
@@ -529,13 +761,11 @@ impl AeraApp {
             .gap_1p5()
             .child(
                 div()
-                    .id(("settings-card-export-yaml", panel_id.index()))
+                    .id(("settings-card-export-yaml", scope_id))
                     .h(px(26.0))
                     .px_2p5()
                     .rounded(px(6.0))
                     .bg(theme.button_bg())
-                    .border_1()
-                    .border_color(theme.card_border())
                     .flex()
                     .items_center()
                     .cursor(CursorStyle::PointingHand)
@@ -551,13 +781,11 @@ impl AeraApp {
             )
             .child(
                 div()
-                    .id(("settings-card-import-yaml", panel_id.index()))
+                    .id(("settings-card-import-yaml", scope_id))
                     .h(px(26.0))
                     .px_2p5()
                     .rounded(px(6.0))
                     .bg(theme.button_bg())
-                    .border_1()
-                    .border_color(theme.card_border())
                     .flex()
                     .items_center()
                     .cursor(CursorStyle::PointingHand)
@@ -575,7 +803,7 @@ impl AeraApp {
 
     fn render_theme_setting(
         &self,
-        panel_id: PanelId,
+        scope_id: usize,
         query: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -586,14 +814,12 @@ impl AeraApp {
         let expanded = self.settings_ui.theme_picker_open || narrowed_by_search;
 
         let summary_row = div()
-            .id(("settings-theme-toggle", panel_id.index()))
+            .id(("settings-theme-toggle", scope_id))
             .w_full()
             .h(px(32.0))
             .px_2p5()
             .rounded(px(6.0))
             .bg(theme.row_alt_bg())
-            .border_1()
-            .border_color(theme.card_border())
             .flex()
             .items_center()
             .justify_between()
@@ -653,7 +879,7 @@ impl AeraApp {
 
         if expanded {
             let mut list = div()
-                .id(("settings-theme-list", panel_id.index()))
+                .id(("settings-theme-list", scope_id))
                 .w_full()
                 .max_h(px(240.0))
                 .overflow_y_scroll()
@@ -674,9 +900,7 @@ impl AeraApp {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!(
-                            "settings-theme-opt-{}-{}",
-                            panel_id.index(),
-                            candidate_id,
+                            "settings-theme-opt-{scope_id}-{candidate_id}",
                         )))
                         .w_full()
                         .h(px(28.0))
@@ -736,13 +960,11 @@ impl AeraApp {
                     .relative()
                     .w_full()
                     .rounded(px(6.0))
-                    .border_1()
-                    .border_color(theme.card_border())
                     .bg(theme.panel_bg())
                     .overflow_hidden()
                     .child(list)
                     .child(OverlayScrollbar::scroll(
-                        ("settings-theme-scrollbar", panel_id.index()),
+                        ("settings-theme-scrollbar", scope_id),
                         theme_scroll_handle,
                         theme.foreground.alpha(0.30).into(),
                     )),
@@ -799,8 +1021,6 @@ impl AeraApp {
                     .size(px(24.0))
                     .rounded(px(5.0))
                     .bg(theme.button_bg())
-                    .border_1()
-                    .border_color(theme.card_border())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -833,8 +1053,6 @@ impl AeraApp {
                     .size(px(24.0))
                     .rounded(px(5.0))
                     .bg(theme.button_bg())
-                    .border_1()
-                    .border_color(theme.card_border())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -899,12 +1117,6 @@ impl AeraApp {
                     } else {
                         theme.button_bg()
                     })
-                    .border_1()
-                    .border_color(if is_full {
-                        theme.accent.alpha(0.45)
-                    } else {
-                        theme.card_border()
-                    })
                     .flex()
                     .items_center()
                     .cursor(CursorStyle::PointingHand)
@@ -932,8 +1144,6 @@ impl AeraApp {
                     .size(px(24.0))
                     .rounded(px(5.0))
                     .bg(theme.button_bg())
-                    .border_1()
-                    .border_color(theme.card_border())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -966,8 +1176,6 @@ impl AeraApp {
                     .size(px(24.0))
                     .rounded(px(5.0))
                     .bg(theme.button_bg())
-                    .border_1()
-                    .border_color(theme.card_border())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1001,7 +1209,7 @@ impl AeraApp {
 
     fn render_terminal_mode_control(
         &self,
-        panel_id: PanelId,
+        scope_id: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
@@ -1017,15 +1225,13 @@ impl AeraApp {
             .p(px(2.0))
             .rounded(px(6.0))
             .bg(theme.panel_bg())
-            .border_1()
-            .border_color(theme.card_border())
             .gap(px(2.0));
 
         for (idx, (mode, label)) in options.into_iter().enumerate() {
             let active = current == mode;
             row = row.child(
                 div()
-                    .id(("settings-term-mode", panel_id.index() * 10 + idx))
+                    .id(("settings-term-mode", scope_id * 10 + idx))
                     .h(px(24.0))
                     .px(px(10.0))
                     .rounded(px(4.0))
@@ -1060,11 +1266,10 @@ impl AeraApp {
 
     fn render_terminal_shell_control(
         &self,
-        panel_id: PanelId,
+        scope_id: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
-        let border_color = theme.gutter_foreground.alpha(0.22);
         let pending_value = self
             .settings_ui
             .shell_input
@@ -1089,8 +1294,6 @@ impl AeraApp {
                     .py(px(2.0))
                     .rounded(px(6.0))
                     .bg(theme.panel_bg())
-                    .border_1()
-                    .border_color(border_color)
                     .flex()
                     .items_center()
                     .child(self.settings_ui.shell_input.clone()),
@@ -1098,13 +1301,11 @@ impl AeraApp {
             .when(is_dirty, |row| {
                 row.child(
                     div()
-                        .id(("settings-shell-apply", panel_id.index()))
+                        .id(("settings-shell-apply", scope_id))
                         .h(px(28.0))
                         .px_2p5()
                         .rounded(px(6.0))
                         .bg(theme.accent.alpha(0.18))
-                        .border_1()
-                        .border_color(theme.accent.alpha(0.4))
                         .flex()
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
@@ -1124,13 +1325,11 @@ impl AeraApp {
             .when(has_saved || !pending_value.is_empty(), |row| {
                 row.child(
                     div()
-                        .id(("settings-shell-clear", panel_id.index()))
+                        .id(("settings-shell-clear", scope_id))
                         .h(px(28.0))
                         .px_2()
                         .rounded(px(6.0))
                         .bg(theme.button_bg())
-                        .border_1()
-                        .border_color(theme.card_border())
                         .flex()
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
@@ -1146,6 +1345,189 @@ impl AeraApp {
                         ),
                 )
             })
+    }
+
+    fn render_agent_system_prompt_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current_mode = self.settings.agent_system_prompt_mode;
+        let pending_value = self
+            .settings_ui
+            .system_prompt_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let has_saved = !self.settings.agent_system_prompt.is_empty();
+        let is_dirty = pending_value != self.settings.agent_system_prompt;
+
+        let mode_options = [
+            (AgentSystemPromptMode::Append, "Append"),
+            (AgentSystemPromptMode::Override, "Override"),
+        ];
+        let mut mode_row = div()
+            .flex()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+        for (idx, (mode, label)) in mode_options.into_iter().enumerate() {
+            let active = current_mode == mode;
+            mode_row = mode_row.child(
+                div()
+                    .id(("settings-system-prompt-mode", scope_id * 10 + idx))
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_agent_system_prompt_mode(mode, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(label),
+                    ),
+            );
+        }
+
+        let scroll_handle = self.settings_ui.system_prompt_scroll_handle.clone();
+        let editor_box = div()
+            .relative()
+            .w_full()
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(("settings-system-prompt-box", scope_id))
+                    .w_full()
+                    .min_h(px(76.0))
+                    .max_h(px(180.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll_handle)
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        if f32::from(this.settings_ui.system_prompt_scroll_handle.max_offset().y)
+                            > 0.5
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .p_1p5()
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            let focus = this
+                                .settings_ui
+                                .system_prompt_input
+                                .read(cx)
+                                .focus_handle(cx);
+                            window.focus(&focus, cx);
+                        }),
+                    )
+                    .child(self.settings_ui.system_prompt_input.clone()),
+            )
+            .child(OverlayScrollbar::scroll(
+                ("settings-system-prompt-scrollbar", scope_id),
+                scroll_handle,
+                theme.foreground.alpha(0.30).into(),
+            ));
+
+        let footer = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme.gutter_foreground)
+                    .child("Shift+Enter for newline · Enter to apply · Applies to new sessions"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .when(is_dirty, |row| {
+                        row.child(
+                            div()
+                                .id(("settings-system-prompt-apply", scope_id))
+                                .h(px(26.0))
+                                .px_2p5()
+                                .rounded(px(6.0))
+                                .bg(theme.accent.alpha(0.18))
+                                .flex()
+                                .items_center()
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(|s| s.bg(theme.accent.alpha(0.28)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.apply_agent_system_prompt_from_input(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent)
+                                        .child("Apply"),
+                                ),
+                        )
+                    })
+                    .when(has_saved || !pending_value.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .id(("settings-system-prompt-clear", scope_id))
+                                .h(px(26.0))
+                                .px_2()
+                                .rounded(px(6.0))
+                                .bg(theme.button_bg())
+                                .flex()
+                                .items_center()
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(|s| s.bg(theme.button_hover_bg()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_agent_system_prompt(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.gutter_foreground)
+                                        .child("Clear"),
+                                ),
+                        )
+                    }),
+            );
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(div().w_full().flex().items_center().child(mode_row))
+            .child(editor_box)
+            .child(footer)
     }
 
     fn render_toggle_switch(
@@ -1173,12 +1555,6 @@ impl AeraApp {
             .p(px(2.0))
             .rounded(px(999.0))
             .bg(track_bg)
-            .border_1()
-            .border_color(if enabled {
-                theme.accent
-            } else {
-                theme.card_border()
-            })
             .flex()
             .items_center()
             .justify_end()
@@ -1219,8 +1595,6 @@ impl AeraApp {
                             .py(px(1.5))
                             .rounded(px(4.0))
                             .bg(theme.button_bg())
-                            .border_1()
-                            .border_color(theme.card_border())
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.accent)
@@ -1233,25 +1607,19 @@ impl AeraApp {
 }
 
 fn render_theme_swatch(candidate: &Theme) -> impl IntoElement {
-    let border = candidate.foreground.alpha(0.2);
     div()
         .flex()
         .items_center()
         .gap(px(2.0))
         .flex_shrink_0()
-        .child(swatch_dot(candidate.background, border))
-        .child(swatch_dot(candidate.accent, border))
-        .child(swatch_dot(candidate.string, border))
-        .child(swatch_dot(candidate.keyword, border))
+        .child(swatch_dot(candidate.background))
+        .child(swatch_dot(candidate.accent))
+        .child(swatch_dot(candidate.string))
+        .child(swatch_dot(candidate.keyword))
 }
 
-fn swatch_dot(color: Rgba, border: Rgba) -> impl IntoElement {
-    div()
-        .size(px(9.0))
-        .rounded(px(999.0))
-        .bg(color)
-        .border_1()
-        .border_color(border)
+fn swatch_dot(color: Rgba) -> impl IntoElement {
+    div().size(px(9.0)).rounded(px(999.0)).bg(color)
 }
 
 fn render_theme_kind_badge(candidate: &Theme, ui_theme: &Theme) -> impl IntoElement {

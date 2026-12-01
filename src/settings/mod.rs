@@ -4,7 +4,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use aera_agent_chat::{ChatLayoutWidths, ChatTheme, clamp_optional_chat_width};
+use aera_agent_chat::{
+    AgentSystemPromptConfig, AgentSystemPromptMode, ChatLayoutWidths, ChatTheme,
+    clamp_optional_chat_width,
+};
 use aera_markdown_preview::MarkdownPreviewTheme;
 use aera_multibuffer::MultiBufferTheme;
 use aera_terminal::TerminalDisplayMode;
@@ -53,6 +56,8 @@ pub struct AppSettings {
     pub history_show_graph: bool,
     pub agent_chat_text_width: Option<f32>,
     pub agent_chat_tool_width: Option<f32>,
+    pub agent_system_prompt: String,
+    pub agent_system_prompt_mode: AgentSystemPromptMode,
     pub restore_last_project: bool,
     pub remember_window_bounds: bool,
 }
@@ -69,6 +74,8 @@ impl Default for AppSettings {
             history_show_graph: true,
             agent_chat_text_width: None,
             agent_chat_tool_width: None,
+            agent_system_prompt: String::new(),
+            agent_system_prompt_mode: AgentSystemPromptMode::Append,
             restore_last_project: true,
             remember_window_bounds: true,
         }
@@ -106,6 +113,7 @@ impl AppSettings {
         self.terminal_shell = self.terminal_shell.trim().to_string();
         self.agent_chat_text_width = clamp_optional_chat_width(self.agent_chat_text_width);
         self.agent_chat_tool_width = clamp_optional_chat_width(self.agent_chat_tool_width);
+        self.agent_system_prompt = self.agent_system_prompt.trim().to_string();
         self
     }
 
@@ -115,6 +123,18 @@ impl AppSettings {
             tool_max_width: self.agent_chat_tool_width,
         }
         .clamped()
+    }
+
+    pub fn agent_system_prompt_config(&self) -> Option<AgentSystemPromptConfig> {
+        let trimmed = self.agent_system_prompt.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(AgentSystemPromptConfig {
+                text: trimmed.to_string(),
+                mode: self.agent_system_prompt_mode,
+            })
+        }
     }
 
     pub fn resolved_theme(&self) -> &'static Theme {

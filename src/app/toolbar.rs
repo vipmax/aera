@@ -106,6 +106,7 @@ impl AeraApp {
                 cx.listener(|this, _, _, cx| {
                     this.close_project_popover(cx);
                     this.close_branch_popover(cx);
+                    this.close_settings_popup(cx);
                 }),
             )
             .child(
@@ -114,7 +115,18 @@ impl AeraApp {
                     .items_center()
                     .gap(px(1.0))
                     .children(buttons)
-                    .child(self.render_settings_button(cx)),
+                    .child(
+                        div()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.close_project_popover(cx);
+                                    this.close_branch_popover(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(self.render_settings_button(cx)),
+                    ),
             )
             .child(
                 div()

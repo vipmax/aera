@@ -1,6 +1,7 @@
 use super::{
     AuthorRole, BlockKind, ChatBlockItem, ChatSessionModel, ListOp, SavedEditedFilesTurn,
     SavedUserCheckpoint, SavedUserTurnImages, ToolDiff, decode_persisted_image,
+    strip_injected_system_instructions,
 };
 
 impl ChatSessionModel {
@@ -17,7 +18,19 @@ impl ChatSessionModel {
         let Ok(mut items) = serde_json::from_str::<Vec<ChatBlockItem>>(json) else {
             return ListOp::Reset(self.items.len());
         };
-        items.retain(|item| item.kind != BlockKind::Loading);
+        items.retain_mut(|item| {
+            if item.kind == BlockKind::Loading {
+                return false;
+            }
+            if item.author == AuthorRole::User && item.kind == BlockKind::Text {
+                item.markdown = strip_injected_system_instructions(&item.markdown);
+                item.raw_text = strip_injected_system_instructions(&item.raw_text);
+                if item.markdown.trim().is_empty() && item.raw_text.trim().is_empty() {
+                    return false;
+                }
+            }
+            true
+        });
         let mut max_id = 0u64;
         let mut max_turn = 0i32;
         let mut max_group = 0i32;
@@ -50,6 +63,7 @@ impl ChatSessionModel {
             }
         }
         self.items = items;
+        self.recompute_turn_boundaries();
         self.next_item_id = max_id + 1;
         self.next_turn_id = max_turn + 1;
         self.next_group_id = max_group + 1;

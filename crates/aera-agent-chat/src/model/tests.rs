@@ -633,3 +633,110 @@ fn streaming_agent_chunks_transition_cleanly_to_table_block() {
     assert_eq!(restored.items[1].kind, BlockKind::Table);
     assert_eq!(restored.items[1].markdown, model.items[1].markdown);
 }
+
+#[test]
+fn acp_replay_and_restore_strip_injected_system_instructions() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let sid = SessionId::new("s-sys-strip");
+    let mut model = ChatSessionModel::default();
+
+    // 1. Standalone injected block followed by real user message (typical ACP replay)
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "<system-instructions>\nBe cheeky and write Rust\n</system-instructions>",
+        )))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "ку ты кто",
+        )))),
+    ));
+
+    // 2. Concatenated block in a single chunk
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "<system-instructions>\nRule 1\n</system-instructions>\nвторой вопрос",
+        )))),
+    ));
+
+    assert_eq!(model.items.len(), 2);
+    assert_eq!(model.items[0].markdown, "ку ты кто");
+    assert_eq!(model.items[1].markdown, "второй вопрос");
+
+    // Legacy persisted items containing `<system-instructions>` are also cleaned on restore.
+    let legacy_json = serde_json::to_string(&vec![
+        ChatBlockItem {
+            id: 1,
+            kind: BlockKind::Text,
+            turn_id: 1,
+            group_id: 0,
+            author: AuthorRole::User,
+            is_first_in_turn: true,
+            is_last_in_turn: false,
+            markdown: "<system-instructions> Old prompt </system-instructions>".to_string(),
+            raw_text: "<system-instructions> Old prompt </system-instructions>".to_string(),
+            code_lang: String::new(),
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            tool_diffs: Vec::new(),
+            plan_lines: Vec::new(),
+            image: None,
+            image_size: None,
+            image_data: None,
+            edited_files: None,
+            checkpoint: None,
+            expanded: false,
+        },
+        ChatBlockItem {
+            id: 2,
+            kind: BlockKind::Text,
+            turn_id: 1,
+            group_id: 0,
+            author: AuthorRole::User,
+            is_first_in_turn: false,
+            is_last_in_turn: true,
+            markdown: "real message".to_string(),
+            raw_text: "real message".to_string(),
+            code_lang: String::new(),
+            tool_id: String::new(),
+            tool_title: String::new(),
+            tool_status: String::new(),
+            tool_detail: String::new(),
+            tool_diffs: Vec::new(),
+            plan_lines: Vec::new(),
+            image: None,
+            image_size: None,
+            image_data: None,
+            edited_files: None,
+            checkpoint: None,
+            expanded: false,
+        },
+    ])
+    .expect("serialize legacy");
+
+    let mut restored = ChatSessionModel::default();
+    let _ = restored.restore_items(&legacy_json);
+    assert_eq!(restored.items.len(), 1);
+    assert_eq!(restored.items[0].markdown, "real message");
+    assert!(restored.items[0].is_first_in_turn);
+    assert!(restored.items[0].is_last_in_turn);
+
+    assert_eq!(
+        clean_saved_session_title("<system-instructions> hidden </system-instructions>"),
+        None
+    );
+    assert_eq!(
+        clean_saved_session_title("<system-instructions> hidden"),
+        None
+    );
+    assert_eq!(
+        clean_saved_session_title("<system-instructions> hidden </system-instructions> hello"),
+        Some("hello".to_string())
+    );
+}

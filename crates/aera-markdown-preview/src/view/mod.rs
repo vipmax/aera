@@ -908,13 +908,13 @@ impl MarkdownPreviewView {
             } => {
                 let block_id = *cursor;
                 *cursor += 1;
-                let (size_px, top_pad, bottom_border) = match level {
-                    1 => (theme.font_size * 1.85, 8.0, true),
-                    2 => (theme.font_size * 1.48, 12.0, true),
-                    3 => (theme.font_size * 1.24, 10.0, false),
-                    4 => (theme.font_size * 1.08, 8.0, false),
-                    5 => (theme.font_size * 0.98, 6.0, false),
-                    _ => (theme.font_size * 0.92, 6.0, false),
+                let (size_px, top_pad) = match level {
+                    1 => (theme.font_size * 1.85, 8.0),
+                    2 => (theme.font_size * 1.48, 12.0),
+                    3 => (theme.font_size * 1.24, 10.0),
+                    4 => (theme.font_size * 1.08, 8.0),
+                    5 => (theme.font_size * 0.98, 6.0),
+                    _ => (theme.font_size * 0.92, 6.0),
                 };
                 let color = if *level == 6 {
                     theme.fg_muted
@@ -924,11 +924,6 @@ impl MarkdownPreviewView {
                 let heading_el = div()
                     .w_full()
                     .pt(px(top_pad))
-                    .when(bottom_border, |el| {
-                        el.pb(px(6.0))
-                            .border_b_1()
-                            .border_color(theme.border_subtle)
-                    })
                     .text_size(px(size_px))
                     .line_height(px(size_px * 1.32))
                     .font_weight(FontWeight::BOLD)
@@ -998,8 +993,6 @@ impl MarkdownPreviewView {
                 div()
                     .w_full()
                     .rounded(px(8.0))
-                    .border_1()
-                    .border_color(theme.border_subtle)
                     .bg(theme.surface)
                     .px(px(12.0))
                     .py(px(8.0))
@@ -1051,8 +1044,6 @@ impl MarkdownPreviewView {
                 div()
                     .w_full()
                     .rounded(px(6.0))
-                    .border_1()
-                    .border_color(theme.border_subtle)
                     .bg(theme.surface)
                     .px(px(10.0))
                     .py(px(6.0))
@@ -1114,12 +1105,10 @@ impl MarkdownPreviewView {
                     .h(px(15.0))
                     .mt(px(3.5))
                     .rounded(px(3.5))
-                    .border_1()
-                    .border_color(if checked { theme.accent } else { theme.border })
                     .bg(if checked {
                         theme.accent.opacity(0.22)
                     } else {
-                        theme.surface
+                        theme.surface_elevated
                     })
                     .flex()
                     .items_center()
@@ -1172,22 +1161,20 @@ impl MarkdownPreviewView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
-        let accent = match alert {
-            Some(MdAlertKind::Note) => theme.alert_note,
-            Some(MdAlertKind::Tip) => theme.alert_tip,
-            Some(MdAlertKind::Important) => theme.alert_important,
-            Some(MdAlertKind::Warning) => theme.alert_warning,
-            Some(MdAlertKind::Caution) => theme.alert_caution,
-            None => theme.blockquote_border,
-        };
-        let bg = if alert.is_some() {
-            accent.opacity(0.08)
-        } else {
-            theme.blockquote_bg
+        let alert_color = alert.map(|kind| match kind {
+            MdAlertKind::Note => theme.alert_note,
+            MdAlertKind::Tip => theme.alert_tip,
+            MdAlertKind::Important => theme.alert_important,
+            MdAlertKind::Warning => theme.alert_warning,
+            MdAlertKind::Caution => theme.alert_caution,
+        });
+        let bg = match alert_color {
+            Some(accent) => accent.opacity(0.08),
+            None => theme.blockquote_bg,
         };
 
         let mut inner = div().flex_1().min_w_0().flex().flex_col().gap(px(6.0));
-        if let Some(kind) = alert {
+        if let (Some(kind), Some(accent)) = (alert, alert_color) {
             inner = inner.child(
                 div()
                     .text_xs()
@@ -1202,10 +1189,8 @@ impl MarkdownPreviewView {
 
         div()
             .w_full()
-            .rounded_r(px(6.0))
+            .rounded(px(6.0))
             .bg(bg)
-            .border_l_4()
-            .border_color(accent)
             .px(px(12.0))
             .py(px(8.0))
             .flex()
@@ -1284,8 +1269,6 @@ impl MarkdownPreviewView {
         div()
             .w_full()
             .rounded(px(8.0))
-            .border_1()
-            .border_color(theme.border_subtle)
             .bg(theme.code_bg)
             .overflow_hidden()
             .flex()
@@ -1296,8 +1279,6 @@ impl MarkdownPreviewView {
                     .h(px(28.0))
                     .px(px(12.0))
                     .bg(theme.code_header_bg)
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1378,8 +1359,6 @@ impl MarkdownPreviewView {
             let mut header_row = div()
                 .w_full()
                 .bg(theme.table_header_bg)
-                .border_b_1()
-                .border_color(theme.border)
                 .flex()
                 .items_stretch();
             for col_idx in 0..col_count {
@@ -1397,10 +1376,7 @@ impl MarkdownPreviewView {
                     .py(px(7.0))
                     .text_size(px(theme.font_size * 0.93))
                     .line_height(px(theme.font_size * 1.4))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(col_idx + 1 < col_count, |el| {
-                        el.border_r_1().border_color(theme.border_subtle)
-                    });
+                    .font_weight(FontWeight::SEMIBOLD);
                 cell_div = match align {
                     MdAlignment::Right => cell_div.text_right(),
                     MdAlignment::Center => cell_div.text_center(),
@@ -1421,14 +1397,7 @@ impl MarkdownPreviewView {
             } else {
                 gpui::transparent_black()
             };
-            let mut row_div = div()
-                .w_full()
-                .bg(row_bg)
-                .when(row_idx + 1 < rows.len(), |el| {
-                    el.border_b_1().border_color(theme.border_subtle)
-                })
-                .flex()
-                .items_stretch();
+            let mut row_div = div().w_full().bg(row_bg).flex().items_stretch();
             for col_idx in 0..col_count {
                 let cell = row.get(col_idx);
                 let align = alignments
@@ -1443,10 +1412,7 @@ impl MarkdownPreviewView {
                     .px(px(10.0))
                     .py(px(6.5))
                     .text_size(px(theme.font_size * 0.93))
-                    .line_height(px(theme.font_size * 1.4))
-                    .when(col_idx + 1 < col_count, |el| {
-                        el.border_r_1().border_color(theme.border_subtle)
-                    });
+                    .line_height(px(theme.font_size * 1.4));
                 cell_div = match align {
                     MdAlignment::Right => cell_div.text_right(),
                     MdAlignment::Center => cell_div.text_center(),
@@ -1466,8 +1432,6 @@ impl MarkdownPreviewView {
             .w_full()
             .overflow_x_scroll()
             .rounded(px(8.0))
-            .border_1()
-            .border_color(theme.border)
             .child(table_div)
             .into_any_element()
     }
@@ -1491,7 +1455,6 @@ impl MarkdownPreviewView {
                     None
                 };
                 let has_caption = caption.is_some();
-                let placeholder_bg = theme.surface_elevated;
                 let placeholder_color = theme.fg_dim;
                 let fallback_fg = theme.fg_muted;
                 let fallback_label = if image.alt.is_empty() {
@@ -1503,9 +1466,6 @@ impl MarkdownPreviewView {
                     div()
                         .max_w_full()
                         .rounded(px(8.0))
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .bg(theme.surface)
                         .overflow_hidden()
                         .flex()
                         .flex_col()
@@ -1528,7 +1488,6 @@ impl MarkdownPreviewView {
                                         div()
                                             .px(px(12.0))
                                             .py(px(10.0))
-                                            .bg(placeholder_bg)
                                             .text_xs()
                                             .text_color(placeholder_color)
                                             .child("Loading image…")
@@ -1551,8 +1510,6 @@ impl MarkdownPreviewView {
                                     .w_full()
                                     .px(px(10.0))
                                     .py(px(5.0))
-                                    .border_t_1()
-                                    .border_color(theme.border_subtle)
                                     .text_xs()
                                     .text_color(theme.fg_muted)
                                     .child(cap),
@@ -1570,9 +1527,6 @@ impl MarkdownPreviewView {
                         .px(px(10.0))
                         .py(px(6.0))
                         .rounded(px(6.0))
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .bg(theme.surface)
                         .text_xs()
                         .text_color(theme.fg_muted)
                         .child(format!("[image: {label}]")),
@@ -1606,8 +1560,6 @@ impl MarkdownPreviewView {
             .px(px(14.0))
             .py(px(7.0))
             .bg(theme.surface)
-            .border_b_1()
-            .border_color(theme.border)
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -1619,8 +1571,6 @@ impl MarkdownPreviewView {
                     .px(px(8.0))
                     .rounded(px(5.0))
                     .bg(theme.bg)
-                    .border_1()
-                    .border_color(theme.border)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1820,8 +1770,6 @@ impl Render for MarkdownPreviewView {
                                 .py(px(4.0))
                                 .rounded(px(5.0))
                                 .bg(theme.surface_elevated)
-                                .border_1()
-                                .border_color(theme.border)
                                 .text_xs()
                                 .text_color(theme.fg_muted)
                                 .overflow_hidden()

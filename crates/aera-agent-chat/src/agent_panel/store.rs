@@ -6,7 +6,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Window,
 };
 
-use crate::acp_client::AcpLaunchConfig;
+use crate::acp_client::{AcpLaunchConfig, AgentSystemPromptConfig};
 use crate::acp_profiles::base_profiles_dir;
 use crate::acp_registry::{
     ACPRegistryAgentEntry, DEFAULT_REGISTRY_URL, InstalledAgent, cached_registry_icon_paths,
@@ -114,13 +114,13 @@ impl std::fmt::Debug for AgentSession {
 impl AgentSession {
     pub(super) fn title(&self, cx: &App) -> SharedString {
         let model = &self.chat.read(cx).model;
-        if let Some(first_user) = model
+        for item in model
             .items
             .iter()
-            .find(|item| item.author == AuthorRole::User && !item.markdown.trim().is_empty())
+            .filter(|item| item.author == AuthorRole::User)
         {
-            let line = first_user.markdown.lines().next().unwrap_or("").trim();
-            if !line.is_empty() {
+            let stripped = crate::model::strip_injected_system_instructions(&item.markdown);
+            if let Some(line) = stripped.lines().map(str::trim).find(|l| !l.is_empty()) {
                 return SharedString::from(line.to_string());
             }
         }
@@ -215,6 +215,7 @@ pub struct AgentSessionStore {
     auto_update_task: Option<gpui::Task<()>>,
     theme: ChatTheme,
     layout_widths: ChatLayoutWidths,
+    system_prompt: Option<AgentSystemPromptConfig>,
     external_image_viewer: bool,
     chat_subscriptions: Vec<(usize, Subscription)>,
 }
@@ -308,6 +309,7 @@ impl AgentSessionStore {
             auto_update_task: None,
             theme: ChatTheme::global(cx),
             layout_widths: ChatLayoutWidths::default(),
+            system_prompt: None,
             external_image_viewer: false,
             chat_subscriptions: Vec::new(),
         };
@@ -443,6 +445,22 @@ impl AgentSessionStore {
             sess.chat
                 .update(cx, |chat, cx| chat.set_layout_widths(normalized, cx));
         }
+        cx.notify();
+    }
+
+    pub fn system_prompt(&self) -> Option<&AgentSystemPromptConfig> {
+        self.system_prompt.as_ref()
+    }
+
+    pub fn set_system_prompt(
+        &mut self,
+        system_prompt: Option<AgentSystemPromptConfig>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.system_prompt == system_prompt {
+            return;
+        }
+        self.system_prompt = system_prompt;
         cx.notify();
     }
 
@@ -1227,7 +1245,8 @@ impl AgentSessionStore {
 
         let short_id =
             SharedString::from(format!("{:08x}", 0xA3C0_0000u32.wrapping_add(id as u32)));
-        let launch_cfg = AcpLaunchConfig::from_installed(agent, cwd.clone());
+        let mut launch_cfg = AcpLaunchConfig::from_installed(agent, cwd.clone());
+        launch_cfg.system_prompt.clone_from(&self.system_prompt);
         let saved_config = self.config_options_for(&agent.id);
         let profiles = self.available_avatar_profiles();
         let user_path = self.saved_user_avatar_path();
@@ -1343,6 +1362,7 @@ impl AgentSessionStore {
         let chat = if let Some(ref agent) = matched_agent {
             let mut launch_cfg = AcpLaunchConfig::from_installed(agent, cwd.clone());
             launch_cfg.resume_session_id = Some(saved.id.clone());
+            launch_cfg.system_prompt.clone_from(&self.system_prompt);
             let agent_id_str = agent.id.clone();
             let agent_label_str = agent.name.clone();
             let sid = saved.id.clone();

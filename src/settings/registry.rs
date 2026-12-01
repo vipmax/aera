@@ -48,6 +48,7 @@ pub enum SettingId {
     AgentAvatarSize,
     AgentChatTextWidth,
     AgentChatToolWidth,
+    AgentSystemPrompt,
     RestoreLastProject,
     RememberWindowBounds,
     YamlConfig,
@@ -182,6 +183,22 @@ pub const SETTINGS_CATALOG: &[SettingDescriptor] = &[
         description: "Maximum width in pixels for tool calls, code blocks, thoughts, and edited files (or Full)",
         keywords: &[
             "agent", "chat", "tool", "call", "code", "diff", "edited", "width", "max", "full", "px",
+        ],
+    },
+    SettingDescriptor {
+        id: SettingId::AgentSystemPrompt,
+        category: SettingCategory::Agent,
+        title: "Custom System Prompt",
+        description: "Global instructions sent to new ACP agent sessions via systemPrompt (or first-turn instructions if unsupported)",
+        keywords: &[
+            "agent",
+            "system",
+            "prompt",
+            "instructions",
+            "rules",
+            "acp",
+            "append",
+            "override",
         ],
     },
     SettingDescriptor {

@@ -12,6 +12,7 @@ impl AeraApp {
 
     pub(super) fn toggle_project_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.branch_popover.open = false;
+        self.settings_ui.popup_open = false;
         self.project_popover.open = !self.project_popover.open;
         self.project_popover.error = None;
         if self.project_popover.open {

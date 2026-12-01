@@ -1565,3 +1565,104 @@ fn clicking_chat_file_link_opens_file_in_multibuffer_and_scrolls_to_line(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn settings_popup_toggles_without_replacing_panels_and_closes_on_escape(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelId, init};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-settings-popup-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let (app, cx) = cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    cx.run_until_parked();
+
+    let initial_contents: Vec<_> = app.read_with(cx, |app, _| {
+        PanelId::ALL
+            .into_iter()
+            .map(|id| app.workspace.panel(id).content)
+            .collect()
+    });
+
+    // Focus the root view and draw once so keybindings/actions route through AeraApp.
+    cx.update(|window, cx| {
+        let focus = app.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // Cmd+, opens the settings popup and focuses the search input without altering panels.
+    cx.simulate_keystrokes("cmd-,");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    app.read_with(cx, |app, _| {
+        assert!(app.settings_ui.popup_open);
+        assert!(!app.settings_ui.search_open);
+        let current_contents: Vec<_> = PanelId::ALL
+            .into_iter()
+            .map(|id| app.workspace.panel(id).content)
+            .collect();
+        assert_eq!(current_contents, initial_contents);
+    });
+
+    // Search starts hidden and opens via toggle_settings_search (the search icon).
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.toggle_settings_search(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| app.settings_ui.search_open));
+
+    // Typing filters settings, 1st Escape clears search, 2nd hides search, 3rd closes popup.
+    cx.simulate_keystrokes("d r a c u l a");
+    cx.run_until_parked();
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.settings_ui.search_input.read(cx).value(), "dracula");
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    app.read_with(cx, |app, cx| {
+        assert!(app.settings_ui.popup_open);
+        assert!(app.settings_ui.search_open);
+        assert_eq!(app.settings_ui.search_input.read(cx).value(), "");
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(app.settings_ui.popup_open);
+        assert!(!app.settings_ui.search_open);
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(!app.settings_ui.popup_open);
+    });
+
+    // Opening another toolbar popover closes the settings popup.
+    cx.simulate_keystrokes("cmd-,");
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| app.settings_ui.popup_open));
+    cx.simulate_keystrokes("cmd-o");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(!app.settings_ui.popup_open);
+        assert!(app.project_popover.open);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
