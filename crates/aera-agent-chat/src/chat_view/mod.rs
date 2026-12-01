@@ -20,8 +20,9 @@ use gpui::{
     Anchor, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Entity,
     EntityInputHandler as _, EventEmitter, FocusHandle, Focusable as _, Font, FontWeight, Hsla,
     Image, ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
-    MouseButton, Pixels, Point, ShapedLine, SharedString, Subscription, WeakEntity, Window,
-    WindowControlArea, actions, anchored, deferred, div, prelude::*, px, svg,
+    MouseButton, OngoingScroll, Pixels, Point, ScrollEvent, ScrollHandle, ShapedLine, SharedString,
+    Subscription, TouchPhase, WeakEntity, Window, WindowControlArea, actions, anchored, deferred,
+    div, prelude::*, px, svg,
 };
 
 use crate::acp_client::{
@@ -256,6 +257,55 @@ pub(crate) struct CachedTableBlock {
     pub(crate) plain_len: usize,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct TableScrollFilter {
+    ongoing: OngoingScroll,
+    locked_horizontal: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TableScrollEntry {
+    pub(crate) handle: ScrollHandle,
+    pub(crate) filter: Rc<RefCell<TableScrollFilter>>,
+}
+
+impl TableScrollEntry {
+    pub(crate) fn new() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            filter: Rc::new(RefCell::new(TableScrollFilter::default())),
+        }
+    }
+
+    pub(crate) fn should_stop_scroll_propagation(
+        &self,
+        event: &ScrollEvent,
+        line_height: Pixels,
+    ) -> bool {
+        if f32::from(self.handle.max_offset().x) <= 0.5 {
+            return false;
+        }
+        let mut delta = event.delta.pixel_delta(line_height);
+        let raw_delta = delta;
+        if event.delta.precise() {
+            let mut filter = self.filter.borrow_mut();
+            filter.ongoing.filter(&mut delta, event.touch_phase);
+            if matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                let was_horizontal = filter.locked_horizontal;
+                filter.locked_horizontal = false;
+                was_horizontal || delta.x.abs() > delta.y.abs()
+            } else {
+                let stop = delta.x != px(0.)
+                    || (delta.y == px(0.) && !(raw_delta.x == px(0.) && raw_delta.y == px(0.)));
+                filter.locked_horizontal = stop;
+                stop
+            }
+        } else {
+            delta.x.abs() > delta.y.abs()
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CachedToolHeaderKind {
     ToolGroup,
@@ -308,6 +358,8 @@ pub(crate) struct ChatScrollState {
     pub(crate) last_render_scrolled_up: bool,
     pub(crate) is_top_aligned: bool,
     pub(crate) follow_tail_on_overflow: bool,
+    /// Prevents `sync_after_list_prepaint` from jumping to tail when a user expands
+    /// a `ToolGroup` (`working` / `worked`) that causes a short chat to overflow.
     pub(crate) suppress_follow_tail_on_overflow: bool,
     pub(crate) pending_restore_focus: bool,
     pub(crate) pending_restore_focus_from: Vec<FocusHandle>,
@@ -365,6 +417,7 @@ pub(crate) struct ChatRenderCache {
     pub(crate) text: RefCell<HashMap<u64, CachedTextBlock>>,
     pub(crate) code: RefCell<HashMap<u64, CachedCodeBlock>>,
     pub(crate) table: RefCell<HashMap<u64, Rc<CachedTableBlock>>>,
+    pub(crate) table_scrolls: RefCell<HashMap<u64, TableScrollEntry>>,
     pub(crate) tool_headers: Rc<RefCell<HashMap<u64, CachedToolHeader>>>,
     pub(crate) badge_labels: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
     pub(crate) edited_files: RefCell<HashMap<u64, CachedEditedFilesCard>>,
@@ -934,6 +987,7 @@ impl ChatView {
                 text: RefCell::new(HashMap::new()),
                 code: RefCell::new(HashMap::new()),
                 table: RefCell::new(HashMap::new()),
+                table_scrolls: RefCell::new(HashMap::new()),
                 tool_headers: Rc::new(RefCell::new(HashMap::new())),
                 badge_labels: Rc::new(RefCell::new(Vec::new())),
                 edited_files: RefCell::new(HashMap::new()),

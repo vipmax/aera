@@ -34,9 +34,8 @@ pub fn monospace_font() -> Font {
 const SCROLLBAR_HIDE_DELAY: Duration = Duration::from_millis(900);
 const SCROLL_DELTA_EPSILON: f32 = 0.25;
 
-/// Computes `(top_offset, thumb_height)` for a vertical overlay scrollbar with a custom
-/// minimum thumb height, guarding against non-finite values, tiny viewports, and zero scroll range.
-pub fn compute_vertical_thumb_with(
+#[inline]
+fn compute_thumb_with(
     vp_f: f32,
     max_f: f32,
     raw_cur: f32,
@@ -47,16 +46,44 @@ pub fn compute_vertical_thumb_with(
     }
     let cur_f = clamp_finite_f32(raw_cur, 0.0, max_f);
     let min_thumb = min_thumb_px.max(1.0).min(vp_f);
-    let thumb_h = clamp_finite_f32(vp_f * (vp_f / (max_f + vp_f)), min_thumb, vp_f);
-    let max_travel = (vp_f - thumb_h).max(0.0);
-    let top_off = clamp_finite_f32(cur_f / max_f, 0.0, 1.0) * max_travel;
-    Some((top_off, thumb_h))
+    let thumb_len = clamp_finite_f32(vp_f * (vp_f / (max_f + vp_f)), min_thumb, vp_f);
+    let max_travel = (vp_f - thumb_len).max(0.0);
+    let offset = clamp_finite_f32(cur_f / max_f, 0.0, 1.0) * max_travel;
+    Some((offset, thumb_len))
+}
+
+/// Computes `(top_offset, thumb_height)` for a vertical overlay scrollbar with a custom
+/// minimum thumb height, guarding against non-finite values, tiny viewports, and zero scroll range.
+pub fn compute_vertical_thumb_with(
+    vp_f: f32,
+    max_f: f32,
+    raw_cur: f32,
+    min_thumb_px: f32,
+) -> Option<(f32, f32)> {
+    compute_thumb_with(vp_f, max_f, raw_cur, min_thumb_px)
 }
 
 /// Computes `(top_offset, thumb_height)` for a vertical overlay scrollbar,
 /// guarding against non-finite values, tiny viewports, and zero scroll range.
 pub fn compute_vertical_thumb(vp_f: f32, max_f: f32, raw_cur: f32) -> Option<(f32, f32)> {
-    compute_vertical_thumb_with(vp_f, max_f, raw_cur, 28.0)
+    compute_thumb_with(vp_f, max_f, raw_cur, 28.0)
+}
+
+/// Computes `(left_offset, thumb_width)` for a horizontal overlay scrollbar with a custom
+/// minimum thumb width, guarding against non-finite values, tiny viewports, and zero scroll range.
+pub fn compute_horizontal_thumb_with(
+    vp_f: f32,
+    max_f: f32,
+    raw_cur: f32,
+    min_thumb_px: f32,
+) -> Option<(f32, f32)> {
+    compute_thumb_with(vp_f, max_f, raw_cur, min_thumb_px)
+}
+
+/// Computes `(left_offset, thumb_width)` for a horizontal overlay scrollbar,
+/// guarding against non-finite values, tiny viewports, and zero scroll range.
+pub fn compute_horizontal_thumb(vp_f: f32, max_f: f32, raw_cur: f32) -> Option<(f32, f32)> {
+    compute_thumb_with(vp_f, max_f, raw_cur, 28.0)
 }
 
 /// Paints a vertical overlay scrollbar thumb into `window` for a container with `bounds`.
@@ -68,6 +95,19 @@ pub fn paint_vertical_scrollbar_thumb(
     window: &mut Window,
 ) {
     paint_vertical_scrollbar_thumb_styled(
+        bounds, max_f, raw_cur, color, 6.0, 8.0, 0.0, 28.0, window,
+    );
+}
+
+/// Paints a horizontal overlay scrollbar thumb into `window` for a container with `bounds`.
+pub fn paint_horizontal_scrollbar_thumb(
+    bounds: Bounds<Pixels>,
+    max_f: f32,
+    raw_cur: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    paint_horizontal_scrollbar_thumb_styled(
         bounds, max_f, raw_cur, color, 6.0, 8.0, 0.0, 28.0, window,
     );
 }
@@ -85,8 +125,7 @@ fn paint_vertical_scrollbar_thumb_styled(
     window: &mut Window,
 ) {
     let vp_f = f32::from(bounds.size.height) - 2.0 * inset_vertical;
-    let Some((top_off, thumb_h)) = compute_vertical_thumb_with(vp_f, max_f, raw_cur, min_thumb)
-    else {
+    let Some((top_off, thumb_h)) = compute_thumb_with(vp_f, max_f, raw_cur, min_thumb) else {
         return;
     };
     let thumb_bounds = Bounds::new(
@@ -106,6 +145,46 @@ fn paint_vertical_scrollbar_thumb_styled(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_horizontal_scrollbar_thumb_styled(
+    bounds: Bounds<Pixels>,
+    max_f: f32,
+    raw_cur: f32,
+    color: Hsla,
+    thumb_height: f32,
+    inset_bottom: f32,
+    inset_horizontal: f32,
+    min_thumb: f32,
+    window: &mut Window,
+) {
+    let vp_f = f32::from(bounds.size.width) - 2.0 * inset_horizontal;
+    let Some((left_off, thumb_w)) = compute_thumb_with(vp_f, max_f, raw_cur, min_thumb) else {
+        return;
+    };
+    let thumb_bounds = Bounds::new(
+        point(
+            bounds.left() + px(inset_horizontal + left_off),
+            bounds.bottom() - px(inset_bottom),
+        ),
+        size(px(thumb_w), px(thumb_height)),
+    );
+    window.paint_quad(quad(
+        thumb_bounds,
+        Corners::all(px(thumb_height * 0.5)),
+        color,
+        Edges::default(),
+        transparent_black(),
+        BorderStyle::default(),
+    ));
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScrollAxis {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
 type ScrollMetricsFn = Box<dyn FnMut() -> (f32, f32)>;
 
 enum ScrollSource {
@@ -115,15 +194,28 @@ enum ScrollSource {
 }
 
 impl ScrollSource {
-    fn metrics(&mut self) -> (f32, f32) {
+    fn metrics(&mut self, axis: ScrollAxis) -> (f32, f32) {
         match self {
-            Self::Scroll(handle) => (
-                f32::from(handle.max_offset().y),
-                -f32::from(handle.offset().y),
-            ),
+            Self::Scroll(handle) => match axis {
+                ScrollAxis::Vertical => (
+                    f32::from(handle.max_offset().y),
+                    -f32::from(handle.offset().y),
+                ),
+                ScrollAxis::Horizontal => (
+                    f32::from(handle.max_offset().x),
+                    -f32::from(handle.offset().x),
+                ),
+            },
             Self::Uniform(handle) => {
                 let base = &handle.0.borrow().base_handle;
-                (f32::from(base.max_offset().y), -f32::from(base.offset().y))
+                match axis {
+                    ScrollAxis::Vertical => {
+                        (f32::from(base.max_offset().y), -f32::from(base.offset().y))
+                    }
+                    ScrollAxis::Horizontal => {
+                        (f32::from(base.max_offset().x), -f32::from(base.offset().x))
+                    }
+                }
             }
             Self::Custom(f) => f(),
         }
@@ -168,17 +260,18 @@ impl OverlayScrollbarState {
     }
 }
 
-/// Self-contained auto-hiding vertical overlay scrollbar element.
+/// Self-contained auto-hiding overlay scrollbar element (vertical or horizontal).
 ///
 /// Tracks scroll offset changes between frames in GPUI element state and manages
 /// a 900 ms hide timer internally so views do not store scrollbar visibility state.
 pub struct OverlayScrollbar {
     id: ElementId,
+    axis: ScrollAxis,
     source: ScrollSource,
     color: Hsla,
     thumb_width: f32,
-    inset_right: f32,
-    inset_vertical: f32,
+    inset_edge: f32,
+    inset_along: f32,
     min_thumb: f32,
 }
 
@@ -186,58 +279,121 @@ impl std::fmt::Debug for OverlayScrollbar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OverlayScrollbar")
             .field("id", &self.id)
+            .field("axis", &self.axis)
             .field("color", &self.color)
             .finish_non_exhaustive()
     }
 }
 
 impl OverlayScrollbar {
-    fn new(id: impl Into<ElementId>, source: ScrollSource, color: Hsla) -> Self {
+    fn new(id: impl Into<ElementId>, axis: ScrollAxis, source: ScrollSource, color: Hsla) -> Self {
         Self {
             id: id.into(),
+            axis,
             source,
             color,
             thumb_width: 6.0,
-            inset_right: 8.0,
-            inset_vertical: 0.0,
+            inset_edge: 8.0,
+            inset_along: 0.0,
             min_thumb: 28.0,
         }
     }
 
-    /// Creates an auto-hiding overlay scrollbar bound to a [`ScrollHandle`].
+    /// Creates a vertical auto-hiding overlay scrollbar bound to a [`ScrollHandle`].
     pub fn scroll(id: impl Into<ElementId>, handle: ScrollHandle, color: Hsla) -> Self {
-        Self::new(id, ScrollSource::Scroll(handle), color)
+        Self::new(
+            id,
+            ScrollAxis::Vertical,
+            ScrollSource::Scroll(handle),
+            color,
+        )
     }
 
-    /// Creates an auto-hiding overlay scrollbar bound to a [`UniformListScrollHandle`].
+    /// Creates a horizontal auto-hiding overlay scrollbar bound to a [`ScrollHandle`].
+    pub fn scroll_x(id: impl Into<ElementId>, handle: ScrollHandle, color: Hsla) -> Self {
+        Self::new(
+            id,
+            ScrollAxis::Horizontal,
+            ScrollSource::Scroll(handle),
+            color,
+        )
+    }
+
+    /// Creates a vertical auto-hiding overlay scrollbar bound to a [`UniformListScrollHandle`].
     pub fn uniform(id: impl Into<ElementId>, handle: UniformListScrollHandle, color: Hsla) -> Self {
-        Self::new(id, ScrollSource::Uniform(handle), color)
+        Self::new(
+            id,
+            ScrollAxis::Vertical,
+            ScrollSource::Uniform(handle),
+            color,
+        )
     }
 
-    /// Creates an auto-hiding overlay scrollbar driven by a lazy `(max_offset, cur_offset)` closure.
+    /// Creates a vertical auto-hiding overlay scrollbar driven by a lazy `(max_offset, cur_offset)` closure.
     pub fn custom(
         id: impl Into<ElementId>,
         color: Hsla,
         metrics: impl FnMut() -> (f32, f32) + 'static,
     ) -> Self {
-        Self::new(id, ScrollSource::Custom(Box::new(metrics)), color)
+        Self::new(
+            id,
+            ScrollAxis::Vertical,
+            ScrollSource::Custom(Box::new(metrics)),
+            color,
+        )
     }
 
+    /// Creates a horizontal auto-hiding overlay scrollbar driven by a lazy `(max_offset, cur_offset)` closure.
+    pub fn custom_x(
+        id: impl Into<ElementId>,
+        color: Hsla,
+        metrics: impl FnMut() -> (f32, f32) + 'static,
+    ) -> Self {
+        Self::new(
+            id,
+            ScrollAxis::Horizontal,
+            ScrollSource::Custom(Box::new(metrics)),
+            color,
+        )
+    }
+
+    /// Switches this overlay scrollbar to horizontal orientation.
+    pub fn horizontal(mut self) -> Self {
+        self.axis = ScrollAxis::Horizontal;
+        self
+    }
+
+    /// Sets the thumb thickness (width for vertical, height for horizontal).
     pub fn thumb_width(mut self, width: f32) -> Self {
         self.thumb_width = width;
         self
     }
 
+    /// Sets distance from the right edge (vertical scrollbar).
     pub fn inset_right(mut self, inset: f32) -> Self {
-        self.inset_right = inset;
+        self.inset_edge = inset;
         self
     }
 
+    /// Sets distance from the bottom edge (horizontal scrollbar).
+    pub fn inset_bottom(mut self, inset: f32) -> Self {
+        self.inset_edge = inset;
+        self
+    }
+
+    /// Sets top/bottom track padding (vertical scrollbar).
     pub fn inset_vertical(mut self, inset: f32) -> Self {
-        self.inset_vertical = inset;
+        self.inset_along = inset;
         self
     }
 
+    /// Sets left/right track padding (horizontal scrollbar).
+    pub fn inset_horizontal(mut self, inset: f32) -> Self {
+        self.inset_along = inset;
+        self
+    }
+
+    /// Sets minimum thumb length in pixels.
     pub fn min_thumb(mut self, min_thumb: f32) -> Self {
         self.min_thumb = min_thumb;
         self
@@ -292,7 +448,7 @@ impl Element for OverlayScrollbar {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (max_f, raw_cur) = self.source.metrics();
+        let (max_f, raw_cur) = self.source.metrics(self.axis);
         let should_paint = window.with_optional_element_state::<OverlayScrollbarState, _>(
             global_id,
             |prev_state, window| {
@@ -311,17 +467,30 @@ impl Element for OverlayScrollbar {
             },
         );
         if should_paint {
-            paint_vertical_scrollbar_thumb_styled(
-                bounds,
-                max_f,
-                raw_cur,
-                self.color,
-                self.thumb_width,
-                self.inset_right,
-                self.inset_vertical,
-                self.min_thumb,
-                window,
-            );
+            match self.axis {
+                ScrollAxis::Vertical => paint_vertical_scrollbar_thumb_styled(
+                    bounds,
+                    max_f,
+                    raw_cur,
+                    self.color,
+                    self.thumb_width,
+                    self.inset_edge,
+                    self.inset_along,
+                    self.min_thumb,
+                    window,
+                ),
+                ScrollAxis::Horizontal => paint_horizontal_scrollbar_thumb_styled(
+                    bounds,
+                    max_f,
+                    raw_cur,
+                    self.color,
+                    self.thumb_width,
+                    self.inset_edge,
+                    self.inset_along,
+                    self.min_thumb,
+                    window,
+                ),
+            }
         }
     }
 }
@@ -361,6 +530,22 @@ mod tests {
         let (top_end, h_end) = compute_vertical_thumb(200.0, 600.0, 9999.0).expect("thumb end");
         assert!((h_end - 50.0).abs() < 0.01);
         assert!((top_end - 150.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn horizontal_thumb_handles_nan_and_small_viewports() {
+        assert_eq!(compute_horizontal_thumb(f32::NAN, 100.0, 0.0), None);
+        assert_eq!(compute_horizontal_thumb(100.0, f32::NAN, 0.0), None);
+        assert_eq!(compute_horizontal_thumb(12.0, 100.0, 0.0), None);
+        assert_eq!(compute_horizontal_thumb(200.0, 0.2, 0.0), None);
+
+        let (left, w) = compute_horizontal_thumb(200.0, 600.0, f32::NAN).expect("thumb");
+        assert!((left - 0.0).abs() < f32::EPSILON);
+        assert!((w - 50.0).abs() < 0.01);
+
+        let (left_end, w_end) = compute_horizontal_thumb(200.0, 600.0, 9999.0).expect("thumb end");
+        assert!((w_end - 50.0).abs() < 0.01);
+        assert!((left_end - 150.0).abs() < 0.01);
     }
 
     #[test]

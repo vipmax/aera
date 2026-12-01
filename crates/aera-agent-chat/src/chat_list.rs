@@ -6,8 +6,8 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Element, EntityId,
     GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId, ListAlignment,
-    ListOffset, ListScrollEvent, Overflow, Pixels, Point, ScrollDelta, ScrollEvent, Style, Window,
-    point, px, relative, size,
+    ListOffset, ListScrollEvent, OngoingScroll, Overflow, Pixels, Point, ScrollEvent, Style,
+    TouchPhase, Window, point, px, relative, size,
 };
 
 type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
@@ -61,6 +61,7 @@ struct StateInner {
     pending_reveal: Option<usize>,
     alignment: ListAlignment,
     overdraw: Pixels,
+    ongoing_scroll: OngoingScroll,
     scroll_handler: Option<Box<ScrollHandler>>,
 }
 
@@ -102,6 +103,7 @@ impl ChatListState {
                 pending_reveal: None,
                 alignment,
                 overdraw,
+                ongoing_scroll: OngoingScroll::default(),
                 scroll_handler: None,
             })),
             Rc::new(Cell::new(Bounds::default())),
@@ -130,6 +132,7 @@ impl ChatListState {
             s.scroll_anchor = None;
             s.pending_anchor_clamp = false;
             s.pending_reveal = None;
+            s.ongoing_scroll = OngoingScroll::default();
             s.items.len()
         };
         self.splice(0..old_count, element_count);
@@ -652,15 +655,29 @@ impl Element for ChatList {
         let height = bounds.size.height;
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
-        let mut accumulated_delta = ScrollDelta::default();
+        let mut accumulated_y = px(0.);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                accumulated_delta = accumulated_delta.coalesce(event.delta);
-                let pixel_delta = accumulated_delta.pixel_delta(px(20.));
-                list_state.0.borrow_mut().scroll(
+                let mut event_delta = event.delta.pixel_delta(px(20.));
+                let mut s = list_state.0.borrow_mut();
+                if event.delta.precise() {
+                    s.ongoing_scroll.filter(&mut event_delta, event.touch_phase);
+                    if matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled)
+                        && event_delta.x.abs() > event_delta.y.abs()
+                    {
+                        event_delta.y = px(0.);
+                    }
+                } else if event_delta.x.abs() > event_delta.y.abs() {
+                    event_delta.y = px(0.);
+                }
+                if event_delta.y == px(0.) {
+                    return;
+                }
+                accumulated_y += event_delta.y;
+                s.scroll(
                     &scroll_top,
                     height,
-                    pixel_delta,
+                    point(px(0.), accumulated_y),
                     current_view,
                     window,
                     cx,

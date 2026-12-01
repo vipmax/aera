@@ -501,7 +501,7 @@ fn test_expand_and_collapse_short_chat_tool_group_has_no_scroll_jump_or_top_void
         let mut model = crate::model::ChatSessionModel::default();
         let sid = model.session_id.clone();
         model.begin_user_and_agent_turn("check short chat");
-        for i in 0..10 {
+        for i in 0..24 {
             let tid = format!("short-t-{i}");
             model.apply_acp_notification(
                 agent_client_protocol::v1::schema::SessionNotification::new(
@@ -1412,6 +1412,282 @@ fn test_prompt_input_double_click_word_and_triple_click_line_selection(cx: &mut 
             clip.as_deref(),
             Some("second sentence here"),
             "triple click in PromptInput must select the full paragraph/line"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_markdown_table_horizontal_scroll_locks_chat_vertical_and_shows_scrollbar(
+    cx: &mut TestAppContext,
+) {
+    use crate::chat_view::ChatLayoutWidths;
+    use crate::model::{AuthorRole, ChatBlockItem, TextKind};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        for i in 0..24 {
+            v.model.items.push(
+                ChatBlockItem::text(
+                    7100 + i,
+                    1,
+                    AuthorRole::Agent,
+                    TextKind::Paragraph,
+                    format!("Filler paragraph {i} with enough height to make chat overflow vertically."),
+                    None,
+                )
+                .with_turn_bounds(i == 0, false),
+            );
+        }
+        // Wide 10-col table that overflows horizontally inside `tool_max_width`.
+        v.model.items.push(
+            ChatBlockItem::text(
+                7001,
+                1,
+                AuthorRole::Agent,
+                TextKind::Table,
+                "| C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 | C9 | C10 |\n|---|---|---|---|---|---|---|---|---|---|\n| alpha_one | beta_two | gamma_three | delta_four | epsilon_five | zeta_six | eta_seven | theta_eight | iota_nine | kappa_ten |",
+                None,
+            )
+            .with_turn_bounds(false, false),
+        );
+        // Narrow 2-col table that fits without horizontal overflow.
+        v.model.items.push(
+            ChatBlockItem::text(
+                7002,
+                1,
+                AuthorRole::Agent,
+                TextKind::Table,
+                "| Key | Val |\n|---|---|\n| a | 1 |\n| b | 2 |",
+                None,
+            )
+            .with_turn_bounds(false, false),
+        );
+        for i in 0..24 {
+            v.model.items.push(
+                ChatBlockItem::text(
+                    7200 + i,
+                    1,
+                    AuthorRole::Agent,
+                    TextKind::Paragraph,
+                    format!("Trailing paragraph {i} so chat can scroll both up and down around tables."),
+                    None,
+                )
+                .with_turn_bounds(false, i == 23),
+            );
+        }
+        v.layout_widths = ChatLayoutWidths {
+            text_max_width: Some(380.0),
+            tool_max_width: Some(520.0),
+        }
+        .clamped();
+        v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
+        v
+    });
+
+    // Position the wide & narrow tables cleanly inside the viewport with headroom above & below.
+    let wide_ix = view.read_with(cx, |v, _| {
+        v.model
+            .items
+            .iter()
+            .position(|b| b.id == 7001)
+            .expect("wide table item")
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to(ListOffset {
+                item_ix: wide_ix - 1,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let (wide_pos, narrow_pos, wide_handle, narrow_handle, chat_y_before) =
+        cx.update(|_window, cx| {
+            let v = view.read(cx);
+            let max_y = v.list_state.max_offset_for_scrollbar().y;
+            let chat_y = v.current_scroll_y();
+            assert!(max_y > px(200.), "expected overflowing chat, got {max_y:?}");
+            assert!(
+                chat_y > px(40.) && (max_y - chat_y) > px(40.),
+                "expected scroll headroom above/below: cur={chat_y:?}, max={max_y:?}"
+            );
+
+            let wide_handle = v
+                .render_cache
+                .table_scrolls
+                .borrow()
+                .get(&7001)
+                .expect("wide table scroll handle")
+                .handle
+                .clone();
+            let narrow_handle = v
+                .render_cache
+                .table_scrolls
+                .borrow()
+                .get(&7002)
+                .expect("narrow table scroll handle")
+                .handle
+                .clone();
+            assert!(
+                wide_handle.max_offset().x > px(100.),
+                "wide table must overflow horizontally, got {:?}",
+                wide_handle.max_offset()
+            );
+            assert!(
+                narrow_handle.max_offset().x <= px(0.5),
+                "narrow table must not overflow horizontally, got {:?}",
+                narrow_handle.max_offset()
+            );
+
+            let blocks = v.selection_state.rendered_texts.borrow();
+            let wide_cell = blocks
+                .iter()
+                .find(|b| b.item_id == 7001)
+                .expect("rendered wide table cell")
+                .bounds
+                .center();
+            let narrow_cell = blocks
+                .iter()
+                .find(|b| b.item_id == 7002)
+                .expect("rendered narrow table cell")
+                .bounds
+                .center();
+            (wide_cell, narrow_cell, wide_handle, narrow_handle, chat_y)
+        });
+
+    let simulate_scroll = |cx: &mut gpui::VisualTestContext, pos, dx: f32, dy: f32, phase| {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: pos,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(dx), px(dy))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: phase,
+            source: gpui::ScrollSource::Pointer,
+        });
+    };
+
+    // 1. Diagonal horizontal swipe + mid-swipe vertical jitter over wide table:
+    // table scrolls horizontally, scrollbar thumb metrics are valid, and chat vertical scroll stays locked.
+    simulate_scroll(cx, wide_pos, 0.0, 0.0, gpui::TouchPhase::Started);
+    simulate_scroll(cx, wide_pos, -80.0, -6.0, gpui::TouchPhase::Moved);
+    simulate_scroll(cx, wide_pos, 0.0, -2.0, gpui::TouchPhase::Moved);
+    simulate_scroll(cx, wide_pos, 0.0, -1.0, gpui::TouchPhase::Ended);
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            wide_handle.offset().x < px(-40.),
+            "wide table should scroll horizontally, got {:?}",
+            wide_handle.offset()
+        );
+        assert!(
+            (v.current_scroll_y() - chat_y_before).abs() <= px(0.01),
+            "horizontal swipe over table must not scroll parent chat: before={chat_y_before:?}, after={:?}",
+            v.current_scroll_y()
+        );
+        let thumb = aera_ui::compute_horizontal_thumb_with(
+            520.0 - 12.0,
+            f32::from(wide_handle.max_offset().x),
+            -f32::from(wide_handle.offset().x),
+            28.0,
+        );
+        assert!(thumb.is_some(), "horizontal overlay scrollbar thumb must be active");
+    });
+
+    // 2. Overscrolling past the horizontal edge with diagonal dy still must not leak to parent chat.
+    simulate_scroll(cx, wide_pos, 0.0, 0.0, gpui::TouchPhase::Started);
+    simulate_scroll(cx, wide_pos, -1500.0, -12.0, gpui::TouchPhase::Moved);
+    simulate_scroll(cx, wide_pos, -200.0, -4.0, gpui::TouchPhase::Moved);
+    simulate_scroll(cx, wide_pos, 0.0, 0.0, gpui::TouchPhase::Ended);
+
+    let wide_x_at_edge = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let off_x = wide_handle.offset().x;
+        let max_x = wide_handle.max_offset().x;
+        assert!(
+            (off_x + max_x).abs() <= px(1.0),
+            "wide table should clamp at horizontal max offset {max_x:?}, got {off_x:?}"
+        );
+        assert!(
+            (v.current_scroll_y() - chat_y_before).abs() <= px(0.01),
+            "horizontal overscroll over table must not scroll parent chat: before={chat_y_before:?}, after={:?}",
+            v.current_scroll_y()
+        );
+        off_x
+    });
+
+    // 3. Vertical scroll directly over the wide table still scrolls the parent chat cleanly
+    // without disturbing the table's horizontal scroll position.
+    simulate_scroll(cx, wide_pos, 0.0, 0.0, gpui::TouchPhase::Started);
+    simulate_scroll(cx, wide_pos, 1.0, -80.0, gpui::TouchPhase::Moved);
+    simulate_scroll(cx, wide_pos, 0.0, 0.0, gpui::TouchPhase::Ended);
+
+    let chat_y_after_vertical = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let after_y = v.current_scroll_y();
+        assert!(
+            (after_y - chat_y_before).abs() > px(40.),
+            "vertical scroll over wide table must scroll chat: before={chat_y_before:?}, after={after_y:?}"
+        );
+        assert!(
+            (wide_handle.offset().x - wide_x_at_edge).abs() <= px(0.01),
+            "vertical scroll must preserve table horizontal offset: before={wide_x_at_edge:?}, after={:?}",
+            wide_handle.offset().x
+        );
+        after_y
+    });
+
+    // 4. Diagonal horizontal swipe over the non-overflowing narrow table also does not scroll chat vertically.
+    simulate_scroll(cx, narrow_pos, 0.0, 0.0, gpui::TouchPhase::Started);
+    simulate_scroll(cx, narrow_pos, -80.0, -6.0, gpui::TouchPhase::Moved);
+    simulate_scroll(cx, narrow_pos, 0.0, -2.0, gpui::TouchPhase::Moved);
+    simulate_scroll(cx, narrow_pos, 0.0, 0.0, gpui::TouchPhase::Ended);
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            (v.current_scroll_y() - chat_y_after_vertical).abs() <= px(0.01),
+            "horizontal swipe over narrow table must not scroll chat vertically: before={chat_y_after_vertical:?}, after={:?}",
+            v.current_scroll_y()
+        );
+        assert_eq!(narrow_handle.offset().x, px(0.));
+    });
+
+    // 5. Theme switch preserves table scroll state while reset_demo clears cached table scroll handles.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let mut next_theme = v.theme.clone();
+            next_theme.bg = gpui::rgb(0x111111).into();
+            v.set_theme(next_theme, cx);
+        });
+        window.draw(cx).clear(cx);
+        assert!(
+            view.read(cx)
+                .render_cache
+                .table_scrolls
+                .borrow()
+                .contains_key(&7001),
+            "set_theme must preserve table scroll state"
+        );
+        assert!(
+            (wide_handle.offset().x - wide_x_at_edge).abs() <= px(0.01),
+            "set_theme must preserve table horizontal scroll offset"
+        );
+
+        view.update(cx, ChatView::reset_demo);
+        assert!(
+            view.read(cx).render_cache.table_scrolls.borrow().is_empty(),
+            "reset_demo must clear cached table scroll handles"
         );
     });
 }

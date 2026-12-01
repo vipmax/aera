@@ -20,7 +20,7 @@ pub enum AuraState {
 use crate::avatar_settings::AvatarPopoverTab;
 use crate::chat_view::{
     CachedCodeBlock, CachedTableBlock, CachedTableCell, CachedTextBlock, ChatView, ClearSelection,
-    ReviewDiffsRequested, StickyAvatarState, TrackQuoteBounds, TrackRowBounds,
+    ReviewDiffsRequested, StickyAvatarState, TableScrollEntry, TrackQuoteBounds, TrackRowBounds,
 };
 use crate::image_viewer::OpenImageViewerRequested;
 use crate::inline_image::{
@@ -1009,9 +1009,19 @@ impl ChatView {
             }
         }
 
+        let table_scroll = self
+            .render_cache
+            .table_scrolls
+            .borrow_mut()
+            .entry(item.id)
+            .or_insert_with(TableScrollEntry::new)
+            .clone();
+        let table_scroll_for_event = table_scroll.clone();
+
         let table_card = div().w_full().min_w_0().flex().child(
             div()
                 .id(("tbl-frame", item.id))
+                .relative()
                 .max_w_full()
                 .min_w_0()
                 .rounded(px(8.))
@@ -1027,7 +1037,26 @@ impl ChatView {
                         .min_w_0()
                         .overflow_x_scroll()
                         .restrict_scroll_to_axis()
+                        .track_scroll(&table_scroll.handle)
+                        .on_scroll(move |event, window, cx| {
+                            if table_scroll_for_event
+                                .should_stop_scroll_propagation(event, window.line_height())
+                            {
+                                cx.stop_propagation();
+                            }
+                        })
                         .child(grid),
+                )
+                .child(
+                    aera_ui::OverlayScrollbar::scroll_x(
+                        ("tbl-scrollbar", item.id),
+                        table_scroll.handle,
+                        t.scrollbar,
+                    )
+                    .thumb_width(4.0)
+                    .inset_bottom(6.0)
+                    .inset_horizontal(6.0)
+                    .min_thumb(28.0),
                 ),
         );
 

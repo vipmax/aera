@@ -264,6 +264,7 @@ impl ChatView {
                     self.render_cache.text.borrow_mut().clear();
                     self.render_cache.code.borrow_mut().clear();
                     self.render_cache.table.borrow_mut().clear();
+                    self.render_cache.table_scrolls.borrow_mut().clear();
                     self.render_cache.tool_headers.borrow_mut().clear();
                     self.render_cache.edited_files.borrow_mut().clear();
                     self.list_state.reset(count + 1);
@@ -468,6 +469,7 @@ impl ChatView {
         self.clear_all_inline_quote_drafts(cx);
         self.render_cache.tool_multibuffers.borrow_mut().clear();
         self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
+        self.render_cache.table_scrolls.borrow_mut().clear();
         let op = self.model.reset_demo();
         self.apply_ops(vec![op]);
         self.remeasure_composer_row();
