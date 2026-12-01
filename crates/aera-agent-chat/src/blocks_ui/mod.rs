@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,15 +30,17 @@ use crate::inline_image::{
     scaled_inline_image_size,
 };
 use crate::markdown::{
-    MarkdownLink, TableCellLayout, build_table_layout,
-    parse_markdown_inline_with_links_streaming_themed,
+    TableCellLayout, build_table_layout, parse_markdown_inline_with_links_streaming_themed,
 };
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolBadge, ToolDiff, ToolStatus};
 use crate::quote::{
     InlineQuoteDraft, compute_text_split_plan, extract_focused_quote, slice_highlights_for_segment,
     slice_links_for_segment, slice_range_for_segment,
 };
-use crate::selection::{ResolvedSelection, SelectableText};
+use crate::selection::{
+    HighlightRun, ResolvedSelection, SelectableText, SharedHighlights, SharedLinks,
+    clamp_char_boundary,
+};
 use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, COPY_SVG, ChatTheme};
 
 pub(super) const READ_PILL_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M4.5 2.5 H9.5 L12 5 V13.5 H4.5 Z M9 2.5 V5.5 H12 M6.2 8.2 H10.2 M6.2 10.8 H9.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
@@ -74,7 +77,7 @@ pub(super) fn highlight_code_block(
     raw: &str,
     code_lang: &str,
     theme: &ChatTheme,
-) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+) -> Vec<HighlightRun> {
     if raw.is_empty() {
         return Vec::new();
     }
@@ -118,12 +121,19 @@ pub(super) fn highlight_code_block(
     out
 }
 
-type CachedTextRender = (
-    SharedString,
-    Vec<(std::ops::Range<usize>, HighlightStyle)>,
-    Vec<MarkdownLink>,
-);
+struct CachedTextRender {
+    plain: SharedString,
+    highlights: SharedHighlights,
+    links: SharedLinks,
+}
 
+struct CachedCodeRender {
+    raw: SharedString,
+    lang: SharedString,
+    highlights: SharedHighlights,
+}
+
+mod compact_tool_row;
 mod composer;
 #[cfg(test)]
 mod tests;
@@ -187,20 +197,6 @@ impl ChatView {
         } else {
             avatar_circle.into_any_element()
         }
-    }
-
-    fn render_chevron(&self, expanded: bool) -> AnyElement {
-        let bytes = if expanded {
-            CHEVRON_DOWN_SVG
-        } else {
-            CHEVRON_RIGHT_SVG
-        };
-        svg()
-            .data(bytes)
-            .size(px(12.))
-            .flex_shrink_0()
-            .text_color(self.theme.dim)
-            .into_any_element()
     }
 
     pub(crate) fn render_row(
@@ -279,6 +275,11 @@ impl ChatView {
             BlockKind::Plan => self.render_plan_block(item),
             BlockKind::Image => self.render_image_block(item, cx),
             BlockKind::EditedFiles => self.render_edited_files_card(item, cx),
+            BlockKind::ThematicBreak => div()
+                .w_full()
+                .py(px(4.))
+                .child(div().w_full().h(px(1.)).bg(self.theme.border))
+                .into_any_element(),
             BlockKind::Loading => div()
                 .text_size(px(13.5))
                 .text_color(self.theme.muted)
@@ -319,61 +320,56 @@ impl ChatView {
             | BlockKind::Quote
             | BlockKind::Plan
             | BlockKind::Image
+            | BlockKind::ThematicBreak
             | BlockKind::Loading => self.layout_widths.text_max_width,
         };
         let user_turn_id = item.turn_id;
-        let row_div = div()
-            .w_full()
-            .min_w_0()
-            .relative()
-            .when(has_user_checkpoint, |d| {
-                d.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        window.focus(&this.focus_handle, cx);
-                        this.open_checkpoint_menu(user_turn_id, ev.position, cx);
-                    }),
-                )
-            })
-            .when(idx == 0, |d| d.pt(px(14.)))
-            .pb(bottom_pad)
-            .px(px(18.))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .when(enforce_avatar_min_h, |d| d.min_h(px(av)))
-                    .when(show_inline_avatar, |d| {
-                        d.child(div().absolute().left_0().top_0().child(
-                            self.render_avatar_with_aura(
-                                &item.author,
-                                aura_state,
-                                format!("chat-inline-aura-{}", item.turn_id),
-                                cx,
-                            ),
-                        ))
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .pl(px(text_pl))
-                            .pr(px(12.))
-                            .pt(body_top_pad)
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .when_some(max_content_width, |d, w| d.max_w(px(w)))
-                                    .flex()
-                                    .flex_col()
-                                    .child(body),
-                            ),
-                    ),
-            );
+        let row_top_pad = if idx == 0 { 14.0 } else { 0.0 };
+        let min_row_h = av + row_top_pad + f32::from(bottom_pad);
+        let row_div =
+            div()
+                .w_full()
+                .min_w_0()
+                .relative()
+                .when(has_user_checkpoint, |d| {
+                    d.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.focus_handle, cx);
+                            this.open_checkpoint_menu(user_turn_id, ev.position, cx);
+                        }),
+                    )
+                })
+                .when(enforce_avatar_min_h, |d| d.min_h(px(min_row_h)))
+                .when(idx == 0, |d| d.pt(px(14.)))
+                .pb(bottom_pad)
+                .px(px(18.))
+                .when(show_inline_avatar, |d| {
+                    let aura_id =
+                        if aura_state != AuraState::Hidden && item.author == AuthorRole::Agent {
+                            SharedString::from(format!("chat-inline-aura-{}", item.turn_id))
+                        } else {
+                            SharedString::new_static("")
+                        };
+                    d.child(
+                        div().absolute().left(px(18.)).top(px(row_top_pad)).child(
+                            self.render_avatar_with_aura(&item.author, aura_state, aura_id, cx),
+                        ),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .when_some(max_content_width, |d, w| d.max_w(px(w + text_pl + 12.0)))
+                        .pl(px(text_pl))
+                        .pr(px(12.))
+                        .pt(body_top_pad)
+                        .flex()
+                        .flex_col()
+                        .child(body),
+                );
         TrackRowBounds::new(
             idx,
             self.selection_state.rendered_row_bounds.clone(),
@@ -399,11 +395,11 @@ impl ChatView {
             && entry.bold_color == bold_color
             && entry.source == markdown
         {
-            return (
-                entry.plain.clone(),
-                entry.highlights.clone(),
-                entry.links.clone(),
-            );
+            return CachedTextRender {
+                plain: entry.plain.clone(),
+                highlights: Rc::clone(&entry.highlights),
+                links: Rc::clone(&entry.links),
+            };
         }
         if cache.len() > self.model.items.len() + 64 {
             cache.clear();
@@ -418,6 +414,8 @@ impl ChatView {
             allow_incomplete_links,
         );
         let plain: SharedString = plain_str.into();
+        let highlights = self.render_cache.intern_highlights(highlights);
+        let links = self.render_cache.intern_links(links);
         cache.insert(
             item.id,
             CachedTextBlock {
@@ -427,51 +425,60 @@ impl ChatView {
                 base_color,
                 bold_color,
                 plain: plain.clone(),
-                highlights: highlights.clone(),
-                links: links.clone(),
+                highlights: Rc::clone(&highlights),
+                links: Rc::clone(&links),
             },
         );
-        (plain, highlights, links)
+        CachedTextRender {
+            plain,
+            highlights,
+            links,
+        }
     }
 
-    fn cached_code_render(
-        &self,
-        item: &ChatBlockItem,
-    ) -> (
-        SharedString,
-        SharedString,
-        Vec<(std::ops::Range<usize>, HighlightStyle)>,
-    ) {
+    fn cached_code_render(&self, item: &ChatBlockItem) -> CachedCodeRender {
         let Some(code_blk) = item.as_code() else {
-            return ("".into(), "".into(), Vec::new());
+            return CachedCodeRender {
+                raw: "".into(),
+                lang: "".into(),
+                highlights: Rc::clone(&self.render_cache.empty_highlights),
+            };
         };
         let mut cache = self.render_cache.code.borrow_mut();
         if let Some(entry) = cache.get(&item.id)
             && entry.code_lang == code_blk.lang.as_ref()
             && entry.raw_text.as_ref() == code_blk.code.as_ref()
         {
-            return (
-                entry.raw_text.clone(),
-                entry.lang_upper.clone(),
-                entry.highlights.clone(),
-            );
+            return CachedCodeRender {
+                raw: entry.raw_text.clone(),
+                lang: entry.lang_upper.clone(),
+                highlights: Rc::clone(&entry.highlights),
+            };
         }
         if cache.len() > self.model.items.len() + 64 {
             cache.clear();
         }
-        let raw_text: SharedString = code_blk.code.to_string().into();
-        let lang_upper: SharedString = code_blk.lang.to_uppercase().into();
-        let highlights = highlight_code_block(&code_blk.code, &code_blk.lang, &self.theme);
+        let raw: SharedString = code_blk.code.to_string().into();
+        let lang: SharedString = code_blk.lang.to_uppercase().into();
+        let highlights = self.render_cache.intern_highlights(highlight_code_block(
+            &code_blk.code,
+            &code_blk.lang,
+            &self.theme,
+        ));
         cache.insert(
             item.id,
             CachedCodeBlock {
-                raw_text: raw_text.clone(),
+                raw_text: raw.clone(),
                 code_lang: code_blk.lang.to_string(),
-                lang_upper: lang_upper.clone(),
-                highlights: highlights.clone(),
+                lang_upper: lang.clone(),
+                highlights: Rc::clone(&highlights),
             },
         );
-        (raw_text, lang_upper, highlights)
+        CachedCodeRender {
+            raw,
+            lang,
+            highlights,
+        }
     }
 
     fn cached_table_render(
@@ -512,8 +519,8 @@ impl ChatView {
                 .into_iter()
                 .map(|c| CachedTableCell {
                     plain: c.plain.into(),
-                    highlights: c.highlights,
-                    links: c.links,
+                    highlights: self.render_cache.intern_highlights(c.highlights),
+                    links: self.render_cache.intern_links(c.links),
                     base_offset: c.base_offset,
                 })
                 .collect()
@@ -540,6 +547,9 @@ impl ChatView {
     }
 
     fn inline_drafts_for_item(&self, item_id: u64) -> Vec<&InlineQuoteDraft> {
+        if self.queue.inline_quote_drafts.is_empty() {
+            return Vec::new();
+        }
         self.queue
             .inline_quote_drafts
             .iter()
@@ -552,16 +562,20 @@ impl ChatView {
         idx: usize,
         item_id: u64,
         content: CachedTextRender,
-        extra_quote_ranges: Vec<std::ops::Range<usize>>,
+        extra_quote_ranges: Vec<Range<usize>>,
         resolved_sel: Option<ResolvedSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (plain, base_hl, links) = content;
+        let CachedTextRender {
+            plain,
+            highlights: base_hl,
+            links,
+        } = content;
         let drafts = self.inline_drafts_for_item(item_id);
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, plain.len()));
 
         if drafts.is_empty() {
-            let styled = StyledText::new(plain.clone()).with_highlights(base_hl);
+            let styled = StyledText::new(plain.clone()).with_highlights(base_hl.iter().cloned());
             return SelectableText::new(
                 styled,
                 item_id,
@@ -576,7 +590,7 @@ impl ChatView {
             .into_any_element();
         }
 
-        let draft_ranges: Vec<(u64, std::ops::Range<usize>)> = drafts
+        let draft_ranges: Vec<(u64, Range<usize>)> = drafts
             .iter()
             .map(|d| (d.id, d.selected_range.clone()))
             .collect();
@@ -588,9 +602,11 @@ impl ChatView {
             if let Some(seg_range) = seg.text_range {
                 let seg_plain: SharedString = plain[seg_range.clone()].to_string().into();
                 let seg_hl = slice_highlights_for_segment(&base_hl, &seg_range);
-                let seg_links = slice_links_for_segment(&links, &seg_range);
+                let seg_links = self
+                    .render_cache
+                    .intern_links(slice_links_for_segment(&links, &seg_range));
                 let seg_sel = slice_range_for_segment(sel_range.clone(), &seg_range);
-                let mut seg_quotes: Vec<std::ops::Range<usize>> = extra_quote_ranges
+                let mut seg_quotes: Vec<Range<usize>> = extra_quote_ranges
                     .iter()
                     .filter_map(|r| slice_range_for_segment(Some(r.clone()), &seg_range))
                     .collect();
@@ -638,6 +654,10 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_heading = item.kind() == BlockKind::Heading;
+        let prev_is_thematic_break = idx > 0
+            && self.model.items.get(idx - 1).is_some_and(|prev| {
+                prev.turn_id == item.turn_id && prev.kind() == BlockKind::ThematicBreak
+            });
         let (text_size, line_h, weight, base_color) = if is_heading {
             (px(15.5), px(22.), FontWeight::SEMIBOLD, self.theme.fg)
         } else {
@@ -656,7 +676,10 @@ impl ChatView {
         div()
             .id(("txt-row", item.id))
             .w_full()
-            .when(is_heading && !item.is_first_in_turn, |d| d.pt(px(4.)))
+            .when(
+                is_heading && !item.is_first_in_turn && !prev_is_thematic_break,
+                |d| d.pt(px(4.)),
+            )
             .text_size(text_size)
             .line_height(line_h)
             .font_weight(weight)
@@ -715,7 +738,14 @@ impl ChatView {
                         },
                     ));
                 }
-                ((text, hl, Vec::new()), quotes)
+                (
+                    CachedTextRender {
+                        plain: text,
+                        highlights: self.render_cache.intern_highlights(hl),
+                        links: Rc::clone(&self.render_cache.empty_links),
+                    },
+                    quotes,
+                )
             } else {
                 (
                     self.cached_text_render(item, false, false, t.muted, t.text),
@@ -774,19 +804,23 @@ impl ChatView {
         let t = &self.theme;
         let accent = t.accent;
         let hover_bg = t.hover;
-        let (raw, lang, base_hl) = self.cached_code_render(item);
+        let CachedCodeRender {
+            raw,
+            lang,
+            highlights: base_hl,
+        } = self.cached_code_render(item);
         let raw_for_copy = raw.clone();
         let drafts = self.inline_drafts_for_item(item.id);
-        let quote_ranges: Vec<std::ops::Range<usize>> =
+        let quote_ranges: Vec<Range<usize>> =
             drafts.iter().map(|d| d.selected_range.clone()).collect();
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));
-        let styled = StyledText::new(raw.clone()).with_highlights(base_hl);
+        let styled = StyledText::new(raw.clone()).with_highlights(base_hl.iter().cloned());
         let selectable = SelectableText::new(
             styled,
             item.id,
             idx,
             raw,
-            Vec::new(),
+            Rc::clone(&self.render_cache.empty_links),
             sel_range,
             self.selection_state.rendered_texts.clone(),
         )
@@ -893,21 +927,21 @@ impl ChatView {
                 let cell_end = cell.base_offset + cell.plain.len();
                 let cell_range = cell.base_offset..cell_end;
                 let cell_sel = slice_range_for_segment(sel_range.clone(), &cell_range);
-                let cell_quotes: Vec<std::ops::Range<usize>> = drafts
+                let cell_quotes: Vec<Range<usize>> = drafts
                     .iter()
                     .filter_map(|d| {
                         slice_range_for_segment(Some(d.selected_range.clone()), &cell_range)
                     })
                     .collect();
 
-                let styled =
-                    StyledText::new(cell.plain.clone()).with_highlights(cell.highlights.clone());
+                let styled = StyledText::new(cell.plain.clone())
+                    .with_highlights(cell.highlights.iter().cloned());
                 let selectable = SelectableText::new(
                     styled,
                     item.id,
                     idx,
                     cell.plain.clone(),
-                    cell.links.clone(),
+                    Rc::clone(&cell.links),
                     cell_sel,
                     self.selection_state.rendered_texts.clone(),
                 )

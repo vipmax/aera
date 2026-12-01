@@ -198,6 +198,7 @@ impl std::fmt::Debug for StickyHeaderCache {
 pub struct ShapeCache {
     entries: Vec<Option<(usize, u64, CachedLine)>>,
     sticky_cache: Option<StickyHeaderCache>,
+    visible_rows: Vec<paint::RowGeometry>,
 }
 
 impl std::fmt::Debug for ShapeCache {
@@ -219,6 +220,7 @@ impl ShapeCache {
         Self {
             entries: (0..SHAPE_CACHE_SLOTS).map(|_| None).collect(),
             sticky_cache: None,
+            visible_rows: Vec::new(),
         }
     }
 
@@ -245,6 +247,7 @@ impl ShapeCache {
             *entry = None;
         }
         self.sticky_cache = None;
+        self.visible_rows.clear();
     }
 }
 
@@ -465,7 +468,7 @@ impl Element for MultiBufferElement {
         };
 
         // Clamp scroll if content shrank (e.g. after collapsing a file) or if values became non-finite
-        let max_scroll_x = self.view.update(cx, |this, _| {
+        let (max_scroll_x, prev_max_code_w) = self.view.update(cx, |this, _| {
             this.last_viewport_height = viewport_h;
             this.target_scroll_y = clamp_finite_f64(this.target_scroll_y, 0.0, max_scroll);
             this.current_scroll_y = clamp_finite_f64(this.current_scroll_y, 0.0, max_scroll);
@@ -476,7 +479,7 @@ impl Element for MultiBufferElement {
             };
             this.target_scroll_x = clamp_finite_f64(this.target_scroll_x, 0.0, max_x);
             this.current_scroll_x = clamp_finite_f64(this.current_scroll_x, 0.0, max_x);
-            max_x
+            (max_x, this.max_code_width)
         });
 
         self.register_mouse_down_handler(
@@ -582,6 +585,8 @@ impl Element for MultiBufferElement {
         };
 
         let mut cache_ref = self.cache.borrow_mut();
+        let mut visible_rows = std::mem::take(&mut cache_ref.visible_rows);
+        visible_rows.clear();
         let mut max_visible_code_w: f64 = 0.0;
         let viewport_h_f64 = f64::from(f32::from(bounds.size.height));
         let mut lex_state = initial_lexer_state_for_row(&self.display_map, first_visible);
@@ -619,25 +624,61 @@ impl Element for MultiBufferElement {
             }
 
             if let Some(cached) = cache_ref.get(line_idx, version) {
-                self.paint_cached_line(
-                    paint::RowGeometry {
-                        line_idx,
-                        exact_top,
-                        row_h,
-                    },
-                    cached,
-                    &frame_ctx,
-                    &mut max_visible_code_w,
-                    window,
-                    cx,
-                );
+                let row = paint::RowGeometry {
+                    line_idx,
+                    exact_top,
+                    row_h,
+                };
+                if let CachedLine::Code(code) = cached {
+                    self.paint_code_line_body(
+                        row,
+                        code,
+                        &frame_ctx,
+                        &mut max_visible_code_w,
+                        window,
+                        cx,
+                    );
+                }
+                visible_rows.push(row);
             }
         }
+
+        if let (Some(first_row), Some(last_row)) = (visible_rows.first(), visible_rows.last()) {
+            let gutter_top = first_row.exact_top;
+            let gutter_bottom = last_row.exact_top + last_row.row_h;
+            let gutter_mask_bounds = Bounds::new(
+                point(bounds.origin.x, gutter_top),
+                size(
+                    px(GUTTER_WIDTH + 2.0),
+                    (gutter_bottom - gutter_top).max(px(0.0)),
+                ),
+            );
+            window.paint_quad(fill(gutter_mask_bounds, self.theme.bg_editor));
+
+            self.paint_visible_headers_and_gutter_bgs(
+                &visible_rows,
+                &cache_ref,
+                version,
+                &frame_ctx,
+                window,
+                cx,
+            );
+            self.paint_visible_gutter_foreground(
+                &visible_rows,
+                &cache_ref,
+                version,
+                &frame_ctx,
+                window,
+                cx,
+            );
+        }
+
+        cache_ref.visible_rows = visible_rows;
 
         self.paint_inline_slots(bounds, prepaint_state, current_scroll, window, cx);
 
         drop(cache_ref);
-        if max_visible_code_w > 0.0 {
+        if max_visible_code_w > prev_max_code_w {
             self.view.update(cx, |this, _| {
                 if max_visible_code_w > this.max_code_width {
                     this.max_code_width = max_visible_code_w;

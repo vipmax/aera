@@ -206,29 +206,17 @@ impl ChatView {
             }
             let rel_s = local_s - seg_start;
             let rel_e = local_e - seg_start;
-            let line_height = b.layout.line_height();
-            let mut cur_y = b.bounds.top();
-            let mut line_start = 0usize;
-            for line in b.layout.line_layouts() {
-                let line_len = line.len();
-                let line_end = line_start + line_len;
-                let line_sz = line.size(line_height);
-                if rel_s < line_end && rel_e > line_start {
-                    let s0 = rel_s.max(line_start) - line_start;
-                    let s1 = rel_e.min(line_end) - line_start;
-                    if let (Some(p0), Some(p1)) = (
-                        line.position_for_index(s0, line_height),
-                        line.position_for_index(s1, line_height),
-                    ) {
-                        let t = cur_y + p0.y;
-                        let bot = cur_y + p1.y + line_height;
-                        min_top = Some(min_top.map_or(t, |prev| prev.min(t)));
-                        max_bottom = Some(max_bottom.map_or(bot, |prev| prev.max(bot)));
-                    }
-                }
-                cur_y += line_sz.height;
-                line_start = line_end + 1;
-            }
+            crate::selection::for_each_text_range_rect(
+                &b.layout,
+                b.bounds,
+                &(rel_s..rel_e),
+                |rect| {
+                    let t = rect.top();
+                    let bot = rect.bottom();
+                    min_top = Some(min_top.map_or(t, |prev| prev.min(t)));
+                    max_bottom = Some(max_bottom.map_or(bot, |prev| prev.max(bot)));
+                },
+            );
         }
         match (min_top, max_bottom) {
             (Some(t), Some(b)) => Some((t, b)),

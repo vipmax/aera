@@ -274,6 +274,17 @@ impl ChatListState {
 }
 
 impl StateInner {
+    #[inline]
+    fn set_measured_height(&mut self, ix: usize, height: Pixels) {
+        if self.items[ix].height != height {
+            self.heights_dirty = true;
+        }
+        self.items[ix] = RowHeight {
+            height,
+            measured: true,
+        };
+    }
+
     fn height_before(&mut self, ix: usize) -> Pixels {
         if self.heights_dirty {
             self.prefix_heights.clear();
@@ -420,10 +431,7 @@ impl StateInner {
         let avail = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
         let mut el = render_item(ix, window, cx);
         let height = el.layout_as_root(avail, window, cx).height;
-        self.items[ix] = RowHeight {
-            height,
-            measured: true,
-        };
+        self.set_measured_height(ix, height);
         height
     }
 
@@ -461,11 +469,8 @@ impl StateInner {
                 if visible_h < bounds.size.height {
                     items.push_back((ix, el, h));
                 }
+                self.set_measured_height(ix, h);
                 h
-            };
-            self.items[ix] = RowHeight {
-                height,
-                measured: true,
             };
             rendered_h += height;
         }
@@ -477,10 +482,7 @@ impl StateInner {
                 let mut el = render_item(cursor_ix, window, cx);
                 let h = el.layout_as_root(avail, window, cx).height;
                 rendered_h += h;
-                self.items[cursor_ix] = RowHeight {
-                    height: h,
-                    measured: true,
-                };
+                self.set_measured_height(cursor_ix, h);
                 items.push_front((cursor_ix, el, h));
             }
             scroll_top = ListOffset {
@@ -503,7 +505,6 @@ impl StateInner {
             leading += self.measure_height(overdraw_ix, bounds.size.width, render_item, window, cx);
         }
 
-        self.heights_dirty = true;
         LayoutResponse { scroll_top, items }
     }
 }
@@ -567,7 +568,6 @@ impl Element for ChatList {
         {
             if !s.items[ix].measured {
                 s.measure_height(ix, bounds.size.width, &mut self.render_item, window, cx);
-                s.heights_dirty = true;
             }
             let top = s.logical_scroll_top();
             if ix > top.item_ix && bounds.size.height > px(1.) {
@@ -578,7 +578,6 @@ impl Element for ChatList {
                     acc +=
                         s.measure_height(cur, bounds.size.width, &mut self.render_item, window, cx);
                 }
-                s.heights_dirty = true;
             }
             s.reveal_item(ix, false);
         }
@@ -616,7 +615,6 @@ impl Element for ChatList {
                             cx,
                         );
                     }
-                    s.heights_dirty = true;
                 }
                 s.reveal_item(ix, false);
                 layout = s.layout_items(bounds, &mut self.render_item, window, cx);
@@ -675,5 +673,36 @@ impl Element for ChatList {
                 el.paint(window, cx);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_measured_height_only_dirties_prefix_heights_on_change() {
+        let state =
+            ChatListState::new(3, ListAlignment::Top, px(120.)).with_uniform_item_height(px(40.));
+        {
+            let mut s = state.0.borrow_mut();
+            assert_eq!(s.height_before(3), px(120.));
+            assert!(!s.heights_dirty);
+
+            // Measuring to the same height leaves prefix_heights valid.
+            s.set_measured_height(1, px(40.));
+            assert!(!s.heights_dirty);
+            assert!(s.items[1].measured);
+
+            // Changing a row height invalidates prefix_heights.
+            s.set_measured_height(1, px(75.));
+            assert!(s.heights_dirty);
+            assert_eq!(s.height_before(3), px(155.));
+            assert!(!s.heights_dirty);
+
+            // Re-measuring with unchanged height keeps prefix_heights clean.
+            s.set_measured_height(1, px(75.));
+            assert!(!s.heights_dirty);
+        }
     }
 }

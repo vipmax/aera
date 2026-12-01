@@ -186,6 +186,23 @@ impl ChatView {
         }
     }
 
+    pub(crate) fn review_edited_file_at(
+        &mut self,
+        item_id: u64,
+        file_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_path = self
+            .model
+            .items
+            .iter()
+            .find(|b| b.id == item_id && b.kind() == BlockKind::EditedFiles)
+            .and_then(|b| b.as_edited_files())
+            .and_then(|s| s.files.get(file_ix))
+            .map(|f| f.path.clone());
+        self.review_edited_files(item_id, focus_path, cx);
+    }
+
     pub fn review_edited_files(
         &mut self,
         item_id: u64,

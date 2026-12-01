@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::tools::{single_line_header, tool_group_display_title};
 
 #[test]
@@ -7,6 +9,10 @@ fn single_line_header_collapses_newlines_and_whitespace() {
         "python3 - <<'PY' from pathlib import Path root = Path(\"/a\") PY"
     );
     assert_eq!(single_line_header("  \n\t  ls -la \r\n "), "ls -la");
+    assert!(matches!(
+        single_line_header("Read src/main.rs"),
+        Cow::Borrowed("Read src/main.rs")
+    ));
 }
 
 #[test]
@@ -22,5 +28,324 @@ fn tool_group_title_switches_between_working_and_worked() {
     assert_eq!(
         tool_group_display_title("working (9 shells)", false),
         "worked (9 shells)"
+    );
+}
+
+#[gpui::test]
+fn compact_tool_row_click_toggles_expand_and_review_chip_emits_diffs(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use agent_client_protocol::v1::schema::{
+        SessionNotification, SessionUpdate, ToolCall, ToolCallContent, ToolCallStatus,
+        ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    };
+    use gpui::{MouseButton, px};
+
+    use crate::acp_client::AcpEvent;
+    use crate::chat_view::{ChatView, ReviewDiffsRequested, bind_chat_keys};
+    use crate::model::BlockKind;
+    use crate::text_input;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    let reviews: Rc<RefCell<Vec<ReviewDiffsRequested>>> = Rc::new(RefCell::new(Vec::new()));
+    let reviews_cb = reviews.clone();
+
+    let (tool_ix, tool_id, row_bounds) = cx.update(|window, cx| {
+        cx.subscribe(&view, move |_, ev: &ReviewDiffsRequested, _| {
+            reviews_cb.borrow_mut().push(ev.clone());
+        })
+        .detach();
+
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("edit main", cx);
+            });
+            v.submit_input(cx);
+            let sid = v.model.session_id.clone();
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::ToolCall(
+                        ToolCall::new("tc-compact-1", "Edit src/main.rs")
+                            .kind(ToolKind::Edit)
+                            .status(ToolCallStatus::InProgress),
+                    ),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                        "tc-compact-1",
+                        ToolCallUpdateFields::new()
+                            .status(ToolCallStatus::Completed)
+                            .content(vec![ToolCallContent::Diff(
+                                agent_client_protocol::v1::schema::Diff::new(
+                                    "src/main.rs",
+                                    "fn main() {\n    println!(\"hi\");\n}\n",
+                                )
+                                .old_text("fn main() {}\n"),
+                            )]),
+                    )),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        let group_ix = v
+            .model
+            .items
+            .iter()
+            .rposition(|b| b.kind() == BlockKind::ToolGroup)
+            .expect("tool group present");
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        let ix = v
+            .model
+            .items
+            .iter()
+            .rposition(|b| b.kind() == BlockKind::ToolCall && b.tool_id() == "tc-compact-1")
+            .expect("tool call present");
+        let item_id = v.model.items[ix].id;
+        assert!(
+            v.render_cache.tool_headers.borrow().contains_key(&item_id),
+            "tool header must be cached after draw"
+        );
+        let bounds = v.row_bounds(ix).expect("tool row bounds");
+        (ix, item_id, bounds)
+    });
+
+    // Clicking the middle of the row expands, then collapses back.
+    let mid_pt = gpui::point(row_bounds.center().x, row_bounds.center().y);
+    cx.simulate_mouse_down(mid_pt, MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_up(mid_pt, MouseButton::Left, gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(
+            view.read(cx).model.items[tool_ix].expanded,
+            "clicking CompactToolRow must expand it"
+        );
+    });
+
+    cx.simulate_mouse_down(mid_pt, MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_up(mid_pt, MouseButton::Left, gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(
+            !view.read(cx).model.items[tool_ix].expanded,
+            "clicking CompactToolRow again must collapse it"
+        );
+    });
+
+    // Clicking the `+N -M` review chip (row_div has 18px px + 12px inner pr + 2px hdr px
+    // + 12px chevron + 8px gap = 52px to the right of the chip) must emit ReviewDiffsRequested
+    // without expanding the row.
+    let review_x = row_bounds.right() - px(18. + 12. + 2. + 12. + 8. + 12.);
+    let review_pt = gpui::point(review_x, row_bounds.center().y);
+    cx.simulate_mouse_move(review_pt, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(review_pt, MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_up(review_pt, MouseButton::Left, gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert_eq!(v.model.items[tool_ix].id, tool_id);
+        assert!(
+            !v.model.items[tool_ix].expanded,
+            "clicking review chip must not toggle row expansion"
+        );
+        assert_eq!(reviews.borrow().len(), 1);
+        assert_eq!(reviews.borrow()[0].diffs.len(), 1);
+        assert_eq!(reviews.borrow()[0].diffs[0].path, "src/main.rs");
+    });
+}
+
+#[gpui::test]
+fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_leave(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use agent_client_protocol::v1::schema::{
+        SessionNotification, SessionUpdate, ToolCall, ToolCallContent, ToolCallStatus,
+        ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    };
+    use gpui::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div,
+        px,
+    };
+
+    use crate::acp_client::AcpEvent;
+    use crate::chat_view::{ChatView, bind_chat_keys};
+    use crate::model::BlockKind;
+    use crate::text_input;
+
+    struct CountingChatHost {
+        chat: Entity<ChatView>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for CountingChatHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size_full().child(self.chat.clone())
+        }
+    }
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let renders = Rc::new(Cell::new(0usize));
+    let renders_host = Rc::clone(&renders);
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        let chat = cx.new(|cx| {
+            let mut v = ChatView::new(window, cx);
+            v.acp.cmd_tx = Some(cmd_tx);
+            v.acp.is_acp = true;
+            v
+        });
+        CountingChatHost {
+            chat,
+            renders: renders_host,
+        }
+    });
+
+    let row_bounds = cx.update(|window, cx| {
+        let view = host.read(cx).chat.clone();
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("edit main", cx);
+            });
+            v.submit_input(cx);
+            let sid = v.model.session_id.clone();
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::ToolCall(
+                        ToolCall::new("tc-hover-1", "Edit src/main.rs")
+                            .kind(ToolKind::Edit)
+                            .status(ToolCallStatus::InProgress),
+                    ),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                        "tc-hover-1",
+                        ToolCallUpdateFields::new()
+                            .status(ToolCallStatus::Completed)
+                            .content(vec![ToolCallContent::Diff(
+                                agent_client_protocol::v1::schema::Diff::new(
+                                    "src/main.rs",
+                                    "fn main() {\n    println!(\"hi\");\n}\n",
+                                )
+                                .old_text("fn main() {}\n"),
+                            )]),
+                    )),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        let group_ix = view
+            .read(cx)
+            .model
+            .items
+            .iter()
+            .rposition(|b| b.kind() == BlockKind::ToolGroup)
+            .expect("tool group present");
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        let ix = v
+            .model
+            .items
+            .iter()
+            .rposition(|b| b.kind() == BlockKind::ToolCall && b.tool_id() == "tc-hover-1")
+            .expect("tool call present");
+        v.row_bounds(ix).expect("tool row bounds")
+    });
+    cx.run_until_parked();
+
+    let mid_pt = gpui::point(row_bounds.center().x, row_bounds.center().y);
+    let review_pt = gpui::point(
+        row_bounds.right() - px(18. + 12. + 2. + 12. + 8. + 12.),
+        row_bounds.center().y,
+    );
+    let review_pt_inside = gpui::point(review_pt.x + px(2.), review_pt.y);
+
+    // Moving outside the review chip should not trigger a refresh.
+    let before_outside = renders.get();
+    cx.simulate_mouse_move(mid_pt, None, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        renders.get(),
+        before_outside,
+        "moving mouse outside review chip must not trigger unnecessary redraws"
+    );
+
+    // Entering the `+N -M` review chip must trigger an immediate refresh.
+    let before_enter = renders.get();
+    cx.simulate_mouse_move(review_pt, None, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        renders.get() > before_enter,
+        "entering review chip must immediately refresh window to paint hover state"
+    );
+
+    // Moving within the already-hovered review chip must not keep refreshing.
+    let before_inside = renders.get();
+    cx.simulate_mouse_move(review_pt_inside, None, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        renders.get(),
+        before_inside,
+        "moving within already-hovered review chip must not spam redraws"
+    );
+
+    // Leaving the review chip must trigger an immediate refresh to clear hover state.
+    let before_leave = renders.get();
+    cx.simulate_mouse_move(mid_pt, None, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        renders.get() > before_leave,
+        "leaving review chip must immediately refresh window to clear hover state"
     );
 }

@@ -276,8 +276,8 @@ pub struct MultiBufferView {
     pub scrollbar_drag_offset_y: f64,
     pub last_scroll_activity: Option<Instant>,
     pub last_scroll_x_activity: Option<Instant>,
-    pub hovered_close_file: Option<String>,
-    pub hovered_preview_file: Option<String>,
+    pub hovered_close_file: Option<SharedString>,
+    pub hovered_preview_file: Option<SharedString>,
     pub hovered_expand_line: Option<usize>,
 
     pub selection: Option<Selection>,

@@ -232,85 +232,7 @@ impl MultiBufferElement {
         Some(cached)
     }
 
-    pub(super) fn paint_cached_line(
-        &self,
-        row: RowGeometry,
-        cached: &CachedLine,
-        ctx: &PaintFrameContext<'_>,
-        max_visible_code_w: &mut f64,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let row_bounds = Bounds::new(
-            point(ctx.bounds.origin.x, row.exact_top),
-            size(ctx.bounds.size.width, row.row_h),
-        );
-        match cached {
-            CachedLine::Header(header) => {
-                window.paint_quad(fill(row_bounds, header.bg));
-                let is_close_hovered =
-                    header.can_close && ctx.hovered_close_file == Some(header.file_path.as_str());
-                let is_preview_hovered = header.can_preview
-                    && ctx.hovered_preview_file == Some(header.file_path.as_str());
-                paint_header_contents(
-                    ctx.bounds.origin.x,
-                    row.exact_top,
-                    ctx.bounds.size.width,
-                    row.row_h,
-                    &header.file_path,
-                    header.is_collapsed,
-                    header.is_dirty,
-                    header.can_close,
-                    is_close_hovered,
-                    header.can_preview,
-                    is_preview_hovered,
-                    header.chevron_color,
-                    1.0,
-                    &header.title,
-                    header.stats.as_ref(),
-                    ctx.code_font,
-                    &self.theme,
-                    ctx.file_icon_painter,
-                    window,
-                    cx,
-                );
-            }
-
-            CachedLine::FoldGap { border } => {
-                let sep_y = row_bounds.origin.y + (ctx.line_h * 0.5).floor();
-                let sep_bounds = Bounds::new(
-                    point(row_bounds.origin.x, sep_y),
-                    size(row_bounds.size.width, px(1.0)),
-                );
-                window.paint_quad(fill(sep_bounds, *border));
-            }
-
-            CachedLine::InlineQuote { gutter_icon } => {
-                let gutter_bounds = Bounds::new(
-                    point(row_bounds.origin.x, row.exact_top),
-                    size(px(GUTTER_WIDTH + 2.0), ctx.line_h),
-                );
-                window.paint_quad(fill(gutter_bounds, self.theme.bg_editor));
-                if let Some(icon) = gutter_icon.as_deref() {
-                    let (icon_shaped, offset_x) = icon;
-                    let _ = icon_shaped.paint(
-                        point(row_bounds.origin.x + *offset_x, row.exact_top),
-                        ctx.line_h,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                }
-            }
-
-            CachedLine::Code(code) => {
-                self.paint_code_line(row, code, ctx, max_visible_code_w, window, cx);
-            }
-        }
-    }
-
-    fn paint_code_line(
+    pub(super) fn paint_code_line_body(
         &self,
         row: RowGeometry,
         code: &CachedCode,
@@ -329,10 +251,7 @@ impl MultiBufferElement {
             bg,
             word_diff_bg,
             word_diff_rects,
-            indicator,
-            gutter,
             text,
-            expand_info,
             ..
         } = code;
 
@@ -340,10 +259,17 @@ impl MultiBufferElement {
         let line_h = ctx.line_h;
         *max_visible_code_w = (*max_visible_code_w).max(f64::from(f32::from(text.width)));
 
-        if let Some(bg_color) = bg {
-            window.paint_quad(fill(row_bounds, *bg_color));
-        }
         let gutter_edge_x = row_bounds.origin.x + px(GUTTER_WIDTH + 2.0);
+        if let Some(bg_color) = bg {
+            let code_bg_bounds = Bounds::new(
+                point(gutter_edge_x, exact_top),
+                size(
+                    (row_bounds.size.width - px(GUTTER_WIDTH + 2.0)).max(px(0.0)),
+                    row.row_h,
+                ),
+            );
+            window.paint_quad(fill(code_bg_bounds, *bg_color));
+        }
         let text_origin_x =
             row_bounds.origin.x + px(GUTTER_WIDTH + CODE_LEFT_PADDING) - ctx.scroll_x_px;
         if ctx.is_focused
@@ -509,59 +435,210 @@ impl MultiBufferElement {
                 window.paint_quad(fill(cursor_bounds, theme.cursor));
             }
         }
+    }
 
-        // Paint gutter mask + indicator + line numbers on top so scrolled code never overlaps gutter
-        let gutter_bounds = Bounds::new(
-            point(row_bounds.origin.x, exact_top),
-            size(px(GUTTER_WIDTH + 2.0), line_h),
-        );
-        window.paint_quad(fill(gutter_bounds, theme.bg_editor));
-        if let Some(bg_color) = bg {
-            window.paint_quad(fill(gutter_bounds, *bg_color));
-        }
-        if let Some(ind_color) = indicator {
-            let ind_bounds =
-                Bounds::new(point(row_bounds.origin.x, exact_top), size(px(3.0), line_h));
-            window.paint_quad(fill(ind_bounds, *ind_color));
-        }
-        if let Some(exp) = expand_info {
-            let is_hovered = ctx.hovered_expand_line == Some(line_idx);
-            let pill_size = px(16.0);
-            let pill_x = row_bounds.origin.x + px(3.5);
-            if is_hovered {
-                let pill_y = exact_top + (line_h - pill_size) * 0.5;
-                let mut pill_bg: gpui::Hsla = theme.fg_muted.into();
-                pill_bg.a = 0.14;
-                let mut pill_border: gpui::Hsla = theme.fg_muted.into();
-                pill_border.a = 0.25;
-                let mut pill = fill(
-                    Bounds::new(point(pill_x, pill_y), size(pill_size, pill_size)),
-                    pill_bg,
-                );
-                pill.corner_radii = (4.0).into();
-                pill.border_widths = gpui::Edges::all(px(0.5));
-                pill.border_color = pill_border;
-                window.paint_quad(pill);
+    pub(super) fn paint_visible_headers_and_gutter_bgs(
+        &self,
+        visible_rows: &[RowGeometry],
+        cache_ref: &ShapeCache,
+        version: u64,
+        ctx: &PaintFrameContext<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut pending_bg: Option<(gpui::Hsla, Pixels, Pixels)> = None;
+        let origin_x = ctx.bounds.origin.x;
+        let gutter_w = px(GUTTER_WIDTH + 2.0);
+
+        let flush_bg = |pending: &mut Option<(gpui::Hsla, Pixels, Pixels)>, window: &mut Window| {
+            if let Some((color, top, bottom)) = pending.take()
+                && bottom > top
+            {
+                let bounds = Bounds::new(point(origin_x, top), size(gutter_w, bottom - top));
+                window.paint_quad(fill(bounds, color));
             }
-            let icon_color: gpui::Hsla = if is_hovered {
-                theme.fg_primary.into()
-            } else {
-                let mut c: gpui::Hsla = theme.fg_muted.into();
-                c.a *= 0.78;
-                c
+        };
+
+        for &row in visible_rows {
+            let Some(cached) = cache_ref.get(row.line_idx, version) else {
+                flush_bg(&mut pending_bg, window);
+                continue;
             };
-            let icon_center = point(pill_x + pill_size * 0.5, exact_top + line_h * 0.5);
-            paint_expand_icon(icon_center, exp.direction, icon_color, window);
+            match cached {
+                CachedLine::Header(header) => {
+                    flush_bg(&mut pending_bg, window);
+                    let row_bounds = Bounds::new(
+                        point(origin_x, row.exact_top),
+                        size(ctx.bounds.size.width, row.row_h),
+                    );
+                    window.paint_quad(fill(row_bounds, header.bg));
+                    let is_close_hovered = header.can_close
+                        && ctx.hovered_close_file == Some(header.file_path.as_str());
+                    let is_preview_hovered = header.can_preview
+                        && ctx.hovered_preview_file == Some(header.file_path.as_str());
+                    paint_header_contents(
+                        origin_x,
+                        row.exact_top,
+                        ctx.bounds.size.width,
+                        row.row_h,
+                        &header.file_path,
+                        header.is_collapsed,
+                        header.is_dirty,
+                        header.can_close,
+                        is_close_hovered,
+                        header.can_preview,
+                        is_preview_hovered,
+                        header.chevron_color,
+                        1.0,
+                        &header.title,
+                        header.stats.as_ref(),
+                        ctx.code_font,
+                        &self.theme,
+                        ctx.file_icon_painter,
+                        window,
+                        cx,
+                    );
+                }
+                CachedLine::FoldGap { border } => {
+                    flush_bg(&mut pending_bg, window);
+                    let sep_y = row.exact_top + (ctx.line_h * 0.5).floor();
+                    let sep_bounds =
+                        Bounds::new(point(origin_x, sep_y), size(ctx.bounds.size.width, px(1.0)));
+                    window.paint_quad(fill(sep_bounds, *border));
+                }
+                CachedLine::InlineQuote { .. } => {
+                    flush_bg(&mut pending_bg, window);
+                }
+                CachedLine::Code(code) => {
+                    let row_bottom = row.exact_top + row.row_h;
+                    let extend = match (code.bg, pending_bg) {
+                        (Some(c), Some((pc, _, pb))) => {
+                            pc == c && (pb - row.exact_top).abs() < px(0.5)
+                        }
+                        _ => false,
+                    };
+                    if extend {
+                        if let Some((_, _, pb)) = &mut pending_bg {
+                            *pb = row_bottom;
+                        }
+                    } else {
+                        flush_bg(&mut pending_bg, window);
+                        pending_bg = code.bg.map(|c| (c, row.exact_top, row_bottom));
+                    }
+                }
+            }
         }
-        if let Some(gutter_shaped) = gutter {
-            let _ = gutter_shaped.paint(
-                point(row_bounds.origin.x + px(20.0), exact_top),
-                line_h,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+        flush_bg(&mut pending_bg, window);
+    }
+
+    pub(super) fn paint_visible_gutter_foreground(
+        &self,
+        visible_rows: &[RowGeometry],
+        cache_ref: &ShapeCache,
+        version: u64,
+        ctx: &PaintFrameContext<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let origin_x = ctx.bounds.origin.x;
+        let ind_w = px(3.0);
+        let mut pending_ind: Option<(gpui::Hsla, Pixels, Pixels)> = None;
+
+        let flush_ind = |pending: &mut Option<(gpui::Hsla, Pixels, Pixels)>,
+                         window: &mut Window| {
+            if let Some((color, top, bottom)) = pending.take()
+                && bottom > top
+            {
+                let bounds = Bounds::new(point(origin_x, top), size(ind_w, bottom - top));
+                window.paint_quad(fill(bounds, color));
+            }
+        };
+
+        for &row in visible_rows {
+            let Some(CachedLine::Code(code)) = cache_ref.get(row.line_idx, version) else {
+                flush_ind(&mut pending_ind, window);
+                continue;
+            };
+            let row_bottom = row.exact_top + row.row_h;
+            let extend = match (code.indicator, pending_ind) {
+                (Some(c), Some((pc, _, pb))) => pc == c && (pb - row.exact_top).abs() < px(0.5),
+                _ => false,
+            };
+            if extend {
+                if let Some((_, _, pb)) = &mut pending_ind {
+                    *pb = row_bottom;
+                }
+            } else {
+                flush_ind(&mut pending_ind, window);
+                pending_ind = code.indicator.map(|c| (c, row.exact_top, row_bottom));
+            }
+        }
+        flush_ind(&mut pending_ind, window);
+
+        let theme = &self.theme;
+        let line_h = ctx.line_h;
+        for &row in visible_rows {
+            let Some(cached) = cache_ref.get(row.line_idx, version) else {
+                continue;
+            };
+            match cached {
+                CachedLine::InlineQuote { gutter_icon } => {
+                    if let Some(icon) = gutter_icon.as_deref() {
+                        let (icon_shaped, offset_x) = icon;
+                        let _ = icon_shaped.paint(
+                            point(origin_x + *offset_x, row.exact_top),
+                            line_h,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                CachedLine::Code(code) => {
+                    if let Some(exp) = code.expand_info {
+                        let is_hovered = ctx.hovered_expand_line == Some(row.line_idx);
+                        let pill_size = px(16.0);
+                        let pill_x = origin_x + px(3.5);
+                        if is_hovered {
+                            let pill_y = row.exact_top + (line_h - pill_size) * 0.5;
+                            let mut pill_bg: gpui::Hsla = theme.fg_muted.into();
+                            pill_bg.a = 0.14;
+                            let mut pill_border: gpui::Hsla = theme.fg_muted.into();
+                            pill_border.a = 0.25;
+                            let mut pill = fill(
+                                Bounds::new(point(pill_x, pill_y), size(pill_size, pill_size)),
+                                pill_bg,
+                            );
+                            pill.corner_radii = (4.0).into();
+                            pill.border_widths = gpui::Edges::all(px(0.5));
+                            pill.border_color = pill_border;
+                            window.paint_quad(pill);
+                        }
+                        let icon_color: gpui::Hsla = if is_hovered {
+                            theme.fg_primary.into()
+                        } else {
+                            let mut c: gpui::Hsla = theme.fg_muted.into();
+                            c.a *= 0.78;
+                            c
+                        };
+                        let icon_center =
+                            point(pill_x + pill_size * 0.5, row.exact_top + line_h * 0.5);
+                        paint_expand_icon(icon_center, exp.direction, icon_color, window);
+                    }
+                    if let Some(gutter_shaped) = &code.gutter {
+                        let _ = gutter_shaped.paint(
+                            point(origin_x + px(20.0), row.exact_top),
+                            line_h,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                CachedLine::Header(_) | CachedLine::FoldGap { .. } => {}
+            }
         }
     }
 

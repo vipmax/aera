@@ -25,6 +25,7 @@ pub enum BlockKind {
     Plan,
     Image,
     EditedFiles,
+    ThematicBreak,
     Loading,
 }
 
@@ -262,6 +263,7 @@ pub enum BlockPayload {
     Plan(Box<PlanBlock>),
     Image(Box<ImageBlock>),
     EditedFiles(Box<crate::turn_diff::EditedFilesSummary>),
+    ThematicBreak,
     Loading,
 }
 
@@ -393,6 +395,11 @@ impl ChatBlockItem {
     }
 
     #[must_use]
+    pub fn thematic_break(id: u64, turn_id: i32, author: AuthorRole) -> Self {
+        Self::new(id, turn_id, author, BlockPayload::ThematicBreak)
+    }
+
+    #[must_use]
     pub fn loading(id: u64, turn_id: i32) -> Self {
         Self::new(id, turn_id, AuthorRole::Agent, BlockPayload::Loading)
     }
@@ -427,6 +434,7 @@ impl ChatBlockItem {
             BlockPayload::Plan(_) => BlockKind::Plan,
             BlockPayload::Image(_) => BlockKind::Image,
             BlockPayload::EditedFiles(_) => BlockKind::EditedFiles,
+            BlockPayload::ThematicBreak => BlockKind::ThematicBreak,
             BlockPayload::Loading => BlockKind::Loading,
         }
     }
@@ -458,7 +466,9 @@ impl ChatBlockItem {
             BlockPayload::Thought(thought) => &thought.title,
             BlockPayload::Image(_) => "[image]",
             BlockPayload::Loading => "Thinking...",
-            BlockPayload::Plan(_) | BlockPayload::EditedFiles(_) => "",
+            BlockPayload::Plan(_) | BlockPayload::EditedFiles(_) | BlockPayload::ThematicBreak => {
+                ""
+            }
         }
     }
 
@@ -605,7 +615,10 @@ impl ChatBlockItem {
                     push_part(&line.text);
                 }
             }
-            BlockPayload::Image(_) | BlockPayload::EditedFiles(_) | BlockPayload::Loading => {}
+            BlockPayload::Image(_)
+            | BlockPayload::EditedFiles(_)
+            | BlockPayload::ThematicBreak
+            | BlockPayload::Loading => {}
         }
     }
 
@@ -657,7 +670,10 @@ impl ChatBlockItem {
                     out.push_str(&line.text);
                 }
             }
-            BlockPayload::Image(_) | BlockPayload::EditedFiles(_) | BlockPayload::Loading => {}
+            BlockPayload::Image(_)
+            | BlockPayload::EditedFiles(_)
+            | BlockPayload::ThematicBreak
+            | BlockPayload::Loading => {}
         }
     }
 }
@@ -1077,6 +1093,7 @@ impl ChatSessionModel {
                 block.markdown,
                 Some(&block.raw_text),
             ),
+            ParsedBlockKind::ThematicBreak => ChatBlockItem::thematic_break(id, turn_id, role),
         }
     }
 }
@@ -1146,7 +1163,10 @@ pub fn extract_search_snippet(items_json: &str, query_lower: &str) -> Option<Str
                     }
                 }
             }
-            BlockPayload::Image(_) | BlockPayload::EditedFiles(_) | BlockPayload::Loading => {}
+            BlockPayload::Image(_)
+            | BlockPayload::EditedFiles(_)
+            | BlockPayload::ThematicBreak
+            | BlockPayload::Loading => {}
         }
     }
     None

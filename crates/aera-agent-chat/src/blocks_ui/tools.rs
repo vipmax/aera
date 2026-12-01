@@ -1,6 +1,52 @@
+use std::borrow::Cow;
+
+use super::compact_tool_row::{CompactToolRow, CompactToolRowKind};
 use super::*;
+use crate::chat_view::{CachedEditedFileRow, CachedEditedFilesCard};
 
 impl ChatView {
+    pub(super) fn toggle_expanded_by_id(
+        &mut self,
+        item_id: u64,
+        hint_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved_idx = self
+            .model
+            .items
+            .get(hint_idx)
+            .is_some_and(|b| b.id == item_id)
+            .then_some(hint_idx)
+            .or_else(|| self.model.items.iter().position(|b| b.id == item_id));
+        if let Some(idx) = resolved_idx {
+            self.toggle_expanded(idx, cx);
+        }
+    }
+
+    pub(super) fn request_review_diffs_for_item(&mut self, item_id: u64, cx: &mut Context<Self>) {
+        let Some((turn_id, diffs)) = self
+            .model
+            .items
+            .iter()
+            .find(|b| b.id == item_id)
+            .and_then(|b| b.as_tool_call().map(|t| (b.turn_id, t.diffs.clone())))
+        else {
+            return;
+        };
+        if diffs.is_empty() {
+            return;
+        }
+        let turn_label = self.model.preceding_user_turn_text(turn_id);
+        cx.emit(ReviewDiffsRequested {
+            diffs,
+            raw_patch: None,
+            focus_path: None,
+            turn_label,
+            turn_key: None,
+            is_live_update: false,
+        });
+    }
+
     pub(super) fn render_tool_group(
         &self,
         idx: usize,
@@ -9,34 +55,30 @@ impl ChatView {
     ) -> AnyElement {
         let expanded = item.expanded;
         let is_active = self.model.is_tool_group_active(item.group_id);
-        let display_title = tool_group_display_title(item.tool_title(), is_active);
-        let header_content = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .child(
-                div()
-                    .ml(px(-3.))
-                    .flex_shrink_0()
-                    .child(self.render_chevron(expanded)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .font(aera_ui::monospace_font())
-                    .text_size(px(12.))
-                    .text_color(if is_active {
-                        self.theme.muted
-                    } else {
-                        self.theme.dim
-                    })
-                    .truncate()
-                    .child(display_title),
-            );
-        let header_el: AnyElement = if is_active {
-            header_content
+        let row = CompactToolRow {
+            chat_view: cx.entity(),
+            item_id: item.id,
+            idx,
+            left_indent: px(0.),
+            row_height: px(22.),
+            header_cache: Rc::clone(&self.render_cache.tool_headers),
+            badge_cache: Rc::clone(&self.render_cache.badge_labels),
+            pressed_row: Rc::clone(&self.render_cache.pressed_tool_row),
+            kind: CompactToolRowKind::Group {
+                is_active,
+                expanded,
+                text_color: if is_active {
+                    self.theme.muted
+                } else {
+                    self.theme.dim
+                },
+                chevron_color: self.theme.dim,
+            },
+        };
+        if is_active {
+            div()
+                .w_full()
+                .child(row)
                 .with_animation(
                     ("tool-group-pulse", item.id),
                     Animation::new(Duration::from_millis(AURA_BREATHE_DURATION_MS))
@@ -46,21 +88,8 @@ impl ChatView {
                 )
                 .into_any_element()
         } else {
-            header_content.into_any_element()
-        };
-        div()
-            .id(("tg", item.id))
-            .w_full()
-            .h(px(22.))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_expanded(idx, cx);
-            }))
-            .child(header_el)
-            .into_any_element()
+            row.into_any_element()
+        }
     }
 
     pub(super) fn render_tool_call(
@@ -82,165 +111,61 @@ impl ChatView {
             ToolBadge::Think => (t.control, t.muted),
             _ => (t.purple_bg, t.purple),
         };
-        let hover_bg = t.hover;
-        let pill_icon_svg = tool_pill_icon_svg(tool.badge);
         let has_diffs = !tool.diffs.is_empty();
         let has_body = has_diffs || !tool.detail.is_empty();
         let (added_lines, deleted_lines) =
             tool.diffs.iter().fold((0usize, 0usize), |(a, d), diff| {
                 (a + diff.added_lines, d + diff.deleted_lines)
             });
-        let header_title = if has_diffs {
-            single_line_header(&diff_header_label(&tool.diffs, &tool.title))
+
+        let row = CompactToolRow {
+            chat_view: cx.entity(),
+            item_id: item.id,
+            idx,
+            left_indent: if indented && !(expanded && has_body) {
+                px(10.)
+            } else {
+                px(0.)
+            },
+            row_height: px(21.),
+            header_cache: Rc::clone(&self.render_cache.tool_headers),
+            badge_cache: Rc::clone(&self.render_cache.badge_labels),
+            pressed_row: Rc::clone(&self.render_cache.pressed_tool_row),
+            kind: CompactToolRowKind::ToolCall {
+                badge: tool.badge,
+                badge_bg,
+                badge_fg,
+                title_color: if has_diffs { t.fg } else { t.muted },
+                chevron_color: t.dim,
+                added_color: self.render_cache.tool_mb_theme.fg_added.into(),
+                deleted_color: self.render_cache.tool_mb_theme.fg_deleted.into(),
+                hover_bg: t.hover,
+                expanded,
+                has_body,
+                has_diffs,
+                added_lines,
+                deleted_lines,
+            },
+        };
+
+        if !(expanded && has_body) {
+            return row.into_any_element();
+        }
+
+        let body = if tool.badge == ToolBadge::Think && !has_diffs {
+            self.render_thought_detail(&tool.detail)
         } else {
-            single_line_header(&tool.title)
+            self.render_tool_multibuffer(item, cx)
         };
 
         div()
-            .id(("tc", item.id))
             .w_full()
             .when(indented, |d| d.pl(px(10.)))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .id(("tc-hdr", item.id))
-                            .w_full()
-                            .rounded(px(6.))
-                            .px(px(2.))
-                            .py(px(1.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_expanded(idx, cx);
-                            }))
-                            .child(
-                                div()
-                                    .w(px(68.))
-                                    .h(px(19.))
-                                    .px(px(6.))
-                                    .flex_shrink_0()
-                                    .rounded(px(5.))
-                                    .bg(badge_bg)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(
-                                        svg()
-                                            .data(pill_icon_svg)
-                                            .size(px(11.))
-                                            .flex_shrink_0()
-                                            .text_color(badge_fg),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(badge_fg)
-                                            .truncate()
-                                            .child(tool.badge.as_str()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font(aera_ui::monospace_font())
-                                    .text_size(px(12.))
-                                    .when(has_diffs, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                    .text_color(if has_diffs { t.fg } else { t.muted })
-                                    .whitespace_nowrap()
-                                    .truncate()
-                                    .child(header_title),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .when(added_lines > 0 || deleted_lines > 0, |d| {
-                                        let diffs_for_review = tool.diffs.clone();
-                                        let tool_turn_id = item.turn_id;
-                                        d.child(
-                                            div()
-                                                .id(("tc-review", item.id))
-                                                .px(px(4.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(hover_bg))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let turn_label = this
-                                                        .model
-                                                        .preceding_user_turn_text(tool_turn_id);
-                                                    cx.emit(ReviewDiffsRequested {
-                                                        diffs: diffs_for_review.clone(),
-                                                        raw_patch: None,
-                                                        focus_path: None,
-                                                        turn_label,
-                                                        turn_key: None,
-                                                        is_live_update: false,
-                                                    });
-                                                }))
-                                                .when(added_lines > 0, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .font(aera_ui::monospace_font())
-                                                            .text_size(px(11.5))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(
-                                                                self.render_cache
-                                                                    .tool_mb_theme
-                                                                    .fg_added,
-                                                            )
-                                                            .child(format!("+{added_lines}")),
-                                                    )
-                                                })
-                                                .when(deleted_lines > 0, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .font(aera_ui::monospace_font())
-                                                            .text_size(px(11.5))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(
-                                                                self.render_cache
-                                                                    .tool_mb_theme
-                                                                    .fg_deleted,
-                                                            )
-                                                            .child(format!("-{deleted_lines}")),
-                                                    )
-                                                }),
-                                        )
-                                    })
-                                    .when(has_body, |d| d.child(self.render_chevron(expanded))),
-                            ),
-                    )
-                    .when(expanded && has_body, |d| {
-                        if tool.badge == ToolBadge::Think && !has_diffs {
-                            d.child(self.render_thought_detail(&tool.detail))
-                        } else {
-                            d.child(self.render_tool_multibuffer(item, cx))
-                        }
-                    }),
-            )
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .child(row)
+            .child(body)
             .into_any_element()
     }
 
@@ -268,78 +193,36 @@ impl ChatView {
         let t = &self.theme;
         let expanded = item.expanded;
         let has_body = !thought.detail.is_empty();
-        let header_title = if thought.title.as_ref() == "Thought Process" && has_body {
-            single_line_header(&thought.detail)
-        } else {
-            single_line_header(&thought.title)
+        let row = CompactToolRow {
+            chat_view: cx.entity(),
+            item_id: item.id,
+            idx,
+            left_indent: px(0.),
+            row_height: px(21.),
+            header_cache: Rc::clone(&self.render_cache.tool_headers),
+            badge_cache: Rc::clone(&self.render_cache.badge_labels),
+            pressed_row: Rc::clone(&self.render_cache.pressed_tool_row),
+            kind: CompactToolRowKind::Thought {
+                badge_bg: t.control,
+                badge_fg: t.muted,
+                title_color: t.muted,
+                chevron_color: t.dim,
+                expanded,
+                has_body,
+            },
         };
+
+        if !(expanded && has_body) {
+            return row.into_any_element();
+        }
+
         div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(3.))
-            .child(
-                div()
-                    .id(("th-hdr", item.id))
-                    .w_full()
-                    .rounded(px(6.))
-                    .px(px(2.))
-                    .py(px(1.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_expanded(idx, cx);
-                    }))
-                    .child(
-                        div()
-                            .w(px(68.))
-                            .h(px(19.))
-                            .px(px(6.))
-                            .flex_shrink_0()
-                            .rounded(px(5.))
-                            .bg(t.control)
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                svg()
-                                    .data(THINK_PILL_ICON_SVG)
-                                    .size(px(11.))
-                                    .flex_shrink_0()
-                                    .text_color(t.muted),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.muted)
-                                    .truncate()
-                                    .child("Think"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font(aera_ui::monospace_font())
-                            .text_size(px(12.))
-                            .text_color(t.muted)
-                            .whitespace_nowrap()
-                            .truncate()
-                            .child(header_title),
-                    )
-                    .when(has_body, |d| d.child(self.render_chevron(expanded))),
-            )
-            .when(expanded && has_body, |d| {
-                d.child(self.render_thought_detail(&thought.detail))
-            })
+            .child(row)
+            .child(self.render_thought_detail(&thought.detail))
             .into_any_element()
     }
 
@@ -362,6 +245,50 @@ impl ChatView {
         let total_additions = summary.total_additions();
         let total_deletions = summary.total_deletions();
         let show_header_stats = !is_reverted && (total_additions > 0 || total_deletions > 0);
+        let fingerprint = edited_files_fingerprint(summary);
+
+        let cache_hit = {
+            let cache = self.render_cache.edited_files.borrow();
+            cache.get(&item_id).is_some_and(|entry| {
+                entry.file_count == summary.files.len()
+                    && entry.total_additions == total_additions
+                    && entry.total_deletions == total_deletions
+                    && entry.is_reverted == is_reverted
+                    && entry.fingerprint == fingerprint
+            })
+        };
+        if !cache_hit {
+            let rows = summary
+                .files
+                .iter()
+                .map(|file| CachedEditedFileRow {
+                    filename: SharedString::from(file.filename().to_string()),
+                    directory: SharedString::from(file.directory()),
+                    added_label: (file.additions > 0)
+                        .then(|| SharedString::from(format!("+{}", file.additions))),
+                    deleted_label: (file.deletions > 0)
+                        .then(|| SharedString::from(format!("-{}", file.deletions))),
+                })
+                .collect();
+            let built = CachedEditedFilesCard {
+                file_count: summary.files.len(),
+                total_additions,
+                total_deletions,
+                is_reverted,
+                fingerprint,
+                title: SharedString::from(summary.display_title()),
+                total_added_label: (total_additions > 0)
+                    .then(|| SharedString::from(format!("+{total_additions}"))),
+                total_deleted_label: (total_deletions > 0)
+                    .then(|| SharedString::from(format!("-{total_deletions}"))),
+                rows,
+            };
+            let mut cache = self.render_cache.edited_files.borrow_mut();
+            if cache.len() >= self.model.items.len().saturating_add(64) {
+                cache.clear();
+            }
+            cache.insert(item_id, built);
+        }
 
         let card_bg = t.bg.blend(t.accent.alpha(0.06));
         let btn_bg = t.bg.blend(t.fg.alpha(0.06));
@@ -390,6 +317,11 @@ impl ChatView {
             fg_deleted
         };
 
+        let cache = self.render_cache.edited_files.borrow();
+        let Some(cached) = cache.get(&item_id) else {
+            return div().into_any_element();
+        };
+
         let mut card = div()
             .id(("edited-files-card", item_id))
             .w_full()
@@ -414,7 +346,7 @@ impl ChatView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_reverted { t.muted } else { t.fg })
                             .truncate()
-                            .child(summary.display_title()),
+                            .child(cached.title.clone()),
                     )
                     .child(
                         div()
@@ -487,26 +419,29 @@ impl ChatView {
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
-                                        .when(total_additions > 0, |el| {
+                                        .when_some(cached.total_added_label.clone(), |el, label| {
                                             el.child(
                                                 div()
                                                     .font(aera_ui::monospace_font())
                                                     .text_size(px(11.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(fg_added)
-                                                    .child(format!("+{total_additions}")),
+                                                    .child(label),
                                             )
                                         })
-                                        .when(total_deletions > 0, |el| {
-                                            el.child(
-                                                div()
-                                                    .font(aera_ui::monospace_font())
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(fg_deleted)
-                                                    .child(format!("-{total_deletions}")),
-                                            )
-                                        }),
+                                        .when_some(
+                                            cached.total_deleted_label.clone(),
+                                            |el, label| {
+                                                el.child(
+                                                    div()
+                                                        .font(aera_ui::monospace_font())
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(fg_deleted)
+                                                        .child(label),
+                                                )
+                                            },
+                                        ),
                                 )
                             }),
                     ),
@@ -521,10 +456,9 @@ impl ChatView {
                 .flex()
                 .flex_col()
                 .gap(px(2.));
-            for (file_ix, file) in summary.files.iter().enumerate() {
-                let filename = file.filename().to_string();
-                let dir = file.directory();
-                let file_path = file.path.clone();
+            for (file_ix, (file, row_cache)) in
+                summary.files.iter().zip(cached.rows.iter()).enumerate()
+            {
                 let file_icon = self
                     .turn_diff
                     .file_icon_renderer
@@ -537,11 +471,11 @@ impl ChatView {
                         )
                     });
                 let show_row_stats = !is_reverted && (file.additions > 0 || file.deletions > 0);
-                let row_id = SharedString::from(format!("ef-row-{item_id}-{file_ix}"));
+                let row_key = item_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (file_ix as u64);
 
                 rows = rows.child(
                     div()
-                        .id(row_id)
+                        .id(("ef-row", row_key))
                         .w_full()
                         .px(px(8.))
                         .py(px(4.))
@@ -557,7 +491,7 @@ impl ChatView {
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.review_edited_files(item_id, Some(file_path.clone()), cx);
+                            this.review_edited_file_at(item_id, file_ix, cx);
                         }))
                         .child(
                             div()
@@ -575,9 +509,9 @@ impl ChatView {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if is_reverted { t.muted } else { t.fg })
                                         .whitespace_nowrap()
-                                        .child(filename),
+                                        .child(row_cache.filename.clone()),
                                 )
-                                .when(!dir.is_empty(), |d| {
+                                .when(!row_cache.directory.is_empty(), |d| {
                                     d.child(
                                         div()
                                             .flex_1()
@@ -587,7 +521,7 @@ impl ChatView {
                                             .text_color(t.muted)
                                             .whitespace_nowrap()
                                             .truncate()
-                                            .child(dir),
+                                            .child(row_cache.directory.clone()),
                                     )
                                 }),
                         )
@@ -598,24 +532,24 @@ impl ChatView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .when(file.additions > 0, |el| {
+                                    .when_some(row_cache.added_label.clone(), |el, label| {
                                         el.child(
                                             div()
                                                 .font(aera_ui::monospace_font())
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(fg_added)
-                                                .child(format!("+{}", file.additions)),
+                                                .child(label),
                                         )
                                     })
-                                    .when(file.deletions > 0, |el| {
+                                    .when_some(row_cache.deleted_label.clone(), |el, label| {
                                         el.child(
                                             div()
                                                 .font(aera_ui::monospace_font())
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(fg_deleted)
-                                                .child(format!("-{}", file.deletions)),
+                                                .child(label),
                                         )
                                     }),
                             )
@@ -629,7 +563,38 @@ impl ChatView {
     }
 }
 
-pub(super) fn single_line_header(raw: &str) -> String {
+fn edited_files_fingerprint(summary: &crate::turn_diff::EditedFilesSummary) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let prime: u64 = 0x0100_0000_01b3;
+    for file in &summary.files {
+        for &b in file.path.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(prime);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(prime);
+        for b in file.additions.to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(prime);
+        }
+        for b in file.deletions.to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(prime);
+        }
+    }
+    hash
+}
+
+pub(super) fn single_line_header(raw: &str) -> Cow<'_, str> {
+    if raw.len() <= 256
+        && raw.is_ascii()
+        && !raw.starts_with(' ')
+        && !raw.ends_with(' ')
+        && !raw.contains("  ")
+        && !raw.bytes().any(|b| b.is_ascii_whitespace() && b != b' ')
+    {
+        return Cow::Borrowed(raw);
+    }
     let mut out = String::with_capacity(raw.len().min(256));
     let mut prev_space = true;
     for ch in raw.chars() {
@@ -649,23 +614,23 @@ pub(super) fn single_line_header(raw: &str) -> String {
     if out.ends_with(' ') {
         out.pop();
     }
-    out
+    Cow::Owned(out)
 }
 
-pub(super) fn tool_group_display_title(tool_title: &str, is_active: bool) -> String {
+pub(super) fn tool_group_display_title(tool_title: &str, is_active: bool) -> Cow<'_, str> {
     if is_active {
         if let Some(rest) = tool_title.strip_prefix("worked ") {
-            return format!("working {rest}");
+            return Cow::Owned(format!("working {rest}"));
         }
         if tool_title == "worked" {
-            return "working".to_string();
+            return Cow::Borrowed("working");
         }
     } else if let Some(rest) = tool_title.strip_prefix("working ") {
-        return format!("worked {rest}");
+        return Cow::Owned(format!("worked {rest}"));
     } else if tool_title == "working" {
-        return "worked".to_string();
+        return Cow::Borrowed("worked");
     }
-    tool_title.to_string()
+    Cow::Borrowed(tool_title)
 }
 
 pub(super) fn tool_pill_icon_svg(badge: ToolBadge) -> &'static [u8] {

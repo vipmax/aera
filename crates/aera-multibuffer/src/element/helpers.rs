@@ -533,7 +533,7 @@ pub(super) fn hit_test_header_action_button(
     current_scroll: f64,
     line_height: f32,
     display_map: &DisplayMap,
-) -> Option<(HeaderAction, String)> {
+) -> Option<(HeaderAction, SharedString)> {
     let rel_right = f32::from((bounds.origin.x + bounds.size.width) - pos.x);
     let rel_y = f32::from(pos.y - bounds.origin.y);
     if let Some((target_excerpt, sticky_offset_y)) =
@@ -545,7 +545,7 @@ pub(super) fn hit_test_header_action_button(
         let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
         let can_preview = can_preview_excerpt(&excerpt.file_path, excerpt.file_status);
         return hit_test_header_action_x(rel_right, can_close, can_preview)
-            .map(|act| (act, excerpt.file_path.to_string()));
+            .map(|act| (act, SharedString::from(excerpt.file_path.to_string())));
     }
 
     if rel_y >= 0.0 {
@@ -563,7 +563,7 @@ pub(super) fn hit_test_header_action_button(
             let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
             let can_preview = can_preview_excerpt(&excerpt.file_path, excerpt.file_status);
             return hit_test_header_action_x(rel_right, can_close, can_preview)
-                .map(|act| (act, excerpt.file_path.to_string()));
+                .map(|act| (act, SharedString::from(excerpt.file_path.to_string())));
         }
     }
 

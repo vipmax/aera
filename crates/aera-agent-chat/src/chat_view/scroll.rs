@@ -260,6 +260,8 @@ impl ChatView {
                     self.render_cache.text.borrow_mut().clear();
                     self.render_cache.code.borrow_mut().clear();
                     self.render_cache.table.borrow_mut().clear();
+                    self.render_cache.tool_headers.borrow_mut().clear();
+                    self.render_cache.edited_files.borrow_mut().clear();
                     self.list_state.reset(count + 1);
                 }
             }

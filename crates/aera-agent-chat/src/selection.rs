@@ -3,14 +3,18 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels,
-    Point, SharedString, StyledText, TextLayout, Window, fill, point, px,
+    App, Bounds, Element, ElementId, GlobalElementId, HighlightStyle, Hsla, InspectorElementId,
+    LayoutId, Pixels, Point, SharedString, StyledText, TextLayout, Window, fill, point, px,
 };
 
 use crate::chat_search::ChatSearchResults;
 use crate::markdown::{MarkdownLink, build_table_layout, parse_markdown_inline};
 use crate::model::{BlockKind, ChatBlockItem};
 use crate::theme::ChatTheme;
+
+pub type HighlightRun = (Range<usize>, HighlightStyle);
+pub type SharedHighlights = Rc<[HighlightRun]>;
+pub type SharedLinks = Rc<[MarkdownLink]>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextAnchor {
@@ -32,7 +36,7 @@ pub struct RenderedTextBlock {
     pub plain: SharedString,
     pub bounds: Bounds<Pixels>,
     pub layout: TextLayout,
-    pub links: Vec<MarkdownLink>,
+    pub links: SharedLinks,
 }
 
 impl std::fmt::Debug for RenderedTextBlock {
@@ -52,7 +56,7 @@ pub struct SelectableText {
     item_idx: usize,
     base_offset: usize,
     plain: SharedString,
-    links: Vec<MarkdownLink>,
+    links: SharedLinks,
     sel_range: Option<Range<usize>>,
     quote_ranges: Vec<Range<usize>>,
     search_results: Option<ChatSearchResults>,
@@ -78,7 +82,7 @@ impl SelectableText {
         item_id: u64,
         item_idx: usize,
         plain: SharedString,
-        links: Vec<MarkdownLink>,
+        links: SharedLinks,
         sel_range: Option<Range<usize>>,
         registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
     ) -> Self {
@@ -112,14 +116,14 @@ impl SelectableText {
     }
 }
 
-/// Paints background quads behind `StyledText` using its already-shaped
-/// `TextLayout` so highlight boundaries never split `TextRun`s or alter line wrapping.
-fn paint_text_range(
+/// Iterates visual-line background rects for `sel` using `layout`'s already-shaped
+/// `wrap_boundaries`, avoiding GPUI's `position_for_index` wrap-boundary ambiguity
+/// (which maps the first byte of a wrapped line onto the end of the previous visual line).
+pub(crate) fn for_each_text_range_rect(
     layout: &TextLayout,
     bounds: Bounds<Pixels>,
     sel: &Range<usize>,
-    bg: Hsla,
-    window: &mut Window,
+    mut emit: impl FnMut(Bounds<Pixels>),
 ) {
     let line_height = layout.line_height();
     let mut cur_y = bounds.top();
@@ -130,54 +134,62 @@ fn paint_text_range(
         let line_end = line_start + line_len;
         let line_sz = line.size(line_height);
 
-        if sel.start < line_end && sel.end > line_start {
+        if line_len == 0 && sel.start <= line_start && sel.end > line_end {
+            emit(Bounds::from_corners(
+                point(bounds.left(), cur_y),
+                point(bounds.left() + px(6.0), cur_y + line_height),
+            ));
+        } else if sel.start < line_end && sel.end > line_start {
             let s0 = sel.start.max(line_start) - line_start;
             let s1 = sel.end.min(line_end) - line_start;
-            if let (Some(p0), Some(p1)) = (
-                line.position_for_index(s0, line_height),
-                line.position_for_index(s1, line_height),
-            ) {
-                if (p1.y - p0.y).abs() < px(1.) {
-                    window.paint_quad(fill(
-                        Bounds::from_corners(
-                            point(bounds.left() + p0.x, cur_y + p0.y),
-                            point(bounds.left() + p1.x, cur_y + p0.y + line_height),
-                        ),
-                        bg,
-                    ));
-                } else {
-                    window.paint_quad(fill(
-                        Bounds::from_corners(
-                            point(bounds.left() + p0.x, cur_y + p0.y),
-                            point(bounds.right(), cur_y + p0.y + line_height),
-                        ),
-                        bg,
-                    ));
-                    if p1.y > p0.y + line_height {
-                        window.paint_quad(fill(
-                            Bounds::from_corners(
-                                point(bounds.left(), cur_y + p0.y + line_height),
-                                point(bounds.right(), cur_y + p1.y),
-                            ),
-                            bg,
-                        ));
-                    }
-                    if p1.x > px(0.) {
-                        window.paint_quad(fill(
-                            Bounds::from_corners(
-                                point(bounds.left(), cur_y + p1.y),
-                                point(bounds.left() + p1.x, cur_y + p1.y + line_height),
-                            ),
-                            bg,
+            let mut vis_start = 0usize;
+            let mut vis_y = cur_y;
+
+            let boundary_indices = line.wrap_boundaries.iter().filter_map(|wb| {
+                line.unwrapped_layout
+                    .runs
+                    .get(wb.run_ix)
+                    .and_then(|run| run.glyphs.get(wb.glyph_ix))
+                    .map(|glyph| glyph.index)
+            });
+
+            for vis_end in boundary_indices.chain(std::iter::once(line_len)) {
+                let vis_end = vis_end.clamp(vis_start, line_len);
+                if s0 < vis_end && s1 > vis_start {
+                    let cs = s0.max(vis_start);
+                    let ce = s1.min(vis_end);
+                    let vis_start_x = line.unwrapped_layout.x_for_index(vis_start);
+                    let x0 = line.unwrapped_layout.x_for_index(cs) - vis_start_x;
+                    let x1 = line.unwrapped_layout.x_for_index(ce) - vis_start_x;
+                    if x1 > x0 {
+                        emit(Bounds::from_corners(
+                            point(bounds.left() + x0, vis_y),
+                            point(bounds.left() + x1, vis_y + line_height),
                         ));
                     }
                 }
+                vis_start = vis_end;
+                vis_y += line_height;
             }
         }
 
         cur_y += line_sz.height;
         line_start = line_end + 1;
     }
+}
+
+/// Paints background quads behind `StyledText` using its already-shaped
+/// `TextLayout` so highlight boundaries never split `TextRun`s or alter line wrapping.
+fn paint_text_range(
+    layout: &TextLayout,
+    bounds: Bounds<Pixels>,
+    sel: &Range<usize>,
+    bg: Hsla,
+    window: &mut Window,
+) {
+    for_each_text_range_rect(layout, bounds, sel, |rect| {
+        window.paint_quad(fill(rect, bg));
+    });
 }
 
 impl Element for SelectableText {
@@ -220,7 +232,7 @@ impl Element for SelectableText {
             plain: self.plain.clone(),
             bounds,
             layout: self.inner.layout().clone(),
-            links: std::mem::take(&mut self.links),
+            links: Rc::clone(&self.links),
         });
     }
 

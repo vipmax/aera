@@ -739,3 +739,34 @@ fn acp_replay_and_restore_strip_injected_system_instructions() {
         Some("hello".to_string())
     );
 }
+
+#[test]
+fn streaming_agent_chunks_transition_cleanly_to_thematic_break() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let sid = SessionId::new("s-hr");
+    let mut model = ChatSessionModel::default();
+    model.items.clear();
+
+    let chunks = ["Intro\n\n-", "--\n\n", "Next section"];
+    for c in chunks {
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(c),
+            ))),
+        ));
+    }
+
+    assert_eq!(model.items.len(), 3);
+    assert_eq!(model.items[0].kind(), BlockKind::Text);
+    assert_eq!(model.items[1].kind(), BlockKind::ThematicBreak);
+    assert_eq!(model.items[1].raw_text(), "");
+    assert_eq!(model.items[2].kind(), BlockKind::Text);
+
+    let json = model.serialize_items();
+    let mut restored = ChatSessionModel::default();
+    let _ = restored.restore_items(&json);
+    assert_eq!(restored.items.len(), 3);
+    assert_eq!(restored.items[1].kind(), BlockKind::ThematicBreak);
+}

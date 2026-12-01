@@ -36,6 +36,7 @@ pub enum ParsedBlockKind {
     Quote,
     Code,
     Table,
+    ThematicBreak,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +120,17 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
             continue;
         }
 
+        if is_thematic_break(trimmed) {
+            blocks.push(ParsedBlock {
+                kind: ParsedBlockKind::ThematicBreak,
+                markdown: String::new(),
+                raw_text: String::new(),
+                code_lang: String::new(),
+            });
+            i += 1;
+            continue;
+        }
+
         if let Some((bullet, item_first)) = strip_list_prefix(trimmed) {
             let mut raw_parts = vec![item_first.to_string()];
             i += 1;
@@ -129,6 +141,7 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
                     || next_trim.starts_with("```")
                     || strip_heading(next_trim).is_some()
                     || strip_quote_prefix(next_trim).is_some()
+                    || is_thematic_break(next_trim)
                     || strip_list_prefix(next_trim).is_some()
                     || is_table_start(&lines, i)
                 {
@@ -187,6 +200,7 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
                 || next_trim.starts_with("```")
                 || strip_heading(next_trim).is_some()
                 || strip_quote_prefix(next_trim).is_some()
+                || is_thematic_break(next_trim)
                 || strip_list_prefix(next_trim).is_some()
                 || is_table_start(&lines, i)
             {
@@ -215,6 +229,28 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
     }
 
     blocks
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for b in trimmed.bytes() {
+        match b {
+            b'-' | b'*' | b'_' => {
+                if let Some(m) = marker {
+                    if b != m {
+                        return false;
+                    }
+                } else {
+                    marker = Some(b);
+                }
+                count += 1;
+            }
+            b' ' | b'\t' => {}
+            _ => return false,
+        }
+    }
+    count >= 3
 }
 
 fn find_closing_backtick_run(s: &str, start: usize, tick_count: usize) -> Option<usize> {
@@ -528,5 +564,27 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].kind, ParsedBlockKind::ListItem);
         assert_eq!(blocks[1].kind, ParsedBlockKind::Table);
+    }
+
+    #[test]
+    fn parses_thematic_breaks_and_does_not_confuse_with_lists_or_code() {
+        let md = "Intro\n\n---\n\n1. Section\n\n- - -\n\n* * *\n\n___\n\n- item\n---\n```md\n---\n```\n\n--";
+        let blocks = split_markdown_blocks(md);
+        let kinds: Vec<ParsedBlockKind> = blocks.iter().map(|b| b.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ParsedBlockKind::Paragraph,
+                ParsedBlockKind::ThematicBreak,
+                ParsedBlockKind::ListItem,
+                ParsedBlockKind::ThematicBreak,
+                ParsedBlockKind::ThematicBreak,
+                ParsedBlockKind::ThematicBreak,
+                ParsedBlockKind::ListItem,
+                ParsedBlockKind::ThematicBreak,
+                ParsedBlockKind::Code,
+                ParsedBlockKind::Paragraph,
+            ]
+        );
     }
 }

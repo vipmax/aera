@@ -993,3 +993,101 @@ fn test_clicking_file_link_emits_open_file_requested_and_ignores_empty_gap(
         }]
     );
 }
+
+#[gpui::test]
+fn test_wrapped_line_boundary_selection_paints_only_second_visual_line(cx: &mut TestAppContext) {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    use crate::acp_client::AcpEvent;
+    use crate::chat_view::ChatLayoutWidths;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_layout_widths(
+                ChatLayoutWidths {
+                    text_max_width: Some(360.0),
+                    tool_max_width: None,
+                },
+                cx,
+            );
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("check wrap", cx);
+            });
+            v.submit_input(cx);
+            let sid = v.model.session_id.clone();
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(
+                            "- Проверяем `codesign --verify --deep --strict` (и можно сверять `TeamIdentifier` — тогда подменить бинарь на другой и всё равно запустить приложение)",
+                        ),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    cx.update(|_window, cx| {
+        let v = view.read(cx);
+        let blocks = v.selection_state.rendered_texts.borrow();
+        let blk = blocks
+            .iter()
+            .rev()
+            .find(|b| b.plain.contains("TeamIdentifier"))
+            .expect("rendered wrapped block");
+        let lines = blk.layout.line_layouts();
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        let first_wb = line
+            .wrap_boundaries
+            .first()
+            .expect("long paragraph must soft-wrap onto at least 2 visual lines");
+        let wrap_idx = line.unwrapped_layout.runs[first_wb.run_ix].glyphs[first_wb.glyph_ix].index;
+        let word_range = crate::selection::word_range_at(&blk.plain, wrap_idx);
+        assert!(
+            word_range.start == wrap_idx,
+            "expected wrapped line to start at a word boundary: wrap_idx={wrap_idx}, word_range={word_range:?}"
+        );
+
+        let line_h = blk.layout.line_height();
+        let mut rects = Vec::new();
+        crate::selection::for_each_text_range_rect(&blk.layout, blk.bounds, &word_range, |r| {
+            rects.push(r);
+        });
+        assert_eq!(
+            rects.len(),
+            1,
+            "selecting the first word on a wrapped line must emit only 1 rect, got {rects:?}"
+        );
+        assert!(
+            (rects[0].top() - (blk.bounds.top() + line_h)).abs() < px(1.0),
+            "rect must land on visual line 1, not visual line 0: rect={:?}, bounds={:?}, line_h={:?}",
+            rects[0],
+            blk.bounds,
+            line_h
+        );
+    });
+}

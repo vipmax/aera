@@ -1,6 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,10 +18,10 @@ use agent_client_protocol::v1::schema::{
 };
 use gpui::{
     Anchor, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Entity,
-    EntityInputHandler as _, EventEmitter, FocusHandle, Focusable as _, FontWeight, HighlightStyle,
-    Hsla, Image, ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
-    MouseButton, Pixels, Point, SharedString, Subscription, WeakEntity, Window, WindowControlArea,
-    actions, anchored, deferred, div, prelude::*, px, svg,
+    EntityInputHandler as _, EventEmitter, FocusHandle, Focusable as _, Font, FontWeight, Hsla,
+    Image, ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
+    MouseButton, Pixels, Point, ShapedLine, SharedString, Subscription, WeakEntity, Window,
+    WindowControlArea, actions, anchored, deferred, div, prelude::*, px, svg,
 };
 
 use crate::acp_client::{
@@ -40,7 +39,7 @@ use crate::inline_image::{
     fit_inline_image_size, step_inline_zoom,
 };
 use crate::markdown::MarkdownLink;
-use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp};
+use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp, ToolBadge};
 use crate::quote::{
     InlineQuoteDraft, MultibufferQuoteTarget, OpenedTerminalInlineQuote,
     RenderTerminalInlineQuoteSlotFn, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
@@ -49,7 +48,8 @@ use crate::quote::{
     terminal_source_label,
 };
 use crate::selection::{
-    ChatSelection, RenderedTextBlock, clamp_char_boundary, plain_text_for_item,
+    ChatSelection, HighlightRun, RenderedTextBlock, SharedHighlights, SharedLinks,
+    clamp_char_boundary, plain_text_for_item,
 };
 use crate::text_input::{
     Down, Newline, OpenImageRequested, PromptInput, PromptPart, Submit, SubmitPrompt, Up,
@@ -186,7 +186,7 @@ pub(crate) struct CheckpointMenuState {
 
 pub type RenderedRowBounds = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
 
-pub(crate) const CHAT_LIST_OVERDRAW: Pixels = px(120.);
+pub(crate) const CHAT_LIST_OVERDRAW: Pixels = px(100.);
 pub(crate) const CHAT_LIST_ESTIMATED_ROW_HEIGHT: Pixels = px(48.);
 
 pub const MIN_CHAT_CONTENT_WIDTH: f32 = 360.0;
@@ -226,21 +226,21 @@ pub(crate) struct CachedTextBlock {
     pub(crate) base_color: Hsla,
     pub(crate) bold_color: Hsla,
     pub(crate) plain: SharedString,
-    pub(crate) highlights: Vec<(Range<usize>, HighlightStyle)>,
-    pub(crate) links: Vec<MarkdownLink>,
+    pub(crate) highlights: SharedHighlights,
+    pub(crate) links: SharedLinks,
 }
 
 pub(crate) struct CachedCodeBlock {
     pub(crate) raw_text: SharedString,
     pub(crate) code_lang: String,
     pub(crate) lang_upper: SharedString,
-    pub(crate) highlights: Vec<(Range<usize>, HighlightStyle)>,
+    pub(crate) highlights: SharedHighlights,
 }
 
 pub(crate) struct CachedTableCell {
     pub(crate) plain: SharedString,
-    pub(crate) highlights: Vec<(Range<usize>, HighlightStyle)>,
-    pub(crate) links: Vec<MarkdownLink>,
+    pub(crate) highlights: SharedHighlights,
+    pub(crate) links: SharedLinks,
     pub(crate) base_offset: usize,
 }
 
@@ -254,6 +254,52 @@ pub(crate) struct CachedTableBlock {
     pub(crate) header_cells: Vec<CachedTableCell>,
     pub(crate) body_rows: Vec<Vec<CachedTableCell>>,
     pub(crate) plain_len: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachedToolHeaderKind {
+    ToolGroup,
+    ToolCall,
+    Thought,
+}
+
+pub(crate) struct CachedToolHeader {
+    pub(crate) kind: CachedToolHeaderKind,
+    pub(crate) raw_len: usize,
+    pub(crate) raw_prefix: Box<str>,
+    pub(crate) flag: bool,
+    pub(crate) first_diff_path: Box<str>,
+    pub(crate) diff_count: usize,
+    pub(crate) added_lines: usize,
+    pub(crate) deleted_lines: usize,
+    pub(crate) title_color: Hsla,
+    pub(crate) added_color: Hsla,
+    pub(crate) deleted_color: Hsla,
+    pub(crate) title_text: SharedString,
+    pub(crate) title_font: Font,
+    pub(crate) full_title: ShapedLine,
+    pub(crate) truncated_title: Option<(Pixels, ShapedLine)>,
+    pub(crate) added_shaped: Option<ShapedLine>,
+    pub(crate) deleted_shaped: Option<ShapedLine>,
+}
+
+pub(crate) struct CachedEditedFileRow {
+    pub(crate) filename: SharedString,
+    pub(crate) directory: SharedString,
+    pub(crate) added_label: Option<SharedString>,
+    pub(crate) deleted_label: Option<SharedString>,
+}
+
+pub(crate) struct CachedEditedFilesCard {
+    pub(crate) file_count: usize,
+    pub(crate) total_additions: usize,
+    pub(crate) total_deletions: usize,
+    pub(crate) is_reverted: bool,
+    pub(crate) fingerprint: u64,
+    pub(crate) title: SharedString,
+    pub(crate) total_added_label: Option<SharedString>,
+    pub(crate) total_deleted_label: Option<SharedString>,
+    pub(crate) rows: Vec<CachedEditedFileRow>,
 }
 
 pub(crate) struct ChatScrollState {
@@ -318,6 +364,30 @@ pub(crate) struct ChatRenderCache {
     pub(crate) text: RefCell<HashMap<u64, CachedTextBlock>>,
     pub(crate) code: RefCell<HashMap<u64, CachedCodeBlock>>,
     pub(crate) table: RefCell<HashMap<u64, Rc<CachedTableBlock>>>,
+    pub(crate) tool_headers: Rc<RefCell<HashMap<u64, CachedToolHeader>>>,
+    pub(crate) badge_labels: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
+    pub(crate) edited_files: RefCell<HashMap<u64, CachedEditedFilesCard>>,
+    pub(crate) pressed_tool_row: Rc<Cell<Option<(u64, bool)>>>,
+    pub(crate) empty_highlights: SharedHighlights,
+    pub(crate) empty_links: SharedLinks,
+}
+
+impl ChatRenderCache {
+    pub(crate) fn intern_highlights(&self, highlights: Vec<HighlightRun>) -> SharedHighlights {
+        if highlights.is_empty() {
+            Rc::clone(&self.empty_highlights)
+        } else {
+            Rc::from(highlights)
+        }
+    }
+
+    pub(crate) fn intern_links(&self, links: Vec<MarkdownLink>) -> SharedLinks {
+        if links.is_empty() {
+            Rc::clone(&self.empty_links)
+        } else {
+            Rc::from(links)
+        }
+    }
 }
 
 pub(crate) struct ChatTurnDiffState {
@@ -703,6 +773,8 @@ impl ChatView {
         self.render_cache.text.borrow_mut().clear();
         self.render_cache.code.borrow_mut().clear();
         self.render_cache.table.borrow_mut().clear();
+        self.render_cache.tool_headers.borrow_mut().clear();
+        self.render_cache.badge_labels.borrow_mut().clear();
         self.input_state.update(cx, |_, cx| cx.notify());
         self.search.input.update(cx, |_, cx| cx.notify());
         for draft in &self.queue.inline_quote_drafts {
@@ -860,6 +932,12 @@ impl ChatView {
                 text: RefCell::new(HashMap::new()),
                 code: RefCell::new(HashMap::new()),
                 table: RefCell::new(HashMap::new()),
+                tool_headers: Rc::new(RefCell::new(HashMap::new())),
+                badge_labels: Rc::new(RefCell::new(Vec::new())),
+                edited_files: RefCell::new(HashMap::new()),
+                pressed_tool_row: Rc::new(Cell::new(None)),
+                empty_highlights: Rc::from([]),
+                empty_links: Rc::from([]),
             },
             turn_diff: ChatTurnDiffState {
                 working_dir: init.working_dir,
