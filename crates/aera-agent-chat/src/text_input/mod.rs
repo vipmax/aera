@@ -136,9 +136,7 @@ impl PromptInput {
 
     #[inline]
     pub(crate) fn effective_line_height(&self) -> Pixels {
-        px(self
-            .inline_line_height
-            .unwrap_or(if self.compact { 18. } else { 20. }))
+        px(self.inline_line_height.unwrap_or(20.))
     }
 
     pub fn layout_revision(&self) -> u64 {
@@ -1208,8 +1206,6 @@ impl Render for PromptInput {
             }))
             .text_size(px(if self.inline_line_height.is_some() {
                 12.5
-            } else if self.compact {
-                12.
             } else {
                 13.5
             }))

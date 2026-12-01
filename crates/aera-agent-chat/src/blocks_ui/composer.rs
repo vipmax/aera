@@ -8,17 +8,6 @@ impl ChatView {
     ) -> AnyElement {
         let t = &self.theme;
         let draft_id = draft.id;
-        let disconnected = self.acp.is_acp && self.acp.cmd_tx.is_none();
-        let will_queue = self.acp.is_connecting
-            || self.model.is_streaming
-            || self.acp.pending_replay_clear
-            || self.queue.pending_permission.is_some();
-        let can_submit = !disconnected
-            && (!draft.input.read(cx).parts().is_empty()
-                || !self.input_state.read(cx).parts().is_empty()
-                || self.has_sendable_inline_quotes(cx));
-        let send_label = if will_queue { "Queue" } else { "Send" };
-
         let preview_raw = draft
             .selected_text
             .split_whitespace()
@@ -30,7 +19,6 @@ impl ChatView {
             format!("Reply to \"{preview_raw}\"").into()
         };
 
-        let send_hover_bg = t.accent_tint_hover_bg;
         let danger_bg = t.danger_bg;
         let danger_fg = t.danger;
 
@@ -119,66 +107,23 @@ impl ChatView {
                             )
                             .child(
                                 div()
+                                    .id(("iq-cancel", draft_id))
                                     .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .id(("iq-send", draft_id))
-                                            .px(px(8.))
-                                            .py(px(2.))
-                                            .rounded(px(5.))
-                                            .bg(if can_submit {
-                                                t.accent_tint_bg
-                                            } else {
-                                                t.control
-                                            })
-                                            .border_1()
-                                            .border_color(if can_submit {
-                                                t.accent_tint_border
-                                            } else {
-                                                t.border
-                                            })
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if can_submit { t.accent } else { t.dim })
-                                            .when(can_submit, |d| {
-                                                d.cursor_pointer()
-                                                    .hover(move |s| s.bg(send_hover_bg))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.submit_inline_quotes(cx);
-                                                        }),
-                                                    )
-                                            })
-                                            .child(send_label),
+                                    .px(px(5.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .text_size(px(12.))
+                                    .text_color(t.dim)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.dismiss_inline_quote(draft_id, Some(window), cx);
+                                        }),
                                     )
-                                    .child(
-                                        div()
-                                            .id(("iq-cancel", draft_id))
-                                            .px(px(5.))
-                                            .py(px(2.))
-                                            .rounded(px(4.))
-                                            .text_size(px(12.))
-                                            .text_color(t.dim)
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.dismiss_inline_quote(
-                                                        draft_id,
-                                                        Some(window),
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                            .child("×"),
-                                    ),
+                                    .child("×"),
                             ),
                     )
                     .child(div().w_full().min_w_0().child(draft.input.clone())),
