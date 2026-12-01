@@ -365,6 +365,7 @@ impl PromptInput {
         out
     }
 
+    #[allow(clippy::unused_self)]
     pub fn insert_image_paths(
         &mut self,
         paths: &ExternalPaths,

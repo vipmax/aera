@@ -104,7 +104,7 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
                 !v.model
                     .items
                     .iter()
-                    .any(|b| b.kind == BlockKind::EditedFiles),
+                    .any(|b| b.kind() == BlockKind::EditedFiles),
                 "EditedFiles card must not be created when turn_diff_backend is None"
             );
         });
@@ -159,7 +159,7 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
             v.model
                 .items
                 .iter()
-                .find(|b| b.kind == BlockKind::EditedFiles)
+                .find(|b| b.kind() == BlockKind::EditedFiles)
                 .expect("edited files block")
                 .id
         });
@@ -201,7 +201,7 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
             .iter()
             .find(|b| b.id == card_id)
             .expect("card");
-        assert!(card.edited_files.as_ref().expect("summary").is_reverted);
+        assert!(card.as_edited_files().expect("summary").is_reverted);
         assert!(v.model.metadata_revision > rev_before);
     });
     assert_eq!(*wt_changes.lock().expect("lock"), 1);
@@ -221,7 +221,7 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
             .iter()
             .find(|b| b.id == card_id)
             .expect("card");
-        assert!(!card.edited_files.as_ref().expect("summary").is_reverted);
+        assert!(!card.as_edited_files().expect("summary").is_reverted);
     });
     assert_eq!(*wt_changes.lock().expect("lock"), 2);
     assert_eq!(*backend.restored_calls.lock().expect("lock"), 1);
@@ -676,8 +676,8 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
             .model
             .items
             .iter()
-            .find(|b| b.kind == crate::model::BlockKind::EditedFiles)
-            .and_then(|b| b.edited_files.as_ref())
+            .find(|b| b.kind() == crate::model::BlockKind::EditedFiles)
+            .and_then(crate::model::ChatBlockItem::as_edited_files)
             .expect("edited files block");
         assert!(ef.checkpoint_reverted);
         assert_eq!(ef.display_title(), "1 file (Reverted)");
@@ -704,8 +704,8 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
             .model
             .items
             .iter()
-            .find(|b| b.kind == crate::model::BlockKind::EditedFiles)
-            .and_then(|b| b.edited_files.as_ref())
+            .find(|b| b.kind() == crate::model::BlockKind::EditedFiles)
+            .and_then(crate::model::ChatBlockItem::as_edited_files)
             .expect("edited files block");
         assert!(!ef.checkpoint_reverted);
         assert_eq!(ef.display_title(), "Edited 1 file");
@@ -727,7 +727,7 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
 #[gpui::test]
 fn test_custom_layout_widths_cap_text_and_tool_blocks_independently(cx: &mut TestAppContext) {
     use crate::chat_view::{ChatLayoutWidths, MAX_CHAT_CONTENT_WIDTH, MIN_CHAT_CONTENT_WIDTH};
-    use crate::model::{AuthorRole, BlockKind, ChatBlockItem};
+    use crate::model::{AuthorRole, ChatBlockItem, TextKind};
 
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
@@ -737,54 +737,21 @@ fn test_custom_layout_widths_cap_text_and_tool_blocks_independently(cx: &mut Tes
         v.model.items.clear();
         let long_text = "word ".repeat(60);
         let long_code = "let value_with_long_name = compute_something_interesting_across_width(arg1, arg2, arg3, arg4, arg5);".to_string();
-        v.model.items.push(ChatBlockItem {
-            id: 5001,
-            kind: BlockKind::Text,
-            turn_id: 1,
-            group_id: 0,
-            author: AuthorRole::Agent,
-            is_first_in_turn: true,
-            is_last_in_turn: false,
-            markdown: long_text.clone(),
-            raw_text: long_text,
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        });
-        v.model.items.push(ChatBlockItem {
-            id: 5002,
-            kind: BlockKind::Code,
-            turn_id: 1,
-            group_id: 0,
-            author: AuthorRole::Agent,
-            is_first_in_turn: false,
-            is_last_in_turn: true,
-            markdown: String::new(),
-            raw_text: long_code,
-            code_lang: "rust".to_string(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        });
+        v.model.items.push(
+            ChatBlockItem::text(
+                5001,
+                1,
+                AuthorRole::Agent,
+                TextKind::Paragraph,
+                long_text,
+                None,
+            )
+            .with_turn_bounds(true, false),
+        );
+        v.model.items.push(
+            ChatBlockItem::code(5002, 1, AuthorRole::Agent, "rust", long_code)
+                .with_turn_bounds(false, true),
+        );
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
@@ -903,7 +870,7 @@ fn test_custom_layout_widths_cap_text_and_tool_blocks_independently(cx: &mut Tes
 #[gpui::test]
 fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContext) {
     use crate::chat_view::ChatLayoutWidths;
-    use crate::model::{AuthorRole, BlockKind, ChatBlockItem};
+    use crate::model::{AuthorRole, ChatBlockItem, TextKind};
     use crate::selection::hit_test_blocks;
 
     cx.update(text_input::bind_keys);
@@ -913,84 +880,45 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         // Narrow table: should shrink-wrap cleanly instead of stretching across tool_max_width.
-        v.model.items.push(ChatBlockItem {
-            id: 6001,
-            kind: BlockKind::Table,
-            turn_id: 1,
-            group_id: 0,
-            author: AuthorRole::Agent,
-            is_first_in_turn: true,
-            is_last_in_turn: false,
-            markdown: "| Key | Val |\n| :--- | ---: |\n| alpha | 10 |\n| beta | 200 |".into(),
-            raw_text: String::new(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        });
+        v.model.items.push(
+            ChatBlockItem::text(
+                6001,
+                1,
+                AuthorRole::Agent,
+                TextKind::Table,
+                "| Key | Val |\n| :--- | ---: |\n| alpha | 10 |\n| beta | 200 |",
+                None,
+            )
+            .with_turn_bounds(true, false),
+        );
         // Wide 10-col table: should use tool_max_width (620px) and scroll horizontally without
         // crushing columns into tiny slivers.
-        v.model.items.push(ChatBlockItem {
-            id: 6002,
-            kind: BlockKind::Table,
-            turn_id: 1,
-            group_id: 0,
-            author: AuthorRole::Agent,
-            is_first_in_turn: false,
-            is_last_in_turn: false,
-            markdown: "| C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 | C9 | C10 |\n|---|---|---|---|---|---|---|---|---|---|\n| alpha_one | beta_two | gamma_three | delta_four | epsilon_five | zeta_six | eta_seven | theta_eight | iota_nine | kappa_ten |".into(),
-            raw_text: String::new(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        });
+        v.model.items.push(
+            ChatBlockItem::text(
+                6002,
+                1,
+                AuthorRole::Agent,
+                TextKind::Table,
+                "| C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 | C9 | C10 |\n|---|---|---|---|---|---|---|---|---|---|\n| alpha_one | beta_two | gamma_three | delta_four | epsilon_five | zeta_six | eta_seven | theta_eight | iota_nine | kappa_ten |",
+                None,
+            )
+            .with_turn_bounds(false, false),
+        );
         // Long-description table: prose cells wrap cleanly around max_w(420px) without forcing scroll.
-        v.model.items.push(ChatBlockItem {
-            id: 6003,
-            kind: BlockKind::Table,
-            turn_id: 1,
-            group_id: 0,
-            author: AuthorRole::Agent,
-            is_first_in_turn: false,
-            is_last_in_turn: true,
-            markdown: format!(
-                "| Setting | Description |\n|---|---|\n| `tool_width` | {} |",
-                "Controls max width for tables and code blocks ".repeat(4).trim()
-            ),
-            raw_text: String::new(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        });
+        v.model.items.push(
+            ChatBlockItem::text(
+                6003,
+                1,
+                AuthorRole::Agent,
+                TextKind::Table,
+                format!(
+                    "| Setting | Description |\n|---|---|\n| `tool_width` | {} |",
+                    "Controls max width for tables and code blocks ".repeat(4).trim()
+                ),
+                None,
+            )
+            .with_turn_bounds(false, true),
+        );
         v.layout_widths = ChatLayoutWidths {
             text_max_width: Some(380.0),
             tool_max_width: Some(620.0),
@@ -1640,7 +1568,7 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
                 .items
                 .iter()
                 .rev()
-                .find(|b| b.kind == crate::model::BlockKind::Image)
+                .find(|b| b.kind() == crate::model::BlockKind::Image)
                 .expect("image item")
                 .id;
             let follow_ix = v.model.items.len() - 1;
@@ -2022,7 +1950,7 @@ fn test_inline_image_zoom_pill_auto_hides_after_one_second(cx: &mut TestAppConte
                 .items
                 .iter()
                 .rev()
-                .find(|b| b.kind == crate::model::BlockKind::Image)
+                .find(|b| b.kind() == crate::model::BlockKind::Image)
                 .expect("chat image item")
                 .id;
             let prompt_img_id = v.input_state.update(cx, |input, cx| {

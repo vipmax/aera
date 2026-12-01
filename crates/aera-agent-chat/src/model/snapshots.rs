@@ -1,31 +1,59 @@
+use std::collections::HashMap;
+
+use serde::Serialize;
+
 use super::{
-    AuthorRole, BlockKind, ChatBlockItem, ChatSessionModel, ListOp, SavedEditedFilesTurn,
-    SavedUserCheckpoint, SavedUserTurnImages, ToolDiff, decode_persisted_image,
-    strip_injected_system_instructions,
+    AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ChatSessionModel, ListOp,
+    PersistedChatSession, SavedEditedFilesTurn, SavedUserCheckpoint, SavedUserTurnImages,
+    ToolBadge, ToolDiff, decode_persisted_image, strip_injected_system_instructions,
 };
+
+#[derive(Serialize)]
+struct PersistedChatSessionRef<'a> {
+    items: Vec<&'a ChatBlockItem>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    checkpoints: &'a HashMap<i32, crate::turn_diff::TurnCheckpoint>,
+}
 
 impl ChatSessionModel {
     pub fn serialize_items(&self) -> String {
         let persistable: Vec<&ChatBlockItem> = self
             .items
             .iter()
-            .filter(|item| item.kind != BlockKind::Loading)
+            .filter(|item| !item.is_loading())
             .collect();
-        serde_json::to_string(&persistable).unwrap_or_else(|_| "[]".to_string())
+        let snapshot = PersistedChatSessionRef {
+            items: persistable,
+            checkpoints: &self.checkpoints,
+        };
+        serde_json::to_string(&snapshot).unwrap_or_else(|_| "[]".to_string())
     }
 
     pub fn restore_items(&mut self, json: &str) -> ListOp {
-        let Ok(mut items) = serde_json::from_str::<Vec<ChatBlockItem>>(json) else {
+        let Some(mut session) = PersistedChatSession::from_json(json) else {
             return ListOp::Reset(self.items.len());
         };
-        items.retain_mut(|item| {
-            if item.kind == BlockKind::Loading {
+        session.items.retain_mut(|item| {
+            if item.is_loading() {
                 return false;
             }
-            if item.author == AuthorRole::User && item.kind == BlockKind::Text {
-                item.markdown = strip_injected_system_instructions(&item.markdown);
-                item.raw_text = strip_injected_system_instructions(&item.raw_text);
-                if item.markdown.trim().is_empty() && item.raw_text.trim().is_empty() {
+            if item.author == AuthorRole::User
+                && let BlockPayload::Text {
+                    kind: super::TextKind::Paragraph,
+                    markdown,
+                    raw_override,
+                } = &mut item.payload
+            {
+                let cleaned_md = strip_injected_system_instructions(markdown);
+                let cleaned_raw = raw_override
+                    .as_deref()
+                    .map(strip_injected_system_instructions);
+                *markdown = cleaned_md.into_boxed_str();
+                *raw_override = cleaned_raw
+                    .filter(|raw| raw != markdown.as_ref())
+                    .map(String::into_boxed_str);
+                let raw_is_empty = raw_override.as_deref().is_none_or(|r| r.trim().is_empty());
+                if markdown.trim().is_empty() && raw_is_empty {
                     return false;
                 }
             }
@@ -34,35 +62,44 @@ impl ChatSessionModel {
         let mut max_id = 0u64;
         let mut max_turn = 0i32;
         let mut max_group = 0i32;
-        for item in &mut items {
+        for item in &mut session.items {
             max_id = max_id.max(item.id);
             max_turn = max_turn.max(item.turn_id);
             max_group = max_group.max(item.group_id);
-            if item.kind == BlockKind::Image
-                && item.image.is_none()
-                && let Some(ref persisted) = item.image_data
-            {
-                let (decoded, measured) =
-                    decode_persisted_image(&persisted.data, &persisted.mime_type);
-                item.image = decoded;
-                if item.image_size.is_none() {
-                    item.image_size = measured;
+            match &mut item.payload {
+                BlockPayload::Image(img) => {
+                    if img.image.is_none()
+                        && let Some(ref persisted) = img.data
+                    {
+                        let (decoded, measured) =
+                            decode_persisted_image(&persisted.data, &persisted.mime_type);
+                        img.image = decoded;
+                        if img.size.is_none() {
+                            img.size = measured;
+                        }
+                    }
                 }
-            }
-            for line in &mut item.plan_lines {
-                line.mark = if line.done {
-                    "✓"
-                } else if line.in_progress {
-                    "●"
-                } else {
-                    "○"
-                };
-            }
-            for diff in &mut item.tool_diffs {
-                diff.backfill_line_counts();
+                BlockPayload::Plan(plan) => {
+                    for line in &mut plan.lines {
+                        line.mark = if line.done {
+                            "✓"
+                        } else if line.in_progress {
+                            "●"
+                        } else {
+                            "○"
+                        };
+                    }
+                }
+                BlockPayload::ToolCall(tool) => {
+                    for diff in &mut tool.diffs {
+                        diff.backfill_line_counts();
+                    }
+                }
+                _ => {}
             }
         }
-        self.items = items;
+        self.items = session.items;
+        self.checkpoints = session.checkpoints;
         self.recompute_turn_boundaries();
         self.next_item_id = max_id + 1;
         self.next_turn_id = max_turn + 1;
@@ -71,7 +108,7 @@ impl ChatSessionModel {
             .items
             .iter()
             .filter_map(|i| {
-                i.tool_id
+                i.tool_id()
                     .strip_prefix("__aera_thought_")
                     .and_then(|s| s.parse::<u64>().ok())
             })
@@ -85,16 +122,22 @@ impl ChatSessionModel {
     pub fn tool_diffs_snapshot(&self) -> Vec<Vec<ToolDiff>> {
         let mut out = Vec::new();
         for item in &self.items {
-            if item.kind == BlockKind::ToolCall && item.code_lang == "Edit" {
-                out.push(item.tool_diffs.clone());
-            } else if item.kind == BlockKind::ToolGroup
-                && let Some(children) = self.collapsed_groups.get(&item.group_id)
-            {
-                for child in children {
-                    if child.kind == BlockKind::ToolCall && child.code_lang == "Edit" {
-                        out.push(child.tool_diffs.clone());
+            match &item.payload {
+                BlockPayload::ToolCall(tool) if tool.badge == ToolBadge::Edit => {
+                    out.push(tool.diffs.clone());
+                }
+                BlockPayload::ToolGroup { .. } => {
+                    if let Some(children) = self.collapsed_groups.get(&item.group_id) {
+                        for child in children {
+                            if let Some(tool) = child.as_tool_call()
+                                && tool.badge == ToolBadge::Edit
+                            {
+                                out.push(tool.diffs.clone());
+                            }
+                        }
                     }
                 }
+                _ => {}
             }
         }
         out
@@ -106,28 +149,35 @@ impl ChatSessionModel {
         }
         let mut ix = 0usize;
         for item in &mut self.items {
-            if item.kind == BlockKind::ToolCall && item.code_lang == "Edit" {
-                if let Some(diffs) = saved.get(ix)
-                    && item.tool_diffs.is_empty()
-                    && !diffs.is_empty()
-                {
-                    item.tool_diffs.clone_from(diffs);
+            let gid = item.group_id;
+            match &mut item.payload {
+                BlockPayload::ToolCall(tool) if tool.badge == ToolBadge::Edit => {
+                    if let Some(diffs) = saved.get(ix)
+                        && tool.diffs.is_empty()
+                        && !diffs.is_empty()
+                    {
+                        tool.diffs.clone_from(diffs);
+                    }
+                    ix += 1;
                 }
-                ix += 1;
-            } else if item.kind == BlockKind::ToolGroup
-                && let Some(children) = self.collapsed_groups.get_mut(&item.group_id)
-            {
-                for child in children {
-                    if child.kind == BlockKind::ToolCall && child.code_lang == "Edit" {
-                        if let Some(diffs) = saved.get(ix)
-                            && child.tool_diffs.is_empty()
-                            && !diffs.is_empty()
-                        {
-                            child.tool_diffs.clone_from(diffs);
+                BlockPayload::ToolGroup { .. } => {
+                    if let Some(children) = self.collapsed_groups.get_mut(&gid) {
+                        for child in children {
+                            if let Some(tool) = child.as_tool_call_mut()
+                                && tool.badge == ToolBadge::Edit
+                            {
+                                if let Some(diffs) = saved.get(ix)
+                                    && tool.diffs.is_empty()
+                                    && !diffs.is_empty()
+                                {
+                                    tool.diffs.clone_from(diffs);
+                                }
+                                ix += 1;
+                            }
                         }
-                        ix += 1;
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -137,7 +187,7 @@ impl ChatSessionModel {
         let mut idx = 0usize;
         while idx < self.items.len() {
             let turn_id = self.items[idx].turn_id;
-            let author = self.items[idx].author.clone();
+            let author = self.items[idx].author;
             let start = idx;
             while idx < self.items.len() && self.items[idx].turn_id == turn_id {
                 idx += 1;
@@ -151,20 +201,20 @@ impl ChatSessionModel {
             let mut first_image_pos: Option<usize> = None;
             let mut first_text_pos: Option<usize> = None;
             for (pos, item) in slice.iter().enumerate() {
-                if item.kind == BlockKind::Image {
-                    if item.image.is_some() || item.image_data.is_some() {
+                if let Some(img) = item.as_image() {
+                    if img.image.is_some() || img.data.is_some() {
                         if first_image_pos.is_none() {
                             first_image_pos = Some(pos);
                         }
                         images.push(item.clone());
                     }
                 } else {
-                    let trimmed = item.raw_text.trim();
+                    let trimmed = item.raw_text().trim();
                     if !trimmed.is_empty() {
                         if first_text_pos.is_none() {
                             first_text_pos = Some(pos);
                         }
-                        text_parts.push(trimmed.to_string());
+                        text_parts.push(trimmed);
                     }
                 }
             }
@@ -199,7 +249,7 @@ impl ChatSessionModel {
         let mut idx = 0usize;
         while idx < self.items.len() {
             let turn_id = self.items[idx].turn_id;
-            let author = self.items[idx].author.clone();
+            let author = self.items[idx].author;
             let start = idx;
             while idx < self.items.len() && self.items[idx].turn_id == turn_id {
                 idx += 1;
@@ -208,11 +258,11 @@ impl ChatSessionModel {
                 continue;
             }
             let slice = &self.items[start..idx];
-            let has_images = slice.iter().any(|b| b.kind == BlockKind::Image);
+            let has_images = slice.iter().any(|b| b.kind() == BlockKind::Image);
             let text_signature = slice
                 .iter()
-                .filter(|b| b.kind != BlockKind::Image)
-                .map(|b| b.raw_text.trim())
+                .filter(|b| b.kind() != BlockKind::Image)
+                .map(|b| b.raw_text().trim())
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -353,14 +403,15 @@ impl ChatSessionModel {
             for img_item in &mut imgs {
                 img_item.id = self.alloc_id();
                 img_item.turn_id = turn_id;
-                if img_item.image.is_none()
-                    && let Some(ref persisted) = img_item.image_data
+                if let Some(img) = img_item.as_image_mut()
+                    && img.image.is_none()
+                    && let Some(ref persisted) = img.data
                 {
                     let (decoded, measured) =
                         decode_persisted_image(&persisted.data, &persisted.mime_type);
-                    img_item.image = decoded;
-                    if img_item.image_size.is_none() {
-                        img_item.image_size = measured;
+                    img.image = decoded;
+                    if img.size.is_none() {
+                        img.size = measured;
                     }
                 }
             }
@@ -382,65 +433,42 @@ impl ChatSessionModel {
         if let Some(existing_idx) = self
             .items
             .iter()
-            .position(|b| b.turn_id == turn_id && b.kind == BlockKind::EditedFiles)
+            .position(|b| b.turn_id == turn_id && b.kind() == BlockKind::EditedFiles)
         {
-            if self.items[existing_idx]
-                .edited_files
-                .as_ref()
-                .is_some_and(|s| s.is_reverted || s == &summary)
-            {
-                return Vec::new();
+            if let Some(existing) = self.items[existing_idx].as_edited_files_mut() {
+                if existing.is_reverted || existing == &summary {
+                    return Vec::new();
+                }
+                *existing = summary;
             }
-            self.items[existing_idx].edited_files = Some(summary);
             self.metadata_revision = self.metadata_revision.wrapping_add(1);
             return vec![ListOp::Remeasure(existing_idx..existing_idx + 1)];
         }
 
-        let Some(first_ix) = self.items.iter().position(|b| b.turn_id == turn_id) else {
+        let first_ix = self.items.partition_point(|b| b.turn_id < turn_id);
+        if self
+            .items
+            .get(first_ix)
+            .is_none_or(|b| b.turn_id != turn_id)
+        {
             return Vec::new();
-        };
+        }
         let mut end_ix = first_ix + 1;
         while end_ix < self.items.len() && self.items[end_ix].turn_id == turn_id {
             end_ix += 1;
         }
-        let insert_idx = if self.items[end_ix - 1].kind == BlockKind::Loading {
+        let insert_idx = if self.items[end_ix - 1].is_loading() {
             end_ix - 1
         } else {
             end_ix
         };
 
         let id = self.alloc_id();
-        let item = ChatBlockItem {
-            id,
-            kind: BlockKind::EditedFiles,
-            turn_id,
-            group_id: 0,
-            author: AuthorRole::Agent,
-            is_first_in_turn: false,
-            is_last_in_turn: false,
-            markdown: String::new(),
-            raw_text: String::new(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: Some(summary),
-            checkpoint: None,
-            expanded: false,
-        };
+        let item = ChatBlockItem::edited_files(id, turn_id, summary).with_turn_bounds(false, false);
         self.items.insert(insert_idx, item);
-        self.recompute_turn_boundaries();
+        self.recompute_turn_boundaries_around(first_ix..=end_ix);
         self.rebuild_tool_and_group_indices();
-        self.loading_placeholder_idx = self
-            .items
-            .iter()
-            .rposition(|b| b.kind == BlockKind::Loading);
+        self.loading_placeholder_idx = self.items.iter().rposition(ChatBlockItem::is_loading);
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
 
         let mut ops = Vec::new();
@@ -458,24 +486,24 @@ impl ChatSessionModel {
         let Some(idx) = self
             .items
             .iter()
-            .position(|b| b.turn_id == turn_id && b.kind == BlockKind::EditedFiles)
+            .position(|b| b.turn_id == turn_id && b.kind() == BlockKind::EditedFiles)
         else {
             return Vec::new();
         };
         if self.items[idx]
-            .edited_files
-            .as_ref()
+            .as_edited_files()
             .is_some_and(|s| s.is_reverted)
         {
             return Vec::new();
         }
         self.items.remove(idx);
-        self.recompute_turn_boundaries();
+        let bound_start = idx.saturating_sub(1);
+        let bound_end = idx.min(self.items.len().saturating_sub(1));
+        if !self.items.is_empty() {
+            self.recompute_turn_boundaries_around(bound_start..=bound_end);
+        }
         self.rebuild_tool_and_group_indices();
-        self.loading_placeholder_idx = self
-            .items
-            .iter()
-            .rposition(|b| b.kind == BlockKind::Loading);
+        self.loading_placeholder_idx = self.items.iter().rposition(ChatBlockItem::is_loading);
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
 
         let mut ops = vec![ListOp::Splice {
@@ -496,11 +524,13 @@ impl ChatSessionModel {
         let Some(idx) = self
             .items
             .iter()
-            .position(|b| b.id == item_id && b.kind == BlockKind::EditedFiles)
+            .position(|b| b.id == item_id && b.kind() == BlockKind::EditedFiles)
         else {
             return Vec::new();
         };
-        self.items[idx].edited_files = Some(summary);
+        if let Some(existing) = self.items[idx].as_edited_files_mut() {
+            *existing = summary;
+        }
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
         vec![ListOp::Remeasure(idx..idx + 1)]
     }
@@ -511,7 +541,7 @@ impl ChatSessionModel {
         let mut assistant_index = 0usize;
         while idx < self.items.len() {
             let turn_id = self.items[idx].turn_id;
-            let author = self.items[idx].author.clone();
+            let author = self.items[idx].author;
             let start = idx;
             while idx < self.items.len() && self.items[idx].turn_id == turn_id {
                 idx += 1;
@@ -520,18 +550,13 @@ impl ChatSessionModel {
                 continue;
             }
             let slice = &self.items[start..idx];
-            if let Some(summary) = slice
-                .iter()
-                .find(|b| b.kind == BlockKind::EditedFiles)
-                .and_then(|b| b.edited_files.clone())
-            {
-                let text_signature = slice
-                    .iter()
-                    .filter(|b| !matches!(b.kind, BlockKind::EditedFiles | BlockKind::Loading))
-                    .map(|b| b.raw_text.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+            if let Some(summary) = slice.iter().find_map(|b| b.as_edited_files().cloned()) {
+                let mut text_signature = String::new();
+                for b in slice {
+                    if !matches!(b.kind(), BlockKind::EditedFiles | BlockKind::Loading) {
+                        b.append_signature_text(&mut text_signature);
+                    }
+                }
                 out.push(SavedEditedFilesTurn {
                     assistant_index,
                     text_signature,
@@ -552,7 +577,7 @@ impl ChatSessionModel {
         let mut assistant_index = 0usize;
         while idx < self.items.len() {
             let turn_id = self.items[idx].turn_id;
-            let author = self.items[idx].author.clone();
+            let author = self.items[idx].author;
             let start = idx;
             while idx < self.items.len() && self.items[idx].turn_id == turn_id {
                 idx += 1;
@@ -561,14 +586,13 @@ impl ChatSessionModel {
                 continue;
             }
             let slice = &self.items[start..idx];
-            let has_card = slice.iter().any(|b| b.kind == BlockKind::EditedFiles);
-            let text_signature = slice
-                .iter()
-                .filter(|b| !matches!(b.kind, BlockKind::EditedFiles | BlockKind::Loading))
-                .map(|b| b.raw_text.trim())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let has_card = slice.iter().any(|b| b.kind() == BlockKind::EditedFiles);
+            let mut text_signature = String::new();
+            for b in slice {
+                if !matches!(b.kind(), BlockKind::EditedFiles | BlockKind::Loading) {
+                    b.append_signature_text(&mut text_signature);
+                }
+            }
             replayed.push((turn_id, assistant_index, text_signature, has_card));
             assistant_index += 1;
         }
@@ -633,12 +657,7 @@ impl ChatSessionModel {
     }
 
     pub fn checkpoint_for_turn(&self, turn_id: i32) -> Option<&crate::turn_diff::TurnCheckpoint> {
-        self.items
-            .iter()
-            .find(|b| {
-                b.turn_id == turn_id && b.author == AuthorRole::User && b.checkpoint.is_some()
-            })
-            .and_then(|b| b.checkpoint.as_ref())
+        self.checkpoints.get(&turn_id)
     }
 
     pub fn set_checkpoint_for_turn(
@@ -646,14 +665,15 @@ impl ChatSessionModel {
         turn_id: i32,
         checkpoint: crate::turn_diff::TurnCheckpoint,
     ) -> Vec<ListOp> {
-        let Some(idx) = self
+        let idx = self.items.partition_point(|b| b.turn_id < turn_id);
+        if self
             .items
-            .iter()
-            .position(|b| b.turn_id == turn_id && b.author == AuthorRole::User)
-        else {
+            .get(idx)
+            .is_none_or(|b| b.turn_id != turn_id || b.author != AuthorRole::User)
+        {
             return Vec::new();
-        };
-        self.items[idx].checkpoint = Some(checkpoint);
+        }
+        self.checkpoints.insert(turn_id, checkpoint);
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
         vec![ListOp::Remeasure(idx..idx + 1)]
     }
@@ -663,18 +683,18 @@ impl ChatSessionModel {
         user_turn_id: i32,
         reverted: bool,
     ) -> Vec<ListOp> {
-        let Some(user_idx) = self
+        let user_idx = self.items.partition_point(|b| b.turn_id < user_turn_id);
+        if self
             .items
-            .iter()
-            .position(|b| b.turn_id == user_turn_id && b.author == AuthorRole::User)
-        else {
+            .get(user_idx)
+            .is_none_or(|b| b.turn_id != user_turn_id || b.author != AuthorRole::User)
+        {
             return Vec::new();
-        };
+        }
         let mut ops = Vec::new();
         let mut changed = false;
         for (idx, item) in self.items.iter_mut().enumerate().skip(user_idx + 1) {
-            if item.kind == BlockKind::EditedFiles
-                && let Some(summary) = item.edited_files.as_mut()
+            if let Some(summary) = item.as_edited_files_mut()
                 && summary.checkpoint_reverted != reverted
             {
                 summary.checkpoint_reverted = reverted;
@@ -694,7 +714,7 @@ impl ChatSessionModel {
         let mut user_index = 0usize;
         while idx < self.items.len() {
             let turn_id = self.items[idx].turn_id;
-            let author = self.items[idx].author.clone();
+            let author = self.items[idx].author;
             let start = idx;
             while idx < self.items.len() && self.items[idx].turn_id == turn_id {
                 idx += 1;
@@ -703,11 +723,11 @@ impl ChatSessionModel {
                 continue;
             }
             let slice = &self.items[start..idx];
-            if let Some(cp) = slice.iter().find_map(|b| b.checkpoint.clone()) {
+            if let Some(cp) = self.checkpoints.get(&turn_id).cloned() {
                 let text_signature = slice
                     .iter()
-                    .filter(|b| b.kind != BlockKind::Image)
-                    .map(|b| b.raw_text.trim())
+                    .filter(|b| b.kind() != BlockKind::Image)
+                    .map(|b| b.raw_text().trim())
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -731,7 +751,7 @@ impl ChatSessionModel {
         let mut user_index = 0usize;
         while idx < self.items.len() {
             let turn_id = self.items[idx].turn_id;
-            let author = self.items[idx].author.clone();
+            let author = self.items[idx].author;
             let start = idx;
             while idx < self.items.len() && self.items[idx].turn_id == turn_id {
                 idx += 1;
@@ -740,11 +760,11 @@ impl ChatSessionModel {
                 continue;
             }
             let slice = &self.items[start..idx];
-            let has_cp = slice.iter().any(|b| b.checkpoint.is_some());
+            let has_cp = self.checkpoints.contains_key(&turn_id);
             let text_signature = slice
                 .iter()
-                .filter(|b| b.kind != BlockKind::Image)
-                .map(|b| b.raw_text.trim())
+                .filter(|b| b.kind() != BlockKind::Image)
+                .map(|b| b.raw_text().trim())
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -813,17 +833,18 @@ impl ChatSessionModel {
         let mut groups = Vec::new();
         let mut tools = Vec::new();
         for item in &self.items {
-            if item.kind == BlockKind::ToolGroup && item.expanded {
-                groups.push(item.group_id);
-            } else if item.kind == BlockKind::ToolCall && item.expanded && !item.tool_id.is_empty()
-            {
-                tools.push(item.tool_id.clone());
+            match &item.payload {
+                BlockPayload::ToolGroup { .. } if item.expanded => groups.push(item.group_id),
+                BlockPayload::ToolCall(tool) if item.expanded && !tool.tool_id.is_empty() => {
+                    tools.push(tool.tool_id.to_string());
+                }
+                _ => {}
             }
         }
         for children in self.collapsed_groups.values() {
             for item in children {
-                if item.expanded && !item.tool_id.is_empty() {
-                    tools.push(item.tool_id.clone());
+                if item.expanded && !item.tool_id().is_empty() {
+                    tools.push(item.tool_id().to_string());
                 }
             }
         }
@@ -835,7 +856,7 @@ impl ChatSessionModel {
         if !groups.is_empty() {
             let mut idx = 0;
             while idx < self.items.len() {
-                if self.items[idx].kind == BlockKind::ToolGroup
+                if self.items[idx].kind() == BlockKind::ToolGroup
                     && !self.items[idx].expanded
                     && groups.contains(&self.items[idx].group_id)
                 {
@@ -846,9 +867,9 @@ impl ChatSessionModel {
         }
         if !tools.is_empty() {
             for (idx, item) in self.items.iter_mut().enumerate() {
-                if item.kind == BlockKind::ToolCall
+                if let Some(tool) = item.as_tool_call()
                     && !item.expanded
-                    && tools.iter().any(|id| id == &item.tool_id)
+                    && tools.iter().any(|id| id == tool.tool_id.as_ref())
                 {
                     item.expanded = true;
                     ops.push(ListOp::Remeasure(idx..idx + 1));
@@ -856,7 +877,7 @@ impl ChatSessionModel {
             }
             for children in self.collapsed_groups.values_mut() {
                 for item in children.iter_mut() {
-                    if tools.iter().any(|id| id == &item.tool_id) {
+                    if tools.iter().any(|id| id == item.tool_id()) {
                         item.expanded = true;
                     }
                 }

@@ -1,11 +1,11 @@
 use super::{
-    AuthorRole, BlockKind, ChatBlockItem, ChatSessionModel, ContentBlock, ContextUsage,
-    EditSnapshotSlot, ListOp, PendingSnapshotOp, PersistedImage, PlanEntryStatus, PlanLine,
-    PromptPart, SessionNotification, SessionUpdate, ToolCallStatus, ToolDiff, apply_snapshot_diff,
+    AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ChatSessionModel, ContentBlock,
+    ContextUsage, EditSnapshotSlot, ImageBlock, ListOp, PendingSnapshotOp, PersistedImage,
+    PlanEntryStatus, PlanLine, PromptPart, SessionNotification, SessionUpdate, TextKind, ToolBadge,
+    ToolCallBlock, ToolCallStatus, ToolDiff, ToolStatus, apply_snapshot_diff,
     apply_tool_update_fields, encode_base64, extract_full_path, extract_text_from_block,
     extract_tool_diffs, format_tool_detail, paths_match_loose, resolve_tool_title,
-    split_markdown_blocks, strip_injected_system_instructions, tool_kind_badge,
-    tool_kind_group_label, tool_status_str,
+    split_markdown_blocks, strip_injected_system_instructions, tool_kind_group_label,
 };
 
 impl ChatSessionModel {
@@ -28,12 +28,15 @@ impl ChatSessionModel {
             return true;
         }
         if let Some(children) = self.collapsed_groups.get(&group_id) {
-            return children.iter().any(|c| c.tool_status == "in_progress");
+            return children.iter().any(|c| {
+                c.as_tool_call()
+                    .is_some_and(|t| t.status == ToolStatus::InProgress)
+            });
         }
         self.items.iter().any(|c| {
-            c.kind == BlockKind::ToolCall
-                && c.group_id == group_id
-                && c.tool_status == "in_progress"
+            c.group_id == group_id
+                && c.as_tool_call()
+                    .is_some_and(|t| t.status == ToolStatus::InProgress)
         })
     }
 
@@ -42,12 +45,16 @@ impl ChatSessionModel {
             if b.turn_id != turn_id {
                 return false;
             }
-            match b.kind {
-                BlockKind::ToolCall => b.code_lang != "Think",
-                BlockKind::ToolGroup => self
-                    .collapsed_groups
-                    .get(&b.group_id)
-                    .is_some_and(|children| children.iter().any(|c| c.code_lang != "Think")),
+            match &b.payload {
+                BlockPayload::ToolCall(tool) => tool.badge != ToolBadge::Think,
+                BlockPayload::ToolGroup { .. } => {
+                    self.collapsed_groups.get(&b.group_id).is_some_and(|kids| {
+                        kids.iter().any(|c| {
+                            c.as_tool_call()
+                                .is_some_and(|t| t.badge != ToolBadge::Think)
+                        })
+                    })
+                }
                 _ => false,
             }
         })
@@ -59,14 +66,18 @@ impl ChatSessionModel {
             if item.turn_id != turn_id {
                 continue;
             }
-            if item.kind == BlockKind::ToolCall {
-                diffs.extend(item.tool_diffs.iter().cloned());
-            } else if item.kind == BlockKind::ToolGroup
-                && let Some(children) = self.collapsed_groups.get(&item.group_id)
-            {
-                for child in children {
-                    diffs.extend(child.tool_diffs.iter().cloned());
+            match &item.payload {
+                BlockPayload::ToolCall(tool) => diffs.extend(tool.diffs.iter().cloned()),
+                BlockPayload::ToolGroup { .. } => {
+                    if let Some(children) = self.collapsed_groups.get(&item.group_id) {
+                        for child in children {
+                            if let Some(tool) = child.as_tool_call() {
+                                diffs.extend(tool.diffs.iter().cloned());
+                            }
+                        }
+                    }
                 }
+                _ => {}
             }
         }
         diffs
@@ -84,9 +95,11 @@ impl ChatSessionModel {
         self.items
             .iter()
             .filter(|b| {
-                b.turn_id == turn_id && b.author == AuthorRole::User && b.kind != BlockKind::Image
+                b.turn_id == turn_id
+                    && b.author == AuthorRole::User
+                    && !matches!(b.payload, BlockPayload::Image(_))
             })
-            .map(|b| b.raw_text.trim())
+            .map(|b| b.raw_text().trim())
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
@@ -119,6 +132,25 @@ impl ChatSessionModel {
         }
     }
 
+    pub(super) fn recompute_turn_boundaries_around(
+        &mut self,
+        range: std::ops::RangeInclusive<usize>,
+    ) {
+        let len = self.items.len();
+        if len == 0 {
+            return;
+        }
+        let start = range.start().saturating_sub(1);
+        let end = (*range.end() + 1).min(len - 1);
+        for i in start..=end {
+            let turn_id = self.items[i].turn_id;
+            let first = i == 0 || self.items[i - 1].turn_id != turn_id;
+            let last = i + 1 == len || self.items[i + 1].turn_id != turn_id;
+            self.items[i].is_first_in_turn = first;
+            self.items[i].is_last_in_turn = last;
+        }
+    }
+
     pub fn begin_user_and_agent_turn(&mut self, text: &str) -> (u32, Vec<ListOp>) {
         self.begin_user_parts_and_agent_turn(&[PromptPart::Text(text.to_string())])
     }
@@ -139,63 +171,33 @@ impl ChatSessionModel {
                         }
                     } else {
                         let id = self.alloc_id();
-                        let item = ChatBlockItem {
+                        let item = ChatBlockItem::text(
                             id,
-                            kind: BlockKind::Text,
-                            turn_id: self.current_turn_id,
-                            group_id: 0,
-                            author: AuthorRole::User,
-                            is_first_in_turn: false,
-                            is_last_in_turn: true,
-                            markdown: text.clone(),
-                            raw_text: text.clone(),
-                            code_lang: String::new(),
-                            tool_id: String::new(),
-                            tool_title: String::new(),
-                            tool_status: String::new(),
-                            tool_detail: String::new(),
-                            tool_diffs: Vec::new(),
-                            plan_lines: Vec::new(),
-                            image: None,
-                            image_size: None,
-                            image_data: None,
-                            edited_files: None,
-                            checkpoint: None,
-                            expanded: false,
-                        };
+                            self.current_turn_id,
+                            AuthorRole::User,
+                            TextKind::Paragraph,
+                            text.as_str(),
+                            None,
+                        );
                         self.push_block(item, &mut ops);
                     }
                 }
                 PromptPart::Image(img) => {
                     let id = self.alloc_id();
-                    let item = ChatBlockItem {
+                    let item = ChatBlockItem::image(
                         id,
-                        kind: BlockKind::Image,
-                        turn_id: self.current_turn_id,
-                        group_id: 0,
-                        author: AuthorRole::User,
-                        is_first_in_turn: false,
-                        is_last_in_turn: true,
-                        markdown: String::new(),
-                        raw_text: "[image]".to_string(),
-                        code_lang: String::new(),
-                        tool_id: String::new(),
-                        tool_title: String::new(),
-                        tool_status: String::new(),
-                        tool_detail: String::new(),
-                        tool_diffs: Vec::new(),
-                        plan_lines: Vec::new(),
-                        image: Some(img.gpui_image.clone()),
-                        image_size: Some((img.width, img.height)),
-                        image_data: Some(PersistedImage {
-                            data: encode_base64(&img.bytes),
-                            mime_type: img.mime_type.clone(),
-                            hash: None,
-                        }),
-                        edited_files: None,
-                        checkpoint: None,
-                        expanded: false,
-                    };
+                        self.current_turn_id,
+                        AuthorRole::User,
+                        ImageBlock {
+                            image: Some(img.gpui_image.clone()),
+                            size: Some((img.width, img.height)),
+                            data: Some(PersistedImage {
+                                data: encode_base64(&img.bytes),
+                                mime_type: img.mime_type.clone(),
+                                hash: None,
+                            }),
+                        },
+                    );
                     self.push_block(item, &mut ops);
                 }
             }
@@ -206,30 +208,8 @@ impl ChatSessionModel {
         self.status_text = "Streaming…".to_string();
 
         let id = self.alloc_id();
-        let loading_item = ChatBlockItem {
-            id,
-            kind: BlockKind::Loading,
-            turn_id: self.current_turn_id,
-            group_id: 0,
-            author: AuthorRole::Agent,
-            is_first_in_turn: true,
-            is_last_in_turn: true,
-            markdown: String::new(),
-            raw_text: "Thinking...".to_string(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        };
+        let loading_item =
+            ChatBlockItem::loading(id, self.current_turn_id).with_turn_bounds(true, true);
         let loading_idx = self.push_block(loading_item, &mut ops);
         self.loading_placeholder_idx = Some(loading_idx);
         (seq, ops)
@@ -240,14 +220,14 @@ impl ChatSessionModel {
             return Vec::new();
         };
 
-        if item.kind == BlockKind::ToolGroup {
+        if item.kind() == BlockKind::ToolGroup {
             let gid = item.group_id;
             if item.expanded {
                 let mut children = Vec::new();
                 let mut remove_end = idx + 1;
                 while remove_end < self.items.len() {
                     let next = &self.items[remove_end];
-                    if next.kind == BlockKind::ToolCall && next.group_id == gid {
+                    if next.kind() == BlockKind::ToolCall && next.group_id == gid {
                         remove_end += 1;
                     } else {
                         break;
@@ -341,16 +321,19 @@ impl ChatSessionModel {
 
         if let Some(&idx) = self.tool_index_by_id.get(&thought_id)
             && let Some(item) = self.items.get_mut(idx)
+            && let Some(tool) = item.as_tool_call_mut()
         {
-            if item.tool_status != "completed" {
-                item.tool_status = "completed".to_string();
+            if tool.status != ToolStatus::Completed {
+                tool.status = ToolStatus::Completed;
                 ops.push(ListOp::Remeasure(idx..idx + 1));
             }
             return;
         }
         for children in self.collapsed_groups.values_mut() {
-            if let Some(item) = children.iter_mut().find(|c| c.tool_id == thought_id) {
-                item.tool_status = "completed".to_string();
+            if let Some(item) = children.iter_mut().find(|c| c.tool_id() == thought_id)
+                && let Some(tool) = item.as_tool_call_mut()
+            {
+                tool.status = ToolStatus::Completed;
                 break;
             }
         }
@@ -362,7 +345,7 @@ impl ChatSessionModel {
         mut new_item: ChatBlockItem,
         ops: &mut Vec<ListOp>,
     ) {
-        let tool_id = new_item.tool_id.clone();
+        let tool_id = new_item.tool_id().to_string();
         if let Some(gid) = self.active_group_id {
             new_item.group_id = gid;
             self.bump_group_count(cat);
@@ -370,8 +353,9 @@ impl ChatSessionModel {
 
             if let Some(header_idx) = self.active_group_header_idx
                 && let Some(header) = self.items.get_mut(header_idx)
+                && let Some(title) = header.as_tool_group_title_mut()
             {
-                header.tool_title = updated_title;
+                *title = updated_title.into_boxed_str();
                 ops.push(ListOp::Remeasure(header_idx..header_idx + 1));
             }
 
@@ -390,30 +374,9 @@ impl ChatSessionModel {
             let group_title = self.format_group_title();
 
             let header_id = self.alloc_id();
-            let header = ChatBlockItem {
-                id: header_id,
-                kind: BlockKind::ToolGroup,
-                turn_id: self.current_turn_id,
-                group_id: gid,
-                author: AuthorRole::Agent,
-                is_first_in_turn: false,
-                is_last_in_turn: false,
-                markdown: String::new(),
-                raw_text: group_title.clone(),
-                code_lang: String::new(),
-                tool_id: String::new(),
-                tool_title: group_title,
-                tool_status: String::new(),
-                tool_detail: String::new(),
-                tool_diffs: Vec::new(),
-                plan_lines: Vec::new(),
-                image: None,
-                image_size: None,
-                image_data: None,
-                edited_files: None,
-                checkpoint: None,
-                expanded: false,
-            };
+            let header =
+                ChatBlockItem::tool_group(header_id, self.current_turn_id, gid, group_title)
+                    .with_turn_bounds(false, false);
             let header_idx = self.push_block(header, ops);
             self.active_group_header_idx = Some(header_idx);
 
@@ -426,11 +389,7 @@ impl ChatSessionModel {
         let mut ops = Vec::new();
         self.finish_active_thought(&mut ops);
         self.loading_placeholder_idx = None;
-        while let Some(loading_idx) = self
-            .items
-            .iter()
-            .rposition(|b| b.kind == BlockKind::Loading)
-        {
+        while let Some(loading_idx) = self.items.iter().rposition(ChatBlockItem::is_loading) {
             let removed_turn = self.items[loading_idx].turn_id;
             self.items.remove(loading_idx);
             ops.push(ListOp::Splice {
@@ -466,7 +425,7 @@ impl ChatSessionModel {
     }
 
     pub(super) fn begin_turn(&mut self, role: AuthorRole) {
-        if self.current_turn_id == 0 || self.current_turn_role.as_ref() != Some(&role) {
+        if self.current_turn_id == 0 || self.current_turn_role != Some(role) {
             self.current_turn_id = self.next_turn_id;
             self.next_turn_id += 1;
             self.current_turn_role = Some(role);
@@ -475,38 +434,38 @@ impl ChatSessionModel {
     }
 
     pub(super) fn push_block(&mut self, mut item: ChatBlockItem, ops: &mut Vec<ListOp>) -> usize {
-        if item.kind != BlockKind::Loading {
+        if !item.is_loading() {
             let loading_idx = self
                 .loading_placeholder_idx
                 .take()
                 .filter(|&idx| {
                     self.items
                         .get(idx)
-                        .is_some_and(|b| b.kind == BlockKind::Loading && b.turn_id == item.turn_id)
+                        .is_some_and(|b| b.is_loading() && b.turn_id == item.turn_id)
                 })
                 .or_else(|| {
                     self.items
                         .iter()
-                        .rposition(|b| b.kind == BlockKind::Loading && b.turn_id == item.turn_id)
+                        .rposition(|b| b.is_loading() && b.turn_id == item.turn_id)
                 });
             if let Some(loading_idx) = loading_idx {
-                let is_edited_files = item.kind == BlockKind::EditedFiles;
+                let is_edited_files = item.kind() == BlockKind::EditedFiles;
                 item.is_first_in_turn = true;
                 item.is_last_in_turn = true;
                 self.items[loading_idx] = item;
                 if !is_edited_files
                     && loading_idx > 0
                     && self.items[loading_idx - 1].turn_id == self.items[loading_idx].turn_id
-                    && self.items[loading_idx - 1].kind == BlockKind::EditedFiles
+                    && self.items[loading_idx - 1].kind() == BlockKind::EditedFiles
                 {
                     let card_idx = loading_idx - 1;
                     self.items.swap(card_idx, loading_idx);
-                    self.recompute_turn_boundaries();
+                    self.recompute_turn_boundaries_around(card_idx..=loading_idx);
                     self.rebuild_tool_and_group_indices();
                     ops.push(ListOp::Remeasure(card_idx..loading_idx + 1));
                     return card_idx;
                 }
-                self.recompute_turn_boundaries();
+                self.recompute_turn_boundaries_around(loading_idx..=loading_idx);
                 ops.push(ListOp::Remeasure(loading_idx..loading_idx + 1));
                 return loading_idx;
             }
@@ -519,18 +478,17 @@ impl ChatSessionModel {
             .is_some_and(|prev| prev.turn_id == turn_id);
 
         // Keep an EditedFiles card pinned at the tail of its turn if more blocks stream in.
-        if item.kind != BlockKind::EditedFiles
+        if item.kind() != BlockKind::EditedFiles
             && has_turn_items
-            && self
-                .items
-                .last()
-                .is_some_and(|prev| prev.turn_id == turn_id && prev.kind == BlockKind::EditedFiles)
+            && self.items.last().is_some_and(|prev| {
+                prev.turn_id == turn_id && prev.kind() == BlockKind::EditedFiles
+            })
         {
             let card_idx = self.items.len() - 1;
             item.is_first_in_turn = false;
             item.is_last_in_turn = false;
             self.items.insert(card_idx, item);
-            self.recompute_turn_boundaries();
+            self.recompute_turn_boundaries_around(card_idx..=(card_idx + 1));
             self.rebuild_tool_and_group_indices();
             ops.push(ListOp::Splice {
                 range: card_idx..card_idx,
@@ -571,25 +529,26 @@ impl ChatSessionModel {
         let diff = ToolDiff::new(path, old_text.clone(), new_text.clone());
 
         for (idx, item) in self.items.iter_mut().enumerate().rev() {
-            if item.kind == BlockKind::ToolCall
-                && item.code_lang == "Edit"
-                && item.tool_diffs.is_empty()
-                && paths_match_loose(&item.tool_title, path)
+            if let Some(tool) = item.as_tool_call_mut()
+                && tool.badge == ToolBadge::Edit
+                && tool.diffs.is_empty()
+                && paths_match_loose(&tool.title, path)
             {
-                self.pending_edit_snapshots.remove(&item.tool_id);
-                item.tool_diffs = vec![diff];
+                self.pending_edit_snapshots.remove(tool.tool_id.as_ref());
+                tool.diffs = vec![diff];
                 ops.push(ListOp::Remeasure(idx..idx + 1));
                 return ops;
             }
         }
         for children in self.collapsed_groups.values_mut() {
             for item in children.iter_mut().rev() {
-                if item.code_lang == "Edit"
-                    && item.tool_diffs.is_empty()
-                    && paths_match_loose(&item.tool_title, path)
+                if let Some(tool) = item.as_tool_call_mut()
+                    && tool.badge == ToolBadge::Edit
+                    && tool.diffs.is_empty()
+                    && paths_match_loose(&tool.title, path)
                 {
-                    self.pending_edit_snapshots.remove(&item.tool_id);
-                    item.tool_diffs = vec![diff];
+                    self.pending_edit_snapshots.remove(tool.tool_id.as_ref());
+                    tool.diffs = vec![diff];
                     return ops;
                 }
             }
@@ -623,7 +582,7 @@ impl ChatSessionModel {
         if let Some(item) = self
             .collapsed_groups
             .values_mut()
-            .find_map(|children| children.iter_mut().find(|c| c.tool_id == tool_id))
+            .find_map(|children| children.iter_mut().find(|c| c.tool_id() == tool_id))
         {
             apply_snapshot_diff(item, path, old_text, new_text);
         }
@@ -732,26 +691,25 @@ impl ChatSessionModel {
                     return ops;
                 }
 
-                let title = thought_title_from_buf(&self.active_thought_buf);
-                let detail = self.active_thought_buf.trim().to_string();
-                let raw_text = format!("Think — {title}\n{detail}");
+                let title = thought_title_from_buf(&self.active_thought_buf).into_boxed_str();
+                let detail = self.active_thought_buf.trim().to_string().into_boxed_str();
 
                 if let Some(thought_id) = self.active_thought_id.clone() {
                     if let Some(&idx) = self.tool_index_by_id.get(&thought_id)
                         && let Some(item) = self.items.get_mut(idx)
+                        && let Some(tool) = item.as_tool_call_mut()
                     {
-                        item.tool_title = title;
-                        item.tool_detail = detail;
-                        item.raw_text = raw_text;
+                        tool.title = title;
+                        tool.detail = detail;
                         ops.push(ListOp::Remeasure(idx..idx + 1));
                     } else {
                         for children in self.collapsed_groups.values_mut() {
                             if let Some(item) =
-                                children.iter_mut().find(|c| c.tool_id == thought_id)
+                                children.iter_mut().find(|c| c.tool_id() == thought_id)
+                                && let Some(tool) = item.as_tool_call_mut()
                             {
-                                item.tool_title = title;
-                                item.tool_detail = detail;
-                                item.raw_text = raw_text;
+                                tool.title = title;
+                                tool.detail = detail;
                                 break;
                             }
                         }
@@ -760,30 +718,18 @@ impl ChatSessionModel {
                     self.next_thought_seq += 1;
                     let thought_id = format!("__aera_thought_{}", self.next_thought_seq);
                     let id = self.alloc_id();
-                    let new_item = ChatBlockItem {
+                    let new_item = ChatBlockItem::tool_call(
                         id,
-                        kind: BlockKind::ToolCall,
-                        turn_id: self.current_turn_id,
-                        group_id: 0,
-                        author: AuthorRole::Agent,
-                        is_first_in_turn: false,
-                        is_last_in_turn: true,
-                        markdown: String::new(),
-                        raw_text,
-                        code_lang: "Think".to_string(),
-                        tool_id: thought_id.clone(),
-                        tool_title: title,
-                        tool_status: "in_progress".to_string(),
-                        tool_detail: detail,
-                        tool_diffs: Vec::new(),
-                        plan_lines: Vec::new(),
-                        image: None,
-                        image_size: None,
-                        image_data: None,
-                        edited_files: None,
-                        checkpoint: None,
-                        expanded: false,
-                    };
+                        self.current_turn_id,
+                        ToolCallBlock {
+                            tool_id: thought_id.clone().into_boxed_str(),
+                            badge: ToolBadge::Think,
+                            status: ToolStatus::InProgress,
+                            title,
+                            detail,
+                            diffs: Vec::new(),
+                        },
+                    );
                     self.push_item_into_active_tool_group("think", new_item, &mut ops);
                     self.active_thought_id = Some(thought_id);
                 }
@@ -821,38 +767,38 @@ impl ChatSessionModel {
                 }
 
                 let mut start_idx = self.active_msg_start_idx;
+                let parsed_len = parsed.len();
                 let overlap = if start_idx.is_some() {
-                    self.active_msg_len.min(parsed.len())
+                    self.active_msg_len.min(parsed_len)
                 } else {
                     0
                 };
 
-                if let Some(base_idx) = start_idx {
-                    for (offset, block) in parsed.iter().enumerate().take(overlap) {
+                for (offset, block) in parsed.into_iter().enumerate() {
+                    let mut item = self.make_text_block(AuthorRole::Agent, block);
+                    if offset < overlap
+                        && let Some(base_idx) = start_idx
+                    {
                         let idx = base_idx + offset;
-                        let mut item = self.make_text_block(AuthorRole::Agent, block.clone());
                         if let Some(existing) = self.items.get(idx) {
                             item.id = existing.id;
                             item.is_first_in_turn = existing.is_first_in_turn;
                             item.is_last_in_turn =
-                                offset + 1 == parsed.len() && idx + 1 == self.items.len();
+                                offset + 1 == parsed_len && idx + 1 == self.items.len();
                         }
                         if idx < self.items.len() {
                             self.items[idx] = item;
                             ops.push(ListOp::Remeasure(idx..idx + 1));
                         }
-                    }
-                }
-
-                for block in parsed.iter().skip(overlap) {
-                    let item = self.make_text_block(AuthorRole::Agent, block.clone());
-                    let pushed_idx = self.push_block(item, &mut ops);
-                    if start_idx.is_none() {
-                        start_idx = Some(pushed_idx);
+                    } else {
+                        let pushed_idx = self.push_block(item, &mut ops);
+                        if start_idx.is_none() {
+                            start_idx = Some(pushed_idx);
+                        }
                     }
                 }
                 self.active_msg_start_idx = start_idx;
-                self.active_msg_len = parsed.len();
+                self.active_msg_len = parsed_len;
             }
             SessionUpdate::ToolCall(tc) => {
                 self.finish_active_thought(&mut ops);
@@ -863,9 +809,9 @@ impl ChatSessionModel {
                 self.active_markdown_buf.clear();
 
                 let tool_id = tc.tool_call_id.0.to_string();
-                let badge = tool_kind_badge(tc.kind).to_string();
-                let cat = tool_kind_group_label(tc.kind).to_string();
-                let status = tool_status_str(tc.status).to_string();
+                let badge = ToolBadge::from_tool_kind(tc.kind);
+                let cat = tool_kind_group_label(tc.kind);
+                let status = ToolStatus::from_acp(tc.status);
                 let detail = format_tool_detail(
                     &tc.content,
                     &tc.locations,
@@ -879,13 +825,13 @@ impl ChatSessionModel {
                     tc.raw_output.as_ref(),
                 );
                 let resolved_title = resolve_tool_title(
-                    &badge,
+                    badge,
                     &tc.title,
                     &tc.locations,
                     tc.raw_input.as_ref(),
                     tc.raw_output.as_ref(),
                 );
-                if badge == "Edit" && tool_diffs.is_empty() {
+                if badge == ToolBadge::Edit && tool_diffs.is_empty() {
                     if let Some(pos) = self
                         .pending_fs_writes
                         .iter()
@@ -893,7 +839,7 @@ impl ChatSessionModel {
                     {
                         let (path, old_text, new_text) = self.pending_fs_writes.remove(pos);
                         tool_diffs.push(ToolDiff::new(path, old_text, new_text));
-                    } else if status != "completed"
+                    } else if status != ToolStatus::Completed
                         && let Some(full_path) =
                             extract_full_path(&tc.locations, tc.raw_input.as_ref())
                     {
@@ -913,32 +859,20 @@ impl ChatSessionModel {
                 }
                 let id = self.alloc_id();
 
-                let new_item = ChatBlockItem {
+                let new_item = ChatBlockItem::tool_call(
                     id,
-                    kind: BlockKind::ToolCall,
-                    turn_id: self.current_turn_id,
-                    group_id: 0,
-                    author: AuthorRole::Agent,
-                    is_first_in_turn: false,
-                    is_last_in_turn: true,
-                    markdown: String::new(),
-                    raw_text: format!("{badge} — {resolved_title}\n{detail}"),
-                    code_lang: badge,
-                    tool_id,
-                    tool_title: resolved_title,
-                    tool_status: status,
-                    tool_detail: detail,
-                    tool_diffs,
-                    plan_lines: Vec::new(),
-                    image: None,
-                    image_size: None,
-                    image_data: None,
-                    edited_files: None,
-                    checkpoint: None,
-                    expanded: false,
-                };
+                    self.current_turn_id,
+                    ToolCallBlock {
+                        tool_id: tool_id.into_boxed_str(),
+                        badge,
+                        status,
+                        title: resolved_title.into_boxed_str(),
+                        detail: detail.into_boxed_str(),
+                        diffs: tool_diffs,
+                    },
+                );
 
-                self.push_item_into_active_tool_group(&cat, new_item, &mut ops);
+                self.push_item_into_active_tool_group(cat, new_item, &mut ops);
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 let tool_id = update.tool_call_id.0.to_string();
@@ -948,7 +882,7 @@ impl ChatSessionModel {
                 {
                     apply_tool_update_fields(item, update.fields);
                     if completed {
-                        if item.tool_diffs.is_empty()
+                        if item.as_tool_call().is_some_and(|t| t.diffs.is_empty())
                             && let Some(slot) = self.pending_edit_snapshots.get(&tool_id)
                         {
                             self.pending_snapshot_ops
@@ -964,10 +898,10 @@ impl ChatSessionModel {
                     return ops;
                 }
                 for children in self.collapsed_groups.values_mut() {
-                    if let Some(item) = children.iter_mut().find(|c| c.tool_id == tool_id) {
+                    if let Some(item) = children.iter_mut().find(|c| c.tool_id() == tool_id) {
                         apply_tool_update_fields(item, update.fields);
                         if completed {
-                            if item.tool_diffs.is_empty()
+                            if item.as_tool_call().is_some_and(|t| t.diffs.is_empty())
                                 && let Some(slot) = self.pending_edit_snapshots.get(&tool_id)
                             {
                                 self.pending_snapshot_ops
@@ -999,7 +933,6 @@ impl ChatSessionModel {
                         .all(|e| matches!(e.status, PlanEntryStatus::Completed));
 
                 let mut plan_lines = Vec::with_capacity(plan.entries.len());
-                let mut raw_lines = Vec::with_capacity(plan.entries.len());
                 for entry in &plan.entries {
                     let (mark, done, in_progress) = match entry.status {
                         PlanEntryStatus::Completed => ("✓", true, false),
@@ -1012,45 +945,25 @@ impl ChatSessionModel {
                         in_progress,
                         text: entry.content.clone(),
                     });
-                    raw_lines.push(format!("{mark} {}", entry.content));
                 }
 
-                let raw = raw_lines.join("\n");
-                let status = if all_done { "completed" } else { "in_progress" };
+                let status = if all_done {
+                    ToolStatus::Completed
+                } else {
+                    ToolStatus::InProgress
+                };
 
                 if let Some(idx) = self.active_plan_idx {
-                    if let Some(item) = self.items.get_mut(idx) {
-                        item.plan_lines = plan_lines;
-                        item.raw_text = raw;
-                        item.tool_status = status.to_string();
+                    if let Some(item) = self.items.get_mut(idx)
+                        && let Some(plan_block) = item.as_plan_mut()
+                    {
+                        plan_block.lines = plan_lines;
+                        plan_block.status = status;
                         ops.push(ListOp::Remeasure(idx..idx + 1));
                     }
                 } else {
                     let id = self.alloc_id();
-                    let item = ChatBlockItem {
-                        id,
-                        kind: BlockKind::Plan,
-                        turn_id: self.current_turn_id,
-                        group_id: 0,
-                        author: AuthorRole::Agent,
-                        is_first_in_turn: false,
-                        is_last_in_turn: true,
-                        markdown: String::new(),
-                        raw_text: raw,
-                        code_lang: "Plan".to_string(),
-                        tool_id: String::new(),
-                        tool_title: "Execution Plan".to_string(),
-                        tool_status: status.to_string(),
-                        tool_detail: String::new(),
-                        tool_diffs: Vec::new(),
-                        plan_lines,
-                        image: None,
-                        image_size: None,
-                        image_data: None,
-                        edited_files: None,
-                        checkpoint: None,
-                        expanded: true,
-                    };
+                    let item = ChatBlockItem::plan(id, self.current_turn_id, status, plan_lines);
                     let idx = self.push_block(item, &mut ops);
                     self.active_plan_idx = Some(idx);
                 }

@@ -47,7 +47,7 @@ fn test_inline_quote_expands_paragraph_pushes_text_down_and_submits(cx: &mut Tes
             .model
             .items
             .iter()
-            .position(|b| b.raw_text.contains("Line one has target phrase here."))
+            .position(|b| b.raw_text().contains("Line one has target phrase here."))
             .expect("multiline block exists");
         let id = v.model.items[ix].id;
         let plain = plain_text_for_item(&v.model.items[ix]).expect("plain text");
@@ -163,7 +163,7 @@ fn test_inline_quote_expands_paragraph_pushes_text_down_and_submits(cx: &mut Tes
         );
         assert!(
             v.model.items.iter().any(|b| {
-                b.kind == BlockKind::Quote && extract_focused_quote(&b.raw_text).is_some()
+                b.kind() == BlockKind::Quote && extract_focused_quote(b.raw_text()).is_some()
             }),
             "submitted prompt should render as a focused Quote block"
         );
@@ -214,7 +214,7 @@ fn test_inline_quote_escape_and_queue_during_streaming(cx: &mut TestAppContext) 
             .iter()
             .enumerate()
             .find(|(_, b)| {
-                b.kind == BlockKind::Text && plain_text_for_item(b).is_some_and(|p| p.len() > 8)
+                b.kind() == BlockKind::Text && plain_text_for_item(b).is_some_and(|p| p.len() > 8)
             })
             .expect("text block");
         (ix, item.id, 6usize)
@@ -336,7 +336,7 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
                 .model
                 .items
                 .iter()
-                .position(|b| b.raw_text.contains("Alpha line one."))
+                .position(|b| b.raw_text().contains("Alpha line one."))
                 .expect("text block");
             let t_id = v.model.items[t_ix].id;
             let t_plain = plain_text_for_item(&v.model.items[t_ix]).expect("plain");
@@ -347,7 +347,7 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
                 .model
                 .items
                 .iter()
-                .rposition(|b| b.kind == BlockKind::Code)
+                .rposition(|b| b.kind() == BlockKind::Code)
                 .expect("code block");
             let c_id = v.model.items[c_ix].id;
             let c_plain = plain_text_for_item(&v.model.items[c_ix]).expect("code plain");
@@ -525,7 +525,7 @@ fn test_inline_quote_mirrors_in_bottom_composer_bidirectionally(cx: &mut TestApp
             .model
             .items
             .iter()
-            .position(|b| b.raw_text.contains("Mirror quote phrase"))
+            .position(|b| b.raw_text().contains("Mirror quote phrase"))
             .expect("target block");
         let id = v.model.items[ix].id;
         let plain = plain_text_for_item(&v.model.items[ix]).expect("plain");
@@ -667,7 +667,7 @@ fn test_inline_quote_newline_anchors_top_when_bottom_pinned(cx: &mut TestAppCont
             .model
             .items
             .iter()
-            .position(|b| b.raw_text.contains("Target first line."))
+            .position(|b| b.raw_text().contains("Target first line."))
             .expect("target block");
         let id = v.model.items[ix].id;
         let plain = plain_text_for_item(&v.model.items[ix]).expect("plain");
@@ -835,7 +835,7 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
             .model
             .items
             .iter()
-            .position(|b| b.raw_text.contains("target phrase"))
+            .position(|b| b.raw_text().contains("target phrase"))
             .expect("target block");
         let id = v.model.items[ix].id;
         let plain = plain_text_for_item(&v.model.items[ix]).expect("plain text");
@@ -1132,7 +1132,7 @@ fn test_inline_quote_escape_restores_tail_follow_when_started_at_bottom(cx: &mut
             .model
             .items
             .iter()
-            .rfind(|b| b.raw_text.contains("Streaming target phrase"))
+            .rfind(|b| b.raw_text().contains("Streaming target phrase"))
             .expect("target item");
         let plain = plain_text_for_item(item).expect("plain");
         let s = plain.find("target phrase").expect("target phrase");
@@ -1198,7 +1198,9 @@ fn test_inline_quote_escape_restores_tail_follow_when_started_at_bottom(cx: &mut
 #[gpui::test]
 fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut TestAppContext) {
     use crate::acp_client::AcpEvent;
-    use crate::model::{AuthorRole, ChatBlockItem, ToolDiff};
+    use crate::model::{
+        AuthorRole, ChatBlockItem, TextKind, ToolBadge, ToolCallBlock, ToolDiff, ToolStatus,
+    };
     use crate::selection::plain_text_for_item;
     use aera_multibuffer::{
         Buffer, DisplayMap, DisplayPoint, Excerpt, FileDiffStatus, MultiBuffer, MultiBufferEvent,
@@ -1220,106 +1222,54 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
         v.acp.is_connecting = true;
         v.acp.pending_replay_clear = true;
         v.model.items.clear();
-        v.model.items.push(ChatBlockItem {
-            id: 5001,
-            kind: BlockKind::Text,
-            turn_id: 1,
-            group_id: 0,
-            author: AuthorRole::User,
-            is_first_in_turn: true,
-            is_last_in_turn: true,
-            markdown: "check file".to_string(),
-            raw_text: "check file".to_string(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        });
-        v.model.items.push(ChatBlockItem {
-            id: 5000,
-            kind: BlockKind::ToolGroup,
-            turn_id: 2,
-            group_id: 1,
-            author: AuthorRole::Agent,
-            is_first_in_turn: true,
-            is_last_in_turn: false,
-            markdown: String::new(),
-            raw_text: "worked (1 edit)".to_string(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: "worked (1 edit)".to_string(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: true,
-        });
-        v.model.items.push(ChatBlockItem {
-            id: 5002,
-            kind: BlockKind::ToolCall,
-            turn_id: 2,
-            group_id: 1,
-            author: AuthorRole::Agent,
-            is_first_in_turn: false,
-            is_last_in_turn: false,
-            markdown: String::new(),
-            raw_text: String::new(),
-            code_lang: "Edit".to_string(),
-            tool_id: "tool-edit-1".to_string(),
-            tool_title: "Edit src/lib.rs".to_string(),
-            tool_status: "completed".to_string(),
-            tool_detail: String::new(),
-            tool_diffs: vec![ToolDiff::new(
-                "src/lib.rs",
+        v.model.items.push(
+            ChatBlockItem::text(
+                5001,
+                1,
+                AuthorRole::User,
+                TextKind::Paragraph,
+                "check file",
                 None,
-                "pub fn demo() {\n    let x = 1;\n}".to_string(),
-            )],
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: true,
-        });
-        v.model.items.push(ChatBlockItem {
-            id: 5003,
-            kind: BlockKind::Text,
-            turn_id: 2,
-            group_id: 0,
-            author: AuthorRole::Agent,
-            is_first_in_turn: false,
-            is_last_in_turn: true,
-            markdown: "Let me inspect that code carefully.".to_string(),
-            raw_text: "Let me inspect that code carefully.".to_string(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        });
+            )
+            .with_turn_bounds(true, true),
+        );
+        v.model.items.push(
+            ChatBlockItem::tool_group(5000, 2, 1, "worked (1 edit)")
+                .with_turn_bounds(true, false)
+                .with_expanded(true),
+        );
+        v.model.items.push(
+            ChatBlockItem::tool_call(
+                5002,
+                2,
+                ToolCallBlock {
+                    tool_id: "tool-edit-1".into(),
+                    badge: ToolBadge::Edit,
+                    status: ToolStatus::Completed,
+                    title: "Edit src/lib.rs".into(),
+                    detail: Box::from(""),
+                    diffs: vec![ToolDiff::new(
+                        "src/lib.rs",
+                        None,
+                        "pub fn demo() {\n    let x = 1;\n}".to_string(),
+                    )],
+                },
+            )
+            .with_group_id(1)
+            .with_turn_bounds(false, false)
+            .with_expanded(true),
+        );
+        v.model.items.push(
+            ChatBlockItem::text(
+                5003,
+                2,
+                AuthorRole::Agent,
+                TextKind::Paragraph,
+                "Let me inspect that code carefully.",
+                None,
+            )
+            .with_turn_bounds(false, true),
+        );
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
@@ -1514,7 +1464,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             .model
             .items
             .iter()
-            .find(|b| b.kind == BlockKind::ToolCall && b.tool_id == "tool-edit-1")
+            .find(|b| b.kind() == BlockKind::ToolCall && b.tool_id() == "tool-edit-1")
             .expect("replayed tool item")
             .id;
         let tool_draft = chat
@@ -1550,7 +1500,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             .model
             .items
             .iter()
-            .find(|b| b.kind == BlockKind::Text && b.author == AuthorRole::Agent)
+            .find(|b| b.kind() == BlockKind::Text && b.author == AuthorRole::Agent)
             .expect("replayed agent text item")
             .id;
         let chat_draft = chat
@@ -1575,7 +1525,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             .model
             .items
             .iter()
-            .find(|b| b.kind == BlockKind::ToolCall && b.tool_id == "tool-edit-1")
+            .find(|b| b.kind() == BlockKind::ToolCall && b.tool_id() == "tool-edit-1")
             .expect("replayed tool item")
             .id;
         let tool_input = chat_view
@@ -1596,7 +1546,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
             .model
             .items
             .iter()
-            .find(|b| b.kind == BlockKind::ToolCall && b.tool_id == "tool-edit-1")
+            .find(|b| b.kind() == BlockKind::ToolCall && b.tool_id() == "tool-edit-1")
             .expect("replayed tool item")
             .id;
         window.draw(cx).clear(cx);

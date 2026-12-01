@@ -6,7 +6,7 @@ use crate::text_input;
 #[gpui::test]
 fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestAppContext) {
     use crate::acp_client::AcpCommand;
-    use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
+    use crate::model::{ChatBlockItem, ToolBadge, ToolCallBlock, ToolDiff, ToolStatus};
     use aera_multibuffer::{DisplayPoint, Selection};
     use agent_client_protocol::v1::schema::ContentBlock;
 
@@ -20,34 +20,26 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v.model.items.clear();
-        v.model.items.push(ChatBlockItem {
-            id: 9001,
-            kind: BlockKind::ToolCall,
-            turn_id: 1,
-            group_id: 0,
-            author: AuthorRole::Agent,
-            is_first_in_turn: true,
-            is_last_in_turn: true,
-            markdown: String::new(),
-            raw_text: String::new(),
-            code_lang: "Edit".to_string(),
-            tool_id: "tool-1".to_string(),
-            tool_title: "Edit src/demo.rs".to_string(),
-            tool_status: "completed".to_string(),
-            tool_detail: String::new(),
-            tool_diffs: vec![ToolDiff::new(
-                "src/demo.rs",
-                Some("fn demo() {\n    let a = 1;\n    let b = 2;\n}".to_string()),
-                "fn demo() {\n    let a = 10;\n    let b = 20;\n}".to_string(),
-            )],
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: true,
-        });
+        v.model.items.push(
+            ChatBlockItem::tool_call(
+                9001,
+                1,
+                ToolCallBlock {
+                    tool_id: "tool-1".into(),
+                    badge: ToolBadge::Edit,
+                    status: ToolStatus::Completed,
+                    title: "Edit src/demo.rs".into(),
+                    detail: Box::from(""),
+                    diffs: vec![ToolDiff::new(
+                        "src/demo.rs",
+                        Some("fn demo() {\n    let a = 1;\n    let b = 2;\n}".to_string()),
+                        "fn demo() {\n    let a = 10;\n    let b = 20;\n}".to_string(),
+                    )],
+                },
+            )
+            .with_turn_bounds(true, true)
+            .with_expanded(true),
+        );
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
@@ -172,7 +164,7 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
 #[gpui::test]
 fn test_multibuffer_inline_quote_escape_dismisses_and_restores_focus(cx: &mut TestAppContext) {
     use crate::acp_client::AcpCommand;
-    use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
+    use crate::model::{ChatBlockItem, ToolBadge, ToolCallBlock, ToolDiff, ToolStatus};
     use aera_multibuffer::{DisplayPoint, Selection};
 
     cx.update(text_input::bind_keys);
@@ -185,34 +177,26 @@ fn test_multibuffer_inline_quote_escape_dismisses_and_restores_focus(cx: &mut Te
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v.model.items.clear();
-        v.model.items.push(ChatBlockItem {
-            id: 9002,
-            kind: BlockKind::ToolCall,
-            turn_id: 1,
-            group_id: 0,
-            author: AuthorRole::Agent,
-            is_first_in_turn: true,
-            is_last_in_turn: true,
-            markdown: String::new(),
-            raw_text: String::new(),
-            code_lang: "Edit".to_string(),
-            tool_id: "tool-2".to_string(),
-            tool_title: "Edit src/lib.rs".to_string(),
-            tool_status: "completed".to_string(),
-            tool_detail: String::new(),
-            tool_diffs: vec![ToolDiff::new(
-                "src/lib.rs",
-                None,
-                "pub fn hello() {\n    println!(\"hi\");\n}".to_string(),
-            )],
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: true,
-        });
+        v.model.items.push(
+            ChatBlockItem::tool_call(
+                9002,
+                1,
+                ToolCallBlock {
+                    tool_id: "tool-2".into(),
+                    badge: ToolBadge::Edit,
+                    status: ToolStatus::Completed,
+                    title: "Edit src/lib.rs".into(),
+                    detail: Box::from(""),
+                    diffs: vec![ToolDiff::new(
+                        "src/lib.rs",
+                        None,
+                        "pub fn hello() {\n    println!(\"hi\");\n}".to_string(),
+                    )],
+                },
+            )
+            .with_turn_bounds(true, true)
+            .with_expanded(true),
+        );
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });

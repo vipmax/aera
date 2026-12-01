@@ -79,10 +79,10 @@ pub(crate) fn recompute_matches(
 
     let mut found = Vec::new();
     for (idx, item) in items.iter().enumerate() {
-        match item.kind {
+        match item.kind() {
             BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
                 let (plain, _, _) =
-                    parse_markdown_inline_with_links(&item.markdown, gpui::black(), gpui::black());
+                    parse_markdown_inline_with_links(item.markdown(), gpui::black(), gpui::black());
                 find_case_insensitive_in_text(&plain, &query_lower, &query_chars, idx, &mut found);
             }
             BlockKind::Quote | BlockKind::Table => {
@@ -98,7 +98,7 @@ pub(crate) fn recompute_matches(
             }
             BlockKind::Code => {
                 find_case_insensitive_in_text(
-                    &item.raw_text,
+                    item.raw_text(),
                     &query_lower,
                     &query_chars,
                     idx,
@@ -153,43 +153,35 @@ mod tests {
         assert_eq!(out.len(), 2);
     }
 
-    fn make_block(id: u64, kind: BlockKind) -> ChatBlockItem {
-        ChatBlockItem {
-            id,
-            kind,
-            turn_id: 1,
-            group_id: 1,
-            author: AuthorRole::Agent,
-            is_first_in_turn: id == 1,
-            is_last_in_turn: false,
-            markdown: String::new(),
-            raw_text: String::new(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        }
+    fn make_text_block(
+        id: u64,
+        kind: crate::model::TextKind,
+        markdown: impl Into<Box<str>>,
+    ) -> ChatBlockItem {
+        ChatBlockItem::text(id, 1, AuthorRole::Agent, kind, markdown, None)
+            .with_group_id(1)
+            .with_turn_bounds(id == 1, false)
+    }
+
+    fn make_code_block(id: u64, code: impl Into<Box<str>>) -> ChatBlockItem {
+        ChatBlockItem::code(id, 1, AuthorRole::Agent, "", code)
+            .with_group_id(1)
+            .with_turn_bounds(id == 1, false)
     }
 
     #[test]
     fn test_recompute_matches_markdown_and_code() {
-        let mut text_item = make_block(1, BlockKind::Text);
-        text_item.markdown = "Use **cargo test** now".into();
-
-        let mut code_item = make_block(2, BlockKind::Code);
-        code_item.raw_text = "cargo test -p aera".into();
-
-        let mut table_item = make_block(3, BlockKind::Table);
-        table_item.markdown = "| Cmd | Scope |\n|---|---|\n| `cargo` | workspace |".into();
+        let text_item = make_text_block(
+            1,
+            crate::model::TextKind::Paragraph,
+            "Use **cargo test** now",
+        );
+        let code_item = make_code_block(2, "cargo test -p aera");
+        let table_item = make_text_block(
+            3,
+            crate::model::TextKind::Table,
+            "| Cmd | Scope |\n|---|---|\n| `cargo` | workspace |",
+        );
 
         let items = vec![text_item, code_item, table_item];
         let res = recompute_matches(&items, "cargo", Some(1)).expect("matches should exist");
@@ -215,10 +207,8 @@ mod tests {
         let (view, cx) = cx.add_window_view(ChatView::new);
 
         view.update(cx, |v, cx| {
-            let mut b1 = make_block(100, BlockKind::Text);
-            b1.markdown = "first alpha match".into();
-            let mut b2 = make_block(101, BlockKind::Code);
-            b2.raw_text = "second alpha match".into();
+            let b1 = make_text_block(100, crate::model::TextKind::Paragraph, "first alpha match");
+            let b2 = make_code_block(101, "second alpha match");
             v.model.items = vec![b1, b2];
 
             v.search.open = true;
@@ -265,9 +255,11 @@ mod tests {
         view.update(cx, |v, cx| {
             let mut items = Vec::new();
             for i in 0..10u64 {
-                let mut b = make_block(1000 + i, BlockKind::Text);
-                b.markdown = format!("Row {i}: таблиц первый и таблиц второй");
-                items.push(b);
+                items.push(make_text_block(
+                    1000 + i,
+                    crate::model::TextKind::Paragraph,
+                    format!("Row {i}: таблиц первый и таблиц второй"),
+                ));
             }
             v.model.items = items;
             v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
@@ -375,12 +367,14 @@ mod tests {
         let tall_code = lines.join("\n");
 
         view.update(cx, |v, cx| {
-            let mut top_filler = make_block(2000, BlockKind::Text);
-            top_filler.markdown = "earlier needle item".into();
-            let mut b = make_block(2001, BlockKind::Code);
-            b.raw_text = tall_code;
-            let mut bot_filler = make_block(2002, BlockKind::Text);
-            bot_filler.markdown = "later needle item".into();
+            let top_filler = make_text_block(
+                2000,
+                crate::model::TextKind::Paragraph,
+                "earlier needle item",
+            );
+            let b = make_code_block(2001, tall_code);
+            let bot_filler =
+                make_text_block(2002, crate::model::TextKind::Paragraph, "later needle item");
             v.model.items = vec![top_filler, b, bot_filler];
             v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
             v.list_state.scroll_to(gpui::ListOffset {
@@ -460,13 +454,16 @@ mod tests {
             v.search.last_query.clear();
             let mut items = Vec::new();
             for i in 0..40u64 {
-                let mut item = make_block(3000 + i, BlockKind::Text);
-                if i == 0 || i == 39 {
-                    item.markdown = format!("alpha item {i}");
+                let md = if i == 0 || i == 39 {
+                    format!("alpha item {i}")
                 } else {
-                    item.markdown = format!("spacer item {i}\nline 2\nline 3");
-                }
-                items.push(item);
+                    format!("spacer item {i}\nline 2\nline 3")
+                };
+                items.push(make_text_block(
+                    3000 + i,
+                    crate::model::TextKind::Paragraph,
+                    md,
+                ));
             }
             v.model.items = items;
             v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
@@ -539,13 +536,16 @@ mod tests {
         view.update(cx, |v, cx| {
             let mut items = Vec::new();
             for i in 0..40u64 {
-                let mut item = make_block(4000 + i, BlockKind::Text);
-                if i == 0 || i == 39 {
-                    item.markdown = format!("needle target {i}");
+                let md = if i == 0 || i == 39 {
+                    format!("needle target {i}")
                 } else {
-                    item.markdown = format!("filler {i}\nline two\nline three");
-                }
-                items.push(item);
+                    format!("filler {i}\nline two\nline three")
+                };
+                items.push(make_text_block(
+                    4000 + i,
+                    crate::model::TextKind::Paragraph,
+                    md,
+                ));
             }
             v.model.items = items;
             v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
@@ -605,24 +605,26 @@ mod tests {
             let mut items = Vec::new();
             for i in 0..30u64 {
                 if i == 4 {
-                    let mut code = make_block(5000 + i, BlockKind::Code);
-                    code.raw_text = (0..68)
+                    let code_str = (0..68)
                         .map(|l| format!("tall_above_target code line {l}"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    items.push(code);
+                    items.push(make_code_block(5000 + i, code_str));
                 } else {
-                    let mut item = make_block(5000 + i, BlockKind::Text);
                     let filler_lines = (0..10)
                         .map(|l| format!("paragraph {i} padding line {l}"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    if i == 5 {
-                        item.markdown = format!("unique_top_target\n{filler_lines}");
+                    let md = if i == 5 {
+                        format!("unique_top_target\n{filler_lines}")
                     } else {
-                        item.markdown = filler_lines;
-                    }
-                    items.push(item);
+                        filler_lines
+                    };
+                    items.push(make_text_block(
+                        5000 + i,
+                        crate::model::TextKind::Paragraph,
+                        md,
+                    ));
                 }
             }
             v.model.items = items;
@@ -663,20 +665,21 @@ mod tests {
             let mut items = Vec::new();
             for i in 0..20u64 {
                 if i == 15 {
-                    let mut b = make_block(6000 + i, BlockKind::Code);
                     let mut lines = vec!["deep_code_needle line 0".to_string()];
                     for l in 1..70 {
                         lines.push(format!("code filler line {l}"));
                     }
-                    b.raw_text = lines.join("\n");
-                    items.push(b);
+                    items.push(make_code_block(6000 + i, lines.join("\n")));
                 } else {
-                    let mut b = make_block(6000 + i, BlockKind::Text);
-                    b.markdown = (0..11)
+                    let md = (0..11)
                         .map(|l| format!("tall filler {i} line {l}"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    items.push(b);
+                    items.push(make_text_block(
+                        6000 + i,
+                        crate::model::TextKind::Paragraph,
+                        md,
+                    ));
                 }
             }
             v.model.items = items;
@@ -720,18 +723,20 @@ mod tests {
             for i in 0..25u64 {
                 match i {
                     1 => {
-                        let mut b = make_block(7000 + i, BlockKind::Heading);
-                        b.markdown = "## Heading with needle".into();
-                        items.push(b);
+                        items.push(make_text_block(
+                            7000 + i,
+                            crate::model::TextKind::Heading,
+                            "## Heading with needle",
+                        ));
                     }
                     4 => {
-                        let mut b = make_block(7000 + i, BlockKind::Table);
-                        b.markdown =
-                            "| ColA | ColB |\n|---|---|\n| needle | ok |\n| x | needle |".into();
-                        items.push(b);
+                        items.push(make_text_block(
+                            7000 + i,
+                            crate::model::TextKind::Table,
+                            "| ColA | ColB |\n|---|---|\n| needle | ok |\n| x | needle |",
+                        ));
                     }
                     9 => {
-                        let mut b = make_block(7000 + i, BlockKind::Code);
                         let mut lines = vec!["needle_top".to_string()];
                         for l in 0..45 {
                             lines.push(format!("code mid {l}"));
@@ -741,27 +746,38 @@ mod tests {
                             lines.push(format!("code bot {l}"));
                         }
                         lines.push("needle_bot".to_string());
-                        b.raw_text = lines.join("\n");
-                        items.push(b);
+                        items.push(make_code_block(7000 + i, lines.join("\n")));
                     }
                     16 => {
-                        let mut b = make_block(7000 + i, BlockKind::Quote);
-                        b.author = AuthorRole::User;
-                        b.markdown = "Quoted needle line".into();
-                        items.push(b);
+                        items.push(
+                            ChatBlockItem::text(
+                                7000 + i,
+                                1,
+                                AuthorRole::User,
+                                crate::model::TextKind::Quote,
+                                "Quoted needle line",
+                                None,
+                            )
+                            .with_group_id(1),
+                        );
                     }
                     23 => {
-                        let mut b = make_block(7000 + i, BlockKind::Text);
-                        b.markdown = "Final **needle** near bottom".into();
-                        items.push(b);
+                        items.push(make_text_block(
+                            7000 + i,
+                            crate::model::TextKind::Paragraph,
+                            "Final **needle** near bottom",
+                        ));
                     }
                     _ => {
-                        let mut b = make_block(7000 + i, BlockKind::Text);
-                        b.markdown = (0..8)
+                        let md = (0..8)
                             .map(|l| format!("spacer {i} row {l}"))
                             .collect::<Vec<_>>()
                             .join("\n");
-                        items.push(b);
+                        items.push(make_text_block(
+                            7000 + i,
+                            crate::model::TextKind::Paragraph,
+                            md,
+                        ));
                     }
                 }
             }
@@ -818,20 +834,22 @@ mod tests {
         view.update(cx, |v, cx| {
             let mut items = Vec::new();
             for i in 0..10u64 {
-                let mut b = make_block(8000 + i, BlockKind::Text);
-                b.markdown = format!("alpha item {i}");
-                items.push(b);
+                items.push(make_text_block(
+                    8000 + i,
+                    crate::model::TextKind::Paragraph,
+                    format!("alpha item {i}"),
+                ));
             }
-            let mut tall = make_block(8010, BlockKind::Code);
             let mut lines = vec!["alpha offscreen top of tall item".to_string()];
             for l in 0..60 {
                 lines.push(format!("tall filler {l}"));
             }
-            tall.raw_text = lines.join("\n");
-            items.push(tall);
-            let mut last = make_block(8011, BlockKind::Text);
-            last.markdown = "alpha visible at bottom".into();
-            items.push(last);
+            items.push(make_code_block(8010, lines.join("\n")));
+            items.push(make_text_block(
+                8011,
+                crate::model::TextKind::Paragraph,
+                "alpha visible at bottom",
+            ));
 
             v.model.items = items;
             v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
@@ -902,20 +920,23 @@ mod tests {
         view.update(cx, |v, cx| {
             let mut items = Vec::new();
             for i in 0..24u64 {
-                let mut item = make_block(9000 + i, BlockKind::Text);
-                if i == 1 {
-                    item.markdown = "First needle and query target".into();
+                let md = if i == 1 {
+                    "First needle and query target".to_string()
                 } else if i == 12 {
-                    item.markdown = "Middle query item".into();
+                    "Middle query item".to_string()
                 } else if i == 22 {
-                    item.markdown = "Bottom query target".into();
+                    "Bottom query target".to_string()
                 } else {
-                    item.markdown = (0..6)
+                    (0..6)
                         .map(|l| format!("padding {i} line {l}"))
                         .collect::<Vec<_>>()
-                        .join("\n");
-                }
-                items.push(item);
+                        .join("\n")
+                };
+                items.push(make_text_block(
+                    9000 + i,
+                    crate::model::TextKind::Paragraph,
+                    md,
+                ));
             }
             v.model.items = items;
             v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
@@ -1042,10 +1063,16 @@ mod tests {
 
         // Start as a short chat (`is_top_aligned == true`) with 2 matches.
         view.update(cx, |v, cx| {
-            let mut b0 = make_block(10_000, BlockKind::Text);
-            b0.markdown = "First streamtoken block".into();
-            let mut b1 = make_block(10_001, BlockKind::Text);
-            b1.markdown = "Second streamtoken block".into();
+            let b0 = make_text_block(
+                10_000,
+                crate::model::TextKind::Paragraph,
+                "First streamtoken block",
+            );
+            let b1 = make_text_block(
+                10_001,
+                crate::model::TextKind::Paragraph,
+                "Second streamtoken block",
+            );
             v.model.items = vec![b0, b1];
             v.model.is_streaming = true;
             v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
@@ -1081,15 +1108,21 @@ mod tests {
         view.update(cx, |v, cx| {
             let start = v.model.items.len();
             for i in 0..20u64 {
-                let mut filler = make_block(10_100 + i, BlockKind::Text);
-                filler.markdown = (0..6)
+                let md = (0..6)
                     .map(|l| format!("streamed filler {i} line {l}"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                v.model.items.push(filler);
+                v.model.items.push(make_text_block(
+                    10_100 + i,
+                    crate::model::TextKind::Paragraph,
+                    md,
+                ));
             }
-            let mut tail = make_block(10_200, BlockKind::Text);
-            tail.markdown = "Third streamtoken at streamed tail".into();
+            let tail = make_text_block(
+                10_200,
+                crate::model::TextKind::Paragraph,
+                "Third streamtoken at streamed tail",
+            );
             v.model.items.push(tail);
             v.apply_ops(vec![ListOp::Splice {
                 range: start..start,
@@ -1134,22 +1167,33 @@ mod tests {
             let mut items = Vec::new();
             for i in 0..18u64 {
                 if i == 2 {
-                    let mut q = make_block(11_000 + i, BlockKind::Quote);
-                    q.author = AuthorRole::User;
-                    q.raw_text =
-                        "Контекст для цитаты с кириллицей\n(Focused on: \"цитаты\")".into();
-                    items.push(q);
+                    items.push(
+                        ChatBlockItem::text(
+                            11_000 + i,
+                            1,
+                            AuthorRole::User,
+                            crate::model::TextKind::Quote,
+                            "",
+                            Some("Контекст для цитаты с кириллицей\n(Focused on: \"цитаты\")"),
+                        )
+                        .with_group_id(1),
+                    );
                 } else if i == 15 {
-                    let mut li = make_block(11_000 + i, BlockKind::ListItem);
-                    li.markdown = "• Пункт списка: **цитаты** внутри строки".into();
-                    items.push(li);
+                    items.push(make_text_block(
+                        11_000 + i,
+                        crate::model::TextKind::ListItem,
+                        "• Пункт списка: **цитаты** внутри строки",
+                    ));
                 } else {
-                    let mut filler = make_block(11_000 + i, BlockKind::Text);
-                    filler.markdown = (0..7)
+                    let md = (0..7)
                         .map(|l| format!("spacer {i} line {l}"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    items.push(filler);
+                    items.push(make_text_block(
+                        11_000 + i,
+                        crate::model::TextKind::Paragraph,
+                        md,
+                    ));
                 }
             }
             v.model.items = items;
@@ -1174,8 +1218,11 @@ mod tests {
 
         // Stream in a block matching "missing_tok" -> updates to 1/1; Enter reveals it.
         view.update(cx, |v, cx| {
-            let mut extra = make_block(11_999, BlockKind::Text);
-            extra.markdown = "Now missing_tok arrived via stream".into();
+            let extra = make_text_block(
+                11_999,
+                crate::model::TextKind::Paragraph,
+                "Now missing_tok arrived via stream",
+            );
             let pos = v.model.items.len();
             v.model.items.push(extra);
             v.apply_ops(vec![ListOp::Splice {

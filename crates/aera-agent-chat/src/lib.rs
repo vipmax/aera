@@ -22,7 +22,7 @@ mod markdown;
 pub mod model;
 mod quote;
 mod selection;
-pub mod text_input;
+mod text_input;
 mod theme;
 mod theme_vesper;
 pub mod turn_diff;
@@ -44,8 +44,10 @@ pub use chat_view::{
 };
 pub use image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested, ZoomMode};
 pub use model::{
-    BlockKind, ChatBlockItem, PersistedImage, SavedEditedFilesTurn, SavedUserCheckpoint, ToolDiff,
-    decode_base64, encode_base64, extract_search_snippet,
+    AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ImageBlock,
+    PersistedChatSession, PersistedImage, PlanBlock, SavedEditedFilesTurn, SavedUserCheckpoint,
+    TextKind, ThoughtBlock, ToolBadge, ToolCallBlock, ToolDiff, ToolStatus, decode_base64,
+    encode_base64, extract_search_snippet,
 };
 pub use quote::{OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks};
 pub use text_input::OpenImageRequested;

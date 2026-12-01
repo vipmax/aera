@@ -25,7 +25,7 @@ fn test_gpui_chat_renders_scrolls_and_toggles_group(cx: &mut TestAppContext) {
             .model
             .items
             .iter()
-            .position(|b| b.kind == BlockKind::ToolGroup && b.tool_title == "worked (9 shells)")
+            .position(|b| b.kind() == BlockKind::ToolGroup && b.tool_title() == "worked (9 shells)")
             .expect("worked (9 shells) exists");
 
         view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
@@ -361,7 +361,7 @@ fn test_sticky_avatar_survives_toggle_expanded_at_bottom(cx: &mut TestAppContext
             .model
             .items
             .iter()
-            .rposition(|b| b.kind == BlockKind::ToolGroup && b.tool_title == "worked (1 think)")
+            .rposition(|b| b.kind() == BlockKind::ToolGroup && b.tool_title() == "worked (1 think)")
             .expect("expected a ToolGroup containing the thought near the bottom")
     });
 
@@ -374,8 +374,10 @@ fn test_sticky_avatar_survives_toggle_expanded_at_bottom(cx: &mut TestAppContext
         );
         let think_call_ix = thought_ix + 1;
         assert_eq!(
-            view.read(cx).model.items[think_call_ix].code_lang,
-            "Think",
+            view.read(cx).model.items[think_call_ix]
+                .as_tool_call()
+                .map(|t| t.badge),
+            Some(crate::model::ToolBadge::Think),
             "expanded group should reveal the Think tool call"
         );
         view.update(cx, |v, cx| v.toggle_expanded(think_call_ix, cx));
@@ -433,7 +435,7 @@ fn test_1000_tool_calls_scroll_and_collapse(cx: &mut TestAppContext) {
             .model
             .items
             .iter()
-            .rposition(|b| b.kind == BlockKind::ToolGroup)
+            .rposition(|b| b.kind() == BlockKind::ToolGroup)
             .expect("1000-tool group present");
         view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
         window.draw(cx).clear(cx);
@@ -530,7 +532,7 @@ fn test_expand_and_collapse_short_chat_tool_group_has_no_scroll_jump_or_top_void
             .model
             .items
             .iter()
-            .position(|b| b.kind == BlockKind::ToolGroup)
+            .position(|b| b.kind() == BlockKind::ToolGroup)
             .expect("tool group present")
     });
 
@@ -633,7 +635,7 @@ fn test_multiline_run_command_renders_as_single_line_row(cx: &mut TestAppContext
             .model
             .items
             .iter()
-            .position(|b| b.kind == BlockKind::ToolGroup)
+            .position(|b| b.kind() == BlockKind::ToolGroup)
             .expect("tool group present");
         view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
         window.draw(cx).clear(cx);
@@ -643,14 +645,14 @@ fn test_multiline_run_command_renders_as_single_line_row(cx: &mut TestAppContext
             .model
             .items
             .iter()
-            .position(|b| b.kind == BlockKind::ToolCall && b.tool_id == "sl-1")
+            .position(|b| b.kind() == BlockKind::ToolCall && b.tool_id() == "sl-1")
             .expect("single-line tool call present");
         let ml_ix = view
             .read(cx)
             .model
             .items
             .iter()
-            .position(|b| b.kind == BlockKind::ToolCall && b.tool_id == "ml-1")
+            .position(|b| b.kind() == BlockKind::ToolCall && b.tool_id() == "ml-1")
             .expect("multiline tool call present");
         let sl_h = view
             .read(cx)

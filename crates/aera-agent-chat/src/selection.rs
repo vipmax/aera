@@ -291,25 +291,25 @@ impl Element for SelectableText {
 }
 
 pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
-    match item.kind {
+    match item.kind() {
         BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
-            let (plain, _) = parse_markdown_inline(&item.markdown, gpui::black(), gpui::black());
+            let (plain, _) = parse_markdown_inline(item.markdown(), gpui::black(), gpui::black());
             Some(plain)
         }
         BlockKind::Quote => {
-            if let Some(focused) = crate::quote::extract_focused_quote(&item.raw_text) {
+            if let Some(focused) = crate::quote::extract_focused_quote(item.raw_text()) {
                 Some(focused.context_text)
             } else {
                 let (plain, _) =
-                    parse_markdown_inline(&item.markdown, gpui::black(), gpui::black());
+                    parse_markdown_inline(item.markdown(), gpui::black(), gpui::black());
                 Some(plain)
             }
         }
-        BlockKind::Code => Some(item.raw_text.clone()),
+        BlockKind::Code => Some(item.raw_text().to_string()),
         BlockKind::Table => {
             let defaults = ChatTheme::vesper();
             if let Some(layout) = build_table_layout(
-                &item.markdown,
+                item.markdown(),
                 gpui::black(),
                 gpui::black(),
                 gpui::black(),
@@ -321,7 +321,7 @@ pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
                 Some(layout.plain_text)
             } else {
                 let (plain, _) =
-                    parse_markdown_inline(&item.markdown, gpui::black(), gpui::black());
+                    parse_markdown_inline(item.markdown(), gpui::black(), gpui::black());
                 Some(plain)
             }
         }
@@ -586,37 +586,22 @@ mod tests {
 
     #[test]
     fn table_plain_text_and_offsets_produce_clean_tsv_and_selection() {
-        use crate::model::{AuthorRole, ChatBlockItem};
+        use crate::model::{AuthorRole, ChatBlockItem, TextKind};
 
-        let item = ChatBlockItem {
-            id: 42,
-            kind: BlockKind::Table,
-            turn_id: 1,
-            group_id: 0,
-            author: AuthorRole::Agent,
-            is_first_in_turn: true,
-            is_last_in_turn: true,
-            markdown: "| Name | Info |\n|---|---|\n| **Alpha** | `# 1` |\n| [Beta](https://example.com) | ok |".into(),
-            raw_text: String::new(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        };
+        let item = ChatBlockItem::text(
+            42,
+            1,
+            AuthorRole::Agent,
+            TextKind::Table,
+            "| Name | Info |\n|---|---|\n| **Alpha** | `# 1` |\n| [Beta](https://example.com) | ok |",
+            None,
+        )
+        .with_turn_bounds(true, true);
         let plain = plain_text_for_item(&item).expect("table plain text");
         assert_eq!(plain, "Name\tInfo\nAlpha\t# 1\nBeta\tok");
 
         let layout = build_table_layout(
-            &item.markdown,
+            item.markdown(),
             gpui::black(),
             gpui::black(),
             gpui::black(),

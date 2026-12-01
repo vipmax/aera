@@ -1,6 +1,6 @@
 use super::{
-    ChatBlockItem, ContentBlock, ToolCallContent, ToolCallLocation, ToolCallStatus,
-    ToolCallUpdateFields, ToolDiff, ToolKind,
+    ChatBlockItem, ContentBlock, ToolBadge, ToolCallContent, ToolCallLocation,
+    ToolCallUpdateFields, ToolDiff, ToolKind, ToolStatus,
 };
 
 pub(super) fn extract_full_path(
@@ -39,10 +39,13 @@ pub(super) fn apply_snapshot_diff(
     old_text: Option<String>,
     new_text: String,
 ) -> bool {
-    if !item.tool_diffs.is_empty() || old_text.as_deref() == Some(new_text.as_str()) {
+    let Some(tool) = item.as_tool_call_mut() else {
+        return false;
+    };
+    if !tool.diffs.is_empty() || old_text.as_deref() == Some(new_text.as_str()) {
         return false;
     }
-    item.tool_diffs = vec![ToolDiff::new(
+    tool.diffs = vec![ToolDiff::new(
         path.to_string_lossy().to_string(),
         old_text,
         new_text,
@@ -52,22 +55,26 @@ pub(super) fn apply_snapshot_diff(
 
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCallUpdateFields) {
+    let Some(tool) = item.as_tool_call_mut() else {
+        return;
+    };
     if let Some(kind) = fields.kind {
-        item.code_lang = tool_kind_badge(kind).to_string();
+        tool.badge = ToolBadge::from_tool_kind(kind);
     }
     if let Some(status) = fields.status {
-        item.tool_status = tool_status_str(status).to_string();
+        tool.status = ToolStatus::from_acp(status);
     }
     let content_slice = fields.content.as_deref().unwrap_or(&[]);
     let loc_slice = fields.locations.as_deref().unwrap_or(&[]);
-    let next_title = fields.title.as_deref().unwrap_or(&item.tool_title);
-    item.tool_title = resolve_tool_title(
-        &item.code_lang,
+    let next_title = fields.title.as_deref().unwrap_or(&tool.title);
+    tool.title = resolve_tool_title(
+        tool.badge,
         next_title,
         loc_slice,
         fields.raw_input.as_ref(),
         fields.raw_output.as_ref(),
-    );
+    )
+    .into_boxed_str();
     let updated_detail = format_tool_detail(
         content_slice,
         loc_slice,
@@ -81,14 +88,10 @@ pub(super) fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCal
         fields.raw_output.as_ref(),
     );
     if !updated_diffs.is_empty() {
-        item.tool_diffs = updated_diffs;
+        tool.diffs = updated_diffs;
     }
     if !updated_detail.is_empty() {
-        item.tool_detail = updated_detail;
-        item.raw_text = format!(
-            "{} — {}\n{}",
-            item.code_lang, item.tool_title, item.tool_detail
-        );
+        tool.detail = updated_detail.into_boxed_str();
     }
 }
 
@@ -223,14 +226,16 @@ pub(super) fn extract_tool_desc(
 }
 
 pub(super) fn resolve_tool_title(
-    badge: &str,
+    badge: ToolBadge,
     raw_title: &str,
     locations: &[ToolCallLocation],
     raw_input: Option<&serde_json::Value>,
     raw_output: Option<&serde_json::Value>,
 ) -> String {
-    if matches!(badge, "Read" | "Edit" | "Delete" | "Move" | "Search")
-        && let Some(path_label) = extract_path_and_lines(locations, raw_input, raw_output)
+    if matches!(
+        badge,
+        ToolBadge::Read | ToolBadge::Edit | ToolBadge::Delete | ToolBadge::Move | ToolBadge::Search
+    ) && let Some(path_label) = extract_path_and_lines(locations, raw_input, raw_output)
     {
         return path_label;
     }
@@ -483,21 +488,6 @@ pub(super) fn extract_text_from_block(block: &ContentBlock) -> String {
     }
 }
 
-pub(super) fn tool_kind_badge(kind: ToolKind) -> &'static str {
-    match kind {
-        ToolKind::Read => "Read",
-        ToolKind::Edit => "Edit",
-        ToolKind::Delete => "Delete",
-        ToolKind::Move => "Move",
-        ToolKind::Search => "Search",
-        ToolKind::Execute => "Run",
-        ToolKind::Think => "Think",
-        ToolKind::Fetch => "Fetch",
-        ToolKind::SwitchMode => "Mode",
-        _ => "Tool",
-    }
-}
-
 pub(super) fn tool_kind_group_label(kind: ToolKind) -> &'static str {
     match kind {
         ToolKind::Execute => "shell",
@@ -526,15 +516,6 @@ pub(super) fn pluralize_group_category(category: &str, count: usize) -> String {
         "tool" | "tools" => "tools".to_string(),
         other if other.ends_with('s') => other.to_string(),
         other => format!("{other}s"),
-    }
-}
-
-pub(super) fn tool_status_str(status: ToolCallStatus) -> &'static str {
-    match status {
-        ToolCallStatus::InProgress => "in_progress",
-        ToolCallStatus::Completed => "completed",
-        ToolCallStatus::Failed => "failed",
-        _ => "pending",
     }
 }
 

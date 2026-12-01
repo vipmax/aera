@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::markdown::{ParsedBlockKind, split_markdown_blocks};
 use crate::text_input::PromptPart;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     Text,
     Heading,
@@ -28,13 +28,102 @@ pub enum BlockKind {
     Loading,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextKind {
+    Paragraph,
+    Heading,
+    ListItem,
+    Quote,
+    Table,
+}
+
+impl TextKind {
+    pub const fn block_kind(self) -> BlockKind {
+        match self {
+            Self::Paragraph => BlockKind::Text,
+            Self::Heading => BlockKind::Heading,
+            Self::ListItem => BlockKind::ListItem,
+            Self::Quote => BlockKind::Quote,
+            Self::Table => BlockKind::Table,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthorRole {
     User,
     Agent,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ToolBadge {
+    Read,
+    Edit,
+    Delete,
+    Move,
+    Search,
+    Run,
+    Think,
+    Fetch,
+    Mode,
+    #[default]
+    Tool,
+}
+
+impl ToolBadge {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "Read",
+            Self::Edit => "Edit",
+            Self::Delete => "Delete",
+            Self::Move => "Move",
+            Self::Search => "Search",
+            Self::Run => "Run",
+            Self::Think => "Think",
+            Self::Fetch => "Fetch",
+            Self::Mode => "Mode",
+            Self::Tool => "Tool",
+        }
+    }
+
+    pub const fn from_tool_kind(kind: ToolKind) -> Self {
+        match kind {
+            ToolKind::Read => Self::Read,
+            ToolKind::Edit => Self::Edit,
+            ToolKind::Delete => Self::Delete,
+            ToolKind::Move => Self::Move,
+            ToolKind::Search => Self::Search,
+            ToolKind::Execute => Self::Run,
+            ToolKind::Think => Self::Think,
+            ToolKind::Fetch => Self::Fetch,
+            ToolKind::SwitchMode => Self::Mode,
+            _ => Self::Tool,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+impl ToolStatus {
+    pub const fn from_acp(status: ToolCallStatus) -> Self {
+        match status {
+            ToolCallStatus::InProgress => Self::InProgress,
+            ToolCallStatus::Completed => Self::Completed,
+            ToolCallStatus::Failed => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanLine {
     #[serde(skip)]
     pub mark: &'static str,
@@ -110,35 +199,489 @@ impl ToolDiff {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeBlock {
+    pub code: Box<str>,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub lang: Box<str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallBlock {
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub tool_id: Box<str>,
+    pub badge: ToolBadge,
+    pub status: ToolStatus,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub title: Box<str>,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub detail: Box<str>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diffs: Vec<ToolDiff>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThoughtBlock {
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub title: Box<str>,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub detail: Box<str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanBlock {
+    pub status: ToolStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<PlanLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageBlock {
+    #[serde(skip)]
+    pub image: Option<Arc<gpui::Image>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<PersistedImage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum BlockPayload {
+    Text {
+        kind: TextKind,
+        markdown: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_override: Option<Box<str>>,
+    },
+    Code(Box<CodeBlock>),
+    ToolGroup {
+        title: Box<str>,
+    },
+    ToolCall(Box<ToolCallBlock>),
+    Thought(Box<ThoughtBlock>),
+    Plan(Box<PlanBlock>),
+    Image(Box<ImageBlock>),
+    EditedFiles(Box<crate::turn_diff::EditedFilesSummary>),
+    Loading,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatBlockItem {
     pub id: u64,
-    pub kind: BlockKind,
     pub turn_id: i32,
     pub group_id: i32,
     pub author: AuthorRole,
     pub is_first_in_turn: bool,
     pub is_last_in_turn: bool,
-    pub markdown: String,
-    pub raw_text: String,
-    pub code_lang: String,
-    pub tool_id: String,
-    pub tool_title: String,
-    pub tool_status: String,
-    pub tool_detail: String,
-    #[serde(default)]
-    pub tool_diffs: Vec<ToolDiff>,
-    pub plan_lines: Vec<PlanLine>,
-    #[serde(skip)]
-    pub image: Option<Arc<gpui::Image>>,
-    pub image_size: Option<(u32, u32)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_data: Option<PersistedImage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edited_files: Option<crate::turn_diff::EditedFilesSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint: Option<crate::turn_diff::TurnCheckpoint>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expanded: bool,
+    pub payload: BlockPayload,
+}
+
+const _: () = assert!(std::mem::size_of::<ChatBlockItem>() <= 64);
+
+impl ChatBlockItem {
+    #[must_use]
+    pub fn new(id: u64, turn_id: i32, author: AuthorRole, payload: BlockPayload) -> Self {
+        Self {
+            id,
+            turn_id,
+            group_id: 0,
+            author,
+            is_first_in_turn: false,
+            is_last_in_turn: true,
+            expanded: false,
+            payload,
+        }
+    }
+
+    #[must_use]
+    pub fn text(
+        id: u64,
+        turn_id: i32,
+        author: AuthorRole,
+        kind: TextKind,
+        markdown: impl Into<Box<str>>,
+        raw_text: Option<&str>,
+    ) -> Self {
+        let markdown: Box<str> = markdown.into();
+        let raw_override = raw_text
+            .filter(|&raw| raw != markdown.as_ref())
+            .map(Box::<str>::from);
+        Self::new(
+            id,
+            turn_id,
+            author,
+            BlockPayload::Text {
+                kind,
+                markdown,
+                raw_override,
+            },
+        )
+    }
+
+    #[must_use]
+    pub fn code(
+        id: u64,
+        turn_id: i32,
+        author: AuthorRole,
+        lang: impl Into<Box<str>>,
+        code: impl Into<Box<str>>,
+    ) -> Self {
+        Self::new(
+            id,
+            turn_id,
+            author,
+            BlockPayload::Code(Box::new(CodeBlock {
+                code: code.into(),
+                lang: lang.into(),
+            })),
+        )
+    }
+
+    #[must_use]
+    pub fn tool_group(id: u64, turn_id: i32, group_id: i32, title: impl Into<Box<str>>) -> Self {
+        Self::new(
+            id,
+            turn_id,
+            AuthorRole::Agent,
+            BlockPayload::ToolGroup {
+                title: title.into(),
+            },
+        )
+        .with_group_id(group_id)
+    }
+
+    #[must_use]
+    pub fn tool_call(id: u64, turn_id: i32, tool: ToolCallBlock) -> Self {
+        Self::new(
+            id,
+            turn_id,
+            AuthorRole::Agent,
+            BlockPayload::ToolCall(Box::new(tool)),
+        )
+    }
+
+    #[must_use]
+    pub fn plan(id: u64, turn_id: i32, status: ToolStatus, lines: Vec<PlanLine>) -> Self {
+        Self::new(
+            id,
+            turn_id,
+            AuthorRole::Agent,
+            BlockPayload::Plan(Box::new(PlanBlock { status, lines })),
+        )
+        .with_expanded(true)
+    }
+
+    #[must_use]
+    pub fn image(id: u64, turn_id: i32, author: AuthorRole, block: ImageBlock) -> Self {
+        Self::new(id, turn_id, author, BlockPayload::Image(Box::new(block)))
+    }
+
+    #[must_use]
+    pub fn edited_files(
+        id: u64,
+        turn_id: i32,
+        summary: crate::turn_diff::EditedFilesSummary,
+    ) -> Self {
+        Self::new(
+            id,
+            turn_id,
+            AuthorRole::Agent,
+            BlockPayload::EditedFiles(Box::new(summary)),
+        )
+    }
+
+    #[must_use]
+    pub fn loading(id: u64, turn_id: i32) -> Self {
+        Self::new(id, turn_id, AuthorRole::Agent, BlockPayload::Loading)
+    }
+
+    #[must_use]
+    pub const fn with_turn_bounds(mut self, first: bool, last: bool) -> Self {
+        self.is_first_in_turn = first;
+        self.is_last_in_turn = last;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_group_id(mut self, group_id: i32) -> Self {
+        self.group_id = group_id;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_expanded(mut self, expanded: bool) -> Self {
+        self.expanded = expanded;
+        self
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> BlockKind {
+        match &self.payload {
+            BlockPayload::Text { kind, .. } => kind.block_kind(),
+            BlockPayload::Code(_) => BlockKind::Code,
+            BlockPayload::ToolGroup { .. } => BlockKind::ToolGroup,
+            BlockPayload::ToolCall(_) => BlockKind::ToolCall,
+            BlockPayload::Thought(_) => BlockKind::Thought,
+            BlockPayload::Plan(_) => BlockKind::Plan,
+            BlockPayload::Image(_) => BlockKind::Image,
+            BlockPayload::EditedFiles(_) => BlockKind::EditedFiles,
+            BlockPayload::Loading => BlockKind::Loading,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        matches!(self.payload, BlockPayload::Loading)
+    }
+
+    #[must_use]
+    pub fn markdown(&self) -> &str {
+        match &self.payload {
+            BlockPayload::Text { markdown, .. } => markdown,
+            _ => "",
+        }
+    }
+
+    #[must_use]
+    pub fn raw_text(&self) -> &str {
+        match &self.payload {
+            BlockPayload::Text {
+                markdown,
+                raw_override,
+                ..
+            } => raw_override.as_deref().unwrap_or(markdown),
+            BlockPayload::Code(code) => &code.code,
+            BlockPayload::ToolGroup { title } => title,
+            BlockPayload::ToolCall(tool) => &tool.title,
+            BlockPayload::Thought(thought) => &thought.title,
+            BlockPayload::Image(_) => "[image]",
+            BlockPayload::Loading => "Thinking...",
+            BlockPayload::Plan(_) | BlockPayload::EditedFiles(_) => "",
+        }
+    }
+
+    #[must_use]
+    pub fn tool_id(&self) -> &str {
+        match &self.payload {
+            BlockPayload::ToolCall(tool) => &tool.tool_id,
+            _ => "",
+        }
+    }
+
+    #[must_use]
+    pub fn tool_title(&self) -> &str {
+        match &self.payload {
+            BlockPayload::ToolGroup { title } => title,
+            BlockPayload::ToolCall(tool) => &tool.title,
+            BlockPayload::Thought(thought) => &thought.title,
+            BlockPayload::Plan(_) => "Execution Plan",
+            _ => "",
+        }
+    }
+
+    #[must_use]
+    pub fn as_code(&self) -> Option<&CodeBlock> {
+        match &self.payload {
+            BlockPayload::Code(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_tool_group_title_mut(&mut self) -> Option<&mut Box<str>> {
+        match &mut self.payload {
+            BlockPayload::ToolGroup { title } => Some(title),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_tool_call(&self) -> Option<&ToolCallBlock> {
+        match &self.payload {
+            BlockPayload::ToolCall(tool) => Some(tool),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_tool_call_mut(&mut self) -> Option<&mut ToolCallBlock> {
+        match &mut self.payload {
+            BlockPayload::ToolCall(tool) => Some(tool),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_thought(&self) -> Option<&ThoughtBlock> {
+        match &self.payload {
+            BlockPayload::Thought(thought) => Some(thought),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_plan(&self) -> Option<&PlanBlock> {
+        match &self.payload {
+            BlockPayload::Plan(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_plan_mut(&mut self) -> Option<&mut PlanBlock> {
+        match &mut self.payload {
+            BlockPayload::Plan(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_image(&self) -> Option<&ImageBlock> {
+        match &self.payload {
+            BlockPayload::Image(img) => Some(img),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_image_mut(&mut self) -> Option<&mut ImageBlock> {
+        match &mut self.payload {
+            BlockPayload::Image(img) => Some(img),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_edited_files(&self) -> Option<&crate::turn_diff::EditedFilesSummary> {
+        match &self.payload {
+            BlockPayload::EditedFiles(summary) => Some(summary),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_edited_files_mut(&mut self) -> Option<&mut crate::turn_diff::EditedFilesSummary> {
+        match &mut self.payload {
+            BlockPayload::EditedFiles(summary) => Some(summary),
+            _ => None,
+        }
+    }
+
+    pub fn append_search_text(&self, out: &mut String) {
+        let mut push_part = |part: &str| {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(trimmed);
+            }
+        };
+        match &self.payload {
+            BlockPayload::Text {
+                markdown,
+                raw_override,
+                ..
+            } => {
+                push_part(markdown);
+                if let Some(raw) = raw_override {
+                    push_part(raw);
+                }
+            }
+            BlockPayload::Code(code) => push_part(&code.code),
+            BlockPayload::ToolGroup { title } => push_part(title),
+            BlockPayload::ToolCall(tool) => {
+                push_part(&tool.title);
+                push_part(&tool.detail);
+            }
+            BlockPayload::Thought(thought) => {
+                push_part(&thought.title);
+                push_part(&thought.detail);
+            }
+            BlockPayload::Plan(plan) => {
+                for line in &plan.lines {
+                    push_part(&line.text);
+                }
+            }
+            BlockPayload::Image(_) | BlockPayload::EditedFiles(_) | BlockPayload::Loading => {}
+        }
+    }
+
+    pub fn append_signature_text(&self, out: &mut String) {
+        let mut push_part = |part: &str| {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(trimmed);
+            }
+        };
+        match &self.payload {
+            BlockPayload::Text {
+                markdown,
+                raw_override,
+                ..
+            } => push_part(raw_override.as_deref().unwrap_or(markdown)),
+            BlockPayload::Code(code) => push_part(&code.code),
+            BlockPayload::ToolGroup { title } => push_part(title),
+            BlockPayload::ToolCall(tool) => {
+                let title = tool.title.trim();
+                let detail = tool.detail.trim();
+                if !title.is_empty() || !detail.is_empty() {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(tool.badge.as_str());
+                    out.push_str(" — ");
+                    out.push_str(title);
+                    if !detail.is_empty() {
+                        out.push('\n');
+                        out.push_str(detail);
+                    }
+                }
+            }
+            BlockPayload::Thought(thought) => {
+                push_part(&thought.title);
+                push_part(&thought.detail);
+            }
+            BlockPayload::Plan(plan) => {
+                for line in &plan.lines {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(line.mark);
+                    out.push(' ');
+                    out.push_str(&line.text);
+                }
+            }
+            BlockPayload::Image(_) | BlockPayload::EditedFiles(_) | BlockPayload::Loading => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedChatSession {
+    #[serde(default)]
+    pub items: Vec<ChatBlockItem>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub checkpoints: HashMap<i32, crate::turn_diff::TurnCheckpoint>,
+}
+
+impl PersistedChatSession {
+    pub fn from_json(json: &str) -> Option<Self> {
+        if let Ok(session) = serde_json::from_str::<Self>(json) {
+            return Some(session);
+        }
+        serde_json::from_str::<Vec<ChatBlockItem>>(json)
+            .ok()
+            .map(|items| Self {
+                items,
+                checkpoints: HashMap::new(),
+            })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +818,8 @@ pub struct ChatSessionModel {
     active_group_counts: Vec<(String, usize)>,
     collapsed_groups: HashMap<i32, Vec<ChatBlockItem>>,
 
+    checkpoints: HashMap<i32, crate::turn_diff::TurnCheckpoint>,
+
     tool_index_by_id: HashMap<String, usize>,
     pending_edit_snapshots: HashMap<String, EditSnapshotSlot>,
     pending_snapshot_ops: Vec<PendingSnapshotOp>,
@@ -312,6 +857,7 @@ impl Default for ChatSessionModel {
             active_group_header_idx: None,
             active_group_counts: Vec::new(),
             collapsed_groups: HashMap::new(),
+            checkpoints: HashMap::new(),
             tool_index_by_id: HashMap::new(),
             pending_edit_snapshots: HashMap::new(),
             pending_snapshot_ops: Vec::new(),
@@ -334,7 +880,7 @@ mod tool_extract;
 use tool_extract::{
     apply_snapshot_diff, apply_tool_update_fields, extract_full_path, extract_text_from_block,
     extract_tool_diffs, format_tool_detail, pluralize_group_category, resolve_tool_title,
-    short_file_label, tool_kind_badge, tool_kind_group_label, tool_status_str,
+    short_file_label, tool_kind_group_label,
 };
 
 impl ChatSessionModel {
@@ -343,14 +889,14 @@ impl ChatSessionModel {
         let mut last_turn_id = None;
         let mut tools = 0usize;
         for item in &self.items {
-            if item.kind == BlockKind::Loading {
+            if item.is_loading() {
                 continue;
             }
             if last_turn_id != Some(item.turn_id) {
                 msgs += 1;
                 last_turn_id = Some(item.turn_id);
             }
-            if item.kind == BlockKind::ToolCall {
+            if matches!(item.payload, BlockPayload::ToolCall(_)) {
                 tools += 1;
             }
         }
@@ -389,6 +935,7 @@ impl ChatSessionModel {
         self.reset_turn_streaming_state();
         self.next_group_id = 1;
         self.collapsed_groups.clear();
+        self.checkpoints.clear();
         self.tool_index_by_id.clear();
         self.pending_edit_snapshots.clear();
         self.pending_snapshot_ops.clear();
@@ -426,12 +973,15 @@ impl ChatSessionModel {
             self.active_group_header_idx = None;
         }
         for (idx, item) in self.items.iter().enumerate() {
-            if item.kind == BlockKind::Loading {
-                self.loading_placeholder_idx = Some(idx);
-            } else if item.kind == BlockKind::ToolCall && !item.tool_id.is_empty() {
-                self.tool_index_by_id.insert(item.tool_id.clone(), idx);
-            } else if item.kind == BlockKind::ToolGroup && Some(item.group_id) == active_gid {
-                self.active_group_header_idx = Some(idx);
+            match &item.payload {
+                BlockPayload::Loading => self.loading_placeholder_idx = Some(idx),
+                BlockPayload::ToolCall(tool) if !tool.tool_id.is_empty() => {
+                    self.tool_index_by_id.insert(tool.tool_id.to_string(), idx);
+                }
+                BlockPayload::ToolGroup { .. } if Some(item.group_id) == active_gid => {
+                    self.active_group_header_idx = Some(idx);
+                }
+                _ => {}
             }
         }
     }
@@ -460,34 +1010,20 @@ impl ChatSessionModel {
     fn make_image_block(&mut self, role: AuthorRole, data: &str, mime_type: &str) -> ChatBlockItem {
         let id = self.alloc_id();
         let (image, image_size) = decode_persisted_image(data, mime_type);
-        ChatBlockItem {
+        ChatBlockItem::image(
             id,
-            kind: BlockKind::Image,
-            turn_id: self.current_turn_id,
-            group_id: 0,
-            author: role,
-            is_first_in_turn: false,
-            is_last_in_turn: true,
-            markdown: String::new(),
-            raw_text: "[image]".to_string(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image,
-            image_size,
-            image_data: Some(PersistedImage {
-                data: data.to_string(),
-                mime_type: mime_type.to_string(),
-                hash: None,
-            }),
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        }
+            self.current_turn_id,
+            role,
+            ImageBlock {
+                image,
+                size: image_size,
+                data: Some(PersistedImage {
+                    data: data.to_string(),
+                    mime_type: mime_type.to_string(),
+                    hash: None,
+                }),
+            },
+        )
     }
 
     fn make_text_block(
@@ -495,38 +1031,52 @@ impl ChatSessionModel {
         role: AuthorRole,
         block: crate::markdown::ParsedBlock,
     ) -> ChatBlockItem {
-        let kind = match block.kind {
-            ParsedBlockKind::Heading => BlockKind::Heading,
-            ParsedBlockKind::Paragraph => BlockKind::Text,
-            ParsedBlockKind::ListItem => BlockKind::ListItem,
-            ParsedBlockKind::Quote => BlockKind::Quote,
-            ParsedBlockKind::Code => BlockKind::Code,
-            ParsedBlockKind::Table => BlockKind::Table,
-        };
         let id = self.alloc_id();
-        ChatBlockItem {
-            id,
-            kind,
-            turn_id: self.current_turn_id,
-            group_id: 0,
-            author: role,
-            is_first_in_turn: false,
-            is_last_in_turn: true,
-            markdown: block.markdown,
-            raw_text: block.raw_text,
-            code_lang: block.code_lang,
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
+        let turn_id = self.current_turn_id;
+        match block.kind {
+            ParsedBlockKind::Code => {
+                ChatBlockItem::code(id, turn_id, role, block.code_lang, block.raw_text)
+            }
+            ParsedBlockKind::Heading => ChatBlockItem::text(
+                id,
+                turn_id,
+                role,
+                TextKind::Heading,
+                block.markdown,
+                Some(&block.raw_text),
+            ),
+            ParsedBlockKind::Paragraph => ChatBlockItem::text(
+                id,
+                turn_id,
+                role,
+                TextKind::Paragraph,
+                block.markdown,
+                Some(&block.raw_text),
+            ),
+            ParsedBlockKind::ListItem => ChatBlockItem::text(
+                id,
+                turn_id,
+                role,
+                TextKind::ListItem,
+                block.markdown,
+                Some(&block.raw_text),
+            ),
+            ParsedBlockKind::Quote => ChatBlockItem::text(
+                id,
+                turn_id,
+                role,
+                TextKind::Quote,
+                block.markdown,
+                Some(&block.raw_text),
+            ),
+            ParsedBlockKind::Table => ChatBlockItem::text(
+                id,
+                turn_id,
+                role,
+                TextKind::Table,
+                block.markdown,
+                Some(&block.raw_text),
+            ),
         }
     }
 }
@@ -549,25 +1099,54 @@ pub fn extract_search_snippet(items_json: &str, query_lower: &str) -> Option<Str
     if !items_json.to_lowercase().contains(query_lower) {
         return None;
     }
-    let items: Vec<ChatBlockItem> = serde_json::from_str(items_json).ok()?;
-    for item in &items {
-        if item.kind == BlockKind::Loading {
+    let session = PersistedChatSession::from_json(items_json)?;
+    for item in &session.items {
+        if item.is_loading() {
             continue;
         }
-        let candidates = [
-            item.markdown.as_str(),
-            item.raw_text.as_str(),
-            item.tool_title.as_str(),
-        ];
-        for text in candidates {
-            if let Some(snippet) = snippet_from_text(text, query_lower) {
-                return Some(snippet);
+        match &item.payload {
+            BlockPayload::Text {
+                markdown,
+                raw_override,
+                ..
+            } => {
+                if let Some(snippet) = snippet_from_text(markdown, query_lower) {
+                    return Some(snippet);
+                }
+                if let Some(raw) = raw_override
+                    && let Some(snippet) = snippet_from_text(raw, query_lower)
+                {
+                    return Some(snippet);
+                }
             }
-        }
-        for plan in &item.plan_lines {
-            if let Some(snippet) = snippet_from_text(&plan.text, query_lower) {
-                return Some(snippet);
+            BlockPayload::Code(code) => {
+                if let Some(snippet) = snippet_from_text(&code.code, query_lower) {
+                    return Some(snippet);
+                }
             }
+            BlockPayload::ToolGroup { title } => {
+                if let Some(snippet) = snippet_from_text(title, query_lower) {
+                    return Some(snippet);
+                }
+            }
+            BlockPayload::ToolCall(tool) => {
+                if let Some(snippet) = snippet_from_text(&tool.title, query_lower) {
+                    return Some(snippet);
+                }
+            }
+            BlockPayload::Thought(thought) => {
+                if let Some(snippet) = snippet_from_text(&thought.title, query_lower) {
+                    return Some(snippet);
+                }
+            }
+            BlockPayload::Plan(plan) => {
+                for line in &plan.lines {
+                    if let Some(snippet) = snippet_from_text(&line.text, query_lower) {
+                        return Some(snippet);
+                    }
+                }
+            }
+            BlockPayload::Image(_) | BlockPayload::EditedFiles(_) | BlockPayload::Loading => {}
         }
     }
     None

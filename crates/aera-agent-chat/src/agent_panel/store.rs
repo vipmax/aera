@@ -119,7 +119,7 @@ impl AgentSession {
             .iter()
             .filter(|item| item.author == AuthorRole::User)
         {
-            let stripped = crate::model::strip_injected_system_instructions(&item.markdown);
+            let stripped = crate::model::strip_injected_system_instructions(item.markdown());
             if let Some(line) = stripped.lines().map(str::trim).find(|l| !l.is_empty()) {
                 return SharedString::from(line.to_string());
             }
@@ -604,7 +604,7 @@ impl AgentSessionStore {
                 .model
                 .items
                 .iter()
-                .filter(|item| item.kind != crate::model::BlockKind::Loading)
+                .filter(|item| !item.is_loading())
                 .count();
             (
                 view.model.is_streaming,
@@ -669,7 +669,7 @@ impl AgentSessionStore {
                 .model
                 .items
                 .iter()
-                .filter(|item| item.kind != crate::model::BlockKind::Loading)
+                .filter(|item| !item.is_loading())
                 .count();
             if message_count == 0 {
                 return;
@@ -728,11 +728,7 @@ impl AgentSessionStore {
             .iter()
             .filter_map(|s| {
                 let model = &s.chat.read(cx).model;
-                let count = model
-                    .items
-                    .iter()
-                    .filter(|item| item.kind != crate::model::BlockKind::Loading)
-                    .count();
+                let count = model.items.iter().filter(|item| !item.is_loading()).count();
                 (s.persistent_id.is_some()
                     && count > 0
                     && (count != s.last_persisted_count

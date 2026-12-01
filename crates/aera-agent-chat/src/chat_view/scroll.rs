@@ -362,12 +362,12 @@ impl ChatView {
                     .model
                     .items
                     .get(idx)
-                    .is_some_and(|b| b.kind == crate::model::BlockKind::ToolGroup)
+                    .is_some_and(|b| b.kind() == crate::model::BlockKind::ToolGroup)
                 {
                     let gid = self.model.items[idx].group_id;
                     let mut end_ix = idx + 1;
                     while self.model.items.get(end_ix).is_some_and(|b| {
-                        b.kind == crate::model::BlockKind::ToolCall && b.group_id == gid
+                        b.kind() == crate::model::BlockKind::ToolCall && b.group_id == gid
                     }) {
                         end_ix += 1;
                     }
@@ -586,7 +586,7 @@ impl ChatView {
 
         let active_item = &self.model.items[active_ix];
         let turn_id = active_item.turn_id;
-        let role = active_item.author.clone();
+        let role = active_item.author;
 
         let is_sticking = if let Some(first_ix) = self.model.turn_first_index(turn_id) {
             if first_ix < active_ix {

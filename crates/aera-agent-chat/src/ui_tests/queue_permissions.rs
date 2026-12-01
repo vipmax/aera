@@ -517,7 +517,7 @@ fn test_message_queue_auto_dispatch_focus_restore(cx: &mut TestAppContext) {
 #[gpui::test]
 fn test_permission_card_reduces_preceding_agent_row_gap(cx: &mut TestAppContext) {
     use crate::acp_client::{AcpEvent, PermissionKind, PermissionOptionChoice};
-    use crate::model::{AuthorRole, BlockKind, ChatBlockItem};
+    use crate::model::ChatBlockItem;
 
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
@@ -525,30 +525,9 @@ fn test_permission_card_reduces_preceding_agent_row_gap(cx: &mut TestAppContext)
     let (view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
-        v.model.items.push(ChatBlockItem {
-            id: 7001,
-            kind: BlockKind::ToolGroup,
-            turn_id: 1,
-            group_id: 1,
-            author: AuthorRole::Agent,
-            is_first_in_turn: true,
-            is_last_in_turn: true,
-            markdown: String::new(),
-            raw_text: String::new(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: "working (1 tool)".to_string(),
-            tool_status: "running".to_string(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        });
+        v.model.items.push(
+            ChatBlockItem::tool_group(7001, 1, 1, "working (1 tool)").with_turn_bounds(true, true),
+        );
         v.list_state.reset(v.model.items.len() + 1);
         v
     });

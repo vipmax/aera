@@ -32,7 +32,7 @@ use crate::markdown::{
     MarkdownLink, TableCellLayout, build_table_layout,
     parse_markdown_inline_with_links_streaming_themed,
 };
-use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolDiff};
+use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolBadge, ToolDiff, ToolStatus};
 use crate::quote::{
     InlineQuoteDraft, compute_text_split_plan, extract_focused_quote, slice_highlights_for_segment,
     slice_links_for_segment, slice_range_for_segment,
@@ -217,8 +217,9 @@ impl ChatView {
         let show_inline_avatar = item.is_first_in_turn && !hide_inline_avatar;
         // Center the first line vertically against the avatar (center at av / 2).
         let text_top = (av * 0.5 - 10.0).max(0.0);
+        let item_kind = item.kind();
         let body_top_pad = if item.is_first_in_turn {
-            match item.kind {
+            match item_kind {
                 BlockKind::Heading => px((av * 0.5 - 11.0).max(0.0)),
                 BlockKind::ToolGroup | BlockKind::ToolCall | BlockKind::Thought => {
                     px((text_top - 2.0).max(0.0))
@@ -229,7 +230,7 @@ impl ChatView {
                 }
                 _ => px(text_top.round()),
             }
-        } else if item.kind == BlockKind::EditedFiles {
+        } else if item_kind == BlockKind::EditedFiles {
             px(4.)
         } else {
             px(0.)
@@ -239,7 +240,7 @@ impl ChatView {
         let next_is_same_turn = next_item.is_some_and(|next| next.turn_id == item.turn_id);
         let next_is_tool = next_is_same_turn
             && next_item.is_some_and(|next| {
-                matches!(next.kind, BlockKind::ToolCall | BlockKind::ToolGroup)
+                matches!(next.kind(), BlockKind::ToolCall | BlockKind::ToolGroup)
             });
         let followed_by_permission = next_item.is_none()
             && self.queue.pending_permission.is_some()
@@ -250,7 +251,7 @@ impl ChatView {
         let bottom_pad = if item.is_last_in_turn && !followed_by_permission {
             px(16.)
         } else {
-            match item.kind {
+            match item_kind {
                 BlockKind::ToolCall | BlockKind::ToolGroup => {
                     if next_is_tool {
                         px(2.)
@@ -265,7 +266,7 @@ impl ChatView {
             }
         };
 
-        let body: AnyElement = match item.kind {
+        let body: AnyElement = match item_kind {
             BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
                 self.render_text_block(idx, item, resolved_sel, cx)
             }
@@ -305,7 +306,7 @@ impl ChatView {
         let has_user_checkpoint = item.author == AuthorRole::User
             && self.turn_diff.backend.is_some()
             && self.model.checkpoint_for_turn(item.turn_id).is_some();
-        let max_content_width = match item.kind {
+        let max_content_width = match item_kind {
             BlockKind::ToolCall
             | BlockKind::ToolGroup
             | BlockKind::Code
@@ -389,13 +390,14 @@ impl ChatView {
         base_color: Hsla,
         bold_color: Hsla,
     ) -> CachedTextRender {
+        let markdown = item.markdown();
         let mut cache = self.render_cache.text.borrow_mut();
         if let Some(entry) = cache.get(&item.id)
             && entry.is_heading == is_heading
             && entry.allow_incomplete_links == allow_incomplete_links
             && entry.base_color == base_color
             && entry.bold_color == bold_color
-            && entry.source == item.markdown
+            && entry.source == markdown
         {
             return (
                 entry.plain.clone(),
@@ -407,7 +409,7 @@ impl ChatView {
             cache.clear();
         }
         let (plain_str, highlights, links) = parse_markdown_inline_with_links_streaming_themed(
-            &item.markdown,
+            markdown,
             base_color,
             bold_color,
             self.theme.info,
@@ -419,7 +421,7 @@ impl ChatView {
         cache.insert(
             item.id,
             CachedTextBlock {
-                source: item.markdown.clone(),
+                source: markdown.to_string(),
                 is_heading,
                 allow_incomplete_links,
                 base_color,
@@ -440,10 +442,13 @@ impl ChatView {
         SharedString,
         Vec<(std::ops::Range<usize>, HighlightStyle)>,
     ) {
+        let Some(code_blk) = item.as_code() else {
+            return ("".into(), "".into(), Vec::new());
+        };
         let mut cache = self.render_cache.code.borrow_mut();
         if let Some(entry) = cache.get(&item.id)
-            && entry.code_lang == item.code_lang
-            && entry.raw_text.as_ref() == item.raw_text
+            && entry.code_lang == code_blk.lang.as_ref()
+            && entry.raw_text.as_ref() == code_blk.code.as_ref()
         {
             return (
                 entry.raw_text.clone(),
@@ -454,14 +459,14 @@ impl ChatView {
         if cache.len() > self.model.items.len() + 64 {
             cache.clear();
         }
-        let raw_text: SharedString = item.raw_text.clone().into();
-        let lang_upper: SharedString = item.code_lang.to_uppercase().into();
-        let highlights = highlight_code_block(&item.raw_text, &item.code_lang, &self.theme);
+        let raw_text: SharedString = code_blk.code.to_string().into();
+        let lang_upper: SharedString = code_blk.lang.to_uppercase().into();
+        let highlights = highlight_code_block(&code_blk.code, &code_blk.lang, &self.theme);
         cache.insert(
             item.id,
             CachedCodeBlock {
                 raw_text: raw_text.clone(),
-                code_lang: item.code_lang.clone(),
+                code_lang: code_blk.lang.to_string(),
                 lang_upper: lang_upper.clone(),
                 highlights: highlights.clone(),
             },
@@ -474,6 +479,7 @@ impl ChatView {
         item: &ChatBlockItem,
         allow_incomplete_links: bool,
     ) -> Option<Rc<CachedTableBlock>> {
+        let markdown = item.markdown();
         let header_color = self.theme.fg;
         let body_color = self.theme.text;
         let bold_color = self.theme.fg;
@@ -484,14 +490,14 @@ impl ChatView {
                 && entry.header_color == header_color
                 && entry.body_color == body_color
                 && entry.bold_color == bold_color
-                && entry.source == item.markdown
+                && entry.source == markdown
             {
                 return Some(entry.clone());
             }
         }
 
         let layout = build_table_layout(
-            &item.markdown,
+            markdown,
             header_color,
             body_color,
             bold_color,
@@ -514,7 +520,7 @@ impl ChatView {
         };
 
         let cached = Rc::new(CachedTableBlock {
-            source: item.markdown.clone(),
+            source: markdown.to_string(),
             allow_incomplete_links,
             header_color,
             body_color,
@@ -631,7 +637,7 @@ impl ChatView {
         resolved_sel: Option<ResolvedSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_heading = item.kind == BlockKind::Heading;
+        let is_heading = item.kind() == BlockKind::Heading;
         let (text_size, line_h, weight, base_color) = if is_heading {
             (px(15.5), px(22.), FontWeight::SEMIBOLD, self.theme.fg)
         } else {
@@ -668,7 +674,7 @@ impl ChatView {
     ) -> AnyElement {
         let t = &self.theme;
         let (content, extra_quote_ranges) =
-            if let Some(focused) = extract_focused_quote(&item.raw_text) {
+            if let Some(focused) = extract_focused_quote(item.raw_text()) {
                 let text: SharedString = focused.context_text.into();
                 let mut hl = Vec::new();
                 let mut quotes = Vec::new();

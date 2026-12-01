@@ -159,8 +159,8 @@ impl ChatView {
             .model
             .items
             .iter()
-            .find(|b| b.turn_id == turn_id && b.kind == BlockKind::EditedFiles)
-            .and_then(|b| b.edited_files.as_ref())
+            .find(|b| b.turn_id == turn_id && b.kind() == BlockKind::EditedFiles)
+            .and_then(|b| b.as_edited_files())
         {
             if summary.raw_diff.as_deref().is_some_and(|s| !s.is_empty())
                 || !summary.fallback_diffs.is_empty()
@@ -196,8 +196,8 @@ impl ChatView {
             .model
             .items
             .iter()
-            .find(|b| b.id == item_id && b.kind == BlockKind::EditedFiles)
-            .and_then(|b| b.edited_files.as_ref().map(|s| (b.turn_id, s)))
+            .find(|b| b.id == item_id && b.kind() == BlockKind::EditedFiles)
+            .and_then(|b| b.as_edited_files().map(|s| (b.turn_id, s)))
         else {
             return;
         };
@@ -259,8 +259,8 @@ impl ChatView {
             .model
             .items
             .iter()
-            .find(|b| b.id == item_id && b.kind == BlockKind::EditedFiles)
-            .and_then(|b| b.edited_files.clone())
+            .find(|b| b.id == item_id && b.kind() == BlockKind::EditedFiles)
+            .and_then(|b| b.as_edited_files().cloned())
         else {
             return;
         };

@@ -1,6 +1,12 @@
 use super::*;
 
 #[test]
+fn chat_block_item_fits_in_single_cache_line() {
+    assert_eq!(std::mem::size_of::<ChatBlockItem>(), 64);
+    assert!(std::mem::size_of::<ChatBlockItem>() <= 64);
+}
+
+#[test]
 fn default_model_has_no_mock_state() {
     let model = ChatSessionModel::default();
     assert_eq!(model.items.len(), 0);
@@ -18,7 +24,7 @@ fn groups_nine_shell_calls_and_collapses_cleanly() {
     let group_idx = model
         .items
         .iter()
-        .position(|b| b.kind == BlockKind::ToolGroup && b.tool_title == "worked (9 shells)")
+        .position(|b| b.kind() == BlockKind::ToolGroup && b.tool_title() == "worked (9 shells)")
         .expect("worked (9 shells) group should exist");
     assert!(model.items[group_idx].is_first_in_turn);
     assert!(!model.items[group_idx].expanded);
@@ -47,7 +53,7 @@ fn handles_1000_tool_calls_and_binary_search_turn_bounds() {
     let big_group_ix = model
         .items
         .iter()
-        .rposition(|b| b.kind == BlockKind::ToolGroup)
+        .rposition(|b| b.kind() == BlockKind::ToolGroup)
         .expect("expected 1000-tool group");
     let tid = model.items[big_group_ix].turn_id;
     assert_eq!(model.turn_first_index(tid), Some(big_group_ix));
@@ -104,7 +110,7 @@ fn streaming_chunks_replace_loading_placeholder_without_duplicating() {
         .items
         .iter()
         .filter(|b| b.author == AuthorRole::Agent)
-        .map(|b| b.raw_text.as_str())
+        .map(ChatBlockItem::raw_text)
         .collect();
 
     assert_eq!(
@@ -134,6 +140,7 @@ fn extract_search_snippet_matches_content_not_json_keys() {
     let json = model.serialize_items();
 
     assert_eq!(extract_search_snippet(&json, "markdown"), None);
+    assert_eq!(extract_search_snippet(&json, "items"), None);
     let snip = extract_search_snippet(&json, "мультибуффера").expect("should match cyrillic");
     assert!(snip.contains("мультибуффера"));
 }
@@ -160,7 +167,7 @@ fn tool_group_active_tracks_streaming_and_completion() {
     let gid = model
         .items
         .iter()
-        .find(|b| b.kind == BlockKind::ToolGroup)
+        .find(|b| b.kind() == BlockKind::ToolGroup)
         .expect("tool group exists")
         .group_id;
     assert!(model.is_tool_group_active(gid));
@@ -216,10 +223,10 @@ fn tool_group_title_pluralizes_categories_by_count() {
     let group_title = model
         .items
         .iter()
-        .find(|b| b.kind == BlockKind::ToolGroup)
+        .find(|b| b.kind() == BlockKind::ToolGroup)
         .expect("singular group")
-        .tool_title
-        .clone();
+        .tool_title()
+        .to_string();
     assert_eq!(
         group_title,
         "worked (1 read, 1 shell, 1 edit, 1 search, 1 think, 1 fetch, 1 tool)"
@@ -236,10 +243,10 @@ fn tool_group_title_pluralizes_categories_by_count() {
     let group_title = model
         .items
         .iter()
-        .find(|b| b.kind == BlockKind::ToolGroup)
+        .find(|b| b.kind() == BlockKind::ToolGroup)
         .expect("plural group")
-        .tool_title
-        .clone();
+        .tool_title()
+        .to_string();
     assert_eq!(
         group_title,
         "worked (2 reads, 2 shells, 2 edits, 2 searches, 2 thinks, 2 fetches, 2 tools)"
@@ -271,10 +278,10 @@ fn thought_chunks_group_inside_worked_and_stream_across_expand_collapse() {
     let group_idx = model
         .items
         .iter()
-        .position(|b| b.kind == BlockKind::ToolGroup)
+        .position(|b| b.kind() == BlockKind::ToolGroup)
         .expect("tool group created for thought");
     let gid = model.items[group_idx].group_id;
-    assert_eq!(model.items[group_idx].tool_title, "worked (1 think)");
+    assert_eq!(model.items[group_idx].tool_title(), "worked (1 think)");
     assert!(model.is_tool_group_active(gid));
 
     // Expand group while thought is still streaming, then stream more chunks.
@@ -290,15 +297,18 @@ fn thought_chunks_group_inside_worked_and_stream_across_expand_collapse() {
     ));
 
     let think_idx = group_idx + 1;
-    assert_eq!(model.items[think_idx].kind, BlockKind::ToolCall);
-    assert_eq!(model.items[think_idx].code_lang, "Think");
+    assert_eq!(model.items[think_idx].kind(), BlockKind::ToolCall);
     assert_eq!(model.items[think_idx].group_id, gid);
-    assert_eq!(model.items[think_idx].tool_title, "Inspecting");
+    let think = model.items[think_idx]
+        .as_tool_call()
+        .expect("think tool call");
+    assert_eq!(think.badge, ToolBadge::Think);
+    assert_eq!(think.title.as_ref(), "Inspecting");
     assert_eq!(
-        model.items[think_idx].tool_detail,
+        think.detail.as_ref(),
         "**Inspecting**\nChecking src/model.rs next."
     );
-    assert_eq!(model.items[think_idx].tool_status, "in_progress");
+    assert_eq!(think.status, ToolStatus::InProgress);
 
     // Subsequent ToolCall finishes the active thought and joins the same group.
     model.apply_acp_notification(SessionNotification::new(
@@ -309,9 +319,15 @@ fn thought_chunks_group_inside_worked_and_stream_across_expand_collapse() {
                 .status(ToolCallStatus::Completed),
         ),
     ));
-    assert_eq!(model.items[think_idx].tool_status, "completed");
     assert_eq!(
-        model.items[group_idx].tool_title,
+        model.items[think_idx]
+            .as_tool_call()
+            .expect("think tool call")
+            .status,
+        ToolStatus::Completed
+    );
+    assert_eq!(
+        model.items[group_idx].tool_title(),
         "worked (1 think, 1 search)"
     );
     assert!(model.turn_has_tool_calls(turn_id));
@@ -361,15 +377,17 @@ fn serialize_and_restore_preserves_image_blocks() {
     let img_block = restored
         .items
         .iter()
-        .find(|b| b.kind == BlockKind::Image)
-        .expect("restored image block");
+        .find(|b| b.kind() == BlockKind::Image)
+        .expect("restored image block")
+        .as_image()
+        .expect("image payload");
     assert!(
         img_block.image.is_some(),
         "gpui image should be decoded on restore"
     );
-    assert_eq!(img_block.image_size, Some((4, 2)));
+    assert_eq!(img_block.size, Some((4, 2)));
     assert_eq!(
-        img_block.image_data.as_ref().map(|d| d.mime_type.as_str()),
+        img_block.data.as_ref().map(|d| d.mime_type.as_str()),
         Some("image/png")
     );
 }
@@ -448,7 +466,7 @@ fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed
     let img_count = model
         .items
         .iter()
-        .filter(|b| b.kind == BlockKind::Image && b.image.is_some())
+        .filter(|b| b.as_image().is_some_and(|img| img.image.is_some()))
         .count();
     assert_eq!(img_count, 2, "both omitted user images should be restored");
 
@@ -478,7 +496,7 @@ fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed
     let img_count_after_replayed = model
         .items
         .iter()
-        .filter(|b| b.kind == BlockKind::Image && b.image.is_some())
+        .filter(|b| b.as_image().is_some_and(|img| img.image.is_some()))
         .count();
     assert_eq!(img_count_after_replayed, 2);
 }
@@ -519,11 +537,11 @@ fn edited_files_stays_pinned_at_end_of_turn_and_roundtrips_json_and_replay() {
         .filter(|b| b.turn_id == agent_turn_id)
         .collect();
     assert_eq!(turn_blocks.len(), 2);
-    assert_eq!(turn_blocks[0].kind, BlockKind::Text);
+    assert_eq!(turn_blocks[0].kind(), BlockKind::Text);
     assert!(!turn_blocks[0].is_last_in_turn);
-    assert_eq!(turn_blocks[1].kind, BlockKind::EditedFiles);
+    assert_eq!(turn_blocks[1].kind(), BlockKind::EditedFiles);
     assert!(turn_blocks[1].is_last_in_turn);
-    assert_eq!(turn_blocks[1].edited_files.as_ref(), Some(&summary));
+    assert_eq!(turn_blocks[1].as_edited_files(), Some(&summary));
 
     // JSON serialize / restore roundtrip preserves edited_files summary.
     let json = model.serialize_items();
@@ -532,9 +550,9 @@ fn edited_files_stays_pinned_at_end_of_turn_and_roundtrips_json_and_replay() {
     let restored_card = restored
         .items
         .iter()
-        .find(|b| b.kind == BlockKind::EditedFiles)
+        .find(|b| b.kind() == BlockKind::EditedFiles)
         .expect("restored card");
-    assert_eq!(restored_card.edited_files.as_ref(), Some(&summary));
+    assert_eq!(restored_card.as_edited_files(), Some(&summary));
 
     // ACP replay snapshot / restore preserves card at end of matching assistant turn.
     let snap = model.edited_files_snapshot();
@@ -556,9 +574,9 @@ fn edited_files_stays_pinned_at_end_of_turn_and_roundtrips_json_and_replay() {
     let replayed_card = model
         .items
         .iter()
-        .find(|b| b.kind == BlockKind::EditedFiles)
+        .find(|b| b.kind() == BlockKind::EditedFiles)
         .expect("replayed card");
-    assert_eq!(replayed_card.edited_files.as_ref(), Some(&summary));
+    assert_eq!(replayed_card.as_edited_files(), Some(&summary));
     assert!(replayed_card.is_last_in_turn);
 }
 
@@ -632,17 +650,17 @@ fn streaming_agent_chunks_transition_cleanly_to_table_block() {
     }
 
     assert_eq!(model.items.len(), 2);
-    assert_eq!(model.items[0].kind, BlockKind::Text);
-    assert_eq!(model.items[0].raw_text, "Summary:");
-    assert_eq!(model.items[1].kind, BlockKind::Table);
-    assert_eq!(model.items[1].raw_text, "Name\tValue\nalpha\t1\nbeta\t2");
+    assert_eq!(model.items[0].kind(), BlockKind::Text);
+    assert_eq!(model.items[0].raw_text(), "Summary:");
+    assert_eq!(model.items[1].kind(), BlockKind::Table);
+    assert_eq!(model.items[1].raw_text(), "Name\tValue\nalpha\t1\nbeta\t2");
 
     let json = model.serialize_items();
     let mut restored = ChatSessionModel::default();
     let _ = restored.restore_items(&json);
     assert_eq!(restored.items.len(), 2);
-    assert_eq!(restored.items[1].kind, BlockKind::Table);
-    assert_eq!(restored.items[1].markdown, model.items[1].markdown);
+    assert_eq!(restored.items[1].kind(), BlockKind::Table);
+    assert_eq!(restored.items[1].markdown(), model.items[1].markdown());
 }
 
 #[test]
@@ -675,66 +693,36 @@ fn acp_replay_and_restore_strip_injected_system_instructions() {
     ));
 
     assert_eq!(model.items.len(), 2);
-    assert_eq!(model.items[0].markdown, "ку ты кто");
-    assert_eq!(model.items[1].markdown, "второй вопрос");
+    assert_eq!(model.items[0].markdown(), "ку ты кто");
+    assert_eq!(model.items[1].markdown(), "второй вопрос");
 
     // Legacy persisted items containing `<system-instructions>` are also cleaned on restore.
     let legacy_json = serde_json::to_string(&vec![
-        ChatBlockItem {
-            id: 1,
-            kind: BlockKind::Text,
-            turn_id: 1,
-            group_id: 0,
-            author: AuthorRole::User,
-            is_first_in_turn: true,
-            is_last_in_turn: false,
-            markdown: "<system-instructions> Old prompt </system-instructions>".to_string(),
-            raw_text: "<system-instructions> Old prompt </system-instructions>".to_string(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        },
-        ChatBlockItem {
-            id: 2,
-            kind: BlockKind::Text,
-            turn_id: 1,
-            group_id: 0,
-            author: AuthorRole::User,
-            is_first_in_turn: false,
-            is_last_in_turn: true,
-            markdown: "real message".to_string(),
-            raw_text: "real message".to_string(),
-            code_lang: String::new(),
-            tool_id: String::new(),
-            tool_title: String::new(),
-            tool_status: String::new(),
-            tool_detail: String::new(),
-            tool_diffs: Vec::new(),
-            plan_lines: Vec::new(),
-            image: None,
-            image_size: None,
-            image_data: None,
-            edited_files: None,
-            checkpoint: None,
-            expanded: false,
-        },
+        ChatBlockItem::text(
+            1,
+            1,
+            AuthorRole::User,
+            TextKind::Paragraph,
+            "<system-instructions> Old prompt </system-instructions>",
+            None,
+        )
+        .with_turn_bounds(true, false),
+        ChatBlockItem::text(
+            2,
+            1,
+            AuthorRole::User,
+            TextKind::Paragraph,
+            "real message",
+            None,
+        )
+        .with_turn_bounds(false, true),
     ])
     .expect("serialize legacy");
 
     let mut restored = ChatSessionModel::default();
     let _ = restored.restore_items(&legacy_json);
     assert_eq!(restored.items.len(), 1);
-    assert_eq!(restored.items[0].markdown, "real message");
+    assert_eq!(restored.items[0].markdown(), "real message");
     assert!(restored.items[0].is_first_in_turn);
     assert!(restored.items[0].is_last_in_turn);
 

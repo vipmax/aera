@@ -184,20 +184,20 @@ impl ChatView {
                                 let occ = self.model.items[..idx]
                                     .iter()
                                     .filter(|b| {
-                                        b.kind == item.kind
+                                        b.kind() == item.kind()
                                             && b.author == item.author
-                                            && b.raw_text == item.raw_text
-                                            && b.tool_id == item.tool_id
-                                            && b.tool_title == item.tool_title
+                                            && b.raw_text() == item.raw_text()
+                                            && b.tool_id() == item.tool_id()
+                                            && b.tool_title() == item.tool_title()
                                     })
                                     .count();
                                 Some((
                                     d.id,
-                                    item.kind.clone(),
-                                    item.author.clone(),
-                                    item.raw_text.clone(),
-                                    item.tool_id.clone(),
-                                    item.tool_title.clone(),
+                                    item.kind(),
+                                    item.author,
+                                    item.raw_text().to_string(),
+                                    item.tool_id().to_string(),
+                                    item.tool_title().to_string(),
                                     occ,
                                 ))
                             })
@@ -233,14 +233,14 @@ impl ChatView {
                                     self.model
                                         .items
                                         .iter()
-                                        .find(|b| b.kind == kind && b.tool_id == tool_id)
+                                        .find(|b| b.kind() == kind && b.tool_id() == tool_id)
                                 }
                                 .or_else(|| {
                                     let mut matches = self.model.items.iter().filter(|b| {
-                                        b.kind == kind
+                                        b.kind() == kind
                                             && b.author == author
-                                            && b.raw_text == raw_text
-                                            && b.tool_title == tool_title
+                                            && b.raw_text() == raw_text
+                                            && b.tool_title() == tool_title
                                     });
                                     matches.clone().nth(occ).or_else(|| matches.next())
                                 });

@@ -636,15 +636,16 @@ impl ChatView {
         snap_threshold: f32,
         cx: &mut Context<Self>,
     ) {
-        let Some(item) = self
+        let Some(img) = self
             .model
             .items
             .iter()
-            .find(|b| b.id == item_id && b.kind == BlockKind::Image)
+            .find(|b| b.id == item_id && b.kind() == BlockKind::Image)
+            .and_then(|b| b.as_image())
         else {
             return;
         };
-        let (nat_w, nat_h) = item.image_size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
+        let (nat_w, nat_h) = img.size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
         let (base_w, base_h) = fit_inline_image_size(nat_w, nat_h);
         let avail_w = self.inline_image_avail_width();
         let cur = self.inline_image_zoom(item_id);

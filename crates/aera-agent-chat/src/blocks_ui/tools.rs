@@ -9,7 +9,7 @@ impl ChatView {
     ) -> AnyElement {
         let expanded = item.expanded;
         let is_active = self.model.is_tool_group_active(item.group_id);
-        let display_title = tool_group_display_title(&item.tool_title, is_active);
+        let display_title = tool_group_display_title(item.tool_title(), is_active);
         let header_content = div()
             .flex_1()
             .min_w_0()
@@ -69,31 +69,32 @@ impl ChatView {
         item: &ChatBlockItem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(tool) = item.as_tool_call() else {
+            return div().into_any_element();
+        };
         let t = &self.theme;
         let expanded = item.expanded;
         let indented = item.group_id > 0;
-        let (badge_bg, badge_fg) = match item.code_lang.as_str() {
-            "Read" => (t.success_bg, t.success),
-            "Search" => (t.info_bg, t.info),
-            "Edit" => (t.accent_tint_bg, t.accent),
-            "Think" => (t.control, t.muted),
+        let (badge_bg, badge_fg) = match tool.badge {
+            ToolBadge::Read => (t.success_bg, t.success),
+            ToolBadge::Search => (t.info_bg, t.info),
+            ToolBadge::Edit => (t.accent_tint_bg, t.accent),
+            ToolBadge::Think => (t.control, t.muted),
             _ => (t.purple_bg, t.purple),
         };
         let hover_bg = t.hover;
-        let pill_icon_svg = tool_pill_icon_svg(&item.code_lang);
-        let has_diffs = !item.tool_diffs.is_empty();
-        let has_body = has_diffs || !item.tool_detail.is_empty();
-        let (added_lines, deleted_lines) = item
-            .tool_diffs
-            .iter()
-            .fold((0usize, 0usize), |(a, d), diff| {
+        let pill_icon_svg = tool_pill_icon_svg(tool.badge);
+        let has_diffs = !tool.diffs.is_empty();
+        let has_body = has_diffs || !tool.detail.is_empty();
+        let (added_lines, deleted_lines) =
+            tool.diffs.iter().fold((0usize, 0usize), |(a, d), diff| {
                 (a + diff.added_lines, d + diff.deleted_lines)
             });
-        let header_title = single_line_header(&if has_diffs {
-            diff_header_label(&item.tool_diffs, &item.tool_title)
+        let header_title = if has_diffs {
+            single_line_header(&diff_header_label(&tool.diffs, &tool.title))
         } else {
-            item.tool_title.clone()
-        });
+            single_line_header(&tool.title)
+        };
 
         div()
             .id(("tc", item.id))
@@ -148,7 +149,7 @@ impl ChatView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(badge_fg)
                                             .truncate()
-                                            .child(item.code_lang.clone()),
+                                            .child(tool.badge.as_str()),
                                     ),
                             )
                             .child(
@@ -169,7 +170,7 @@ impl ChatView {
                                     .items_center()
                                     .gap(px(8.))
                                     .when(added_lines > 0 || deleted_lines > 0, |d| {
-                                        let diffs_for_review = item.tool_diffs.clone();
+                                        let diffs_for_review = tool.diffs.clone();
                                         let tool_turn_id = item.turn_id;
                                         d.child(
                                             div()
@@ -233,8 +234,8 @@ impl ChatView {
                             ),
                     )
                     .when(expanded && has_body, |d| {
-                        if item.code_lang == "Think" && !has_diffs {
-                            d.child(self.render_thought_detail(&item.tool_detail))
+                        if tool.badge == ToolBadge::Think && !has_diffs {
+                            d.child(self.render_thought_detail(&tool.detail))
                         } else {
                             d.child(self.render_tool_multibuffer(item, cx))
                         }
@@ -261,13 +262,16 @@ impl ChatView {
         item: &ChatBlockItem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(thought) = item.as_thought() else {
+            return div().into_any_element();
+        };
         let t = &self.theme;
         let expanded = item.expanded;
-        let has_body = !item.tool_detail.is_empty();
-        let header_title = if item.tool_title == "Thought Process" && has_body {
-            single_line_header(&item.tool_detail)
+        let has_body = !thought.detail.is_empty();
+        let header_title = if thought.title.as_ref() == "Thought Process" && has_body {
+            single_line_header(&thought.detail)
         } else {
-            single_line_header(&item.tool_title)
+            single_line_header(&thought.title)
         };
         div()
             .w_full()
@@ -334,7 +338,7 @@ impl ChatView {
                     .when(has_body, |d| d.child(self.render_chevron(expanded))),
             )
             .when(expanded && has_body, |d| {
-                d.child(self.render_thought_detail(&item.tool_detail))
+                d.child(self.render_thought_detail(&thought.detail))
             })
             .into_any_element()
     }
@@ -344,7 +348,7 @@ impl ChatView {
         item: &ChatBlockItem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(summary) = item.edited_files.as_ref() else {
+        let Some(summary) = item.as_edited_files() else {
             return div().into_any_element();
         };
         let t = &self.theme;
@@ -664,12 +668,12 @@ pub(super) fn tool_group_display_title(tool_title: &str, is_active: bool) -> Str
     tool_title.to_string()
 }
 
-pub(super) fn tool_pill_icon_svg(kind: &str) -> &'static [u8] {
-    match kind {
-        "Read" => READ_PILL_ICON_SVG,
-        "Search" => SEARCH_PILL_ICON_SVG,
-        "Edit" => EDIT_PILL_ICON_SVG,
-        "Think" => THINK_PILL_ICON_SVG,
+pub(super) fn tool_pill_icon_svg(badge: ToolBadge) -> &'static [u8] {
+    match badge {
+        ToolBadge::Read => READ_PILL_ICON_SVG,
+        ToolBadge::Search => SEARCH_PILL_ICON_SVG,
+        ToolBadge::Edit => EDIT_PILL_ICON_SVG,
+        ToolBadge::Think => THINK_PILL_ICON_SVG,
         _ => RUN_PILL_ICON_SVG,
     }
 }
@@ -680,11 +684,14 @@ impl ChatView {
         item: &ChatBlockItem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(image) = &item.image else {
+        let Some(img_blk) = item.as_image() else {
+            return div().into_any_element();
+        };
+        let Some(image) = &img_blk.image else {
             return div().into_any_element();
         };
         let item_id = item.id;
-        let (w, h) = item.image_size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
+        let (w, h) = img_blk.size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
         let (base_w, base_h) = fit_inline_image_size(w, h);
         let avail_w = self.inline_image_avail_width();
         let (min_z, max_z) = compute_inline_zoom_bounds(base_w, base_h, w, h, avail_w);
@@ -694,7 +701,7 @@ impl ChatView {
         let can_zoom_in = zoom < max_z - 0.01;
         let show_pill = self.inline_image_zoom_pill_visible(item_id);
         let click_img = image.clone();
-        let (raw_w, raw_h) = item.image_size.unwrap_or((0, 0));
+        let (raw_w, raw_h) = img_blk.size.unwrap_or((0, 0));
         let title = match item.author {
             AuthorRole::User => "User image",
             AuthorRole::Agent => "Agent image",
@@ -768,8 +775,11 @@ impl ChatView {
     }
 
     pub(super) fn render_plan_block(&self, item: &ChatBlockItem) -> AnyElement {
+        let Some(plan) = item.as_plan() else {
+            return div().into_any_element();
+        };
         let t = &self.theme;
-        let done = item.tool_status == "completed";
+        let done = plan.status == ToolStatus::Completed;
         div()
             .w_full()
             .min_w_0()
@@ -800,7 +810,7 @@ impl ChatView {
                             .child(if done { "Done" } else { "Running" }),
                     ),
             )
-            .children(item.plan_lines.iter().map(|line| {
+            .children(plan.lines.iter().map(|line| {
                 let color = if line.done {
                     t.success
                 } else if line.in_progress {
@@ -828,12 +838,15 @@ impl ChatView {
     }
 
     fn render_tool_multibuffer(&self, item: &ChatBlockItem, cx: &mut Context<Self>) -> AnyElement {
-        let has_diffs = !item.tool_diffs.is_empty();
+        let Some(tool) = item.as_tool_call() else {
+            return div().into_any_element();
+        };
+        let has_diffs = !tool.diffs.is_empty();
         let detail = if has_diffs {
             String::new()
-        } else if item.code_lang == "Run" && !item.tool_title.trim().is_empty() {
-            let cmd = item.tool_title.trim();
-            let body = item.tool_detail.trim();
+        } else if tool.badge == ToolBadge::Run && !tool.title.trim().is_empty() {
+            let cmd = tool.title.trim();
+            let body = tool.detail.trim();
             let prefixed_cmd = format!("$ {cmd}");
             if body.is_empty() || body == cmd || body == prefixed_cmd {
                 prefixed_cmd
@@ -848,10 +861,10 @@ impl ChatView {
                 format!("{prefixed_cmd}\n{body}")
             }
         } else {
-            item.tool_detail.clone()
+            tool.detail.to_string()
         };
         let cache_key_len = if has_diffs {
-            item.tool_diffs
+            tool.diffs
                 .iter()
                 .map(|d| {
                     d.path.len() + d.old_text.as_deref().map_or(0, str::len) + d.new_text.len()
@@ -861,14 +874,14 @@ impl ChatView {
         } else {
             detail.len()
         };
-        let file_label = extract_file_label(&item.tool_title, &item.code_lang);
+        let file_label = extract_file_label(&tool.title, tool.badge);
 
         let mut cache = self.render_cache.tool_multibuffers.borrow_mut();
         let (view, total_display_lines, inline_quote_lines) =
             if let Some((cached_len, entity)) = cache.get_mut(&item.id) {
                 if *cached_len != cache_key_len {
                     let dm = if has_diffs {
-                        build_tool_diff_display_map(&item.tool_diffs)
+                        build_tool_diff_display_map(&tool.diffs)
                     } else {
                         build_tool_display_map(&file_label, &detail)
                     };
@@ -881,7 +894,7 @@ impl ChatView {
                 (entity.clone(), lines, iq_lines)
             } else {
                 let dm = if has_diffs {
-                    build_tool_diff_display_map(&item.tool_diffs)
+                    build_tool_diff_display_map(&tool.diffs)
                 } else {
                     build_tool_display_map(&file_label, &detail)
                 };
@@ -1104,8 +1117,8 @@ pub fn build_review_display_map(
     )
 }
 
-pub(super) fn extract_file_label(tool_title: &str, code_lang: &str) -> String {
-    if code_lang == "Think" {
+pub(super) fn extract_file_label(tool_title: &str, badge: ToolBadge) -> String {
+    if badge == ToolBadge::Think {
         return "thought.txt".to_string();
     }
     let trimmed = tool_title.trim();
@@ -1117,7 +1130,7 @@ pub(super) fn extract_file_label(tool_title: &str, code_lang: &str) -> String {
     }
     if !trimmed.is_empty() {
         trimmed.to_string()
-    } else if code_lang == "Run" {
+    } else if badge == ToolBadge::Run {
         "output.sh".to_string()
     } else {
         "output.txt".to_string()

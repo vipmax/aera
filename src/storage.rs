@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use aera_agent_chat::{
-    BlockKind, ChatBlockItem, SavedAgentSession, decode_base64, encode_base64,
+    ChatBlockItem, PersistedChatSession, SavedAgentSession, decode_base64, encode_base64,
     extract_search_snippet,
 };
 use flate2::Compression;
@@ -806,37 +806,13 @@ fn decode_session_json(items_json: String, data_type: &str, data: Option<&[u8]>)
 fn extract_items_search_text(items: &[ChatBlockItem]) -> String {
     let mut out = String::new();
     for item in items {
-        if item.kind == BlockKind::Loading {
-            continue;
-        }
-        for part in [
-            item.markdown.as_str(),
-            item.raw_text.as_str(),
-            item.tool_title.as_str(),
-        ] {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(trimmed);
-            }
-        }
-        for plan in &item.plan_lines {
-            let trimmed = plan.text.trim();
-            if !trimmed.is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(trimmed);
-            }
-        }
+        item.append_search_text(&mut out);
     }
     out
 }
 
 fn prepare_session_payload(items_json: &str) -> Result<PreparedSessionPayload> {
-    let Ok(mut items) = serde_json::from_str::<Vec<ChatBlockItem>>(items_json) else {
+    let Some(mut session) = PersistedChatSession::from_json(items_json) else {
         return Ok(PreparedSessionPayload {
             compressed_json: compress_gzip(items_json.as_bytes())?,
             search_text: items_json.to_string(),
@@ -845,14 +821,16 @@ fn prepare_session_payload(items_json: &str) -> Result<PreparedSessionPayload> {
         });
     };
 
-    let search_text = extract_items_search_text(&items);
+    let search_text = extract_items_search_text(&session.items);
     let mut seen_blobs = HashSet::new();
     let mut seen_refs = HashSet::new();
     let mut images = Vec::new();
     let mut image_refs = Vec::new();
 
-    for item in &mut items {
-        if let Some(ref mut persisted) = item.image_data {
+    for item in &mut session.items {
+        if let Some(img) = item.as_image_mut()
+            && let Some(ref mut persisted) = img.data
+        {
             if !persisted.data.is_empty()
                 && let Some(raw_bytes) = decode_base64(&persisted.data)
                 && !raw_bytes.is_empty()
@@ -874,7 +852,7 @@ fn prepare_session_payload(items_json: &str) -> Result<PreparedSessionPayload> {
         }
     }
 
-    let compact_json = serde_json::to_string(&items)
+    let compact_json = serde_json::to_string(&session)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     let compressed_json = compress_gzip(compact_json.as_bytes())?;
 
@@ -890,15 +868,16 @@ fn rehydrate_session_images(conn: &Connection, json: String) -> Result<String> {
     if !json.contains("\"hash\"") {
         return Ok(json);
     }
-    let Ok(mut items) = serde_json::from_str::<Vec<ChatBlockItem>>(&json) else {
+    let Some(mut session) = PersistedChatSession::from_json(&json) else {
         return Ok(json);
     };
     let mut cache: HashMap<String, Option<String>> = HashMap::new();
     let mut modified = false;
     let mut stmt = conn.prepare_cached("SELECT data FROM agent_session_images WHERE hash = ?1")?;
 
-    for item in &mut items {
-        if let Some(ref mut persisted) = item.image_data
+    for item in &mut session.items {
+        if let Some(img) = item.as_image_mut()
+            && let Some(ref mut persisted) = img.data
             && persisted.data.is_empty()
             && let Some(ref hash) = persisted.hash
         {
@@ -923,7 +902,7 @@ fn rehydrate_session_images(conn: &Connection, json: String) -> Result<String> {
     }
 
     if modified {
-        serde_json::to_string(&items)
+        serde_json::to_string(&session)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
     } else {
         Ok(json)
@@ -967,8 +946,8 @@ struct StoredPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aera_agent_chat::PersistedImage;
     use aera_agent_chat::model::AuthorRole;
+    use aera_agent_chat::{BlockKind, ImageBlock, PersistedImage, TextKind};
 
     #[test]
     fn empty_database_returns_none() {
@@ -1125,7 +1104,7 @@ mod tests {
         assert_eq!(all, vec![s2_meta, s1_meta]);
         assert_eq!(
             db.load_agent_session_items("sess-1").expect("load items"),
-            Some("[]".to_string())
+            Some(r#"{"items":[]}"#.to_string())
         );
 
         db.delete_agent_session("sess-2").expect("delete s2");
@@ -1136,26 +1115,21 @@ mod tests {
     #[test]
     fn searches_agent_session_snippets_in_sqlite() {
         let mut db = Database::open_in_memory().expect("in-memory db");
-        let items = serde_json::json!([{
-            "id": 1,
-            "kind": "Text",
-            "turn_id": 1,
-            "group_id": 0,
-            "author": "Agent",
-            "is_first_in_turn": true,
-            "is_last_in_turn": true,
-            "markdown": "Привет, проверяем поиск по кириллице и multibuffer",
-            "raw_text": "",
-            "code_lang": "",
-            "tool_id": "",
-            "tool_title": "",
-            "tool_status": "",
-            "tool_detail": "",
-            "plan_lines": [],
-            "image_size": null,
-            "expanded": false
-        }])
-        .to_string();
+        let items = serde_json::to_string(&PersistedChatSession {
+            items: vec![
+                ChatBlockItem::text(
+                    1,
+                    1,
+                    AuthorRole::Agent,
+                    TextKind::Paragraph,
+                    "Привет, проверяем поиск по кириллице и multibuffer",
+                    None,
+                )
+                .with_turn_bounds(true, true),
+            ],
+            checkpoints: HashMap::new(),
+        })
+        .expect("serialize search items");
         let sess = SavedAgentSession {
             id: "sess-search".to_string(),
             agent_id: "mock".to_string(),
@@ -1185,60 +1159,28 @@ mod tests {
     }
 
     fn make_session_with_image(id: &str, text: &str, raw_image: &[u8]) -> SavedAgentSession {
-        let items = vec![
-            ChatBlockItem {
-                id: 1,
-                kind: BlockKind::Text,
-                turn_id: 1,
-                group_id: 0,
-                author: AuthorRole::User,
-                is_first_in_turn: true,
-                is_last_in_turn: false,
-                markdown: text.to_string(),
-                raw_text: text.to_string(),
-                code_lang: String::new(),
-                tool_id: String::new(),
-                tool_title: String::new(),
-                tool_status: String::new(),
-                tool_detail: String::new(),
-                tool_diffs: Vec::new(),
-                plan_lines: Vec::new(),
-                image: None,
-                image_size: None,
-                image_data: None,
-                edited_files: None,
-                checkpoint: None,
-                expanded: false,
-            },
-            ChatBlockItem {
-                id: 2,
-                kind: BlockKind::Image,
-                turn_id: 1,
-                group_id: 0,
-                author: AuthorRole::User,
-                is_first_in_turn: false,
-                is_last_in_turn: true,
-                markdown: String::new(),
-                raw_text: "[image]".to_string(),
-                code_lang: String::new(),
-                tool_id: String::new(),
-                tool_title: String::new(),
-                tool_status: String::new(),
-                tool_detail: String::new(),
-                tool_diffs: Vec::new(),
-                plan_lines: Vec::new(),
-                image: None,
-                image_size: Some((100, 80)),
-                image_data: Some(PersistedImage {
-                    data: encode_base64(raw_image),
-                    mime_type: "image/png".to_string(),
-                    hash: None,
-                }),
-                edited_files: None,
-                checkpoint: None,
-                expanded: false,
-            },
-        ];
+        let items = PersistedChatSession {
+            items: vec![
+                ChatBlockItem::text(1, 1, AuthorRole::User, TextKind::Paragraph, text, None)
+                    .with_turn_bounds(true, false),
+                ChatBlockItem::image(
+                    2,
+                    1,
+                    AuthorRole::User,
+                    ImageBlock {
+                        image: None,
+                        size: Some((100, 80)),
+                        data: Some(PersistedImage {
+                            data: encode_base64(raw_image),
+                            mime_type: "image/png".to_string(),
+                            hash: None,
+                        }),
+                    },
+                )
+                .with_turn_bounds(false, true),
+            ],
+            checkpoints: HashMap::new(),
+        };
         SavedAgentSession {
             id: id.to_string(),
             agent_id: "mock".to_string(),
@@ -1314,13 +1256,16 @@ mod tests {
             .load_agent_session_items("sess-img-1")
             .expect("load items")
             .expect("session exists");
-        let restored: Vec<ChatBlockItem> =
-            serde_json::from_str(&loaded_json).expect("parse restored");
+        let restored = PersistedChatSession::from_json(&loaded_json).expect("parse restored");
         let img_item = restored
+            .items
             .iter()
-            .find(|b| b.kind == BlockKind::Image)
+            .find(|b| b.kind() == BlockKind::Image)
             .expect("image item");
-        let persisted = img_item.image_data.as_ref().expect("persisted image");
+        let persisted = img_item
+            .as_image()
+            .and_then(|img| img.data.as_ref())
+            .expect("persisted image");
         assert_eq!(persisted.data, encode_base64(&fake_png));
         assert!(persisted.hash.is_some());
 
@@ -1365,26 +1310,18 @@ mod tests {
             )
             .expect("create legacy table");
 
-        let legacy_items = serde_json::json!([{
-            "id": 1,
-            "kind": "Text",
-            "turn_id": 1,
-            "group_id": 0,
-            "author": "User",
-            "is_first_in_turn": true,
-            "is_last_in_turn": true,
-            "markdown": "Legacy row payload",
-            "raw_text": "Legacy row payload",
-            "code_lang": "",
-            "tool_id": "",
-            "tool_title": "",
-            "tool_status": "",
-            "tool_detail": "",
-            "plan_lines": [],
-            "image_size": null,
-            "expanded": false
-        }])
-        .to_string();
+        let legacy_items = serde_json::to_string(&vec![
+            ChatBlockItem::text(
+                1,
+                1,
+                AuthorRole::User,
+                TextKind::Paragraph,
+                "Legacy row payload",
+                None,
+            )
+            .with_turn_bounds(true, true),
+        ])
+        .expect("serialize legacy items");
 
         legacy_conn
             .execute(
