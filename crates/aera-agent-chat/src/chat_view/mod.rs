@@ -736,8 +736,7 @@ impl ChatView {
     }
 
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut model = ChatSessionModel::default();
-        model.load_initial_demo();
+        let model = ChatSessionModel::new_demo();
         Self::init_common(
             ChatViewInit {
                 model,

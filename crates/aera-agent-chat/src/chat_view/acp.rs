@@ -3,8 +3,6 @@ use super::*;
 impl ChatView {
     pub fn new_acp(config: AcpLaunchConfig, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut model = ChatSessionModel::default();
-        model.config_options.clear();
-        model.context_usage = None;
         model.status_text = "Connecting…".to_string();
 
         let (cmd_tx, cmd_rx) = async_channel::unbounded();

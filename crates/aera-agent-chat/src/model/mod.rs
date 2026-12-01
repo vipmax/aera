@@ -8,9 +8,6 @@ use agent_client_protocol::v1::schema::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::acp_mock::{
-    initial_mock_notifications, stress_mock_notifications, stress_tools_notifications,
-};
 use crate::markdown::{ParsedBlockKind, split_markdown_blocks};
 use crate::text_input::PromptPart;
 
@@ -68,75 +65,6 @@ impl SessionConfigOption {
             .find(|opt| opt.value == self.current_value)
             .map_or(self.current_value.as_str(), |opt| opt.name.as_str())
     }
-}
-
-pub fn default_mock_config_options() -> Vec<SessionConfigOption> {
-    vec![
-        SessionConfigOption {
-            id: "model".to_string(),
-            name: "Model".to_string(),
-            category: "model".to_string(),
-            current_value: "gemini-4-hydrogen".to_string(),
-            options: vec![
-                ConfigOptionValue {
-                    value: "gemini-4-hydrogen".to_string(),
-                    name: "Gemini 4 Hydrogen".to_string(),
-                },
-                ConfigOptionValue {
-                    value: "claude-sonnet-5.5".to_string(),
-                    name: "Claude Sonnet 5.5".to_string(),
-                },
-                ConfigOptionValue {
-                    value: "mock-pro".to_string(),
-                    name: "Mock Model (Pro)".to_string(),
-                },
-                ConfigOptionValue {
-                    value: "mock-fast".to_string(),
-                    name: "Mock Model (Fast)".to_string(),
-                },
-            ],
-        },
-        SessionConfigOption {
-            id: "reasoning_effort".to_string(),
-            name: "Thinking Level".to_string(),
-            category: "reasoning".to_string(),
-            current_value: "high".to_string(),
-            options: vec![
-                ConfigOptionValue {
-                    value: "low".to_string(),
-                    name: "Low".to_string(),
-                },
-                ConfigOptionValue {
-                    value: "medium".to_string(),
-                    name: "Medium".to_string(),
-                },
-                ConfigOptionValue {
-                    value: "high".to_string(),
-                    name: "High".to_string(),
-                },
-            ],
-        },
-        SessionConfigOption {
-            id: "mode".to_string(),
-            name: "Session Mode".to_string(),
-            category: "mode".to_string(),
-            current_value: "yolo".to_string(),
-            options: vec![
-                ConfigOptionValue {
-                    value: "ask".to_string(),
-                    name: "Ask".to_string(),
-                },
-                ConfigOptionValue {
-                    value: "edit".to_string(),
-                    name: "Edit".to_string(),
-                },
-                ConfigOptionValue {
-                    value: "yolo".to_string(),
-                    name: "YOLO".to_string(),
-                },
-            ],
-        },
-    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,8 +291,8 @@ impl Default for ChatSessionModel {
         Self {
             items: Vec::new(),
             is_streaming: false,
-            status_text: "Mock ACP v1 · Ready".to_string(),
-            session_id: SessionId::new("acp-mock-session-1"),
+            status_text: String::new(),
+            session_id: SessionId::new(""),
             next_item_id: 1,
             next_turn_id: 1,
             current_turn_id: 0,
@@ -388,13 +316,10 @@ impl Default for ChatSessionModel {
             pending_edit_snapshots: HashMap::new(),
             pending_snapshot_ops: Vec::new(),
             pending_fs_writes: Vec::new(),
-            stress_batch: 3,
+            stress_batch: 0,
             stream_seq: 1,
-            config_options: default_mock_config_options(),
-            context_usage: Some(ContextUsage {
-                used: 147_456,
-                total: 204_800,
-            }),
+            config_options: Vec::new(),
+            context_usage: None,
             metadata_revision: 0,
         }
     }
@@ -454,15 +379,6 @@ impl ChatSessionModel {
         true
     }
 
-    pub fn load_initial_demo(&mut self) -> ListOp {
-        let notifs = initial_mock_notifications(&self.session_id);
-        for notif in notifs {
-            let _ = self.apply_acp_notification(notif);
-        }
-        self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
-        ListOp::Reset(self.items.len())
-    }
-
     pub fn clear_for_replay(&mut self) -> ListOp {
         self.items.clear();
         self.next_item_id = 1;
@@ -479,52 +395,6 @@ impl ChatSessionModel {
         self.is_streaming = false;
         self.loading_placeholder_idx = None;
         ListOp::Reset(0)
-    }
-
-    pub fn reset_demo(&mut self) -> ListOp {
-        self.items.clear();
-        self.next_turn_id = 1;
-        self.next_thought_seq = 0;
-        self.current_turn_id = 0;
-        self.current_turn_role = None;
-        self.reset_turn_streaming_state();
-        self.next_group_id = 1;
-        self.collapsed_groups.clear();
-        self.tool_index_by_id.clear();
-        self.stress_batch = 3;
-        self.load_initial_demo()
-    }
-
-    pub fn append_stress_history(&mut self) -> Vec<ListOp> {
-        self.stress_batch += 1;
-        let batch = stress_mock_notifications(&self.session_id, self.stress_batch);
-        let mut ops = Vec::new();
-        for notif in batch {
-            ops.extend(self.apply_acp_notification(notif));
-        }
-        self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
-        ops
-    }
-
-    pub fn append_stress_tools(&mut self, tool_count: usize) -> Vec<ListOp> {
-        self.stress_batch += 1;
-        let batch = stress_tools_notifications(&self.session_id, self.stress_batch, tool_count);
-        let mut ops = Vec::new();
-        for notif in batch {
-            ops.extend(self.apply_acp_notification(notif));
-        }
-        self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
-        ops
-    }
-
-    pub fn bump_mock_context_usage(&mut self) {
-        let total = self.context_usage.map_or(204_800, |u| u.total.max(1));
-        let prev_pct = self.context_usage.map_or(68, |u| u.percentage());
-        let next_pct = prev_pct.saturating_add(4).min(95);
-        self.context_usage = Some(ContextUsage {
-            used: total * u64::from(next_pct) / 100,
-            total,
-        });
     }
 
     fn alloc_id(&mut self) -> u64 {

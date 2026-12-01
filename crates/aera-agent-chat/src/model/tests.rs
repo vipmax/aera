@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn default_model_has_no_mock_state() {
+    let model = ChatSessionModel::default();
+    assert_eq!(model.items.len(), 0);
+    assert_eq!(model.config_options, Vec::new());
+    assert!(model.context_usage.is_none());
+    assert_eq!(model.status_text, "");
+    assert!(model.session_id.0.is_empty());
+    assert!(!model.is_streaming);
+}
+
+#[test]
 fn groups_nine_shell_calls_and_collapses_cleanly() {
     let mut model = ChatSessionModel::default();
     model.load_initial_demo();
@@ -52,7 +63,7 @@ fn handles_1000_tool_calls_and_binary_search_turn_bounds() {
 
 #[test]
 fn dynamic_config_options_update_model_and_modes() {
-    let mut model = ChatSessionModel::default();
+    let mut model = ChatSessionModel::new_demo();
     assert_eq!(model.selected_model_label(), "Gemini 4 Hydrogen");
     assert!(model.set_config_option("model", "claude-sonnet-5.5".to_string()));
     assert_eq!(model.selected_model_label(), "Claude Sonnet 5.5");

@@ -6,6 +6,144 @@ use agent_client_protocol::v1::schema::{
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 
+use crate::model::{
+    ChatSessionModel, ConfigOptionValue, ContextUsage, ListOp, SessionConfigOption,
+};
+
+pub(crate) fn default_mock_config_options() -> Vec<SessionConfigOption> {
+    vec![
+        SessionConfigOption {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            category: "model".to_string(),
+            current_value: "gemini-4-hydrogen".to_string(),
+            options: vec![
+                ConfigOptionValue {
+                    value: "gemini-4-hydrogen".to_string(),
+                    name: "Gemini 4 Hydrogen".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "claude-sonnet-5.5".to_string(),
+                    name: "Claude Sonnet 5.5".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "mock-pro".to_string(),
+                    name: "Mock Model (Pro)".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "mock-fast".to_string(),
+                    name: "Mock Model (Fast)".to_string(),
+                },
+            ],
+        },
+        SessionConfigOption {
+            id: "reasoning_effort".to_string(),
+            name: "Thinking Level".to_string(),
+            category: "reasoning".to_string(),
+            current_value: "high".to_string(),
+            options: vec![
+                ConfigOptionValue {
+                    value: "low".to_string(),
+                    name: "Low".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "medium".to_string(),
+                    name: "Medium".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "high".to_string(),
+                    name: "High".to_string(),
+                },
+            ],
+        },
+        SessionConfigOption {
+            id: "mode".to_string(),
+            name: "Session Mode".to_string(),
+            category: "mode".to_string(),
+            current_value: "yolo".to_string(),
+            options: vec![
+                ConfigOptionValue {
+                    value: "ask".to_string(),
+                    name: "Ask".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "edit".to_string(),
+                    name: "Edit".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "yolo".to_string(),
+                    name: "YOLO".to_string(),
+                },
+            ],
+        },
+    ]
+}
+
+impl ChatSessionModel {
+    pub fn new_demo() -> Self {
+        let mut model = Self::default();
+        model.session_id = SessionId::new("acp-mock-session-1");
+        model.stress_batch = 3;
+        model.config_options = default_mock_config_options();
+        model.context_usage = Some(ContextUsage {
+            used: 147_456,
+            total: 204_800,
+        });
+        model.load_initial_demo();
+        model
+    }
+
+    pub fn load_initial_demo(&mut self) -> ListOp {
+        if self.session_id.0.is_empty() {
+            self.session_id = SessionId::new("acp-mock-session-1");
+        }
+        let notifs = initial_mock_notifications(&self.session_id);
+        for notif in notifs {
+            let _ = self.apply_acp_notification(notif);
+        }
+        self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
+        ListOp::Reset(self.items.len())
+    }
+
+    pub fn reset_demo(&mut self) -> ListOp {
+        let _ = self.clear_for_replay();
+        self.stress_batch = 3;
+        self.load_initial_demo()
+    }
+
+    pub fn append_stress_history(&mut self) -> Vec<ListOp> {
+        self.stress_batch += 1;
+        let batch = stress_mock_notifications(&self.session_id, self.stress_batch);
+        let mut ops = Vec::new();
+        for notif in batch {
+            ops.extend(self.apply_acp_notification(notif));
+        }
+        self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
+        ops
+    }
+
+    pub fn append_stress_tools(&mut self, tool_count: usize) -> Vec<ListOp> {
+        self.stress_batch += 1;
+        let batch = stress_tools_notifications(&self.session_id, self.stress_batch, tool_count);
+        let mut ops = Vec::new();
+        for notif in batch {
+            ops.extend(self.apply_acp_notification(notif));
+        }
+        self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
+        ops
+    }
+
+    pub fn bump_mock_context_usage(&mut self) {
+        let total = self.context_usage.map_or(204_800, |u| u.total.max(1));
+        let prev_pct = self.context_usage.map_or(68, |u| u.percentage());
+        let next_pct = prev_pct.saturating_add(4).min(95);
+        self.context_usage = Some(ContextUsage {
+            used: total * u64::from(next_pct) / 100,
+            total,
+        });
+    }
+}
+
 fn text_chunk(msg_id: &str, text: &str) -> ContentChunk {
     ContentChunk::new(ContentBlock::Text(TextContent::new(text))).message_id(msg_id)
 }

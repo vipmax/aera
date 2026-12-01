@@ -203,7 +203,7 @@ impl ChatSessionModel {
 
         self.begin_turn(AuthorRole::Agent);
         self.is_streaming = true;
-        self.status_text = "Streaming mock ACP v1…".to_string();
+        self.status_text = "Streaming…".to_string();
 
         let id = self.alloc_id();
         let loading_item = ChatBlockItem {
@@ -235,7 +235,6 @@ impl ChatSessionModel {
         (seq, ops)
     }
 
-    #[allow(clippy::redundant_else)]
     pub fn toggle_expanded(&mut self, idx: usize) -> Vec<ListOp> {
         let Some(mut item) = self.items.get(idx).cloned() else {
             return Vec::new();
@@ -246,7 +245,8 @@ impl ChatSessionModel {
             if item.expanded {
                 let mut children = Vec::new();
                 let mut remove_end = idx + 1;
-                while let Some(next) = self.items.get(remove_end) {
+                while remove_end < self.items.len() {
+                    let next = &self.items[remove_end];
                     if next.kind == BlockKind::ToolCall && next.group_id == gid {
                         remove_end += 1;
                     } else {
@@ -268,7 +268,6 @@ impl ChatSessionModel {
                 self.items[idx] = item;
                 self.collapsed_groups.insert(gid, children);
                 self.rebuild_tool_and_group_indices();
-                self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
                 return vec![
                     ListOp::Splice {
                         range: (idx + 1)..remove_end,
@@ -276,33 +275,31 @@ impl ChatSessionModel {
                     },
                     ListOp::Remeasure(idx..idx + 1),
                 ];
-            } else {
-                item.expanded = true;
-                let header_was_last = item.is_last_in_turn;
-                if header_was_last {
-                    item.is_last_in_turn = false;
-                }
-                self.items[idx] = item;
-                let mut inserted_count = 0;
-                if let Some(mut children) = self.collapsed_groups.remove(&gid) {
-                    let len = children.len();
-                    for (offset, child) in children.iter_mut().enumerate() {
-                        child.is_first_in_turn = false;
-                        child.is_last_in_turn = header_was_last && (offset + 1 == len);
-                    }
-                    inserted_count = len;
-                    self.items.splice((idx + 1)..=idx, children);
-                }
-                self.rebuild_tool_and_group_indices();
-                self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
-                return vec![
-                    ListOp::Splice {
-                        range: (idx + 1)..(idx + 1),
-                        count: inserted_count,
-                    },
-                    ListOp::Remeasure(idx..idx + 1),
-                ];
             }
+            item.expanded = true;
+            let header_was_last = item.is_last_in_turn;
+            if header_was_last {
+                item.is_last_in_turn = false;
+            }
+            self.items[idx] = item;
+            let mut inserted_count = 0;
+            if let Some(mut children) = self.collapsed_groups.remove(&gid) {
+                let len = children.len();
+                for (offset, child) in children.iter_mut().enumerate() {
+                    child.is_first_in_turn = false;
+                    child.is_last_in_turn = header_was_last && (offset + 1 == len);
+                }
+                inserted_count = len;
+                self.items.splice((idx + 1)..=idx, children);
+            }
+            self.rebuild_tool_and_group_indices();
+            return vec![
+                ListOp::Splice {
+                    range: (idx + 1)..(idx + 1),
+                    count: inserted_count,
+                },
+                ListOp::Remeasure(idx..idx + 1),
+            ];
         }
 
         item.expanded = !item.expanded;
@@ -1060,7 +1057,7 @@ impl ChatSessionModel {
 
                 if all_done && self.is_streaming {
                     self.is_streaming = false;
-                    self.status_text = format!("Mock ACP v1 · {} blocks", self.items.len());
+                    self.status_text = "Ready".to_string();
                 }
             }
             SessionUpdate::UsageUpdate(usage) if usage.size > 0 => {
