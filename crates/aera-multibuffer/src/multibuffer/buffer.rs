@@ -302,6 +302,17 @@ pub struct ChunkedLines {
     total_lines: usize,
 }
 
+#[inline]
+pub(super) fn take_chunk<T>(it: &mut std::vec::IntoIter<T>, max: usize) -> Option<Vec<T>> {
+    let count = it.len().min(max);
+    if count == 0 {
+        return None;
+    }
+    let mut chunk = Vec::with_capacity(count);
+    chunk.extend(it.by_ref().take(count));
+    Some(chunk)
+}
+
 impl ChunkedLines {
     #[allow(clippy::needless_pass_by_value)]
     pub fn from_flat(flat: FlatLines) -> Self {
@@ -335,6 +346,9 @@ impl ChunkedLines {
             return Self::default();
         }
         if total_lines <= CHUNK_TARGET_LINES {
+            if lines.capacity() > CHUNK_TARGET_LINES * 2 {
+                lines.shrink_to_fit();
+            }
             return Self {
                 chunks: vec![LineChunk::Owned(Arc::new(lines))],
                 chunk_ends: vec![total_lines],
@@ -345,12 +359,10 @@ impl ChunkedLines {
         let mut chunks = Vec::with_capacity(chunk_count);
         let mut chunk_ends = Vec::with_capacity(chunk_count);
         let mut running = 0usize;
-        while !lines.is_empty() {
-            let take_len = lines.len().min(CHUNK_TARGET_LINES);
-            let tail = lines.split_off(take_len);
-            let head = std::mem::replace(&mut lines, tail);
-            running += head.len();
-            chunks.push(LineChunk::Owned(Arc::new(head)));
+        let mut it = lines.into_iter();
+        while let Some(chunk) = take_chunk(&mut it, CHUNK_TARGET_LINES) {
+            running += chunk.len();
+            chunks.push(LineChunk::Owned(Arc::new(chunk)));
             chunk_ends.push(running);
         }
         Self {
@@ -495,18 +507,18 @@ impl ChunkedLines {
         let LineChunk::Owned(arc_vec) = &mut self.chunks[chunk_idx] else {
             return;
         };
-        let mut remaining = std::mem::take(Arc::make_mut(arc_vec));
-        let first_len = remaining.len().min(CHUNK_TARGET_LINES);
-        let tail = remaining.split_off(first_len);
-        *Arc::make_mut(arc_vec) = remaining;
+        let remaining = std::mem::take(Arc::make_mut(arc_vec));
+        let total = remaining.len();
+        let mut it = remaining.into_iter();
+        let first = take_chunk(&mut it, CHUNK_TARGET_LINES).unwrap_or_default();
+        *Arc::make_mut(arc_vec) = first;
 
-        let mut rest = tail;
-        let mut extra_chunks = Vec::new();
-        while !rest.is_empty() {
-            let take = rest.len().min(CHUNK_TARGET_LINES);
-            let next_tail = rest.split_off(take);
-            let head = std::mem::replace(&mut rest, next_tail);
-            extra_chunks.push(LineChunk::Owned(Arc::new(head)));
+        let extra_count = total
+            .saturating_sub(CHUNK_TARGET_LINES)
+            .div_ceil(CHUNK_TARGET_LINES);
+        let mut extra_chunks = Vec::with_capacity(extra_count);
+        while let Some(chunk) = take_chunk(&mut it, CHUNK_TARGET_LINES) {
+            extra_chunks.push(LineChunk::Owned(Arc::new(chunk)));
         }
         self.chunks
             .splice((chunk_idx + 1)..=chunk_idx, extra_chunks);
@@ -519,12 +531,11 @@ impl ChunkedLines {
 
         if start == self.total_lines && end == self.total_lines {
             if !replacement.is_empty() {
-                let mut rest = replacement;
-                while !rest.is_empty() {
-                    let take = rest.len().min(CHUNK_TARGET_LINES);
-                    let tail = rest.split_off(take);
-                    let head = std::mem::replace(&mut rest, tail);
-                    self.chunks.push(LineChunk::Owned(Arc::new(head)));
+                self.chunks
+                    .reserve(replacement.len().div_ceil(CHUNK_TARGET_LINES));
+                let mut it = replacement.into_iter();
+                while let Some(chunk) = take_chunk(&mut it, CHUNK_TARGET_LINES) {
+                    self.chunks.push(LineChunk::Owned(Arc::new(chunk)));
                 }
                 self.rebuild_chunk_ends();
             }
@@ -1451,5 +1462,62 @@ mod tests {
         assert_eq!(buf.line_count(), 200_200);
         assert_eq!(buf.line(200), Some("line 0"));
         assert_eq!(buf.line(201), Some("line 1"));
+    }
+
+    #[test]
+    fn chunked_lines_from_vec_and_splits_keep_exact_chunk_capacity() {
+        let total = 10_000;
+        let input: Vec<String> = (0..total).map(|i| format!("line-{i}")).collect();
+        let mut chunked = ChunkedLines::from_vec(input);
+        assert_eq!(chunked.len(), total);
+        assert_eq!(chunked.chunk_count(), total.div_ceil(CHUNK_TARGET_LINES));
+        for chunk in &chunked.chunks {
+            let LineChunk::Owned(vec) = chunk else {
+                panic!("expected owned chunk");
+            };
+            assert!(
+                vec.capacity() <= CHUNK_TARGET_LINES,
+                "from_vec retained excess capacity: {}",
+                vec.capacity()
+            );
+        }
+        for i in 0..total {
+            assert_eq!(chunked.line(i), Some(format!("line-{i}").as_str()));
+        }
+
+        // Small Vec with oversized capacity should be shrunk instead of retained forever.
+        let mut oversized_small = Vec::with_capacity(10_000);
+        oversized_small.push("only".to_string());
+        let small_chunked = ChunkedLines::from_vec(oversized_small);
+        let LineChunk::Owned(small_vec) = &small_chunked.chunks[0] else {
+            panic!("expected owned chunk");
+        };
+        assert!(small_vec.capacity() <= CHUNK_TARGET_LINES);
+
+        // Append-at-end splice preserves order and bounds chunk capacity.
+        let append: Vec<String> = (0..2_000).map(|i| format!("tail-{i}")).collect();
+        chunked.splice_line_range(total..total, append);
+        assert_eq!(chunked.len(), total + 2_000);
+        assert_eq!(chunked.line(total), Some("tail-0"));
+        assert_eq!(chunked.line(total + 1_999), Some("tail-1999"));
+
+        // Mid-chunk splice exceeding CHUNK_SPLIT_LIMIT splits without retaining bloated capacity.
+        let mid: Vec<String> = (0..1_500).map(|i| format!("mid-{i}")).collect();
+        chunked.splice_line_range(10..10, mid);
+        assert_eq!(chunked.len(), total + 3_500);
+        assert_eq!(chunked.line(9), Some("line-9"));
+        assert_eq!(chunked.line(10), Some("mid-0"));
+        assert_eq!(chunked.line(1_509), Some("mid-1499"));
+        assert_eq!(chunked.line(1_510), Some("line-10"));
+        for chunk in &chunked.chunks {
+            let LineChunk::Owned(vec) = chunk else {
+                panic!("expected owned chunk");
+            };
+            assert!(
+                vec.capacity() <= CHUNK_TARGET_LINES,
+                "split/splice retained excess capacity: {}",
+                vec.capacity()
+            );
+        }
     }
 }

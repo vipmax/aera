@@ -186,6 +186,9 @@ impl ExcerptList {
             return Self::default();
         }
         if len <= EXCERPT_CHUNK_TARGET {
+            if items.capacity() > EXCERPT_CHUNK_TARGET * 2 {
+                items.shrink_to_fit();
+            }
             return Self {
                 chunks: vec![Arc::new(items)],
                 chunk_ends: vec![len],
@@ -196,12 +199,10 @@ impl ExcerptList {
         let mut chunks = Vec::with_capacity(chunk_count);
         let mut chunk_ends = Vec::with_capacity(chunk_count);
         let mut running = 0usize;
-        while !items.is_empty() {
-            let take_len = items.len().min(EXCERPT_CHUNK_TARGET);
-            let tail = items.split_off(take_len);
-            let head = std::mem::replace(&mut items, tail);
-            running += head.len();
-            chunks.push(Arc::new(head));
+        let mut it = items.into_iter();
+        while let Some(chunk) = buffer::take_chunk(&mut it, EXCERPT_CHUNK_TARGET) {
+            running += chunk.len();
+            chunks.push(Arc::new(chunk));
             chunk_ends.push(running);
         }
         Self {
@@ -335,12 +336,11 @@ impl ExcerptList {
         }
         let idx = index.min(self.len);
         if idx == self.len {
-            let mut rest = items;
-            while !rest.is_empty() {
-                let take = rest.len().min(EXCERPT_CHUNK_TARGET);
-                let tail = rest.split_off(take);
-                let head = std::mem::replace(&mut rest, tail);
-                self.chunks.push(Arc::new(head));
+            self.chunks
+                .reserve(items.len().div_ceil(EXCERPT_CHUNK_TARGET));
+            let mut it = items.into_iter();
+            while let Some(chunk) = buffer::take_chunk(&mut it, EXCERPT_CHUNK_TARGET) {
+                self.chunks.push(Arc::new(chunk));
             }
             self.rebuild_ends();
             return;
@@ -351,16 +351,16 @@ impl ExcerptList {
         let chunk_vec = Arc::make_mut(&mut self.chunks[ci]);
         chunk_vec.splice(local..local, items);
         if chunk_vec.len() > EXCERPT_CHUNK_SPLIT_LIMIT {
-            let mut remaining = std::mem::take(chunk_vec);
-            let first = remaining.split_off(EXCERPT_CHUNK_TARGET.min(remaining.len()));
-            *chunk_vec = remaining;
-            let mut rest = first;
-            let mut extra = Vec::new();
-            while !rest.is_empty() {
-                let take = rest.len().min(EXCERPT_CHUNK_TARGET);
-                let next_tail = rest.split_off(take);
-                let head = std::mem::replace(&mut rest, next_tail);
-                extra.push(Arc::new(head));
+            let remaining = std::mem::take(chunk_vec);
+            let total = remaining.len();
+            let mut it = remaining.into_iter();
+            *chunk_vec = buffer::take_chunk(&mut it, EXCERPT_CHUNK_TARGET).unwrap_or_default();
+            let extra_count = total
+                .saturating_sub(EXCERPT_CHUNK_TARGET)
+                .div_ceil(EXCERPT_CHUNK_TARGET);
+            let mut extra = Vec::with_capacity(extra_count);
+            while let Some(chunk) = buffer::take_chunk(&mut it, EXCERPT_CHUNK_TARGET) {
+                extra.push(Arc::new(chunk));
             }
             self.chunks.splice((ci + 1)..=ci, extra);
         }
@@ -2602,5 +2602,64 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excerpt_list_from_vec_and_insert_vec_keep_exact_chunk_capacity() {
+        let mk_excerpt = |idx: usize| {
+            Excerpt::new(
+                BufferId(idx as u64 + 1),
+                format!("src/file_{idx}.rs"),
+                FileDiffStatus::Modified,
+                idx..(idx + 1),
+                None,
+                false,
+            )
+        };
+
+        let total = 5_000;
+        let items: Vec<Excerpt> = (0..total).map(mk_excerpt).collect();
+        let mut list = ExcerptList::from_vec(items);
+        assert_eq!(list.len(), total);
+        assert_eq!(list.chunk_count(), total.div_ceil(EXCERPT_CHUNK_TARGET));
+        for chunk in &list.chunks {
+            assert!(
+                chunk.capacity() <= EXCERPT_CHUNK_TARGET,
+                "ExcerptList::from_vec retained excess capacity: {}",
+                chunk.capacity()
+            );
+        }
+        for i in 0..total {
+            assert_eq!(list[i].buffer_id, BufferId(i as u64 + 1));
+        }
+
+        // Small Vec with oversized capacity should shrink cleanly.
+        let mut oversized_small = Vec::with_capacity(4_096);
+        oversized_small.push(mk_excerpt(99_999));
+        let small = ExcerptList::from_vec(oversized_small);
+        assert!(small.chunks[0].capacity() <= EXCERPT_CHUNK_TARGET);
+
+        // Append-at-end insert_vec keeps order and bounded capacity.
+        let append: Vec<Excerpt> = (10_000..11_000).map(mk_excerpt).collect();
+        list.insert_vec(list.len(), append);
+        assert_eq!(list.len(), total + 1_000);
+        assert_eq!(list[total].buffer_id, BufferId(10_001));
+        assert_eq!(list[total + 999].buffer_id, BufferId(11_000));
+
+        // Mid-chunk insert_vec exceeding EXCERPT_CHUNK_SPLIT_LIMIT splits without retaining bloated capacity.
+        let mid: Vec<Excerpt> = (20_000..20_500).map(mk_excerpt).collect();
+        list.insert_vec(10, mid);
+        assert_eq!(list.len(), total + 1_500);
+        assert_eq!(list[9].buffer_id, BufferId(10));
+        assert_eq!(list[10].buffer_id, BufferId(20_001));
+        assert_eq!(list[509].buffer_id, BufferId(20_500));
+        assert_eq!(list[510].buffer_id, BufferId(11));
+        for chunk in &list.chunks {
+            assert!(
+                chunk.capacity() <= EXCERPT_CHUNK_TARGET,
+                "ExcerptList::insert_vec retained excess capacity: {}",
+                chunk.capacity()
+            );
+        }
     }
 }
