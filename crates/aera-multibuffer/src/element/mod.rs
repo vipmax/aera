@@ -589,7 +589,8 @@ impl Element for MultiBufferElement {
         visible_rows.clear();
         let mut max_visible_code_w: f64 = 0.0;
         let viewport_h_f64 = f64::from(f32::from(bounds.size.height));
-        let mut lex_state = initial_lexer_state_for_row(&self.display_map, first_visible);
+        let mut lex_state =
+            initial_lexer_state_for_row(&self.display_map, &cache_ref, version, first_visible);
 
         for line_idx in first_visible..total_lines {
             let line_y = self

@@ -1,7 +1,104 @@
 use super::{
-    FileDiffStatus, HeaderAction, can_preview_excerpt, clamp_finite_f32, clamp_finite_f64,
-    header_button_reserved, hit_test_header_action_x,
+    CachedCode, CachedLine, FileDiffStatus, HeaderAction, ShapeCache, can_preview_excerpt,
+    clamp_finite_f32, clamp_finite_f64, header_button_reserved,
+    helpers::initial_lexer_state_for_row, hit_test_header_action_x,
 };
+use crate::display::{DisplayMap, InlineQuoteBlock};
+use crate::multibuffer::{Buffer, Excerpt, MultiBuffer};
+use aera_syntax::LexerState;
+use std::sync::Arc;
+
+fn dummy_cached_code(start: LexerState, end: LexerState) -> CachedLine {
+    CachedLine::Code(Box::new(CachedCode {
+        bg: None,
+        word_diff_bg: None,
+        word_diff_rects: None,
+        indicator: None,
+        gutter: None,
+        text: gpui::ShapedLine::default(),
+        expand_info: None,
+        start_lex_state: start,
+        end_lex_state: end,
+    }))
+}
+
+#[test]
+fn initial_lexer_state_reuses_shape_cache_and_handles_quotes() {
+    let mut mb = MultiBuffer::new();
+    let buf = Buffer::from_disk_lines(
+        "comment.rs",
+        vec![
+            "/* block".to_string(),
+            "still inside".to_string(),
+            "still inside 2 */".to_string(),
+            "fn after() {}".to_string(),
+        ],
+        true,
+        None,
+        None,
+    );
+    let buf_id = mb.add_buffer(buf);
+    mb.add_excerpt(Excerpt::new(
+        buf_id,
+        "comment.rs",
+        FileDiffStatus::Modified,
+        0..4,
+        None,
+        true,
+    ));
+    let dm = DisplayMap::from_shared_with_options(
+        Arc::new(mb),
+        vec![InlineQuoteBlock {
+            id: 1,
+            excerpt_index: 0,
+            after_code_offset: 0,
+            height_in_lines: 1,
+        }],
+        true,
+    );
+    // Display rows: 0 = Header, 1 = "/* block", 2 = InlineQuote, 3 = "still inside", 4 = "still inside 2 */", 5 = "fn after() {}"
+    let version = 7;
+    let mut cache = ShapeCache::new();
+
+    // Without cache: scans backward across InlineQuote to row 1 and preserves BlockComment(1).
+    assert_eq!(
+        initial_lexer_state_for_row(&dm, &cache, version, 3),
+        LexerState::BlockComment(1)
+    );
+    assert_eq!(
+        initial_lexer_state_for_row(&dm, &cache, version, 5),
+        LexerState::Normal
+    );
+
+    // Direct cache hit at first_row returns start_lex_state in O(1), even if display_map wasn't rescanned.
+    cache.insert(
+        4,
+        version,
+        dummy_cached_code(LexerState::BlockComment(2), LexerState::Normal),
+    );
+    assert_eq!(
+        initial_lexer_state_for_row(&dm, &cache, version, 4),
+        LexerState::BlockComment(2)
+    );
+
+    // Prev-row cache hit (scrolling down past cached row 1 across InlineQuote row 2) reuses end_lex_state.
+    cache.insert(
+        1,
+        version,
+        dummy_cached_code(LexerState::Normal, LexerState::BlockComment(3)),
+    );
+    cache.insert(2, version, CachedLine::InlineQuote { gutter_icon: None });
+    assert_eq!(
+        initial_lexer_state_for_row(&dm, &cache, version, 3),
+        LexerState::BlockComment(3)
+    );
+
+    // Stale version in cache is ignored and falls back to DisplayMap scan.
+    assert_eq!(
+        initial_lexer_state_for_row(&dm, &cache, version + 1, 3),
+        LexerState::BlockComment(1)
+    );
+}
 
 #[test]
 fn clamp_handles_nan_and_inverted_bounds() {

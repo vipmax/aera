@@ -92,24 +92,27 @@ pub(super) fn highlight_code_block(
     let mut lex_state = aera_syntax::LexerState::Normal;
     for line_with_nl in raw.split_inclusive('\n') {
         let line_content = line_with_nl.trim_end_matches(['\n', '\r']);
-        let (spans, next_state) =
-            aera_syntax::SyntaxHighlighter::tokenize_line(line_content, lang, lex_state);
-        lex_state = next_state;
+        let line_len = line_content.len();
         let mut cursor = 0;
-        for span in spans {
-            let start = span.range.start.min(line_content.len());
-            let end = span.range.end.min(line_content.len());
-            if start > cursor {
-                out.push((line_start + cursor..line_start + start, default_style));
-            }
-            if end > start {
-                out.push((
-                    line_start + start..line_start + end,
-                    token_highlight_style(span.token_type, theme),
-                ));
-                cursor = end;
-            }
-        }
+        lex_state = aera_syntax::SyntaxHighlighter::for_each_token(
+            line_content,
+            lang,
+            lex_state,
+            |range, token_type| {
+                let start = range.start.min(line_len);
+                let end = range.end.min(line_len);
+                if start > cursor {
+                    out.push((line_start + cursor..line_start + start, default_style));
+                }
+                if end > start {
+                    out.push((
+                        line_start + start..line_start + end,
+                        token_highlight_style(token_type, theme),
+                    ));
+                    cursor = end;
+                }
+            },
+        );
         if cursor < line_with_nl.len() {
             out.push((
                 line_start + cursor..line_start + line_with_nl.len(),

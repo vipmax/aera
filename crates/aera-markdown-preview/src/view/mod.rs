@@ -1218,38 +1218,40 @@ impl MarkdownPreviewView {
         for line in code.split_inclusive('\n') {
             let line_no_nl = line.trim_end_matches(['\r', '\n']);
             if !line_no_nl.is_empty() {
-                let (spans, next_state) =
-                    SyntaxHighlighter::tokenize_line(line_no_nl, syn_lang, lex_state);
-                lex_state = next_state;
-                for span in spans {
-                    if span.range.is_empty() {
-                        continue;
-                    }
-                    let color: Hsla = match span.token_type {
-                        TokenType::Keyword => theme.syn_keyword.into(),
-                        TokenType::Type => theme.syn_type.into(),
-                        TokenType::Function => theme.syn_function.into(),
-                        TokenType::String => theme.syn_string.into(),
-                        TokenType::Number => theme.syn_number.into(),
-                        TokenType::Comment => theme.syn_comment.into(),
-                        TokenType::Property => theme.syn_property.into(),
-                        TokenType::Operator => theme.syn_operator.into(),
-                        TokenType::Punctuation => theme.syn_punctuation.into(),
-                        TokenType::Plain => theme.fg,
-                    };
-                    let font_weight = match span.token_type {
-                        TokenType::Keyword => Some(FontWeight::BOLD),
-                        _ => None,
-                    };
-                    runs.push((
-                        (offset + span.range.start)..(offset + span.range.end),
-                        HighlightStyle {
-                            color: Some(color),
-                            font_weight,
-                            ..Default::default()
-                        },
-                    ));
-                }
+                lex_state = SyntaxHighlighter::for_each_token(
+                    line_no_nl,
+                    syn_lang,
+                    lex_state,
+                    |range, token_type| {
+                        if range.is_empty() {
+                            return;
+                        }
+                        let color: Hsla = match token_type {
+                            TokenType::Keyword => theme.syn_keyword.into(),
+                            TokenType::Type => theme.syn_type.into(),
+                            TokenType::Function => theme.syn_function.into(),
+                            TokenType::String => theme.syn_string.into(),
+                            TokenType::Number => theme.syn_number.into(),
+                            TokenType::Comment => theme.syn_comment.into(),
+                            TokenType::Property => theme.syn_property.into(),
+                            TokenType::Operator => theme.syn_operator.into(),
+                            TokenType::Punctuation => theme.syn_punctuation.into(),
+                            TokenType::Plain => theme.fg,
+                        };
+                        let font_weight = match token_type {
+                            TokenType::Keyword => Some(FontWeight::BOLD),
+                            _ => None,
+                        };
+                        runs.push((
+                            (offset + range.start)..(offset + range.end),
+                            HighlightStyle {
+                                color: Some(color),
+                                font_weight,
+                                ..Default::default()
+                            },
+                        ));
+                    },
+                );
             }
             offset += line.len();
         }

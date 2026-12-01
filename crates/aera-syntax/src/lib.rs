@@ -3,24 +3,72 @@
 
 use std::ops::Range;
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenType {
-    Plain,
-    Keyword,
-    Type,
-    Function,
-    String,
-    Number,
-    Comment,
-    Property,
-    Operator,
-    Punctuation,
+    Plain = 0,
+    Keyword = 1,
+    Type = 2,
+    Function = 3,
+    String = 4,
+    Number = 5,
+    Comment = 6,
+    Property = 7,
+    Operator = 8,
+    Punctuation = 9,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HighlightSpan {
-    pub range: Range<usize>,
-    pub token_type: TokenType,
+impl TokenType {
+    #[inline]
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Keyword,
+            2 => Self::Type,
+            3 => Self::Function,
+            4 => Self::String,
+            5 => Self::Number,
+            6 => Self::Comment,
+            7 => Self::Property,
+            8 => Self::Operator,
+            9 => Self::Punctuation,
+            _ => Self::Plain,
+        }
+    }
+}
+
+/// Compact syntax highlight token span (4 bytes: 16 spans per 64-byte cache line).
+///
+/// Spans returned by [`SyntaxHighlighter::tokenize_line`] are contiguous from byte `0`
+/// of the tokenized line. The top 4 bits store [`TokenType`] and the bottom 28 bits
+/// store the token byte length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HighlightSpan(u32);
+
+const _: () = assert!(std::mem::size_of::<HighlightSpan>() == 4);
+
+impl HighlightSpan {
+    const LEN_MASK: u32 = 0x0FFF_FFFF;
+
+    #[inline]
+    pub fn new(len: usize, token_type: TokenType) -> Self {
+        let clamped = len.min(Self::LEN_MASK as usize) as u32;
+        Self(clamped | ((token_type as u32) << 28))
+    }
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        (self.0 & Self::LEN_MASK) as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        (self.0 & Self::LEN_MASK) == 0
+    }
+
+    #[inline]
+    pub const fn token_type(self) -> TokenType {
+        TokenType::from_u8((self.0 >> 28) as u8)
+    }
 }
 
 /// Cross-line lexer state preserved between consecutive lines of a file or code block.
@@ -56,7 +104,7 @@ fn supports_html_comments(language: &str) -> bool {
 /// Scans a Rust character literal starting at `bytes[start] == b'\''`.
 /// Returns the end byte index (exclusive) if it is a valid char literal, or `None`
 /// if `'` starts a lifetime (e.g. `'a`, `'static`).
-fn scan_ruc_statehar_literal(bytes: &[u8], start: usize) -> Option<usize> {
+fn scan_rust_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
     let len = bytes.len();
     if start + 2 >= len {
         return None;
@@ -134,7 +182,36 @@ impl SyntaxHighlighter {
 
     /// Computes only the ending [`LexerState`] after scanning `line`, without allocating spans.
     pub fn advance_state(line: &str, language: &'static str, state: LexerState) -> LexerState {
-        Self::tokenize_line(line, language, state).1
+        Self::scan_line::<false, _>(line, language, state, |_, _| {})
+    }
+
+    /// Streams contiguous `(range, TokenType)` tokens for a single line without intermediate allocations,
+    /// returning the [`LexerState`] carried into the next line.
+    #[inline]
+    pub fn for_each_token<F>(
+        line: &str,
+        language: &'static str,
+        initial_state: LexerState,
+        emit: F,
+    ) -> LexerState
+    where
+        F: FnMut(Range<usize>, TokenType),
+    {
+        Self::scan_line::<true, F>(line, language, initial_state, emit)
+    }
+
+    /// Tokenizes a single line into a reusable `out` buffer starting from `initial_state`,
+    /// returning the [`LexerState`] carried into the next line.
+    pub fn tokenize_line_into(
+        line: &str,
+        language: &'static str,
+        initial_state: LexerState,
+        out: &mut Vec<HighlightSpan>,
+    ) -> LexerState {
+        out.clear();
+        Self::for_each_token(line, language, initial_state, |range, token_type| {
+            out.push(HighlightSpan::new(range.len(), token_type));
+        })
     }
 
     /// Tokenizes a single line starting from `initial_state`, returning the line's
@@ -145,6 +222,19 @@ impl SyntaxHighlighter {
         initial_state: LexerState,
     ) -> (Vec<HighlightSpan>, LexerState) {
         let mut spans = Vec::new();
+        let state = Self::tokenize_line_into(line, language, initial_state, &mut spans);
+        (spans, state)
+    }
+
+    fn scan_line<const EMIT: bool, F>(
+        line: &str,
+        language: &'static str,
+        initial_state: LexerState,
+        mut emit: F,
+    ) -> LexerState
+    where
+        F: FnMut(Range<usize>, TokenType),
+    {
         let bytes = line.as_bytes();
         let len = bytes.len();
         let mut i = 0;
@@ -173,10 +263,9 @@ impl SyntaxHighlighter {
                         }
                         i += 1;
                     }
-                    spans.push(HighlightSpan {
-                        range: start..i,
-                        token_type: TokenType::Comment,
-                    });
+                    if EMIT {
+                        emit(start..i, TokenType::Comment);
+                    }
                     state = if depth == 0 {
                         LexerState::Normal
                     } else {
@@ -199,10 +288,9 @@ impl SyntaxHighlighter {
                         }
                         i += 1;
                     }
-                    spans.push(HighlightSpan {
-                        range: start..i,
-                        token_type: TokenType::Comment,
-                    });
+                    if EMIT {
+                        emit(start..i, TokenType::Comment);
+                    }
                     state = if closed {
                         LexerState::Normal
                     } else {
@@ -238,10 +326,9 @@ impl SyntaxHighlighter {
                     }
                     i += 1;
                 }
-                spans.push(HighlightSpan {
-                    range: start..i,
-                    token_type: TokenType::Comment,
-                });
+                if EMIT {
+                    emit(start..i, TokenType::Comment);
+                }
                 if !closed {
                     state = LexerState::HtmlComment;
                 }
@@ -269,10 +356,9 @@ impl SyntaxHighlighter {
                     }
                     i += 1;
                 }
-                spans.push(HighlightSpan {
-                    range: start..i,
-                    token_type: TokenType::Comment,
-                });
+                if EMIT {
+                    emit(start..i, TokenType::Comment);
+                }
                 if depth > 0 {
                     state = LexerState::BlockComment(depth);
                 }
@@ -283,20 +369,18 @@ impl SyntaxHighlighter {
             if (b == b'/' && i + 1 < len && bytes[i + 1] == b'/')
                 || (matches!(language, "python" | "shell" | "yaml" | "toml" | "ruby") && b == b'#')
             {
-                spans.push(HighlightSpan {
-                    range: i..len,
-                    token_type: TokenType::Comment,
-                });
+                if EMIT {
+                    emit(i..len, TokenType::Comment);
+                }
                 break;
             }
 
             // Rust lifetimes vs char literals: don't treat `'a` as an unclosed string
             if b == b'\'' && language == "rust" {
-                if let Some(end) = scan_ruc_statehar_literal(bytes, i) {
-                    spans.push(HighlightSpan {
-                        range: i..end,
-                        token_type: TokenType::String,
-                    });
+                if let Some(end) = scan_rust_char_literal(bytes, i) {
+                    if EMIT {
+                        emit(i..end, TokenType::String);
+                    }
                     i = end;
                 } else {
                     let start = i;
@@ -304,10 +388,9 @@ impl SyntaxHighlighter {
                     while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                         i += 1;
                     }
-                    spans.push(HighlightSpan {
-                        range: start..i,
-                        token_type: TokenType::Type,
-                    });
+                    if EMIT {
+                        emit(start..i, TokenType::Type);
+                    }
                 }
                 continue;
             }
@@ -328,10 +411,9 @@ impl SyntaxHighlighter {
                     }
                     i += 1;
                 }
-                spans.push(HighlightSpan {
-                    range: start..i,
-                    token_type: TokenType::String,
-                });
+                if EMIT {
+                    emit(start..i, TokenType::String);
+                }
                 continue;
             }
 
@@ -344,10 +426,9 @@ impl SyntaxHighlighter {
                 {
                     i += 1;
                 }
-                spans.push(HighlightSpan {
-                    range: start..i,
-                    token_type: TokenType::Number,
-                });
+                if EMIT {
+                    emit(start..i, TokenType::Number);
+                }
                 continue;
             }
 
@@ -360,17 +441,16 @@ impl SyntaxHighlighter {
                 {
                     i += 1;
                 }
-                let word = &line[start..i];
-                let mut next_idx = i;
-                while next_idx < len && bytes[next_idx].is_ascii_whitespace() {
-                    next_idx += 1;
+                if EMIT {
+                    let word = &line[start..i];
+                    let mut next_idx = i;
+                    while next_idx < len && bytes[next_idx].is_ascii_whitespace() {
+                        next_idx += 1;
+                    }
+                    let next_b = bytes.get(next_idx).copied();
+                    let token_type = Self::classify_word(word, language, next_b);
+                    emit(start..i, token_type);
                 }
-                let next_b = bytes.get(next_idx).copied();
-                let token_type = Self::classify_word(word, language, next_b);
-                spans.push(HighlightSpan {
-                    range: start..i,
-                    token_type,
-                });
                 continue;
             }
 
@@ -398,19 +478,17 @@ impl SyntaxHighlighter {
                     }
                     i += 1;
                 }
-                spans.push(HighlightSpan {
-                    range: start..i,
-                    token_type: TokenType::Operator,
-                });
+                if EMIT {
+                    emit(start..i, TokenType::Operator);
+                }
                 continue;
             }
 
             // Punctuation
             if b".,;:(){}[]".contains(&b) {
-                spans.push(HighlightSpan {
-                    range: i..(i + 1),
-                    token_type: TokenType::Punctuation,
-                });
+                if EMIT {
+                    emit(i..(i + 1), TokenType::Punctuation);
+                }
                 i += 1;
                 continue;
             }
@@ -425,13 +503,12 @@ impl SyntaxHighlighter {
             {
                 i += 1;
             }
-            spans.push(HighlightSpan {
-                range: start..i,
-                token_type: TokenType::Plain,
-            });
+            if EMIT {
+                emit(start..i, TokenType::Plain);
+            }
         }
 
-        (spans, state)
+        state
     }
 
     fn classify_word(word: &str, language: &'static str, next_b: Option<u8>) -> TokenType {
@@ -813,6 +890,26 @@ pub fn normalize_code_language(lang: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    fn span_ranges(spans: &[HighlightSpan]) -> Vec<(Range<usize>, TokenType)> {
+        let mut cursor = 0;
+        let mut out = Vec::with_capacity(spans.len());
+        for &span in spans {
+            let end = cursor + span.len();
+            out.push((cursor..end, span.token_type()));
+            cursor = end;
+        }
+        out
+    }
+
+    #[test]
+    fn highlight_span_is_four_bytes() {
+        assert_eq!(std::mem::size_of::<HighlightSpan>(), 4);
+        let span = HighlightSpan::new(1234, TokenType::Property);
+        assert_eq!(span.len(), 1234);
+        assert!(!span.is_empty());
+        assert_eq!(span.token_type(), TokenType::Property);
+    }
+
     #[test]
     fn detects_and_normalizes_common_languages() {
         assert_eq!(SyntaxHighlighter::detect_language("src/main.rs"), "rust");
@@ -836,12 +933,13 @@ mod tests {
     fn tokenizes_rust_keywords_types_functions_strings_numbers_and_comments() {
         let line = r#"pub fn run(n: usize) -> Result<String, i32> { let s = "hi"; 42 } // ok"#;
         let spans = SyntaxHighlighter::tokenize(line, "rust");
+        let ranges = span_ranges(&spans);
         let find_tok = |needle: &str| {
             let start = line.find(needle).expect("needle");
-            spans
+            ranges
                 .iter()
-                .find(|s| s.range == (start..(start + needle.len())))
-                .map(|s| s.token_type)
+                .find(|(r, _)| *r == (start..(start + needle.len())))
+                .map(|(_, tok)| *tok)
         };
         assert_eq!(find_tok("pub"), Some(TokenType::Keyword));
         assert_eq!(find_tok("fn"), Some(TokenType::Keyword));
@@ -851,13 +949,24 @@ mod tests {
         assert_eq!(find_tok(r#""hi""#), Some(TokenType::String));
         assert_eq!(find_tok("42"), Some(TokenType::Number));
         assert_eq!(find_tok("// ok"), Some(TokenType::Comment));
+
+        let mut streamed = Vec::new();
+        let state =
+            SyntaxHighlighter::for_each_token(line, "rust", LexerState::Normal, |r, tok| {
+                streamed.push((r, tok));
+            });
+        assert_eq!(state, LexerState::Normal);
+        assert_eq!(streamed, ranges);
     }
 
     #[test]
     fn python_hash_comments_are_recognized() {
         let line = "def foo(): # comment";
         let spans = SyntaxHighlighter::tokenize(line, "python");
-        assert_eq!(spans.last().map(|s| s.token_type), Some(TokenType::Comment));
+        assert_eq!(
+            spans.last().map(|s| s.token_type()),
+            Some(TokenType::Comment)
+        );
     }
 
     #[test]
@@ -870,29 +979,44 @@ mod tests {
         let mut state = LexerState::Normal;
 
         let (s0, next) = SyntaxHighlighter::tokenize_line(lines[0], "typescript", state);
+        assert_eq!(
+            SyntaxHighlighter::advance_state(lines[0], "typescript", state),
+            next
+        );
         state = next;
         assert_eq!(state, LexerState::BlockComment(1));
-        assert_eq!(s0.last().map(|s| s.token_type), Some(TokenType::Comment));
+        let r0 = span_ranges(&s0);
+        assert_eq!(r0.last().map(|(_, t)| *t), Some(TokenType::Comment));
         assert_eq!(
-            &lines[0][s0.last().expect("comment").range.clone()],
+            &lines[0][r0.last().expect("comment").0.clone()],
             "/* start comment"
         );
 
         let (s1, next) = SyntaxHighlighter::tokenize_line(lines[1], "typescript", state);
+        assert_eq!(
+            SyntaxHighlighter::advance_state(lines[1], "typescript", state),
+            next
+        );
         state = next;
         assert_eq!(state, LexerState::BlockComment(1));
-        assert_eq!(s1.len(), 1);
-        assert_eq!(s1[0].token_type, TokenType::Comment);
-        assert_eq!(s1[0].range, 0..lines[1].len());
+        let r1 = span_ranges(&s1);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].1, TokenType::Comment);
+        assert_eq!(r1[0].0, 0..lines[1].len());
 
         let (s2, next) = SyntaxHighlighter::tokenize_line(lines[2], "typescript", state);
+        assert_eq!(
+            SyntaxHighlighter::advance_state(lines[2], "typescript", state),
+            next
+        );
         state = next;
         assert_eq!(state, LexerState::Normal);
-        assert_eq!(s2[0].token_type, TokenType::Comment);
-        assert_eq!(&lines[2][s2[0].range.clone()], "end comment */");
+        let r2 = span_ranges(&s2);
+        assert_eq!(r2[0].1, TokenType::Comment);
+        assert_eq!(&lines[2][r2[0].0.clone()], "end comment */");
         assert!(
-            s2.iter()
-                .any(|s| &lines[2][s.range.clone()] == "let" && s.token_type == TokenType::Keyword)
+            r2.iter()
+                .any(|(r, t)| &lines[2][r.clone()] == "let" && *t == TokenType::Keyword)
         );
     }
 
@@ -905,12 +1029,12 @@ mod tests {
         );
         assert_eq!(st_rs, LexerState::BlockComment(1));
         assert_eq!(s_open.len(), 1);
-        assert_eq!(s_open[0].token_type, TokenType::Comment);
+        assert_eq!(s_open[0].token_type(), TokenType::Comment);
 
         let (s_close, st_rs2) = SyntaxHighlighter::tokenize_line("done */ fn ok()", "rust", st_rs);
         assert_eq!(st_rs2, LexerState::Normal);
-        assert_eq!(s_close[0].token_type, TokenType::Comment);
-        assert!(s_close.iter().any(|s| s.token_type == TokenType::Keyword));
+        assert_eq!(s_close[0].token_type(), TokenType::Comment);
+        assert!(s_close.iter().any(|s| s.token_type() == TokenType::Keyword));
 
         // In C, the first `*/` closes the block comment.
         let (c_spans, c_state) = SyntaxHighlighter::tokenize_line(
@@ -919,7 +1043,7 @@ mod tests {
             LexerState::Normal,
         );
         assert_eq!(c_state, LexerState::Normal);
-        assert!(c_spans.iter().any(|s| s.token_type == TokenType::Type));
+        assert!(c_spans.iter().any(|s| s.token_type() == TokenType::Type));
     }
 
     #[test]
@@ -944,7 +1068,10 @@ mod tests {
             LexerState::Normal,
         );
         assert_eq!(st3, LexerState::BlockComment(1));
-        assert_eq!(spans.last().map(|s| s.token_type), Some(TokenType::Comment));
+        assert_eq!(
+            spans.last().map(|s| s.token_type()),
+            Some(TokenType::Comment)
+        );
     }
 
     #[test]
@@ -952,15 +1079,16 @@ mod tests {
         let (s0, st0) =
             SyntaxHighlighter::tokenize_line("<div><!-- open", "html", LexerState::Normal);
         assert_eq!(st0, LexerState::HtmlComment);
-        assert_eq!(s0.last().map(|s| s.token_type), Some(TokenType::Comment));
+        assert_eq!(s0.last().map(|s| s.token_type()), Some(TokenType::Comment));
 
         let (s1, st1) = SyntaxHighlighter::tokenize_line("middle", "html", st0);
         assert_eq!(st1, LexerState::HtmlComment);
-        assert_eq!(s1[0].token_type, TokenType::Comment);
+        assert_eq!(s1[0].token_type(), TokenType::Comment);
 
         let (s2, st2) = SyntaxHighlighter::tokenize_line("close --></div>", "html", st1);
         assert_eq!(st2, LexerState::Normal);
-        assert_eq!(s2[0].token_type, TokenType::Comment);
-        assert_eq!(&"close --></div>"[s2[0].range.clone()], "close -->");
+        let r2 = span_ranges(&s2);
+        assert_eq!(r2[0].1, TokenType::Comment);
+        assert_eq!(&"close --></div>"[r2[0].0.clone()], "close -->");
     }
 }

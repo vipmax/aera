@@ -695,23 +695,42 @@ pub(super) fn find_nearest_code_line(
     }
 }
 
-/// Scans backwards up to `MAX_LOOKBACK` lines within the current excerpt to determine
-/// the initial [`aera_syntax::LexerState`] entering `first_row`.
+/// Determines the initial [`aera_syntax::LexerState`] entering `first_row`, reusing
+/// [`ShapeCache`] entries for `version` in `O(1)` when available and otherwise scanning
+/// backwards up to `MAX_LOOKBACK` lines within the current excerpt.
 pub(super) fn initial_lexer_state_for_row(
     display_map: &DisplayMap,
+    cache: &ShapeCache,
+    version: u64,
     first_row: usize,
 ) -> aera_syntax::LexerState {
     const MAX_LOOKBACK: usize = 512;
+    if let Some(CachedLine::Code(code)) = cache.get(first_row, version) {
+        return code.start_lex_state;
+    }
     let mut start = first_row;
     let floor = first_row.saturating_sub(MAX_LOOKBACK);
+    let mut base_state = aera_syntax::LexerState::Normal;
     while start > floor {
         let prev = start - 1;
-        match display_map.resolve_display_line(prev) {
-            Some(ResolvedDisplayLine::Code { .. }) => start = prev,
-            _ => break,
+        match cache.get(prev, version) {
+            Some(CachedLine::Code(code)) => {
+                base_state = code.end_lex_state;
+                break;
+            }
+            Some(CachedLine::InlineQuote { .. }) => start = prev,
+            Some(CachedLine::Header(_) | CachedLine::FoldGap { .. }) => break,
+            None => match display_map.resolve_display_line(prev) {
+                Some(
+                    ResolvedDisplayLine::Code { .. } | ResolvedDisplayLine::InlineQuote { .. },
+                ) => {
+                    start = prev;
+                }
+                _ => break,
+            },
         }
     }
-    let mut state = aera_syntax::LexerState::Normal;
+    let mut state = base_state;
     for row in start..first_row {
         if let Some(ResolvedDisplayLine::Code {
             diff_kind,
@@ -736,8 +755,7 @@ pub(super) fn shape_code_text(
     window: &mut Window,
 ) -> (ShapedLine, aera_syntax::LexerState) {
     let mut runs = Vec::new();
-    let mut next_state = lex_state;
-    if text.is_empty() {
+    let next_state = if text.is_empty() {
         runs.push(TextRun {
             len: 0,
             font: code_font.clone(),
@@ -746,14 +764,13 @@ pub(super) fn shape_code_text(
             underline: None,
             strikethrough: None,
         });
+        lex_state
     } else {
-        let (spans, end_state) = SyntaxHighlighter::tokenize_line(text, language, lex_state);
-        next_state = end_state;
-        for span in spans {
-            if span.range.is_empty() {
-                continue;
+        SyntaxHighlighter::for_each_token(text, language, lex_state, |range, token_type| {
+            if range.is_empty() {
+                return;
             }
-            let token_color = match span.token_type {
+            let token_color = match token_type {
                 TokenType::Keyword => theme.syn_keyword,
                 TokenType::Type => theme.syn_type,
                 TokenType::Function => theme.syn_function,
@@ -766,8 +783,8 @@ pub(super) fn shape_code_text(
                 TokenType::Plain => theme.fg_primary,
             };
             runs.push(TextRun {
-                len: span.range.len(),
-                font: match span.token_type {
+                len: range.len(),
+                font: match token_type {
                     TokenType::Keyword => code_font.clone().bold(),
                     _ => code_font.clone(),
                 },
@@ -776,8 +793,8 @@ pub(super) fn shape_code_text(
                 underline: None,
                 strikethrough: None,
             });
-        }
-    }
+        })
+    };
     let shaped = window.text_system().shape_line(
         SharedString::from(text.to_string()),
         px(theme.font_size),
