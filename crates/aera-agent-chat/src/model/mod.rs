@@ -8,7 +8,7 @@ use agent_client_protocol::v1::schema::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::markdown::{ParsedBlockKind, split_markdown_blocks};
+use crate::markdown::{ParsedBlockKind, split_markdown_blocks, split_user_markdown_blocks};
 use crate::text_input::PromptPart;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

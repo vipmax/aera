@@ -770,3 +770,61 @@ fn streaming_agent_chunks_transition_cleanly_to_thematic_break() {
     assert_eq!(restored.items.len(), 3);
     assert_eq!(restored.items[1].kind(), BlockKind::ThematicBreak);
 }
+
+#[test]
+fn user_multiline_quote_reply_preserves_newlines_on_send_and_acp_replay() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let quoted_prompt = "> - Если текущая память тебя пока не душит\n> (Focused on: \"пока не душит\")\n\nвот именно, особо нет разницы че то\nпонимаешь?";
+    let plain_multiline = "первая строка\nвторая строка";
+
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn(quoted_prompt);
+    let _ = model.finish_acp_turn("end_turn");
+
+    let user_items: Vec<&ChatBlockItem> = model
+        .items
+        .iter()
+        .filter(|b| b.author == AuthorRole::User)
+        .collect();
+    assert_eq!(user_items.len(), 2);
+    assert_eq!(user_items[0].kind(), BlockKind::Quote);
+    assert_eq!(
+        user_items[1].raw_text(),
+        "вот именно, особо нет разницы че то\nпонимаешь?"
+    );
+
+    let sid = SessionId::new("s-quote-nl");
+    let _ = model.clear_for_replay();
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            quoted_prompt,
+        )))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "ок",
+        )))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            plain_multiline,
+        )))),
+    ));
+
+    let replayed_user: Vec<&ChatBlockItem> = model
+        .items
+        .iter()
+        .filter(|b| b.author == AuthorRole::User)
+        .collect();
+    assert_eq!(replayed_user.len(), 3);
+    assert_eq!(replayed_user[0].kind(), BlockKind::Quote);
+    assert_eq!(
+        replayed_user[1].raw_text(),
+        "вот именно, особо нет разницы че то\nпонимаешь?"
+    );
+    assert_eq!(replayed_user[2].raw_text(), plain_multiline);
+}

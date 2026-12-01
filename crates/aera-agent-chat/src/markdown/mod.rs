@@ -47,6 +47,84 @@ pub struct ParsedBlock {
     pub code_lang: String,
 }
 
+/// Splits a user-authored prompt into quote blocks (`> ...`) and verbatim text
+/// paragraphs, preserving explicit newlines and indentation inside user prose.
+pub fn split_user_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
+    if !input.lines().any(|l| l.trim_start().starts_with('>')) {
+        if input.trim().is_empty() {
+            return Vec::new();
+        }
+        return vec![ParsedBlock {
+            kind: ParsedBlockKind::Paragraph,
+            markdown: input.to_string(),
+            raw_text: input.to_string(),
+            code_lang: String::new(),
+        }];
+    }
+
+    let mut blocks = Vec::new();
+    let lines: Vec<&str> = input
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        if let Some(first_quote) = strip_quote_prefix(trimmed) {
+            let mut quote_lines = vec![first_quote];
+            i += 1;
+            while i < lines.len() {
+                let next_trim = lines[i].trim();
+                if let Some(q) = strip_quote_prefix(next_trim) {
+                    quote_lines.push(q);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let raw_joined = quote_lines.join("\n");
+            blocks.push(ParsedBlock {
+                kind: ParsedBlockKind::Quote,
+                markdown: raw_joined.clone(),
+                raw_text: raw_joined,
+                code_lang: String::new(),
+            });
+            continue;
+        }
+
+        let start = i;
+        i += 1;
+        while i < lines.len() {
+            let next_trim = lines[i].trim();
+            if strip_quote_prefix(next_trim).is_some() {
+                break;
+            }
+            i += 1;
+        }
+        let mut end = i;
+        while end > start && lines[end - 1].trim().is_empty() {
+            end -= 1;
+        }
+        if start < end {
+            let raw_joined = lines[start..end].join("\n");
+            blocks.push(ParsedBlock {
+                kind: ParsedBlockKind::Paragraph,
+                markdown: raw_joined.clone(),
+                raw_text: raw_joined,
+                code_lang: String::new(),
+            });
+        }
+    }
+
+    blocks
+}
+
 pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
     let mut blocks = Vec::new();
     let lines: Vec<&str> = input.lines().collect();
@@ -508,6 +586,27 @@ mod tests {
         );
         assert_eq!(blocks[1].kind, ParsedBlockKind::Paragraph);
         assert_eq!(blocks[1].raw_text, "Please explain this part.");
+    }
+
+    #[test]
+    fn user_markdown_blocks_preserve_multiline_replies_after_quotes_and_indentation() {
+        let md = "> - Если текущая память тебя пока не душит\n> (Focused on: \"пока не душит\")\n\nвот именно, особо нет разницы че то\nпонимаешь?\n\n  с отступом\n\n> Вторая цитата\n\nстрока 1\n\nстрока 2";
+        let blocks = split_user_markdown_blocks(md);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].kind, ParsedBlockKind::Quote);
+        assert_eq!(
+            blocks[0].raw_text,
+            "- Если текущая память тебя пока не душит\n(Focused on: \"пока не душит\")"
+        );
+        assert_eq!(blocks[1].kind, ParsedBlockKind::Paragraph);
+        assert_eq!(
+            blocks[1].raw_text,
+            "вот именно, особо нет разницы че то\nпонимаешь?\n\n  с отступом"
+        );
+        assert_eq!(blocks[2].kind, ParsedBlockKind::Quote);
+        assert_eq!(blocks[2].raw_text, "Вторая цитата");
+        assert_eq!(blocks[3].kind, ParsedBlockKind::Paragraph);
+        assert_eq!(blocks[3].raw_text, "строка 1\n\nстрока 2");
     }
 
     #[test]

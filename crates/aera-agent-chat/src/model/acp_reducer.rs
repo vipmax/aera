@@ -5,7 +5,8 @@ use super::{
     ToolCallBlock, ToolCallStatus, ToolDiff, ToolStatus, apply_snapshot_diff,
     apply_tool_update_fields, encode_base64, extract_full_path, extract_text_from_block,
     extract_tool_diffs, format_tool_detail, paths_match_loose, resolve_tool_title,
-    split_markdown_blocks, strip_injected_system_instructions, tool_kind_group_label,
+    split_markdown_blocks, split_user_markdown_blocks, strip_injected_system_instructions,
+    tool_kind_group_label,
 };
 
 impl ChatSessionModel {
@@ -135,6 +136,26 @@ impl ChatSessionModel {
         }
     }
 
+    fn push_user_text_blocks(&mut self, text: &str, ops: &mut Vec<ListOp>) {
+        if text.lines().any(|l| l.trim_start().starts_with('>')) {
+            for block in split_user_markdown_blocks(text) {
+                let item = self.make_text_block(AuthorRole::User, block);
+                self.push_block(item, ops);
+            }
+        } else {
+            let id = self.alloc_id();
+            let item = ChatBlockItem::text(
+                id,
+                self.current_turn_id,
+                AuthorRole::User,
+                TextKind::Paragraph,
+                text,
+                None,
+            );
+            self.push_block(item, ops);
+        }
+    }
+
     pub fn begin_user_and_agent_turn(&mut self, text: &str) -> (u32, Vec<ListOp>) {
         self.begin_user_parts_and_agent_turn(&[PromptPart::Text(text.to_string())])
     }
@@ -147,25 +168,7 @@ impl ChatSessionModel {
 
         for part in parts {
             match part {
-                PromptPart::Text(text) => {
-                    if text.lines().any(|l| l.trim_start().starts_with('>')) {
-                        for block in split_markdown_blocks(text) {
-                            let item = self.make_text_block(AuthorRole::User, block);
-                            self.push_block(item, &mut ops);
-                        }
-                    } else {
-                        let id = self.alloc_id();
-                        let item = ChatBlockItem::text(
-                            id,
-                            self.current_turn_id,
-                            AuthorRole::User,
-                            TextKind::Paragraph,
-                            text.as_str(),
-                            None,
-                        );
-                        self.push_block(item, &mut ops);
-                    }
-                }
+                PromptPart::Text(text) => self.push_user_text_blocks(text, &mut ops),
                 PromptPart::Image(img) => {
                     let id = self.alloc_id();
                     let item = ChatBlockItem::image(
@@ -644,10 +647,7 @@ impl ChatSessionModel {
                     self.finish_active_thought(&mut ops);
                     self.begin_turn(AuthorRole::User);
                     self.clear_active_tool_group();
-                    for block in split_markdown_blocks(&text) {
-                        let item = self.make_text_block(AuthorRole::User, block);
-                        self.push_block(item, &mut ops);
-                    }
+                    self.push_user_text_blocks(&text, &mut ops);
                 }
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {

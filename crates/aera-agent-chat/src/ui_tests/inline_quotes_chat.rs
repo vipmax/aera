@@ -1567,3 +1567,110 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
         );
     });
 }
+
+#[gpui::test]
+fn test_multiline_inline_quote_reply_preserves_newlines_after_submit(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpCommand;
+    use crate::model::AuthorRole;
+    use crate::selection::{ChatSelection, TextAnchor, plain_text_for_item};
+    use agent_client_protocol::v1::schema::ContentBlock;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        let _ = v
+            .model
+            .begin_user_and_agent_turn("Message with target phrase inside.");
+        let _ = v.model.finish_acp_turn("end_turn");
+        v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
+        v
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let (target_ix, target_id, sel_start, sel_end) = cx.update(|_, cx| {
+        let v = view.read(cx);
+        let ix = v
+            .model
+            .items
+            .iter()
+            .position(|b| b.raw_text().contains("target phrase"))
+            .expect("target block");
+        let id = v.model.items[ix].id;
+        let plain = plain_text_for_item(&v.model.items[ix]).expect("plain text");
+        let s = plain.find("target phrase").expect("target phrase");
+        (ix, id, s, s + "target phrase".len())
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to_reveal_item(target_ix);
+            v.selection_state.selection = Some(ChatSelection {
+                anchor: TextAnchor {
+                    item_id: target_id,
+                    offset: sel_start,
+                },
+                focus: TextAnchor {
+                    item_id: target_id,
+                    offset: sel_end,
+                },
+            });
+            v.open_inline_quote_from_selection(window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    cx.simulate_keystrokes("f i r s t space l i n e shift-enter s e c o n d space l i n e enter");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queue.inline_quote_drafts.is_empty());
+
+        let user_turn_id = v.model.last_user_turn_id().expect("user turn id");
+        let reply_item = v
+            .model
+            .items
+            .iter()
+            .find(|b| {
+                b.turn_id == user_turn_id
+                    && b.author == AuthorRole::User
+                    && b.kind() == BlockKind::Text
+            })
+            .expect("user reply text block");
+        assert_eq!(reply_item.raw_text(), "first line\nsecond line");
+        assert_eq!(reply_item.markdown(), "first line\nsecond line");
+
+        let rendered = v
+            .selection_state
+            .rendered_texts
+            .borrow()
+            .iter()
+            .find(|b| b.item_id == reply_item.id)
+            .cloned()
+            .expect("rendered reply block");
+        assert_eq!(rendered.plain.as_ref(), "first line\nsecond line");
+        assert!(
+            rendered.bounds.size.height > px(30.),
+            "two-line reply must render taller than single line (height={:?})",
+            rendered.bounds.size.height
+        );
+    });
+
+    match cmd_rx.try_recv().expect("ACP SendPrompt sent") {
+        AcpCommand::SendPrompt(blocks) => {
+            assert!(matches!(
+                blocks.first(),
+                Some(ContentBlock::Text(t))
+                    if t.text == "> Message with target phrase inside.\n> (Focused on: \"target phrase\")\n\nfirst line\nsecond line"
+            ));
+        }
+        other => panic!("unexpected ACP command: {other:?}"),
+    }
+}
