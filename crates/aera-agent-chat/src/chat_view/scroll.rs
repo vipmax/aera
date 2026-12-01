@@ -46,7 +46,6 @@ impl ChatView {
 
     pub fn sync_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
         if self.scroll.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
-            let total = self.model.items.len() + 1;
             let prev_top = self.list_state.logical_scroll_top();
             let inline_quote_active = self.scroll.pending_reveal_inline_quote.is_some()
                 || (!self.queue.inline_quote_drafts.is_empty()
@@ -57,9 +56,7 @@ impl ChatView {
                 && !suppress_follow_tail
                 && (self.model.is_streaming || self.scroll.follow_tail_on_overflow);
             self.scroll.follow_tail_on_overflow = false;
-            let bottom_state = ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
-                .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
-            self.list_state = bottom_state;
+            self.list_state.set_alignment(ListAlignment::Bottom);
             self.scroll.is_top_aligned = false;
             if follow_tail {
                 self.scroll_to_end();
@@ -78,9 +75,7 @@ impl ChatView {
             && self.list_state.viewport_bounds().size.height > px(1.)
             && self.list_state.max_offset_for_scrollbar().y <= px(0.)
         {
-            let total = self.model.items.len() + 1;
-            self.list_state = ChatListState::new(total, ListAlignment::Top, CHAT_LIST_OVERDRAW)
-                .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
+            self.list_state.set_alignment(ListAlignment::Top);
             self.scroll.is_top_aligned = true;
             self.scroll.follow_tail_on_overflow = false;
             let weak = cx.weak_entity();
@@ -338,9 +333,13 @@ impl ChatView {
     pub fn toggle_expanded(&mut self, idx: usize, cx: &mut Context<Self>) {
         let old_list_count = self.model.items.len() + 1;
         let top = self.list_state.logical_scroll_top();
-        let prev_max_y = self.list_state.max_offset_for_scrollbar().y;
         let vp = self.list_state.viewport_bounds();
         let was_expanded = self.model.items.get(idx).is_some_and(|b| b.expanded);
+        let is_tool_group = self
+            .model
+            .items
+            .get(idx)
+            .is_some_and(|b| b.kind() == crate::model::BlockKind::ToolGroup);
         let idx_in_view = self
             .selection_state
             .rendered_row_bounds
@@ -368,56 +367,23 @@ impl ChatView {
             None
         };
 
-        // Estimate height removed when collapsing so we can switch from `ListAlignment::Bottom`
-        // to `ListAlignment::Top` synchronously before painting, avoiding a 1-frame top void.
-        let estimated_removed_h =
-            if !self.scroll.is_top_aligned && was_expanded && vp.size.height > px(1.) {
-                if self
-                    .model
-                    .items
-                    .get(idx)
-                    .is_some_and(|b| b.kind() == crate::model::BlockKind::ToolGroup)
-                {
-                    let gid = self.model.items[idx].group_id;
-                    let mut end_ix = idx + 1;
-                    while self.model.items.get(end_ix).is_some_and(|b| {
-                        b.kind() == crate::model::BlockKind::ToolCall && b.group_id == gid
-                    }) {
-                        end_ix += 1;
-                    }
-                    ((idx + 1)..end_ix)
-                        .map(|i| {
-                            self.list_state
-                                .bounds_for_item(i)
-                                .map_or(px(28.), |b| b.size.height)
-                        })
-                        .fold(px(0.), |a, b| a + b)
-                } else {
-                    self.list_state
-                        .bounds_for_item(idx)
-                        .map_or(px(0.), |b| (b.size.height - px(28.)).max(px(0.)))
-                }
-            } else {
-                px(0.)
-            };
-
         let ops = self.model.toggle_expanded(idx);
         self.apply_ops(ops);
         let new_list_count = self.model.items.len() + 1;
 
-        if !self.scroll.is_top_aligned && was_expanded && prev_max_y <= estimated_removed_h {
-            self.list_state =
-                ChatListState::new(new_list_count, ListAlignment::Top, CHAT_LIST_OVERDRAW)
-                    .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
-            self.scroll.is_top_aligned = true;
-            self.scroll.follow_tail_on_overflow = false;
-            cx.notify();
-            return;
-        }
-
         if let Some(mut offset) = anchor {
             if !idx_in_view && idx < offset.item_ix {
-                self.scroll_to_end();
+                if !was_expanded
+                    || self.scroll.is_top_aligned
+                    || !self
+                        .list_state
+                        .reconcile_after_collapse(is_tool_group.then_some(idx))
+                {
+                    self.scroll_to_end();
+                } else {
+                    self.scroll.is_top_aligned = true;
+                    self.scroll.follow_tail_on_overflow = false;
+                }
                 cx.notify();
                 return;
             }
@@ -435,6 +401,16 @@ impl ChatView {
                 offset.offset_in_item = px(0.);
             }
             self.list_state.scroll_to(offset);
+        }
+
+        if was_expanded
+            && !self.scroll.is_top_aligned
+            && self
+                .list_state
+                .reconcile_after_collapse(is_tool_group.then_some(idx))
+        {
+            self.scroll.is_top_aligned = true;
+            self.scroll.follow_tail_on_overflow = false;
         }
         cx.notify();
     }

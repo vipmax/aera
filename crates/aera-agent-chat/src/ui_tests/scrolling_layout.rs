@@ -1123,7 +1123,7 @@ fn test_expand_streaming_short_chat_tool_group_preserves_scroll_position(cx: &mu
             });
             v.submit_input(cx);
             let sid = v.model.session_id.clone();
-            for i in 0..40 {
+            for i in 0..50 {
                 v.handle_acp_event(
                     AcpEvent::Notification(SessionNotification::new(
                         sid.clone(),
@@ -1688,6 +1688,349 @@ fn test_markdown_table_horizontal_scroll_locks_chat_vertical_and_shows_scrollbar
         assert!(
             view.read(cx).render_cache.table_scrolls.borrow().is_empty(),
             "reset_demo must clear cached table scroll handles"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_collapse_tool_group_below_viewport_has_no_frame1_top_void(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpEvent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent, ToolCall,
+        ToolCallStatus, ToolKind,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+        v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
+            .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    // Build a chat matching the height-boundary bug: collapsed height fits just below vp_h
+    // (leaving ~80-150px space below composer), while the expanded 45-tool ToolGroup overflows
+    // viewport + overdraw so unmeasured tool rows cost 48px in prev_max_y vs 28px in estimated_removed_h.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("turn one prompt", cx);
+            });
+            v.submit_input(cx);
+            for i in 0..60 {
+                v.handle_acp_event(
+                    AcpEvent::Notification(SessionNotification::new(
+                        sid.clone(),
+                        SessionUpdate::ToolCall(
+                            ToolCall::new(format!("c-tc-{i}"), format!("rg -n pattern_{i} src/"))
+                                .kind(ToolKind::Execute)
+                                .status(ToolCallStatus::Completed),
+                        ),
+                    )),
+                    cx,
+                );
+            }
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("follow-up prompt", cx);
+            });
+            v.submit_input(cx);
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new("Line 1\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5\n\nLine 6\n\nLine 7\n\nLine 8\n\nLine 9\n\nLine 10\n\nLine 11\n\nLine 12\n\nLine 13\n\nLine 14"),
+                    ))),
+                )),
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let group_ix = cx.update(|window, cx| {
+        let v = view.read(cx);
+        assert!(
+            v.scroll.is_top_aligned,
+            "collapsed chat must fit in viewport"
+        );
+        let group_ix = v
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind() == BlockKind::ToolGroup)
+            .expect("worked ToolGroup present");
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+        group_ix
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            !v.scroll.is_top_aligned,
+            "expanded 45-tool group must overflow viewport"
+        );
+        // Reset measured cache (equivalent to a resize or scrolling from an unmeasured section)
+        // and scroll slightly down in Bottom alignment with unmeasured rows below vp + overdraw.
+        view.update(cx, |v, cx| {
+            let count = v.model.items.len();
+            v.apply_ops(vec![crate::model::ListOp::Reset(count)]);
+            v.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(24.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // Collapse the ToolGroup and draw ONLY Frame 1 (before parked deferred notify):
+    // row 0 must sit flush at vp.origin.y with ZERO 1-frame downward void!
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let vp = v.list_state.viewport_bounds();
+        let row0 = v.row_bounds(0).expect("row 0 bounds after Frame 1 draw");
+        assert!(
+            (row0.origin.y - vp.origin.y).abs() <= px(1.),
+            "Frame 1 collapse left top void / shifted chat downward: row0={:?}, vp={:?}",
+            row0.origin.y,
+            vp.origin.y
+        );
+        assert_eq!(
+            v.current_scroll_y(),
+            px(0.),
+            "Frame 1 scroll_y must be 0 when collapsed chat fits viewport"
+        );
+    });
+
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let vp = v.list_state.viewport_bounds();
+        let row0 = v.row_bounds(0).expect("row 0 bounds after Frame 2");
+        assert!(v.scroll.is_top_aligned);
+        assert!(v.is_at_bottom());
+        assert!((row0.origin.y - vp.origin.y).abs() <= px(1.));
+    });
+
+    // Now expand and scroll so rows stay measured, then collapse again:
+    // reconcile_after_collapse must switch to Top synchronously BEFORE Frame 1 (zero `(↓)` flash too).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        view.update(cx, |v, _cx| v.scroll_to_end());
+        window.draw(cx).clear(cx);
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(16.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let vp = v.list_state.viewport_bounds();
+        let row0 = v.row_bounds(0).expect("row 0 bounds");
+        assert!(
+            v.scroll.is_top_aligned,
+            "Frame 1 must already be top-aligned when rows are measured"
+        );
+        assert!(
+            v.is_at_bottom(),
+            "Frame 1 must not flash scroll-to-bottom button"
+        );
+        assert!((row0.origin.y - vp.origin.y).abs() <= px(1.));
+    });
+}
+
+#[gpui::test]
+fn test_collapse_streaming_tool_group_barely_overflowing_viewport_does_not_jump_to_top_then_bottom(
+    cx: &mut TestAppContext,
+) {
+    use std::fmt::Write as _;
+
+    use crate::acp_client::AcpEvent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent, ToolCall,
+        ToolCallStatus, ToolKind,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+        v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
+            .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    // Build a streaming chat whose collapsed height overflows viewport by ~100..250px,
+    // mostly in a tall single CodeBlock at the tail (which looks like only 48px when unmeasured!).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("analyze code", cx);
+            });
+            v.submit_input(cx);
+            for i in 0..50 {
+                v.handle_acp_event(
+                    AcpEvent::Notification(SessionNotification::new(
+                        sid.clone(),
+                        SessionUpdate::ToolCall(
+                            ToolCall::new(format!("ov-tc-{i}"), format!("cat file_{i}.rs"))
+                                .kind(ToolKind::Read)
+                                .status(ToolCallStatus::Completed),
+                        ),
+                    )),
+                    cx,
+                );
+            }
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("second turn while streaming", cx);
+            });
+            v.submit_input(cx);
+            let mut big_code = String::from("```rust\n");
+            for line in 0..46 {
+                let _ = writeln!(big_code, "fn line_{line}() -> usize {{ {line} }}");
+            }
+            big_code.push_str("```");
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(big_code),
+                    ))),
+                )),
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // Verify true collapsed chat overflows viewport, then expand ToolGroup.
+    let group_ix = cx.update(|window, cx| {
+        let v = view.read(cx);
+        let collapsed_max_y = v.list_state.max_offset_for_scrollbar().y;
+        assert!(
+            collapsed_max_y > px(80.),
+            "collapsed chat must overflow viewport, got max_y={collapsed_max_y:?}"
+        );
+        assert!(!v.scroll.is_top_aligned);
+        let group_ix = v
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind() == BlockKind::ToolGroup)
+            .expect("ToolGroup present");
+        view.update(cx, |v, cx| {
+            v.toggle_expanded(group_ix, cx);
+        });
+        window.draw(cx).clear(cx);
+        group_ix
+    });
+    cx.run_until_parked();
+
+    // Reset cached offscreen heights and scroll onto ToolGroup so trailing CodeBlock is unmeasured
+    // (`prev_max_y <= estimated_removed_h` under the old heuristic).
+    let expected_top = ListOffset {
+        item_ix: group_ix,
+        offset_in_item: px(12.),
+    };
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let count = v.model.items.len();
+            v.apply_ops(vec![crate::model::ListOp::Reset(count)]);
+            v.list_state.scroll_to(expected_top);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.current_scroll_y() > px(20.),
+            "must start scrolled below row 0"
+        );
+        assert!(!v.is_at_bottom(), "must start scrolled up above bottom");
+    });
+
+    // Collapse the ToolGroup: Frame 1 MUST NOT wipe scroll back to (0, 0),
+    // and Frame 2 MUST NOT yank streaming chat to bottom!
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let vp = v.list_state.viewport_bounds();
+        assert!(
+            !v.scroll.is_top_aligned,
+            "Frame 1 collapse of still-overflowing chat must not switch to top alignment"
+        );
+        assert!(
+            !v.is_at_bottom(),
+            "Frame 1 collapse must stay at scroll anchor and not jump to bottom"
+        );
+        assert!(
+            v.current_scroll_y() > px(20.),
+            "Frame 1 collapse must not falsely jump scroll to 0: cur_y={:?}",
+            v.current_scroll_y()
+        );
+        assert!(
+            v.row_bounds(0)
+                .is_none_or(|b| b.origin.y < vp.origin.y - px(20.)),
+            "Frame 1 collapse must not flash row 0 into viewport top"
+        );
+    });
+
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.scroll.is_top_aligned);
+        assert!(
+            !v.is_at_bottom(),
+            "Frame 2 must not yank scrolled-up streaming chat to bottom"
+        );
+        assert_eq!(
+            v.list_state.logical_scroll_top(),
+            expected_top,
+            "scroll anchor must remain on the ToolGroup header"
         );
     });
 }

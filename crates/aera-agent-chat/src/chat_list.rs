@@ -52,6 +52,7 @@ impl std::fmt::Debug for ChatListState {
 
 struct StateInner {
     items: Vec<RowHeight>,
+    unmeasured_count: usize,
     prefix_heights: Vec<Pixels>,
     heights_dirty: bool,
     default_height: Pixels,
@@ -94,6 +95,7 @@ impl ChatListState {
         let state = Self(
             Rc::new(RefCell::new(StateInner {
                 items: Vec::with_capacity(item_count),
+                unmeasured_count: 0,
                 prefix_heights: Vec::with_capacity(item_count + 1),
                 heights_dirty: true,
                 default_height: px(0.),
@@ -126,6 +128,70 @@ impl ChatListState {
         self
     }
 
+    pub fn alignment(&self) -> ListAlignment {
+        self.0.borrow().alignment
+    }
+
+    pub fn set_alignment(&self, alignment: ListAlignment) {
+        let mut s = self.0.borrow_mut();
+        if s.alignment == alignment {
+            return;
+        }
+        s.alignment = alignment;
+        if alignment == ListAlignment::Top {
+            s.scroll_anchor = None;
+            s.pending_anchor_clamp = false;
+            s.pending_reveal = None;
+        }
+    }
+
+    /// Reconciles alignment/anchor synchronously after collapsing rows.
+    ///
+    /// Returns `true` if total list height fits within the viewport and the list
+    /// switched to [`ListAlignment::Top`] in place without resetting cached heights.
+    pub fn reconcile_after_collapse(&self, collapsed_group_idx: Option<usize>) -> bool {
+        let mut s = self.0.borrow_mut();
+        let Some(bounds) = s.last_bounds else {
+            return false;
+        };
+        let vp_h = bounds.size.height;
+        if vp_h <= px(1.) {
+            return false;
+        }
+        let tolerance = if s.unmeasured_count == 0 {
+            px(0.)
+        } else if s.unmeasured_count == 1
+            && let Some(ix) = collapsed_group_idx
+            && s.items.get(ix).is_some_and(|r| !r.measured)
+        {
+            // A collapsed `ToolGroup` header retains its prior compact height (~23px)
+            // within at most a 6px turn-end padding change.
+            px(8.)
+        } else {
+            return false;
+        };
+        let len = s.items.len();
+        let total_h = s.height_before(len);
+        if total_h + tolerance <= vp_h {
+            s.alignment = ListAlignment::Top;
+            s.scroll_anchor = None;
+            s.pending_anchor_clamp = false;
+            s.pending_reveal = None;
+            return true;
+        }
+        if s.alignment == ListAlignment::Bottom
+            && s.unmeasured_count == 0
+            && let Some(anchor) = s.scroll_anchor
+        {
+            let anchor_y = s.height_before(anchor.item_ix) + anchor.offset_in_item;
+            if total_h - anchor_y <= vp_h {
+                s.scroll_anchor = None;
+                s.pending_anchor_clamp = false;
+            }
+        }
+        false
+    }
+
     pub fn reset(&self, element_count: usize) {
         let old_count = {
             let mut s = self.0.borrow_mut();
@@ -148,9 +214,14 @@ impl ChatListState {
             {
                 s.pending_anchor_clamp = true;
             }
+            let mut newly_unmeasured = 0;
             for item in &mut s.items[start..end] {
-                item.measured = false;
+                if item.measured {
+                    item.measured = false;
+                    newly_unmeasured += 1;
+                }
             }
+            s.unmeasured_count += newly_unmeasured;
         }
     }
 
@@ -162,6 +233,8 @@ impl ChatListState {
         let mut s = self.0.borrow_mut();
         let start = old_range.start.min(s.items.len());
         let end = old_range.end.min(s.items.len());
+        let removed_unmeasured = s.items[start..end].iter().filter(|r| !r.measured).count();
+        s.unmeasured_count = s.unmeasured_count - removed_unmeasured + count;
         let row = RowHeight {
             height: s.default_height,
             measured: false,
@@ -279,6 +352,9 @@ impl ChatListState {
 impl StateInner {
     #[inline]
     fn set_measured_height(&mut self, ix: usize, height: Pixels) {
+        if !self.items[ix].measured {
+            self.unmeasured_count -= 1;
+        }
         if self.items[ix].height != height {
             self.heights_dirty = true;
         }
@@ -488,16 +564,26 @@ impl StateInner {
                 self.set_measured_height(cursor_ix, h);
                 items.push_front((cursor_ix, el, h));
             }
-            scroll_top = ListOffset {
-                item_ix: cursor_ix,
-                offset_in_item: rendered_h - bounds.size.height,
-            };
-            match self.alignment {
-                ListAlignment::Top => {
-                    scroll_top.offset_in_item = scroll_top.offset_in_item.max(px(0.));
-                    self.scroll_anchor = Some(scroll_top);
+            if bounds.size.height > px(1.) && cursor_ix == 0 && rendered_h <= bounds.size.height {
+                scroll_top = ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                };
+                self.alignment = ListAlignment::Top;
+                self.scroll_anchor = None;
+                self.pending_anchor_clamp = false;
+            } else {
+                scroll_top = ListOffset {
+                    item_ix: cursor_ix,
+                    offset_in_item: rendered_h - bounds.size.height,
+                };
+                match self.alignment {
+                    ListAlignment::Top => {
+                        scroll_top.offset_in_item = scroll_top.offset_in_item.max(px(0.));
+                        self.scroll_anchor = Some(scroll_top);
+                    }
+                    ListAlignment::Bottom => self.scroll_anchor = None,
                 }
-                ListAlignment::Bottom => self.scroll_anchor = None,
             }
         }
 
@@ -561,6 +647,7 @@ impl Element for ChatList {
             for item in &mut s.items {
                 item.measured = false;
             }
+            s.unmeasured_count = s.items.len();
         }
         s.last_bounds = Some(bounds);
         self.state.1.set(bounds);
@@ -705,21 +792,85 @@ mod tests {
             let mut s = state.0.borrow_mut();
             assert_eq!(s.height_before(3), px(120.));
             assert!(!s.heights_dirty);
+            assert_eq!(s.unmeasured_count, 3);
 
             // Measuring to the same height leaves prefix_heights valid.
             s.set_measured_height(1, px(40.));
             assert!(!s.heights_dirty);
             assert!(s.items[1].measured);
+            assert_eq!(s.unmeasured_count, 2);
 
             // Changing a row height invalidates prefix_heights.
             s.set_measured_height(1, px(75.));
             assert!(s.heights_dirty);
             assert_eq!(s.height_before(3), px(155.));
             assert!(!s.heights_dirty);
+            assert_eq!(s.unmeasured_count, 2);
 
             // Re-measuring with unchanged height keeps prefix_heights clean.
             s.set_measured_height(1, px(75.));
             assert!(!s.heights_dirty);
+            assert_eq!(s.unmeasured_count, 2);
         }
+    }
+
+    #[test]
+    fn unmeasured_count_tracks_splice_remeasure_and_reset() {
+        let state = ChatListState::new(5, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(30.));
+        {
+            let mut s = state.0.borrow_mut();
+            assert_eq!(s.unmeasured_count, 5);
+            for ix in 0..5 {
+                s.set_measured_height(ix, px(30.));
+            }
+            assert_eq!(s.unmeasured_count, 0);
+        }
+
+        // Removing measured items and remeasuring one leaves unmeasured_count exact.
+        state.splice(1..4, 0);
+        state.remeasure_items(0..1);
+        assert_eq!(state.0.borrow().unmeasured_count, 1);
+
+        // Inserting unmeasured items updates unmeasured_count accurately.
+        state.splice(1..1, 4);
+        assert_eq!(state.0.borrow().unmeasured_count, 5);
+
+        state.reset(2);
+        assert_eq!(state.0.borrow().unmeasured_count, 2);
+    }
+
+    #[test]
+    fn set_alignment_and_reconcile_preserve_cached_heights_and_bounds() {
+        let state = ChatListState::new(4, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(50.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(300.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            for ix in 0..4 {
+                s.set_measured_height(ix, px(60.));
+            }
+        }
+        state.scroll_to(ListOffset {
+            item_ix: 1,
+            offset_in_item: px(10.),
+        });
+
+        // After collapsing to 2 items (120px < 300px), reconcile switches to Top in place.
+        state.splice(1..3, 0);
+        assert!(state.reconcile_after_collapse(None));
+        assert_eq!(state.alignment(), ListAlignment::Top);
+        {
+            let s = state.0.borrow();
+            assert!(s.last_bounds.is_some());
+            assert!(s.scroll_anchor.is_none());
+            assert!(s.items.iter().all(|r| r.measured && r.height == px(60.)));
+        }
+
+        // Switching back to Bottom preserves measured heights too.
+        state.set_alignment(ListAlignment::Bottom);
+        assert_eq!(state.alignment(), ListAlignment::Bottom);
+        assert!(state.0.borrow().items.iter().all(|r| r.measured));
     }
 }
