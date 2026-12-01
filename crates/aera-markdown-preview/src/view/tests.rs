@@ -508,3 +508,91 @@ Intro paragraph.\n\
         "expected cross-block drag selection starting at Git, got {dragged:?}"
     );
 }
+
+#[gpui::test]
+fn caches_code_block_highlights_across_redraws_and_invalidates_on_theme_or_content(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let md = "# Doc\n\n```rust\npub fn answer() -> usize { 42 }\n```\n";
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/CODE_CACHE.md"),
+            "CODE_CACHE.md".to_string(),
+            None,
+            md.to_string(),
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let first_highlights = view.read_with(cx, |v, _| {
+        let cache = v.code_cache.borrow();
+        assert_eq!(cache.len(), 1);
+        let entry = cache.get(&1).expect("code block at block_id 1");
+        assert_eq!(entry.lang_label.as_ref(), "rust");
+        assert!(!entry.highlights.is_empty());
+        Rc::clone(&entry.highlights)
+    });
+
+    // Mouse move / re-render reuses the exact cached Rc highlights allocation.
+    cx.simulate_mouse_move(
+        point(px(40.0), px(40.0)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    view.read_with(cx, |v, _| {
+        let cache = v.code_cache.borrow();
+        let entry = cache.get(&1).expect("cached block");
+        assert!(Rc::ptr_eq(&first_highlights, &entry.highlights));
+    });
+
+    // Theme change invalidates cache immediately and repopulates on next draw.
+    let alt_theme = MarkdownPreviewTheme {
+        syn_keyword: gpui::rgb(0xff3366),
+        ..Default::default()
+    };
+    view.update(cx, |v, cx| {
+        v.set_theme(Arc::new(alt_theme), cx);
+        assert!(v.code_cache.borrow().is_empty());
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        let cache = v.code_cache.borrow();
+        let entry = cache.get(&1).expect("repopulated after theme change");
+        assert!(!Rc::ptr_eq(&first_highlights, &entry.highlights));
+        assert!(
+            entry
+                .highlights
+                .iter()
+                .any(|(_, style)| style.color == Some(gpui::Hsla::from(gpui::rgb(0xff3366))))
+        );
+    });
+
+    // Content change invalidates cache immediately and updates rendered code.
+    view.update(cx, |v, cx| {
+        v.set_content(
+            "```python\ndef hello():\n    return 1\n```\n".to_string(),
+            cx,
+        );
+        assert!(v.code_cache.borrow().is_empty());
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        let cache = v.code_cache.borrow();
+        let entry = cache.get(&0).expect("repopulated after content change");
+        assert_eq!(entry.lang_label.as_ref(), "python");
+    });
+}

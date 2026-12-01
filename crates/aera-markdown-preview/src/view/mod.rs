@@ -89,6 +89,13 @@ enum SelectionMode {
     },
 }
 
+#[derive(Clone)]
+struct CachedCodeBlock {
+    plain: SharedString,
+    lang_label: SharedString,
+    highlights: Rc<[(Range<usize>, HighlightStyle)]>,
+}
+
 pub struct MarkdownPreviewView {
     focus_handle: FocusHandle,
     search_focus_handle: FocusHandle,
@@ -103,6 +110,7 @@ pub struct MarkdownPreviewView {
     image_cache: Entity<RetainAllImageCache>,
     text_blocks: TextBlockRegistry,
     heading_bounds: HeadingBoundsRegistry,
+    code_cache: RefCell<HashMap<usize, CachedCodeBlock>>,
     selection: Option<TextSelection>,
     is_selecting: bool,
     selection_mode: SelectionMode,
@@ -158,6 +166,7 @@ impl MarkdownPreviewView {
             image_cache: RetainAllImageCache::new(cx),
             text_blocks: Rc::new(RefCell::new(Vec::new())),
             heading_bounds: Rc::new(RefCell::new(HashMap::new())),
+            code_cache: RefCell::new(HashMap::new()),
             selection: None,
             is_selecting: false,
             selection_mode: SelectionMode::Char,
@@ -211,6 +220,7 @@ impl MarkdownPreviewView {
         self.source = content;
         self.document = parse_markdown(&self.source);
         self.plain_blocks = collect_plain_blocks(&self.document);
+        self.code_cache.borrow_mut().clear();
         self.selection = None;
         self.is_selecting = false;
         self.recompute_search(false);
@@ -220,6 +230,7 @@ impl MarkdownPreviewView {
     pub fn set_theme(&mut self, theme: Arc<MarkdownPreviewTheme>, cx: &mut Context<Self>) {
         if self.theme != theme {
             self.theme = theme;
+            self.code_cache.borrow_mut().clear();
             cx.notify();
         }
     }
@@ -1198,18 +1209,16 @@ impl MarkdownPreviewView {
             .into_any_element()
     }
 
-    fn render_code_block(
-        &self,
-        block_id: usize,
-        language: &str,
-        code: &str,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn cached_code_block(&self, block_id: usize, language: &str, code: &str) -> CachedCodeBlock {
+        let mut cache = self.code_cache.borrow_mut();
+        if let Some(entry) = cache.get(&block_id) {
+            return entry.clone();
+        }
         let theme = &self.theme;
-        let lang_label = if language.is_empty() {
-            "text"
+        let lang_label: SharedString = if language.is_empty() {
+            SharedString::from("text")
         } else {
-            language
+            language.to_string().into()
         };
         let mut runs: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
         let mut offset = 0usize;
@@ -1255,18 +1264,34 @@ impl MarkdownPreviewView {
             }
             offset += line.len();
         }
-        if !code.ends_with('\n') && offset < code.len() {
-            // handled by split_inclusive
-        }
 
-        let plain: SharedString = code.to_string().into();
-        let styled = StyledText::new(plain.clone()).with_highlights(runs);
+        let entry = CachedCodeBlock {
+            plain: code.to_string().into(),
+            lang_label,
+            highlights: Rc::from(runs),
+        };
+        cache.insert(block_id, entry.clone());
+        entry
+    }
+
+    fn render_code_block(
+        &self,
+        block_id: usize,
+        language: &str,
+        code: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let cached = self.cached_code_block(block_id, language, code);
+        let plain = cached.plain;
+        let styled =
+            StyledText::new(plain.clone()).with_highlights(cached.highlights.iter().cloned());
         let sel_range = self
             .selection
             .and_then(|sel| sel.range_for_block(block_id, code.len()));
         let search_ranges = self.search_ranges_for_block(block_id);
         let is_copied = self.copied_code_block == Some(block_id);
-        let code_owned = code.to_string();
+        let code_for_copy = plain.clone();
 
         div()
             .w_full()
@@ -1289,7 +1314,7 @@ impl MarkdownPreviewView {
                             .text_xs()
                             .font(font(CODE_FONT))
                             .text_color(theme.fg_dim)
-                            .child(lang_label.to_string()),
+                            .child(cached.lang_label),
                     )
                     .child(
                         div()
@@ -1310,7 +1335,7 @@ impl MarkdownPreviewView {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.copy_code_block(block_id, code_owned.clone(), cx);
+                                this.copy_code_block(block_id, code_for_copy.to_string(), cx);
                             }))
                             .child(if is_copied { "Copied" } else { "Copy" }),
                     ),
