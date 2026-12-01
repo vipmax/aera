@@ -141,6 +141,43 @@ pub struct TextUndoSnapshot<E = ()> {
     pub selection_reversed: bool,
 }
 
+/// Granularity of an active pointer drag selection in [`TextEditCore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextSelectionMode {
+    /// Character-level selection (single click or Shift-click).
+    #[default]
+    Char,
+    /// Word-level selection (double click + drag).
+    Word {
+        /// Byte offset of the initial word start.
+        base_start: usize,
+        /// Byte offset of the initial word end.
+        base_end: usize,
+    },
+    /// Line/paragraph-level selection (triple click + drag).
+    Line {
+        /// Byte offset of the initial line/paragraph start.
+        base_start: usize,
+        /// Byte offset of the initial line/paragraph end.
+        base_end: usize,
+    },
+}
+
+#[inline]
+fn line_bounds_at(s: &str, offset: usize) -> Range<usize> {
+    let idx = aera_text::clamp_char_boundary(s, offset);
+    let line_start = s[..idx].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = s[idx..].find('\n').map_or(s.len(), |i| idx + i);
+    line_start..line_end
+}
+
+#[inline]
+fn word_bounds_on_line(s: &str, offset: usize) -> Range<usize> {
+    let line = line_bounds_at(s, offset);
+    let rel = aera_text::word_range_at(&s[line.clone()], offset.saturating_sub(line.start));
+    (line.start + rel.start)..(line.start + rel.end)
+}
+
 /// Core UTF-8 text buffer, selection, undo/redo, boundary math, and caret blink state.
 ///
 /// Generic over `E` so rich inputs (such as `PromptInput`) can snapshot inline attachments
@@ -153,6 +190,7 @@ pub struct TextEditCore<E = ()> {
     pub selection_reversed: bool,
     pub marked_range: Option<Range<usize>>,
     pub is_selecting: bool,
+    pub selection_mode: TextSelectionMode,
     pub cursor_visible: bool,
     pub last_activity_at: Instant,
     undo_stack: Vec<TextUndoSnapshot<E>>,
@@ -172,6 +210,7 @@ impl<E: Clone> TextEditCore<E> {
             selection_reversed: false,
             marked_range: None,
             is_selecting: false,
+            selection_mode: TextSelectionMode::Char,
             cursor_visible: true,
             last_activity_at: now,
             undo_stack: Vec::new(),
@@ -321,6 +360,7 @@ impl<E: Clone> TextEditCore<E> {
         let clamped = aera_text::clamp_char_boundary(&self.content, offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
+        self.selection_mode = TextSelectionMode::Char;
         self.reset_cursor_blink();
     }
 
@@ -337,6 +377,96 @@ impl<E: Clone> TextEditCore<E> {
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
         self.reset_cursor_blink();
+    }
+
+    /// Starts a pointer selection at `offset` according to `click_count` and `shift`.
+    pub fn begin_mouse_selection(&mut self, offset: usize, click_count: usize, shift: bool) {
+        let idx = aera_text::clamp_char_boundary(&self.content, offset);
+        self.is_selecting = true;
+        if shift {
+            self.selection_mode = TextSelectionMode::Char;
+            self.select_to(idx);
+            return;
+        }
+        match click_count {
+            2 => {
+                let word = word_bounds_on_line(&self.content, idx);
+                self.selected_range = word.clone();
+                self.selection_reversed = false;
+                self.selection_mode = TextSelectionMode::Word {
+                    base_start: word.start,
+                    base_end: word.end,
+                };
+                self.reset_cursor_blink();
+            }
+            n if n >= 3 => {
+                let line = line_bounds_at(&self.content, idx);
+                self.selected_range = line.clone();
+                self.selection_reversed = false;
+                self.selection_mode = TextSelectionMode::Line {
+                    base_start: line.start,
+                    base_end: line.end,
+                };
+                self.reset_cursor_blink();
+            }
+            _ => {
+                self.move_to(idx);
+            }
+        }
+    }
+
+    /// Extends an active pointer drag selection to `offset` using the active [`TextSelectionMode`].
+    pub fn drag_mouse_selection(&mut self, offset: usize) {
+        let idx = aera_text::clamp_char_boundary(&self.content, offset);
+        match self.selection_mode {
+            TextSelectionMode::Char => self.select_to(idx),
+            TextSelectionMode::Word {
+                base_start,
+                base_end,
+            } => {
+                let len = self.content.len();
+                let base_start = aera_text::clamp_char_boundary(&self.content, base_start.min(len));
+                let base_end = aera_text::clamp_char_boundary(&self.content, base_end.min(len));
+                let word = word_bounds_on_line(&self.content, idx);
+                if idx < base_start {
+                    self.selected_range = word.start.min(base_end)..base_end;
+                    self.selection_reversed = true;
+                } else if idx > base_end {
+                    self.selected_range = base_start..word.end.max(base_end);
+                    self.selection_reversed = false;
+                } else {
+                    self.selected_range = base_start..base_end;
+                    self.selection_reversed = false;
+                }
+                self.reset_cursor_blink();
+            }
+            TextSelectionMode::Line {
+                base_start,
+                base_end,
+            } => {
+                let len = self.content.len();
+                let base_start = aera_text::clamp_char_boundary(&self.content, base_start.min(len));
+                let base_end = aera_text::clamp_char_boundary(&self.content, base_end.min(len));
+                let line = line_bounds_at(&self.content, idx);
+                if idx < base_start {
+                    self.selected_range = line.start.min(base_end)..base_end;
+                    self.selection_reversed = true;
+                } else if idx > base_end {
+                    self.selected_range = base_start..line.end.max(base_end);
+                    self.selection_reversed = false;
+                } else {
+                    self.selected_range = base_start..base_end;
+                    self.selection_reversed = false;
+                }
+                self.reset_cursor_blink();
+            }
+        }
+    }
+
+    /// Ends an active pointer drag selection.
+    pub fn end_mouse_selection(&mut self) {
+        self.is_selecting = false;
+        self.selection_mode = TextSelectionMode::Char;
     }
 
     /// Selects the entire buffer.
@@ -852,22 +982,19 @@ impl TextInput {
     ) {
         window.focus(&self.focus_handle, cx);
         cx.stop_propagation();
-        self.core.is_selecting = true;
         let idx = index_for_segment_mouse_position(
             &self.core.content,
             self.layouts_slice(),
             event.position,
             window.line_height(),
         );
-        if event.modifiers.shift {
-            self.select_to(idx, cx);
-        } else {
-            self.move_to(idx, cx);
-        }
+        self.core
+            .begin_mouse_selection(idx, event.click_count, event.modifiers.shift);
+        cx.notify();
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.core.is_selecting = false;
+        self.core.end_mouse_selection();
     }
 
     fn on_mouse_move(
@@ -883,7 +1010,8 @@ impl TextInput {
                 event.position,
                 window.line_height(),
             );
-            self.select_to(idx, cx);
+            self.core.drag_mouse_selection(idx);
+            cx.notify();
         }
     }
 }

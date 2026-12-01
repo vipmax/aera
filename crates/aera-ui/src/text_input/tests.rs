@@ -93,3 +93,46 @@ fn undo_redo_coalesces_typing_bursts_and_caps_history() {
     core.apply_replace(1..1, "b");
     assert_eq!(core.undo_stack.len(), 1);
 }
+
+#[test]
+fn mouse_double_and_triple_click_select_words_and_lines_with_drag() {
+    let mut core = TextEditCore::<()>::new("");
+    core.reset_value("привет мир test_word\nвторая строка тут");
+
+    // Double-click inside "мир".
+    let mir_offset = "привет м".len();
+    core.begin_mouse_selection(mir_offset, 2, false);
+    assert_eq!(&core.content[core.selected_range.clone()], "мир");
+
+    // Drag right onto "test_word" extends by whole words.
+    core.drag_mouse_selection("привет мир test".len());
+    assert_eq!(&core.content[core.selected_range.clone()], "мир test_word");
+    assert!(!core.selection_reversed);
+
+    // Drag left onto "привет" reverses and extends by whole words.
+    core.drag_mouse_selection("при".len());
+    assert_eq!(&core.content[core.selected_range.clone()], "привет мир");
+    assert!(core.selection_reversed);
+    core.end_mouse_selection();
+
+    // Double-click at the end of line 1 (right before '\n') selects "test_word".
+    let line1_end = "привет мир test_word".len();
+    core.begin_mouse_selection(line1_end, 2, false);
+    assert_eq!(&core.content[core.selected_range.clone()], "test_word");
+    core.end_mouse_selection();
+
+    // Triple-click on line 1 selects the entire first paragraph/line.
+    core.begin_mouse_selection("при".len(), 3, false);
+    assert_eq!(
+        &core.content[core.selected_range.clone()],
+        "привет мир test_word"
+    );
+
+    // Dragging down onto line 2 extends selection across the full second paragraph/line.
+    core.drag_mouse_selection("привет мир test_word\nвто".len());
+    assert_eq!(
+        &core.content[core.selected_range.clone()],
+        "привет мир test_word\nвторая строка тут"
+    );
+    core.end_mouse_selection();
+}

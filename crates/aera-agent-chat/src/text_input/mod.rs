@@ -816,22 +816,19 @@ impl PromptInput {
     ) {
         window.focus(&self.focus_handle, cx);
         cx.stop_propagation();
-        self.core.is_selecting = true;
         let idx = index_for_segment_mouse_position(
             &self.core.content,
             &self.segment_layouts,
             event.position,
             window.line_height(),
         );
-        if event.modifiers.shift {
-            self.select_to(idx, cx);
-        } else {
-            self.move_to(idx, cx);
-        }
+        self.core
+            .begin_mouse_selection(idx, event.click_count, event.modifiers.shift);
+        cx.notify();
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.core.is_selecting = false;
+        self.core.end_mouse_selection();
     }
 
     fn on_mouse_move(
@@ -847,7 +844,8 @@ impl PromptInput {
                 event.position,
                 window.line_height(),
             );
-            self.select_to(idx, cx);
+            self.core.drag_mouse_selection(idx);
+            cx.notify();
         }
     }
 }

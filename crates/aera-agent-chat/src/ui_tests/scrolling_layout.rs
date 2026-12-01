@@ -1091,3 +1091,327 @@ fn test_wrapped_line_boundary_selection_paints_only_second_visual_line(cx: &mut 
         );
     });
 }
+
+#[gpui::test]
+fn test_expand_streaming_short_chat_tool_group_preserves_scroll_position(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpEvent;
+    use agent_client_protocol::v1::schema::{
+        SessionNotification, SessionUpdate, ToolCall, ToolCallStatus, ToolKind,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+        v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
+            .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    // Submit a prompt and stream 40 collapsed tool calls so chat fits in viewport (`is_top_aligned`)
+    // while still actively streaming (`working (40 tools)`).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("optimize allocations", cx);
+            });
+            v.submit_input(cx);
+            let sid = v.model.session_id.clone();
+            for i in 0..40 {
+                v.handle_acp_event(
+                    AcpEvent::Notification(SessionNotification::new(
+                        sid.clone(),
+                        SessionUpdate::ToolCall(
+                            ToolCall::new(format!("stream-tc-{i}"), format!("read file_{i}.rs"))
+                                .kind(ToolKind::Read)
+                                .status(ToolCallStatus::Completed),
+                        ),
+                    )),
+                    cx,
+                );
+            }
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let (group_ix, header_y_before) = cx.update(|_window, cx| {
+        let v = view.read(cx);
+        assert!(v.scroll.is_top_aligned, "short chat must start top-aligned");
+        assert!(v.model.is_streaming, "agent turn must still be streaming");
+        assert_eq!(v.current_scroll_y(), px(0.));
+        let group_ix = v
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind() == BlockKind::ToolGroup)
+            .expect("working ToolGroup present");
+        let y = v.row_bounds(group_ix).expect("group bounds").origin.y;
+        (group_ix, y)
+    });
+
+    // Expanding `working (...)` must transition to bottom alignment WITHOUT jumping to the bottom.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.scroll.is_top_aligned, "expanded list overflows viewport");
+        assert_eq!(
+            v.current_scroll_y(),
+            px(0.),
+            "expanding working group must keep scroll at top, not jump to bottom"
+        );
+        assert_eq!(v.list_state.logical_scroll_top().item_ix, 0);
+        let header_y_after = v.row_bounds(group_ix).expect("group bounds after").origin.y;
+        assert!(
+            (header_y_after - header_y_before).abs() <= px(1.),
+            "group header moved: before={header_y_before:?}, after={header_y_after:?}"
+        );
+    });
+
+    // Subsequent streamed tool calls must also leave the user's scroll position undisturbed.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::ToolCall(
+                        ToolCall::new("stream-tc-next", "read tail.rs")
+                            .kind(ToolKind::Read)
+                            .status(ToolCallStatus::InProgress),
+                    ),
+                )),
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert_eq!(
+            v.current_scroll_y(),
+            px(0.),
+            "new streaming items after user expanded group must not yank scroll to bottom"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_expand_worked_at_bottom_of_long_chat_preserves_header_position(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpEvent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent, ToolCall,
+        ToolCallStatus, ToolKind,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+        v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
+            .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    // Build enough history to overflow viewport, ending with a collapsed `worked (30 reads)` group near bottom.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            for turn in 0..8 {
+                v.input_state.update(cx, |input, cx| {
+                    input.set_value(format!("turn {turn}"), cx);
+                });
+                v.submit_input(cx);
+                v.handle_acp_event(
+                    AcpEvent::Notification(SessionNotification::new(
+                        sid.clone(),
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                            TextContent::new(format!(
+                                "Answer line 1 for turn {turn}\n\nAnswer line 2 for turn {turn}"
+                            )),
+                        ))),
+                    )),
+                    cx,
+                );
+                if turn == 7 {
+                    for i in 0..30 {
+                        v.handle_acp_event(
+                            AcpEvent::Notification(SessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::ToolCall(
+                                    ToolCall::new(
+                                        format!("long-tc-{i}"),
+                                        format!("read mod_{i}.rs"),
+                                    )
+                                    .kind(ToolKind::Read)
+                                    .status(ToolCallStatus::Completed),
+                                ),
+                            )),
+                            cx,
+                        );
+                    }
+                }
+                v.handle_acp_event(
+                    AcpEvent::TurnFinished {
+                        stop_reason: "end_turn".to_string(),
+                    },
+                    cx,
+                );
+            }
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let (group_ix, header_y_before) = cx.update(|_window, cx| {
+        let v = view.read(cx);
+        assert!(!v.scroll.is_top_aligned, "long chat must be bottom-aligned");
+        assert!(v.is_at_bottom(), "chat should start pinned at bottom");
+        let group_ix = v
+            .model
+            .items
+            .iter()
+            .rposition(|b| b.kind() == BlockKind::ToolGroup)
+            .expect("worked ToolGroup present");
+        let y = v
+            .row_bounds(group_ix)
+            .expect("visible group bounds")
+            .origin
+            .y;
+        (group_ix, y)
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let header_y_after = v.row_bounds(group_ix).expect("group bounds after").origin.y;
+        assert!(
+            (header_y_after - header_y_before).abs() <= px(1.),
+            "expanding worked at bottom must keep header at same Y: before={header_y_before:?}, after={header_y_after:?}"
+        );
+        assert!(
+            !v.is_at_bottom(),
+            "expanding worked downward should push tail below viewport instead of scrolling down"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_double_click_word_and_triple_click_line_selection(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(ChatView::new);
+    let input = cx.update(|window, cx| {
+        let input = view.read(cx).input_state.clone();
+        input.update(cx, |inp, cx| {
+            inp.set_value("hello world again\nsecond sentence here", cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        input
+    });
+
+    let (world_pt, again_pt, line2_pt) = cx.update(|window, cx| {
+        let _ = window;
+        let inp = input.read(cx);
+        let lh = px(20.);
+        let seg = inp.segment_layouts.first().expect("prompt segment layout");
+        let pos_for = |byte_off: usize| {
+            let mut acc = seg.range.start;
+            let mut y = seg.bounds.top();
+            for line in seg.lines.iter() {
+                let end = acc + line.len();
+                if byte_off <= end {
+                    let pt = line
+                        .position_for_index(byte_off - acc, lh)
+                        .unwrap_or_default();
+                    return gpui::point(seg.bounds.left() + pt.x + px(2.), y + lh * 0.5);
+                }
+                y += line.size(lh).height;
+                acc = end + 1;
+            }
+            seg.bounds.center()
+        };
+        (
+            pos_for("hello wo".len()),
+            pos_for("hello world ag".len()),
+            pos_for("hello world again\nsec".len()),
+        )
+    });
+
+    // Double-click on "world" selects "world", and dragging to "again" extends by whole words.
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: world_pt,
+        modifiers: gpui::Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.update(|_window, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.core.content[inp.core.selected_range.clone()],
+            "world",
+            "double click in PromptInput must select word"
+        );
+    });
+    cx.simulate_mouse_move(
+        again_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        again_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_keystrokes("cmd-c");
+    cx.update(|_, cx| {
+        let clip = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(clip.as_deref(), Some("world again"));
+    });
+
+    // Triple-click on line 2 selects the entire second paragraph/sentence line.
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: line2_pt,
+        modifiers: gpui::Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 3,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(
+        line2_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_keystrokes("cmd-c");
+    cx.update(|_, cx| {
+        let clip = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(
+            clip.as_deref(),
+            Some("second sentence here"),
+            "triple click in PromptInput must select the full paragraph/line"
+        );
+    });
+}

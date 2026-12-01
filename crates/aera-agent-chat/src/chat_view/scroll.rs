@@ -51,7 +51,10 @@ impl ChatView {
             let inline_quote_active = self.scroll.pending_reveal_inline_quote.is_some()
                 || (!self.queue.inline_quote_drafts.is_empty()
                     && !self.scroll.pending_reveal_composer);
+            let suppress_follow_tail =
+                std::mem::take(&mut self.scroll.suppress_follow_tail_on_overflow);
             let follow_tail = !inline_quote_active
+                && !suppress_follow_tail
                 && (self.model.is_streaming || self.scroll.follow_tail_on_overflow);
             self.scroll.follow_tail_on_overflow = false;
             let bottom_state = ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
@@ -87,6 +90,7 @@ impl ChatView {
             return;
         }
         self.scroll.follow_tail_on_overflow = false;
+        self.scroll.suppress_follow_tail_on_overflow = false;
         let had_reveal_inline = self.scroll.pending_reveal_inline_quote.is_some();
         let mut adjusted_reveal = false;
         if let Some((reveal_item_id, draft_id)) = self.scroll.pending_reveal_inline_quote.take()
@@ -294,6 +298,7 @@ impl ChatView {
 
     pub fn scroll_to_end(&mut self) {
         self.scroll.follow_tail_on_overflow = true;
+        self.scroll.suppress_follow_tail_on_overflow = false;
         self.scroll.restore_tail_on_inline_quote_dismiss = false;
         let total = self.model.items.len() + 1;
         if self.list_state.viewport_bounds().size.height > px(1.) {
@@ -342,11 +347,17 @@ impl ChatView {
             .iter()
             .any(|&(row_ix, _)| row_ix == idx);
 
+        if self.scroll.is_top_aligned && !was_expanded {
+            self.scroll.follow_tail_on_overflow = false;
+            self.scroll.suppress_follow_tail_on_overflow = true;
+        }
+
         let anchor = if top.item_ix >= old_list_count {
             self.selection_state
                 .rendered_row_bounds
                 .borrow()
                 .iter()
+                .filter(|(_, b)| b.bottom() > vp.top() + px(0.5))
                 .min_by_key(|(ix, _)| *ix)
                 .map(|&(first_ix, b)| ListOffset {
                     item_ix: first_ix,
