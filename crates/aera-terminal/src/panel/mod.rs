@@ -103,10 +103,11 @@ pub struct TerminalPanel {
     pub focus_handle: FocusHandle,
     pub inline_quote_enabled: bool,
     pub pending_inline_focus: Option<FocusHandle>,
-    renaming_tab_id: Option<u64>,
-    rename_input: gpui::Entity<TextInput>,
+    pub(crate) renaming_tab_id: Option<u64>,
+    pub(crate) rename_input: gpui::Entity<TextInput>,
     #[expect(dead_code, reason = "kept alive for tab rename submit subscription")]
     rename_sub: gpui::Subscription,
+    rename_focus_sub: Option<gpui::Subscription>,
 }
 
 impl std::fmt::Debug for TerminalPanel {
@@ -132,13 +133,23 @@ impl TerminalPanel {
         Self::new_with_options_inner(working_dir, theme, options, true, cx)
     }
 
+    #[doc(hidden)]
+    pub fn new_headless_with_options(
+        working_dir: PathBuf,
+        theme: TerminalTheme,
+        options: TerminalOptions,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_options_inner(working_dir, theme, options, false, cx)
+    }
+
     #[cfg(test)]
     pub(crate) fn new_headless(
         working_dir: PathBuf,
         theme: TerminalTheme,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_options_inner(working_dir, theme, TerminalOptions::default(), false, cx)
+        Self::new_headless_with_options(working_dir, theme, TerminalOptions::default(), cx)
     }
 
     fn new_with_options_inner(
@@ -157,6 +168,15 @@ impl TerminalPanel {
         let rename_input = cx.new(|cx| TextInput::new("", cx).with_compact(true));
         let rename_sub = cx.subscribe(&rename_input, |this, _, _: &SubmitPrompt, cx| {
             this.commit_rename(cx);
+            if let Some(tab) = this.active_tab() {
+                let focus = if tab.is_showing_interactive() {
+                    tab.interactive_focus.clone()
+                } else {
+                    tab.input_focus.clone()
+                };
+                this.pending_inline_focus = Some(focus);
+                cx.notify();
+            }
         });
         Self {
             tabs: vec![initial_tab],
@@ -170,6 +190,7 @@ impl TerminalPanel {
             renaming_tab_id: None,
             rename_input,
             rename_sub,
+            rename_focus_sub: None,
         }
     }
 
@@ -377,6 +398,7 @@ impl TerminalPanel {
     pub fn set_shell(&mut self, shell: Option<String>) {
         for tab in &mut self.tabs {
             tab.shell_override.clone_from(&shell);
+            tab.block_session.set_shell_override(shell.clone());
         }
         self.options.shell = shell;
     }
@@ -410,6 +432,10 @@ impl TerminalPanel {
                 .into_iter()
                 .map(|s| s.block.id)
                 .collect();
+            if self.renaming_tab_id == Some(tab_id) {
+                self.renaming_tab_id = None;
+                self.rename_focus_sub = None;
+            }
             if self.tabs.is_empty() {
                 self.active_tab_id = 0;
             } else if self.active_tab_id == tab_id {
@@ -478,6 +504,14 @@ impl TerminalPanel {
         cx.notify();
     }
 
+    pub fn renaming_tab_id(&self) -> Option<u64> {
+        self.renaming_tab_id
+    }
+
+    pub fn rename_input(&self) -> &gpui::Entity<TextInput> {
+        &self.rename_input
+    }
+
     pub fn active_tab(&self) -> Option<&TerminalTab> {
         self.tabs
             .iter()
@@ -495,15 +529,18 @@ impl TerminalPanel {
     }
 
     fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        self.rename_focus_sub = None;
         if let Some(id) = self.renaming_tab_id.take()
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
         {
             let trimmed = self.rename_input.read(cx).value().trim().to_owned();
-            tab.custom_title = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            };
+            let auto_title = folder_display_name(&tab.block_session.current_directory);
+            tab.custom_title =
+                if trimmed.is_empty() || (tab.custom_title.is_none() && trimmed == auto_title) {
+                    None
+                } else {
+                    Some(trimmed)
+                };
             cx.notify();
         }
     }
@@ -552,10 +589,19 @@ impl TerminalPanel {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" {
                             cx.stop_propagation();
                             this.renaming_tab_id = None;
+                            this.rename_focus_sub = None;
+                            if let Some(tab) = this.active_tab() {
+                                let focus = if tab.is_showing_interactive() {
+                                    tab.interactive_focus.clone()
+                                } else {
+                                    tab.input_focus.clone()
+                                };
+                                window.focus(&focus, cx);
+                            }
                             cx.notify();
                         }
                     }))
@@ -606,7 +652,13 @@ impl TerminalPanel {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
                         if ev.click_count == 2 {
+                            if this.renaming_tab_id.is_some()
+                                && this.renaming_tab_id != Some(tab_id)
+                            {
+                                this.commit_rename(cx);
+                            }
                             this.active_tab_id = tab_id;
                             let initial_title = this
                                 .tabs
@@ -619,6 +671,13 @@ impl TerminalPanel {
                             });
                             this.renaming_tab_id = Some(tab_id);
                             let focus = this.rename_input.focus_handle(cx);
+                            this.rename_focus_sub =
+                                Some(cx.on_focus_out(&focus, window, |this, _, _, cx| {
+                                    this.rename_focus_sub = None;
+                                    if this.renaming_tab_id.is_some() {
+                                        this.commit_rename(cx);
+                                    }
+                                }));
                             window.focus(&focus, cx);
                             cx.notify();
                         } else {
@@ -686,6 +745,7 @@ impl TerminalPanel {
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                         if ev.click_count == 2 {
+                            cx.stop_propagation();
                             this.create_tab(Some(window), cx);
                         }
                     }),
@@ -731,6 +791,7 @@ impl TerminalPanel {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
                                     this.toggle_active_mode(window, cx);
                                 }),
                             )
@@ -771,6 +832,7 @@ impl TerminalPanel {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
                                     this.create_tab(Some(window), cx);
                                 }),
                             )
@@ -791,6 +853,10 @@ impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(focus) = self.pending_inline_focus.take() {
             window.focus(&focus, cx);
+        }
+        if self.renaming_tab_id.is_some() && !self.rename_input.focus_handle(cx).is_focused(window)
+        {
+            self.commit_rename(cx);
         }
         let theme = self.theme;
         let Some(tab) = self.active_tab() else {
@@ -825,6 +891,7 @@ impl Render for TerminalPanel {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.create_tab(Some(window), cx);
                             }),
                         )
@@ -929,6 +996,7 @@ impl Render for TerminalPanel {
                         return;
                     }
                     let mut handled_tab = None;
+                    let mut pending_req = None;
                     if let Some(tab) = this.active_tab_mut()
                         && tab
                             .block_view_state
@@ -946,8 +1014,15 @@ impl Render for TerminalPanel {
                             window.focus(&sf, cx);
                         } else if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.shift {
                             tab.block_view_state.scroll_to_bottom();
+                        } else if ev.keystroke.key == "tab"
+                            && let Some(pending) = &tab.block_view_state.pending_native_completion
+                        {
+                            pending_req = Some((tab.id, pending.request_id));
                         }
                         handled_tab = Some(tab.id);
+                    }
+                    if let Some((tab_id, req_id)) = pending_req {
+                        TerminalTab::spawn_completion_timeout(tab_id, req_id, cx);
                     }
                     if let Some(id) = handled_tab {
                         this.prune_slots_if_empty(id, cx);
@@ -993,16 +1068,20 @@ impl Render for TerminalPanel {
                     }
                     cx.notify();
                 },
-                |this, action, _, cx| {
+                |this, action, window, cx| {
                     let Some(tab) = this.active_tab_mut() else {
                         return;
                     };
                     let tab_id = tab.id;
+                    let input_focus = tab.input_focus.clone();
                     match action {
                         FolderMenuAction::ToggleMenu => {
                             let cwd = tab.block_session.current_directory.clone();
                             tab.block_view_state.toggle_folder_menu(&cwd);
                             let opened = tab.block_view_state.folder_menu_open;
+                            if opened {
+                                window.focus(&input_focus, cx);
+                            }
                             cx.notify();
                             if opened {
                                 cx.spawn(async move |weak, cx| {
@@ -1088,7 +1167,9 @@ impl Render for TerminalPanel {
                             cx.notify();
                         }
                         FolderMenuAction::GoToHome => {
-                            if let Some(home) = std::env::var_os("HOME") {
+                            if let Some(home) =
+                                std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+                            {
                                 tab.block_session
                                     .change_directory(std::path::Path::new(&home));
                             }

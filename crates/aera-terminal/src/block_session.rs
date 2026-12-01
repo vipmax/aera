@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::ansi::{AnsiOutputParser, BlockLine};
+use crate::completion::warm_path_cache_async;
 use crate::pty::{PtyEvent, PtySession};
 use crate::screen::TerminalScreen;
+use crate::shell::{NativeCompletionBatch, Osc9280Parser, ShellKind};
 
 pub const MAX_TERMINAL_BLOCKS: usize = 200;
 pub const MAX_BLOCK_LINES: usize = 50_000;
@@ -91,7 +93,7 @@ impl TerminalBlock {
 }
 
 pub fn folder_display_name(path: &Path) -> String {
-    if let Some(home) = std::env::var_os("HOME")
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
         && path == Path::new(&home)
     {
         return "~".to_owned();
@@ -177,12 +179,14 @@ pub struct BlockTerminalSession {
     pub alt_screen: TerminalScreen,
 
     pty: Option<PtySession>,
+    shell_override: Option<String>,
+    shell_kind: ShellKind,
     pub event_rx: async_channel::Receiver<PtyEvent>,
     event_tx: async_channel::Sender<PtyEvent>,
 
     prompt_marker: String,
     start_marker: String,
-    is_shell_ready: bool,
+    pub is_shell_ready: bool,
     has_seen_start_marker: bool,
     active_block_id: Option<u64>,
     pending_commands: VecDeque<(u64, String)>,
@@ -191,6 +195,9 @@ pub struct BlockTerminalSession {
     output_parser: AnsiOutputParser,
     alt_vte_parser: vte::Parser,
     alt_scan_budget: usize,
+    osc_parser: Osc9280Parser,
+    ready_completion_batches: VecDeque<NativeCompletionBatch>,
+    next_completion_req_id: u64,
 }
 
 impl std::fmt::Debug for BlockTerminalSession {
@@ -198,6 +205,7 @@ impl std::fmt::Debug for BlockTerminalSession {
         f.debug_struct("BlockTerminalSession")
             .field("blocks", &self.blocks.len())
             .field("current_directory", &self.current_directory)
+            .field("shell_kind", &self.shell_kind)
             .field("is_process_running", &self.is_process_running)
             .finish_non_exhaustive()
     }
@@ -205,11 +213,17 @@ impl std::fmt::Debug for BlockTerminalSession {
 
 impl BlockTerminalSession {
     pub fn new(working_dir: PathBuf) -> Self {
+        Self::new_with_shell(working_dir, None)
+    }
+
+    pub fn new_with_shell(working_dir: PathBuf, shell_override: Option<String>) -> Self {
+        warm_path_cache_async();
         let (event_tx, event_rx) = async_channel::unbounded();
         let token = next_block_id();
         let prompt_marker = format!("__AERA_PROMPT_{token}__");
         let start_marker = format!("__AERA_START_{token}__");
         let git_branch = resolve_git_branch(&working_dir);
+        let (_, shell_kind) = ShellKind::resolve_shell(shell_override.as_deref());
 
         let mut alt_screen = TerminalScreen::new(100, 30);
         alt_screen.max_scrollback = 0;
@@ -223,6 +237,8 @@ impl BlockTerminalSession {
             is_alternate_buffer_active: false,
             alt_screen,
             pty: None,
+            shell_override,
+            shell_kind,
             event_rx,
             event_tx,
             prompt_marker,
@@ -236,6 +252,9 @@ impl BlockTerminalSession {
             output_parser: AnsiOutputParser::new(),
             alt_vte_parser: vte::Parser::new(),
             alt_scan_budget: 0,
+            osc_parser: Osc9280Parser::default(),
+            ready_completion_batches: VecDeque::new(),
+            next_completion_req_id: 0,
         };
         session.start_shell();
         session
@@ -256,6 +275,8 @@ impl BlockTerminalSession {
             is_alternate_buffer_active: false,
             alt_screen,
             pty: None,
+            shell_override: None,
+            shell_kind: ShellKind::default(),
             event_rx,
             event_tx,
             prompt_marker: format!("__AERA_PROMPT_{token}__"),
@@ -269,11 +290,24 @@ impl BlockTerminalSession {
             output_parser: AnsiOutputParser::new(),
             alt_vte_parser: vte::Parser::new(),
             alt_scan_budget: 0,
+            osc_parser: Osc9280Parser::default(),
+            ready_completion_batches: VecDeque::new(),
+            next_completion_req_id: 0,
         }
     }
 
     pub fn markers(&self) -> (&str, &str) {
         (&self.start_marker, &self.prompt_marker)
+    }
+
+    pub const fn shell_kind(&self) -> ShellKind {
+        self.shell_kind
+    }
+
+    pub fn set_shell_override(&mut self, shell_override: Option<String>) {
+        self.shell_override = shell_override;
+        let (_, kind) = ShellKind::resolve_shell(self.shell_override.as_deref());
+        self.shell_kind = kind;
     }
 
     pub fn start_shell(&mut self) {
@@ -282,41 +316,27 @@ impl BlockTerminalSession {
         self.has_seen_start_marker = false;
         self.stream_buffer.clear();
         self.is_alternate_buffer_active = false;
+        self.osc_parser.reset();
+        self.ready_completion_batches.clear();
 
         #[cfg(unix)]
         let extra_env = [("PAGER", "cat"), ("GIT_PAGER", "cat")];
         #[cfg(not(unix))]
         let extra_env = [("GIT_PAGER", "cat")];
 
-        let pty = PtySession::spawn_with_env(
+        let pty = PtySession::spawn_with_shell_and_env(
             &self.current_directory,
             100,
             30,
             self.event_tx.clone(),
             &extra_env,
+            self.shell_override.as_deref(),
         );
         if let Ok(pty) = pty {
-            let p1 = &self.prompt_marker[..10];
-            let p2 = &self.prompt_marker[10..];
-            let s1 = &self.start_marker[..10];
-            let s2 = &self.start_marker[10..];
-            let init_script = format!(
-                "{{\n\
-                stty -echo 2>/dev/null; \
-                export PAGER=cat GIT_PAGER=cat; \
-                unsetopt prompt_cr prompt_sp 2>/dev/null; \
-                setopt chase_links 2>/dev/null; \
-                __sm='{s1}''{s2}'; \
-                __m='{p1}''{p2}'; \
-                __aera_preexec() {{ print -n \"\\n${{__sm}}\\n\"; }}; \
-                __aera_precmd() {{ print -n \"\\n${{__m}}:$?:$(pwd -P)\\n\"; }}; \
-                typeset -ga preexec_functions; \
-                preexec_functions+=(__aera_preexec); \
-                typeset -ga precmd_functions; \
-                precmd_functions+=(__aera_precmd); \
-                PROMPT=\"\"; PS1=\"\"; PS2=\"\"; PS3=\"\"; \
-                }}\n"
-            );
+            self.shell_kind = pty.shell_kind();
+            let init_script = self
+                .shell_kind
+                .init_script(&self.start_marker, &self.prompt_marker);
             pty.write_str(&init_script);
             self.pty = Some(pty);
         }
@@ -344,12 +364,37 @@ impl BlockTerminalSession {
             return;
         }
         let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let escaped = canonical.to_string_lossy().replace('\'', "'\\''");
         if let Some(pty) = &self.pty {
-            pty.write_str(&format!(" cd '{escaped}'\n"));
+            let cmd = self.shell_kind.format_cd_command(&canonical);
+            pty.write_str(&cmd);
         }
         self.current_directory = canonical;
         self.git_branch = resolve_git_branch(&self.current_directory);
+    }
+
+    /// Requests native shell completions via `OSC 9280` when idle, returning the request id.
+    pub fn request_native_completions(&mut self, command_line: &str) -> Option<u64> {
+        if !self.is_shell_ready
+            || self.is_process_running
+            || !self.shell_kind.supports_native_completion()
+        {
+            return None;
+        }
+        let pty = self.pty.as_ref()?;
+        self.next_completion_req_id = self.next_completion_req_id.wrapping_add(1).max(1);
+        let req_id = self.next_completion_req_id;
+        let invocation = self
+            .shell_kind
+            .format_complete_invocation(req_id, command_line)?;
+        pty.write_str(&invocation);
+        Some(req_id)
+    }
+
+    /// Drains any completed native `OSC 9280` completion batches parsed from PTY output.
+    pub fn take_native_completion_batches(
+        &mut self,
+    ) -> impl Iterator<Item = NativeCompletionBatch> + '_ {
+        self.ready_completion_batches.drain(..)
     }
 
     pub fn send_raw_bytes(&self, bytes: &[u8]) {
@@ -431,7 +476,8 @@ impl BlockTerminalSession {
         self.has_seen_start_marker = false;
         self.output_parser.reset();
         if let Some(pty) = &self.pty {
-            pty.write_str(&format!("{command}\n"));
+            let formatted = self.shell_kind.format_command(command);
+            pty.write_str(&formatted);
         }
     }
 
@@ -466,7 +512,15 @@ impl BlockTerminalSession {
                     }
                 }
 
-                let text = self.utf8_decoder.push_bytes(&bytes);
+                let raw_text = self.utf8_decoder.push_bytes(&bytes);
+                let mut batches = Vec::new();
+                let cleaned_cow = self.osc_parser.filter_chunk(&raw_text, &mut batches);
+                let got_completions = !batches.is_empty();
+                if got_completions {
+                    self.ready_completion_batches.extend(batches);
+                }
+                let text = cleaned_cow.as_ref();
+
                 if self.is_alternate_buffer_active {
                     if !was_alt && !text.is_empty() {
                         // Entering alternate screen: process any prefix (e.g. start_marker) before the enter sequence.
@@ -482,7 +536,7 @@ impl BlockTerminalSession {
                     // Keep only a rolling tail so a split prompt_marker is still detected
                     // without feeding full-screen TUI frames into the block output parser.
                     if !text.is_empty() {
-                        self.stream_buffer.push_str(&text);
+                        self.stream_buffer.push_str(text);
                         if let Some(prompt_pos) = self.stream_buffer.find(&self.prompt_marker) {
                             self.stream_buffer.drain(..prompt_pos);
                             let tail = std::mem::take(&mut self.stream_buffer);
@@ -510,7 +564,7 @@ impl BlockTerminalSession {
                             self.process_output_chunk(&text[after_exit..]);
                         }
                     } else {
-                        self.process_output_chunk(&text);
+                        self.process_output_chunk(text);
                     }
                 }
                 true

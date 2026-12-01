@@ -352,6 +352,8 @@ pub struct AeraApp {
     watcher_task: Option<gpui::Task<()>>,
     #[cfg(test)]
     disable_live_file_watcher: bool,
+    #[cfg(test)]
+    disable_terminal_pty: bool,
     #[expect(dead_code, reason = "kept alive to hold window bounds subscription")]
     window_bounds_sub: gpui::Subscription,
     window_bounds_task: Option<gpui::Task<()>>,
@@ -778,6 +780,8 @@ impl AeraApp {
             watcher_task,
             #[cfg(test)]
             disable_live_file_watcher: false,
+            #[cfg(test)]
+            disable_terminal_pty: false,
             window_bounds_sub,
             window_bounds_task: None,
             quit_sub: cx.on_app_quit(move |this, cx| {
@@ -939,6 +943,7 @@ impl AeraApp {
             repo_watcher: None,
             watcher_task: None,
             disable_live_file_watcher: true,
+            disable_terminal_pty: true,
             window_bounds_sub: cx.observe_window_bounds(window, |_, _, _| {}),
             window_bounds_task: None,
             quit_sub: cx.on_app_quit(|_, _| async {}),

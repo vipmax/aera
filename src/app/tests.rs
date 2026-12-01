@@ -382,6 +382,7 @@ fn files_tree_eye_button_opens_markdown_preview(cx: &mut gpui::TestAppContext) {
 
     cx.run_until_parked();
     cx.update(|window, cx| {
+        window.activate_window();
         window.draw(cx).clear(cx);
     });
 
@@ -1663,6 +1664,186 @@ fn settings_popup_toggles_without_replacing_panels_and_closes_on_escape(
         assert!(!app.settings_ui.popup_open);
         assert!(app.project_popover.open);
     });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn terminal_tab_rename_double_click_in_aera_app(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use gpui::{Focusable as _, Modifiers, MouseButton};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-term-rename-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Right, PanelContent::Terminal, cx);
+        if !app.workspace.panel(PanelId::Right).visible {
+            app.workspace.toggle(PanelId::Right);
+        }
+        app
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let term = app.read_with(cx, |app, _| {
+        app.slots[PanelId::Right.index()]
+            .terminal
+            .clone()
+            .expect("terminal slot")
+    });
+    let (tab_id, rename_focus, input_focus) = term.read_with(cx, |t, cx| {
+        (
+            t.tabs[0].id,
+            t.rename_input().focus_handle(cx),
+            t.tabs[0].input_focus.clone(),
+        )
+    });
+    // Find PanelId::Right header where term-tab sits (toolbar=44px, close button ~28px, term-tab at +40..100px).
+    let click_pt = cx.update(|window, cx| {
+        let vw = f32::from(window.viewport_size().width);
+        let layout = app.read(cx).workspace.layout(vw);
+        let right = layout.frame(PanelId::Right).expect("right frame");
+        let right_x = vw - right.width;
+        gpui::point(gpui::px(right_x + 55.0), gpui::px(44.0 + 14.0))
+    });
+
+    cx.simulate_mouse_down(click_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: click_pt,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+
+    let (renaming, is_focused, sel_before) = cx.update(|window, cx| {
+        let t = term.read(cx);
+        (
+            t.renaming_tab_id(),
+            rename_focus.is_focused(window),
+            t.rename_input().read(cx).selected_range(),
+        )
+    });
+    assert_eq!(renaming, Some(tab_id), "should enter rename mode");
+    assert!(is_focused, "rename_input should be focused in AeraApp");
+    assert!(!sel_before.is_empty(), "title should be selected");
+
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+
+    let (focused_after, sel_after) = cx.update(|window, cx| {
+        let t = term.read(cx);
+        (
+            rename_focus.is_focused(window),
+            t.rename_input().read(cx).selected_range(),
+        )
+    });
+    assert!(focused_after);
+    assert_eq!(sel_after, 0..0);
+
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    let sel_after_right = term.read_with(cx, |t, cx| t.rename_input().read(cx).selected_range());
+    assert_eq!(sel_after_right, 1..1);
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let (renaming_after_esc, input_refocused) = cx.update(|window, cx| {
+        (
+            term.read(cx).renaming_tab_id(),
+            input_focus.is_focused(window),
+        )
+    });
+    assert_eq!(renaming_after_esc, None);
+    assert!(input_refocused);
+
+    // Double-click again, replace selection with a custom name, and press Enter to commit.
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: click_pt,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_input("custom");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let (renaming_after_enter, title_after_enter, refocused_after_enter) =
+        cx.update(|window, cx| {
+            let t = term.read(cx);
+            (
+                t.renaming_tab_id(),
+                t.tabs[0].display_title(),
+                input_focus.is_focused(window),
+            )
+        });
+    assert_eq!(renaming_after_enter, None);
+    assert_eq!(title_after_enter, "custom");
+    assert!(refocused_after_enter);
+
+    // Double-click again, then click inside the terminal input bar: focus moves to terminal and ends renaming.
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: click_pt,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(term.read_with(cx, |t, _| t.renaming_tab_id()), Some(tab_id));
+
+    let term_body_pt = cx.update(|window, cx| {
+        let vw = f32::from(window.viewport_size().width);
+        let vh = f32::from(window.viewport_size().height);
+        let layout = app.read(cx).workspace.layout(vw);
+        let right = layout.frame(PanelId::Right).expect("right frame");
+        let right_x = vw - right.width;
+        gpui::point(gpui::px(right_x + 80.0), gpui::px(vh - 20.0))
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_mouse_down(term_body_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(term_body_pt, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    let (renaming_after_click_term, input_focused_after_click) = cx.update(|window, cx| {
+        (
+            term.read(cx).renaming_tab_id(),
+            input_focus.is_focused(window),
+        )
+    });
+    assert_eq!(
+        renaming_after_click_term, None,
+        "clicking on terminal should stop tab renaming"
+    );
+    assert!(input_focused_after_click);
+
+    term.update(cx, |t, cx| t.close_tab(tab_id, cx));
+    cx.run_until_parked();
 
     let _ = std::fs::remove_dir_all(&dir);
 }

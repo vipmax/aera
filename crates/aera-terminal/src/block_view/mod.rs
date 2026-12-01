@@ -8,8 +8,8 @@ use gpui::{
     FocusHandle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
     InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollDelta, ScrollEvent,
-    ShapedLine, SharedString, StatefulInteractiveElement as _, Styled, Svg, TextAlign, TextRun,
-    Window, div, fill, point, prelude::FluentBuilder as _, px, size, svg,
+    ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement as _, Styled, Svg,
+    TextAlign, TextRun, Window, div, fill, point, prelude::FluentBuilder as _, px, size, svg,
 };
 
 const ICON_CHEVRON_RIGHT: &[u8] = include_bytes!("../../assets/icons/chevron_right.svg");
@@ -30,7 +30,22 @@ use crate::block_element::{
 use crate::block_session::{BlockTerminalSession, folder_display_name};
 use crate::clamp_finite_f32;
 use crate::color::TerminalTheme;
-use crate::completion::{CompletionItem, complete};
+use crate::completion::{CompletionItem, CompletionResult, complete_at};
+
+/// Origin of currently displayed completion items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionSource {
+    Local,
+    Native,
+}
+
+/// In-flight `OSC 9280` native shell completion request awaiting PTY response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingNativeCompletion {
+    pub request_id: u64,
+    pub input_snapshot: String,
+    pub cursor_pos: usize,
+}
 
 /// Which nested submenu is currently open in the folder menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,9 +119,14 @@ pub struct BlockViewState {
     pub draft_before_history: String,
     pub suggestions: Vec<CompletionItem>,
     pub suggestion_replace_from: usize,
+    pub suggestion_replace_to: usize,
+    pub suggestion_source: Option<CompletionSource>,
     pub selected_suggestion: usize,
     pub suggestions_visible: bool,
     pub user_navigated_suggestions: bool,
+    pub suggestion_scroll_handle: ScrollHandle,
+    pub pending_native_completion: Option<PendingNativeCompletion>,
+    pub tab_queried_for: Option<(String, usize)>,
     pub last_block_count: usize,
     pub folder_menu_open: bool,
     pub folder_submenu: Option<FolderSubmenu>,
@@ -172,41 +192,146 @@ impl BlockViewState {
     }
 
     pub fn refresh_completions(&mut self, session: &BlockTerminalSession) {
-        if session.is_process_running || self.input_text.trim().is_empty() {
+        self.pending_native_completion = None;
+        self.tab_queried_for = None;
+        if !self.suggestions_visible {
+            return;
+        }
+        let cursor = self.cursor_pos.min(self.input_text.len());
+        if session.is_process_running || self.input_text[..cursor].trim().is_empty() {
             self.hide_completions();
             return;
         }
-        let (items, replace_from) = complete(
+        let result = complete_at(
             &self.input_text,
+            cursor,
             &session.current_directory,
             &session.command_history,
+            session.shell_kind(),
         );
-        if items.is_empty() {
+        if result.items.is_empty() {
             self.hide_completions();
         } else {
-            self.suggestions = items;
-            self.suggestion_replace_from = replace_from;
+            self.suggestions = result.items;
+            self.suggestion_replace_from = result.replace_from;
+            self.suggestion_replace_to = result.replace_to;
+            self.suggestion_source = Some(CompletionSource::Local);
             self.selected_suggestion = 0;
             self.user_navigated_suggestions = false;
             self.suggestions_visible = true;
+            self.suggestion_scroll_handle.scroll_to_item(0);
         }
     }
 
     pub fn hide_completions(&mut self) {
         self.suggestions_visible = false;
         self.suggestions.clear();
+        self.suggestion_source = None;
         self.selected_suggestion = 0;
         self.user_navigated_suggestions = false;
+        self.suggestion_scroll_handle.scroll_to_item(0);
+    }
+
+    fn splice_completion_text(&mut self, from: usize, to: usize, replacement: &str) {
+        let to = to.min(self.input_text.len());
+        let from = from.min(to);
+        self.push_undo();
+        self.input_text.replace_range(from..to, replacement);
+        self.cursor_pos = from + replacement.len();
+        self.selection_anchor = None;
+        self.goal_col = None;
+        self.ensure_input_cursor_visible = true;
+    }
+
+    pub fn apply_completion_result(&mut self, result: CompletionResult, source: CompletionSource) {
+        if result.items.is_empty() {
+            self.hide_completions();
+            return;
+        }
+        if result.items.len() == 1 {
+            self.splice_completion_text(
+                result.replace_from,
+                result.replace_to,
+                &result.items[0].insert_text,
+            );
+            self.tab_queried_for = None;
+            self.hide_completions();
+            return;
+        }
+
+        let mut replace_to = result.replace_to.min(self.input_text.len());
+        let replace_from = result.replace_from.min(replace_to);
+        if let Some(lcp) = result.longest_common_prefix.as_deref() {
+            let current = &self.input_text[replace_from..replace_to];
+            if lcp.len() > current.len() && lcp != current {
+                self.splice_completion_text(replace_from, replace_to, lcp);
+                replace_to = self.cursor_pos;
+            }
+        }
+
+        self.suggestions = result.items;
+        self.suggestion_replace_from = replace_from;
+        self.suggestion_replace_to = replace_to;
+        self.suggestion_source = Some(source);
+        self.selected_suggestion = 0;
+        self.user_navigated_suggestions = false;
+        self.suggestions_visible = true;
+        self.tab_queried_for = Some((self.input_text.clone(), self.cursor_pos));
+    }
+
+    pub fn perform_local_tab_completion(&mut self, session: &BlockTerminalSession) {
+        let cursor = self.cursor_pos.min(self.input_text.len());
+        let result = complete_at(
+            &self.input_text,
+            cursor,
+            &session.current_directory,
+            &session.command_history,
+            session.shell_kind(),
+        );
+        self.apply_completion_result(result, CompletionSource::Local);
+    }
+
+    pub fn handle_tab(&mut self, session: &mut BlockTerminalSession) -> Option<u64> {
+        let cursor = self.cursor_pos.min(self.input_text.len());
+        let same_tab_pos = self
+            .tab_queried_for
+            .as_ref()
+            .is_some_and(|(t, c)| t == &self.input_text && *c == cursor);
+
+        if self.suggestions_visible
+            && (self.user_navigated_suggestions || self.suggestions.len() == 1 || same_tab_pos)
+        {
+            self.apply_selected_completion();
+            return None;
+        }
+
+        if session.is_shell_ready
+            && !session.is_process_running
+            && session.shell_kind().supports_native_completion()
+            && let Some(req_id) = session.request_native_completions(&self.input_text[..cursor])
+        {
+            self.pending_native_completion = Some(PendingNativeCompletion {
+                request_id: req_id,
+                input_snapshot: self.input_text.clone(),
+                cursor_pos: cursor,
+            });
+            return Some(req_id);
+        }
+
+        self.perform_local_tab_completion(session);
+        None
     }
 
     pub fn apply_selected_completion(&mut self) -> bool {
         let Some(item) = self.suggestions.get(self.selected_suggestion).cloned() else {
             return false;
         };
-        let prefix = &self.input_text[..self.suggestion_replace_from.min(self.input_text.len())];
-        self.input_text = format!("{prefix}{}", item.insert_text);
-        self.cursor_pos = self.input_text.len();
-        self.ensure_input_cursor_visible = true;
+        self.splice_completion_text(
+            self.suggestion_replace_from,
+            self.suggestion_replace_to,
+            &item.insert_text,
+        );
+        self.tab_queried_for = None;
         self.hide_completions();
         true
     }
@@ -229,6 +354,8 @@ impl BlockViewState {
                 self.cursor_pos = 0;
                 self.selection_anchor = None;
                 self.goal_col = None;
+                self.pending_native_completion = None;
+                self.tab_queried_for = None;
                 self.hide_completions();
             }
             return true;
@@ -339,6 +466,8 @@ impl BlockViewState {
                     self.apply_selected_completion();
                     return true;
                 }
+                self.pending_native_completion = None;
+                self.tab_queried_for = None;
                 self.hide_completions();
                 let cmd = std::mem::take(&mut self.input_text);
                 self.cursor_pos = 0;
@@ -352,15 +481,17 @@ impl BlockViewState {
                 return true;
             }
             "tab" => {
-                if !self.suggestions_visible {
-                    self.refresh_completions(session);
-                }
-                if self.suggestions_visible {
-                    self.apply_selected_completion();
-                }
+                self.handle_tab(session);
                 return true;
             }
             "escape" => {
+                self.pending_native_completion = None;
+                self.tab_queried_for = None;
+                if self.folder_menu_open {
+                    self.folder_menu_open = false;
+                    self.folder_submenu = None;
+                    return true;
+                }
                 if self.suggestions_visible {
                     self.hide_completions();
                     return true;
@@ -382,6 +513,8 @@ impl BlockViewState {
                     } else {
                         self.selected_suggestion - 1
                     };
+                    self.suggestion_scroll_handle
+                        .scroll_to_item(self.selected_suggestion);
                     return true;
                 }
                 if self.move_cursor_vertical(-1, mods.shift) {
@@ -397,6 +530,8 @@ impl BlockViewState {
                     self.user_navigated_suggestions = true;
                     self.selected_suggestion =
                         (self.selected_suggestion + 1) % self.suggestions.len();
+                    self.suggestion_scroll_handle
+                        .scroll_to_item(self.selected_suggestion);
                     return true;
                 }
                 if self.move_cursor_vertical(1, mods.shift) {
@@ -488,7 +623,9 @@ impl BlockViewState {
             }
             "space" => {
                 self.insert_str(" ");
-                self.refresh_completions(session);
+                self.pending_native_completion = None;
+                self.tab_queried_for = None;
+                self.hide_completions();
                 return true;
             }
             _ => {}
@@ -803,6 +940,10 @@ impl BlockViewState {
     }
 }
 
+const MAX_VISIBLE_SUGGESTIONS: u8 = 5;
+const SUGGESTION_ROW_HEIGHT: f32 = 24.0;
+const SUGGESTION_ROW_GAP: f32 = 2.0;
+
 /// Renders the `MultiBuffer` block terminal body + floating bottom input bar.
 #[allow(clippy::too_many_arguments)]
 pub fn render_block_terminal<V: 'static>(
@@ -1006,79 +1147,19 @@ pub fn render_block_terminal<V: 'static>(
         None
     };
 
-    let blocks_area = if session.blocks.is_empty() {
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_1p5()
-            .px_4()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.foreground.alpha(0.6))
-                    .child("Block Terminal"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.gutter_foreground)
-                    .child("Run a command below, or switch to Interactive mode for full PTY."),
-            )
-            .into_any_element()
-    } else {
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .cursor(if state.scroll_state.hovered_button.is_some() {
-                CursorStyle::PointingHand
-            } else {
-                CursorStyle::IBeam
-            })
-            .child(TerminalBlocksElement {
-                view: cx.entity().clone(),
-                theme,
-                input_focus: input_focus.clone(),
-                get_session,
-                get_scroll_state,
-                get_scroll_state_mut,
-                get_inline_slots,
-                on_resize_slot: Rc::new(on_resize_slot),
-                on_toggle_collapse: Rc::new(on_toggle_collapse),
-                on_copy_block: Rc::new(on_copy_block),
-            })
-            .when_some(search_bar, gpui::ParentElement::child)
-            .into_any_element()
-    };
-
-    let folder = folder_display_name(&session.current_directory);
-    let placeholder = if session.is_process_running {
-        "Send stdin to running process..."
-    } else {
-        ""
-    };
-
     let suggestions_card = if state.suggestions_visible && !state.suggestions.is_empty() {
-        let mut card = div()
-            .w(px(280.0))
-            .max_w_full()
-            .mb(px(4.0))
-            .rounded(px(7.0))
-            .bg(theme.header_background)
-            .border_1()
-            .border_color(theme.header_border)
-            .shadow_md()
-            .p(px(4.0))
+        let has_scroll = state.suggestions.len() > usize::from(MAX_VISIBLE_SUGGESTIONS);
+        let max_list_h = f32::from(MAX_VISIBLE_SUGGESTIONS) * SUGGESTION_ROW_HEIGHT
+            + f32::from(MAX_VISIBLE_SUGGESTIONS.saturating_sub(1)) * SUGGESTION_ROW_GAP;
+        let mut list = div()
+            .id(("term-suggestions-scroll", tab_id))
+            .w_full()
+            .max_h(px(max_list_h))
+            .overflow_y_scroll()
+            .track_scroll(&state.suggestion_scroll_handle)
             .flex()
             .flex_col()
-            .gap(px(2.0));
+            .gap(px(SUGGESTION_ROW_GAP));
 
         for (idx, item) in state.suggestions.iter().enumerate() {
             let is_selected = idx == state.selected_suggestion;
@@ -1087,12 +1168,14 @@ pub fn render_block_terminal<V: 'static>(
             } else {
                 gpui::transparent_black().into()
             };
-            card = card.child(
+            list = list.child(
                 div()
                     .id(("term-sug", idx))
                     .w_full()
-                    .px(px(6.0))
-                    .py(px(4.0))
+                    .h(px(SUGGESTION_ROW_HEIGHT))
+                    .flex_shrink_0()
+                    .pl(px(6.0))
+                    .pr(px(if has_scroll { 12.0 } else { 6.0 }))
                     .rounded(px(5.0))
                     .bg(row_bg)
                     .hover(|s| s.bg(theme.foreground.alpha(0.07)))
@@ -1104,6 +1187,7 @@ pub fn render_block_terminal<V: 'static>(
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
                             on_apply_suggestion(this, idx, window, cx);
                         }),
                     )
@@ -1143,9 +1227,103 @@ pub fn render_block_terminal<V: 'static>(
                     }),
             );
         }
+
+        let card = div()
+            .id(("term-suggestions-card", tab_id))
+            .absolute()
+            .bottom(px(2.0))
+            .left(px(10.0))
+            .w(px(280.0))
+            .max_w_full()
+            .rounded(px(7.0))
+            .bg(theme.header_background)
+            .border_1()
+            .border_color(theme.header_border)
+            .shadow_md()
+            .p(px(4.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(list)
+                    .when(has_scroll, |el| {
+                        el.child(
+                            aera_ui::OverlayScrollbar::scroll(
+                                ("term-suggestions-sb", tab_id),
+                                state.suggestion_scroll_handle.clone(),
+                                theme.gutter_foreground.alpha(0.35).into(),
+                            )
+                            .inset_right(2.0)
+                            .inset_vertical(4.0),
+                        )
+                    }),
+            );
         Some(card)
     } else {
         None
+    };
+
+    let blocks_area = if session.blocks.is_empty() {
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .px_4()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground.alpha(0.6))
+                    .child("Block Terminal"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.gutter_foreground)
+                    .child("Run a command below, or switch to Interactive mode for full PTY."),
+            )
+            .when_some(suggestions_card, gpui::ParentElement::child)
+            .into_any_element()
+    } else {
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .cursor(if state.scroll_state.hovered_button.is_some() {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
+            .child(TerminalBlocksElement {
+                view: cx.entity().clone(),
+                theme,
+                input_focus: input_focus.clone(),
+                get_session,
+                get_scroll_state,
+                get_scroll_state_mut,
+                get_inline_slots,
+                on_resize_slot: Rc::new(on_resize_slot),
+                on_toggle_collapse: Rc::new(on_toggle_collapse),
+                on_copy_block: Rc::new(on_copy_block),
+            })
+            .when_some(search_bar, gpui::ParentElement::child)
+            .when_some(suggestions_card, gpui::ParentElement::child)
+            .into_any_element()
+    };
+
+    let folder = folder_display_name(&session.current_directory);
+    let placeholder = if session.is_process_running {
+        "Send stdin to running process..."
+    } else {
+        ""
     };
 
     let is_multiline = state.input_text.contains('\n');
@@ -1212,56 +1390,54 @@ pub fn render_block_terminal<V: 'static>(
     let _ = (on_submit, on_switch_interactive);
 
     let focus_for_click = input_focus.clone();
-    let input_bar = div()
-        .w_full()
-        .px(px(10.0))
-        .pb(px(8.0))
-        .pt(px(4.0))
-        .flex()
-        .flex_col()
-        .when_some(suggestions_card, gpui::ParentElement::child)
-        .child(
-            div()
-                .id(("term-input-bar", tab_id))
-                .w_full()
-                .min_h(px(30.0))
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .flex()
-                .when(is_multiline, gpui::Styled::items_start)
-                .when(!is_multiline, gpui::Styled::items_center)
-                .gap(px(8.0))
-                .cursor(CursorStyle::IBeam)
-                .track_focus(input_focus)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        window.focus(&focus_for_click, cx);
-                        if let Some(state) = get_view_state_mut(this) {
-                            state.scroll_state.output_selection_armed = false;
-                        }
-                        cx.notify();
-                    }),
-                )
-                .on_key_down(
-                    cx.listener(move |this, ev, window, cx| on_input_key(this, ev, window, cx)),
-                )
-                .child(
-                    div()
-                        .h(px(18.0))
-                        .flex()
-                        .items_center()
-                        .font_family("Menlo")
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.accent)
-                        .flex_shrink_0()
-                        .child(">"),
-                )
-                .child(input_content)
-                .child(action_button),
-        );
+    let input_bar = div().w_full().px(px(10.0)).pb(px(8.0)).pt(px(4.0)).child(
+        div()
+            .id(("term-input-bar", tab_id))
+            .w_full()
+            .min_h(px(30.0))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .flex()
+            .when(is_multiline, gpui::Styled::items_start)
+            .when(!is_multiline, gpui::Styled::items_center)
+            .gap(px(8.0))
+            .cursor(CursorStyle::IBeam)
+            .track_focus(input_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    window.focus(&focus_for_click, cx);
+                    if let Some(state) = get_view_state_mut(this) {
+                        state.scroll_state.output_selection_armed = false;
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_key_down(
+                cx.listener(move |this, ev, window, cx| on_input_key(this, ev, window, cx)),
+            )
+            .child(
+                div().w(px(8.0)).h(px(18.0)).flex_shrink_0().child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            let center = bounds.center();
+                            let mut builder = gpui::PathBuilder::stroke(px(1.75));
+                            builder.move_to(point(center.x - px(2.0), center.y - px(4.0)));
+                            builder.line_to(point(center.x + px(2.0), center.y));
+                            builder.line_to(point(center.x - px(2.0), center.y + px(4.0)));
+                            if let Ok(path) = builder.build() {
+                                window.paint_path(path, gpui::Hsla::from(theme.accent));
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
+            .child(input_content)
+            .child(action_button),
+    );
 
     let folder_popover = if state.folder_menu_open {
         Some(render_folder_menu(
@@ -1284,7 +1460,19 @@ pub fn render_block_terminal<V: 'static>(
         .flex_col()
         .min_h_0()
         .when(state.folder_menu_open, |el| {
-            el.on_mouse_down(
+            el.capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let ks = &ev.keystroke;
+                if ks.key == "escape"
+                    && !ks.modifiers.platform
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.shift
+                {
+                    cx.stop_propagation();
+                    on_folder_action(this, FolderMenuAction::CloseMenu, window, cx);
+                }
+            }))
+            .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     on_folder_action(this, FolderMenuAction::CloseMenu, window, cx);

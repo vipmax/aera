@@ -1,6 +1,7 @@
 //! Unit tests for `aera-terminal` core logic (screen, ANSI parser, completion).
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -22,10 +23,14 @@ use crate::block_session::{
 use crate::block_view::BlockViewState;
 use crate::color::TerminalColor;
 use crate::color::TerminalTheme;
-use crate::completion::{CompletionKind, complete};
+use crate::completion::{
+    CompletionKind, MatchRank, complete, complete_at, match_rank, native_matches_to_result,
+    parse_completion_context,
+};
 use crate::panel::{TerminalPanel, TerminalPanelEvent};
 use crate::pty::PtyEvent;
 use crate::screen::{MouseFormat, TerminalScreen};
+use crate::shell::{MAX_NATIVE_COMPLETION_ITEMS, Osc9280Parser, ShellKind};
 use crate::vt_input::{TermMouseButton, TermMouseEventType, encode_key_event, encode_mouse_event};
 use gpui::{
     AppContext as _, IntoElement as _, KeyDownEvent, Keystroke, Modifiers, TestAppContext, div,
@@ -1384,4 +1389,538 @@ fn terminal_search_bar_uses_text_input_with_focus_and_sync(cx: &mut TestAppConte
     let tab_id = panel.read_with(cx, |p, _| p.active_tab().expect("tab").id);
     panel.update(cx, |p, cx| p.close_tab(tab_id, cx));
     cx.run_until_parked();
+}
+
+struct TempTestDir(PathBuf);
+
+impl TempTestDir {
+    fn new(name: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("aera_terminal_{name}_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp test dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn shell_kind_detection_and_dialect_formatting() {
+    assert_eq!(ShellKind::detect("/bin/zsh"), ShellKind::Zsh);
+    assert_eq!(
+        ShellKind::detect("\"/usr/local/bin/bash\""),
+        ShellKind::Bash
+    );
+    assert_eq!(ShellKind::detect("/opt/homebrew/bin/fish"), ShellKind::Fish);
+    assert_eq!(
+        ShellKind::detect(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+        ShellKind::Pwsh
+    );
+    assert_eq!(ShellKind::detect("powershell.EXE"), ShellKind::Pwsh);
+    assert_eq!(ShellKind::detect("cmd.exe"), ShellKind::Unknown);
+
+    assert_eq!(ShellKind::Zsh.login_args(), &["-l"]);
+    assert_eq!(ShellKind::Pwsh.login_args(), &["-NoLogo"]);
+    assert!(ShellKind::Zsh.supports_native_completion());
+    assert!(ShellKind::Fish.supports_native_completion());
+    assert!(ShellKind::Pwsh.supports_native_completion());
+    assert!(!ShellKind::Bash.supports_native_completion());
+    assert!(!ShellKind::Unknown.supports_native_completion());
+
+    assert_eq!(ShellKind::Zsh.escape_path("plain_file.rs"), "plain_file.rs");
+    assert_eq!(
+        ShellKind::Zsh.escape_path("my dir/$file"),
+        r"my\ dir/\$file"
+    );
+    assert_eq!(
+        ShellKind::Pwsh.escape_path("my dir/$file"),
+        "my` dir/`$file"
+    );
+
+    assert_eq!(
+        ShellKind::Zsh.format_complete_invocation(9, "git \"diff\""),
+        Some(" __aera_complete 9 \"git \\\"diff\\\"\"\n".to_owned())
+    );
+    assert_eq!(
+        ShellKind::Pwsh.format_complete_invocation(9, "git 'diff'"),
+        Some("__aera_complete '9' 'git ''diff'''\n".to_owned())
+    );
+    assert_eq!(ShellKind::Bash.format_complete_invocation(9, "git"), None);
+
+    assert_eq!(
+        ShellKind::Zsh.format_cd_command(Path::new("/tmp/a'b")),
+        " cd '/tmp/a'\\''b'\n"
+    );
+    assert_eq!(
+        ShellKind::Pwsh.format_cd_command(Path::new("C:\\a'b")),
+        "Set-Location -LiteralPath 'C:\\a''b'\n"
+    );
+
+    let zsh_init = ShellKind::Zsh.init_script("STARTMARK", "PROMPTMARK");
+    assert!(!zsh_init.contains("STARTMARK"));
+    assert!(!zsh_init.contains("PROMPTMARK"));
+    assert!(zsh_init.contains("builtin compadd -O hits"));
+    assert!(zsh_init.contains("__aera_complete"));
+
+    let pwsh_init = ShellKind::Pwsh.init_script("STARTMARK", "PROMPTMARK");
+    assert!(pwsh_init.contains("TabExpansion2"));
+    assert!(pwsh_init.contains("__aera_complete"));
+}
+
+#[test]
+fn osc_9280_parser_handles_fast_path_and_split_chunks() {
+    let mut parser = Osc9280Parser::default();
+    let mut batches = Vec::new();
+
+    // Fast path: zero allocations -> Cow::Borrowed pointing directly into input.
+    let plain = "regular terminal output\n";
+    let filtered = parser.filter_chunk(plain, &mut batches);
+    assert_eq!(batches, [] as [crate::shell::NativeCompletionBatch; 0]);
+    assert!(matches!(filtered, std::borrow::Cow::Borrowed(_)));
+    assert!(std::ptr::eq(filtered.as_ref(), plain));
+
+    // Split OSC 9280 header, BEL terminator, ST terminator, and duplicate suppression.
+    let mut cleaned = String::new();
+    let chunks = [
+        "before\x1b]9",
+        "280;A;7\x07\x1b]9280;C;--am",
+        "end\x07\x1b]9280;C;--amend\x07",
+        "\x1b]9280;C;main\x1b\\\x1b]9280;B;7\x07after",
+    ];
+    let mut collected = Vec::new();
+    for chunk in chunks {
+        let out = parser.filter_chunk(chunk, &mut batches);
+        cleaned.push_str(out.as_ref());
+        collected.append(&mut batches);
+    }
+    assert_eq!(cleaned, "beforeafter");
+    assert_eq!(collected.len(), 1);
+    assert_eq!(collected[0].request_id, 7);
+    assert_eq!(collected[0].items, vec!["--amend", "main"]);
+
+    // Verify per-batch item cap.
+    let mut big = String::from("\x1b]9280;A;12\x07");
+    for i in 0..(MAX_NATIVE_COMPLETION_ITEMS + 20) {
+        let _ = write!(big, "\x1b]9280;C;item_{i}\x07");
+    }
+    big.push_str("\x1b]9280;B;12\x07");
+    let _ = parser.filter_chunk(&big, &mut batches);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].request_id, 12);
+    assert_eq!(batches[0].items.len(), MAX_NATIVE_COMPLETION_ITEMS);
+
+    // BlockTerminalSession drains OSC 9280 batches without leaking them into block output.
+    let mut session = BlockTerminalSession::new_headless(PathBuf::from("."));
+    let (start_marker, prompt_marker) = {
+        let (s, p) = session.markers();
+        (s.to_owned(), p.to_owned())
+    };
+    session.handle_pty_event(PtyEvent::Output(
+        format!("{prompt_marker}:0:/tmp\n").into_bytes(),
+    ));
+    session.execute("echo ok");
+    let payload = format!(
+        "{start_marker}\nok\n\x1b]9280;A;3\x07\x1b]9280;C;--stat\x07\x1b]9280;B;3\x07{prompt_marker}:0:/tmp\n"
+    );
+    session.handle_pty_event(PtyEvent::Output(payload.into_bytes()));
+    let drained: Vec<_> = session.take_native_completion_batches().collect();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].request_id, 3);
+    assert_eq!(drained[0].items, vec!["--stat"]);
+    assert_eq!(session.blocks[0].plain_output(), "ok");
+}
+
+#[test]
+fn completion_context_ranking_and_project_completers() {
+    // Pipeline & separator parsing with quotes and dialect-specific backslashes.
+    let ctx_pipe = parse_completion_context("echo hi | git co", 16, ShellKind::Zsh);
+    assert_eq!(ctx_pipe.tokens, vec!["git", "co"]);
+    assert_eq!(ctx_pipe.active_index, 1);
+    assert_eq!(ctx_pipe.active_token, "co");
+    assert_eq!(ctx_pipe.replace_from, 14);
+    assert_eq!(ctx_pipe.replace_to, 16);
+
+    let ctx_pwsh = parse_completion_context(r"cd C:\Users\Max", 15, ShellKind::Pwsh);
+    assert_eq!(ctx_pwsh.active_token, r"C:\Users\Max");
+
+    let ctx_mid = parse_completion_context("cat src/m --flag", 9, ShellKind::Zsh);
+    assert_eq!(ctx_mid.replace_from, 4);
+    assert_eq!(ctx_mid.replace_to, 9);
+
+    // MatchRank ordering (ASCII fast path + Unicode fallback).
+    assert_eq!(match_rank("status", "status"), Some(MatchRank::Exact));
+    assert_eq!(
+        match_rank("status-extra", "status"),
+        Some(MatchRank::Prefix)
+    );
+    assert_eq!(
+        match_rank("git-status", "status"),
+        Some(MatchRank::WordBoundary)
+    );
+    assert_eq!(match_rank("mystatus", "status"), Some(MatchRank::Substring));
+    assert!(matches!(
+        match_rank("s_t_a_t_u_s", "status"),
+        Some(MatchRank::Fuzzy(_))
+    ));
+    assert!(
+        match_rank("status", "status").expect("exact")
+            < match_rank("status-extra", "status").expect("prefix")
+    );
+    assert!(
+        match_rank("status-extra", "status").expect("prefix")
+            < match_rank("git-status", "status").expect("word boundary")
+    );
+    assert!(
+        match_rank("git-status", "status").expect("word boundary")
+            < match_rank("mystatus", "status").expect("substring")
+    );
+    assert!(
+        match_rank("mystatus", "status").expect("substring")
+            < match_rank("s_t_a_t_u_s", "status").expect("fuzzy")
+    );
+    assert!(match_rank("Статус-код", "статус").is_some());
+
+    // Project workspace fixture: git repo + worktree + justfile + package.json + dirs/files.
+    let tmp = TempTestDir::new("project_completers");
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join(".git/refs/heads/feat")).expect("mkdir refs");
+    std::fs::write(root.join(".git/refs/heads/main"), "0000\n").expect("write main");
+    std::fs::write(root.join(".git/refs/heads/feat/osc-tab"), "0000\n").expect("write feat");
+    std::fs::write(
+        root.join(".git/packed-refs"),
+        "# pack-refs with: peeled\n0000 refs/heads/release/v1\n^1111\n",
+    )
+    .expect("write packed-refs");
+
+    let wt_gitdir = root.join(".git/worktrees/wt1");
+    std::fs::create_dir_all(&wt_gitdir).expect("mkdir worktree gitdir");
+    std::fs::write(wt_gitdir.join("commondir"), "../..\n").expect("write commondir");
+    let wt_dir = root.join("wt_dir");
+    std::fs::create_dir_all(&wt_dir).expect("mkdir wt_dir");
+    std::fs::write(wt_dir.join(".git"), "gitdir: ../.git/worktrees/wt1\n")
+        .expect("write .git file");
+
+    std::fs::write(
+        root.join("justfile"),
+        "# comment\nalias t := test\n[private]\nexport X := '1'\ntest:\n\techo ok\n@build-all target:\n\techo build\n",
+    )
+    .expect("write justfile");
+    std::fs::write(
+        root.join("package.json"),
+        "{\n  \"name\": \"app\",\n  \"scripts\": {\n    \"dev\": \"vite\",\n    \"lint:fix\": \"eslint --fix\"\n  }\n}\n",
+    )
+    .expect("write package.json");
+    std::fs::create_dir_all(root.join("alpha dir")).expect("mkdir alpha dir");
+    std::fs::create_dir_all(root.join("alpha docs")).expect("mkdir alpha docs");
+    std::fs::write(root.join("alpha.txt"), "hi").expect("write alpha.txt");
+
+    // Git branches from root and from linked worktree.
+    let git_res = complete_at("git checkout feat", 17, root, &[], ShellKind::Zsh);
+    assert!(
+        git_res
+            .items
+            .iter()
+            .any(|i| i.label == "feat/osc-tab" && i.kind == CompletionKind::GitBranch)
+    );
+
+    let wt_res = complete_at("git switch rel", 14, &wt_dir, &[], ShellKind::Zsh);
+    assert!(
+        wt_res
+            .items
+            .iter()
+            .any(|i| i.label == "release/v1" && i.kind == CompletionKind::GitBranch)
+    );
+
+    // Just recipes.
+    let just_res = complete_at("just b", 6, root, &[], ShellKind::Zsh);
+    assert!(
+        just_res
+            .items
+            .iter()
+            .any(|i| i.label == "build-all" && i.kind == CompletionKind::Script)
+    );
+
+    // Package.json scripts.
+    let npm_res = complete_at("npm run l", 9, root, &[], ShellKind::Zsh);
+    assert!(
+        npm_res
+            .items
+            .iter()
+            .any(|i| i.label == "lint:fix" && i.kind == CompletionKind::Script)
+    );
+    let pnpm_res = complete_at("pnpm d", 6, root, &[], ShellKind::Zsh);
+    assert!(
+        pnpm_res
+            .items
+            .iter()
+            .any(|i| i.label == "dev" && i.kind == CompletionKind::Script)
+    );
+
+    // `cd` only suggests directories and escapes spaces per ShellKind.
+    let cd_zsh = complete_at("cd al", 5, root, &[], ShellKind::Zsh);
+    assert!(
+        cd_zsh
+            .items
+            .iter()
+            .all(|i| i.kind == CompletionKind::Directory)
+    );
+    assert!(!cd_zsh.items.iter().any(|i| i.label == "alpha.txt"));
+    assert!(cd_zsh.items.iter().any(|i| i.insert_text == r"alpha\ dir/"));
+
+    let cd_pwsh = complete_at("cd al", 5, root, &[], ShellKind::Pwsh);
+    assert!(cd_pwsh.items.iter().any(|i| i.insert_text == "alpha` dir/"));
+
+    // Native matches conversion computes LCP and classifies flags/dirs/subcommands.
+    let native = native_matches_to_result(
+        vec!["--check".to_owned(), "--check-all".to_owned()],
+        "cargo --ch",
+        10,
+        root,
+        ShellKind::Zsh,
+    );
+    assert_eq!(native.longest_common_prefix.as_deref(), Some("--check"));
+    assert_eq!(native.items[0].kind, CompletionKind::Flag);
+}
+
+#[test]
+fn block_view_tab_expands_common_prefix_and_splices_midline() {
+    let tmp = TempTestDir::new("tab_lcp");
+    let root = tmp.path();
+    std::fs::write(root.join("block_element.rs"), "").expect("write block_element.rs");
+    std::fs::write(root.join("block_session.rs"), "").expect("write block_session.rs");
+
+    let mut session = BlockTerminalSession::new_headless(root.to_path_buf());
+    let mut view = BlockViewState {
+        input_text: "cat bl --flag".to_owned(),
+        cursor_pos: "cat bl".len(),
+        ..Default::default()
+    };
+
+    // First Tab expands longest common prefix ("block_") inline while keeping trailing " --flag".
+    assert!(view.handle_tab(&mut session).is_none());
+    assert_eq!(view.input_text, "cat block_ --flag");
+    assert_eq!(view.cursor_pos, "cat block_".len());
+    assert!(view.suggestions_visible);
+    assert_eq!(view.suggestions.len(), 2);
+
+    // Second Tab at the same position applies the selected completion and closes popup.
+    assert!(view.handle_tab(&mut session).is_none());
+    assert_eq!(view.input_text, "cat block_element.rs --flag");
+    assert_eq!(view.cursor_pos, "cat block_element.rs".len());
+    assert!(!view.suggestions_visible);
+}
+
+#[gpui::test]
+fn block_view_completions_only_open_on_tab(cx: &mut TestAppContext) {
+    let tmp = TempTestDir::new("manual_tab_only");
+    let root = tmp.path();
+    std::fs::write(root.join("alpha.txt"), "").expect("write alpha.txt");
+    std::fs::write(root.join("alpine.txt"), "").expect("write alpine.txt");
+
+    let mut session = BlockTerminalSession::new_headless(root.to_path_buf());
+    let mut view = BlockViewState::default();
+
+    cx.update(|cx| {
+        for (key, ch) in [
+            ("l", "l"),
+            ("s", "s"),
+            ("space", " "),
+            ("a", "a"),
+            ("l", "l"),
+        ] {
+            let ev = KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: key.to_owned(),
+                    key_char: Some(ch.to_owned()),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            };
+            assert!(view.handle_key_down(&ev, &mut session, cx));
+            assert!(!view.suggestions_visible);
+        }
+
+        let tab_ev = KeyDownEvent {
+            keystroke: Keystroke::parse("tab").expect("tab keystroke"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(view.handle_key_down(&tab_ev, &mut session, cx));
+        assert!(view.suggestions_visible);
+        assert_eq!(view.suggestions.len(), 2);
+
+        let space_ev = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: "space".to_owned(),
+                key_char: Some(" ".to_owned()),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(view.handle_key_down(&space_ev, &mut session, cx));
+        assert!(!view.suggestions_visible);
+
+        view.toggle_folder_menu(root);
+        assert!(view.folder_menu_open);
+        let esc_ev = KeyDownEvent {
+            keystroke: Keystroke::parse("escape").expect("escape keystroke"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(view.handle_key_down(&esc_ev, &mut session, cx));
+        assert!(!view.folder_menu_open);
+    });
+}
+
+#[gpui::test]
+fn tab_rename_double_click_focuses_and_handles_arrow_keys(cx: &mut TestAppContext) {
+    use gpui::{Focusable as _, MouseButton, ParentElement as _, Render, Styled as _, Window};
+
+    struct HostView {
+        panel: gpui::Entity<TerminalPanel>,
+    }
+
+    impl Render for HostView {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let header = self.panel.update(cx, |tp, cx| tp.render_header_extra(cx));
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(gpui::px(28.0))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .child(header),
+                )
+                .child(div().flex_1().min_h_0().w_full().child(self.panel.clone()))
+        }
+    }
+
+    cx.update(crate::init);
+
+    let (host, cx) = cx.add_window_view(|_, cx| {
+        let panel = cx.new(|cx| {
+            let mut p = TerminalPanel::new_headless(
+                PathBuf::from("/tmp/aera-rust"),
+                TerminalTheme::default(),
+                cx,
+            );
+            p.tabs[0].custom_title = Some("aera-rust".to_owned());
+            p
+        });
+        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+        HostView { panel }
+    });
+    cx.run_until_parked();
+
+    let panel = host.read_with(cx, |h, _| h.panel.clone());
+    let (tab_id, input_focus, rename_focus) = panel.read_with(cx, |p, cx| {
+        (
+            p.tabs[0].id,
+            p.tabs[0].input_focus.clone(),
+            p.rename_input.focus_handle(cx),
+        )
+    });
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.focus(&input_focus, cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // Find bounds via ElementId ("term-tab", tab_id) if registered, or click near top-left of header (px(20), px(14)).
+    let pos = gpui::point(gpui::px(20.0), gpui::px(14.0));
+    cx.simulate_mouse_move(pos, None, Modifiers::default());
+    cx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: pos,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let (renaming, focused_before_arrow, sel_before) = cx.update(|window, cx| {
+        let p = panel.read(cx);
+        (
+            p.renaming_tab_id,
+            rename_focus.is_focused(window),
+            p.rename_input.read(cx).selected_range(),
+        )
+    });
+    assert_eq!(
+        renaming,
+        Some(tab_id),
+        "double click should enter rename mode"
+    );
+    assert!(
+        focused_before_arrow,
+        "rename_input should be focused after double click"
+    );
+    assert_eq!(sel_before, 0.."aera-rust".len());
+
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+
+    let (focused_after_left, sel_after_left) = cx.update(|window, cx| {
+        let p = panel.read(cx);
+        (
+            rename_focus.is_focused(window),
+            p.rename_input.read(cx).selected_range(),
+        )
+    });
+    assert!(
+        focused_after_left,
+        "rename_input should remain focused after left arrow"
+    );
+    assert_eq!(
+        sel_after_left,
+        0..0,
+        "left arrow should collapse selection to start"
+    );
+
+    // Moving focus back to the terminal stops renaming.
+    cx.update(|window, cx| {
+        window.focus(&input_focus, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    let (renaming_after_blur, input_focused) = cx.update(|window, cx| {
+        (
+            panel.read(cx).renaming_tab_id,
+            input_focus.is_focused(window),
+        )
+    });
+    assert_eq!(
+        renaming_after_blur, None,
+        "moving focus to terminal should stop tab renaming"
+    );
+    assert!(input_focused, "terminal input should hold focus");
 }

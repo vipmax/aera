@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use crate::shell::ShellKind;
+
 /// Events emitted by a running PTY session.
 #[derive(Debug)]
 pub enum PtyEvent {
@@ -18,11 +20,14 @@ pub struct PtySession {
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    shell_kind: ShellKind,
 }
 
 impl std::fmt::Debug for PtySession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PtySession").finish_non_exhaustive()
+        f.debug_struct("PtySession")
+            .field("shell_kind", &self.shell_kind)
+            .finish_non_exhaustive()
     }
 }
 
@@ -78,15 +83,11 @@ impl PtySession {
             })
             .map_err(|err| format!("failed to open pty: {err}"))?;
 
-        let shell = shell_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(
-                || std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned()),
-                ToOwned::to_owned,
-            );
+        let (shell, shell_kind) = ShellKind::resolve_shell(shell_override);
         let mut cmd = CommandBuilder::new(&shell);
-        cmd.arg("-l");
+        for arg in shell_kind.login_args() {
+            cmd.arg(arg);
+        }
         if working_dir.exists() {
             cmd.cwd(working_dir);
         }
@@ -144,7 +145,13 @@ impl PtySession {
             master: Arc::new(Mutex::new(pair.master)),
             writer: Arc::new(Mutex::new(writer)),
             child,
+            shell_kind,
         })
+    }
+
+    /// Returns the detected shell family for this PTY session.
+    pub const fn shell_kind(&self) -> ShellKind {
+        self.shell_kind
     }
 
     /// Writes raw bytes to the PTY stdin.

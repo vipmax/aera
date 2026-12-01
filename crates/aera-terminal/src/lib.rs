@@ -10,6 +10,7 @@ mod interactive_view;
 mod panel;
 mod pty;
 mod screen;
+mod shell;
 #[cfg(test)]
 mod tests;
 mod vt_input;

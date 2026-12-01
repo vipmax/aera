@@ -848,9 +848,23 @@ impl AeraApp {
         let cwd = self.terminal_cwd();
         let term_theme = terminal_theme_from(self.theme);
         let term_options = self.terminal_options();
+        let disable_pty = {
+            #[cfg(test)]
+            {
+                self.disable_terminal_pty
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
         let entity = cx.new(|cx| {
-            TerminalPanel::new_with_options(cwd, term_theme, term_options, cx)
-                .with_inline_quote_enabled(true)
+            let panel = if disable_pty {
+                TerminalPanel::new_headless_with_options(cwd, term_theme, term_options, cx)
+            } else {
+                TerminalPanel::new_with_options(cwd, term_theme, term_options, cx)
+            };
+            panel.with_inline_quote_enabled(true)
         });
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
         cx.subscribe(

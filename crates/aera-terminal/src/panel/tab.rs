@@ -1,10 +1,17 @@
+use std::time::Duration;
+
 use gpui::{AppContext as _, Focusable as _};
+
+use crate::block_view::CompletionSource;
+use crate::completion::native_matches_to_result;
 
 use super::{
     BlockTerminalSession, BlockViewState, Context, FocusHandle, InteractiveState, PathBuf,
     PtyEvent, PtySession, TerminalDisplayMode, TerminalInlineQuoteSlot, TerminalOptions,
     TerminalPanel, TerminalScreen, TextInput, folder_display_name, next_tab_id,
 };
+
+const NATIVE_COMPLETION_TIMEOUT: Duration = Duration::from_millis(450);
 
 /// A single terminal tab owning both a persistent `MultiBuffer` session and an Interactive PTY.
 pub struct TerminalTab {
@@ -70,7 +77,7 @@ impl TerminalTab {
     ) -> Self {
         let id = next_tab_id();
         let block_session = if spawn_pty {
-            let session = BlockTerminalSession::new(working_dir);
+            let session = BlockTerminalSession::new_with_shell(working_dir, options.shell.clone());
             let rx = session.event_rx.clone();
             Self::spawn_block_listener(id, rx, cx);
             session
@@ -127,6 +134,32 @@ impl TerminalTab {
         tab
     }
 
+    pub(super) fn spawn_completion_timeout(
+        tab_id: u64,
+        req_id: u64,
+        cx: &mut Context<TerminalPanel>,
+    ) {
+        let timer = cx.background_executor().timer(NATIVE_COMPLETION_TIMEOUT);
+        cx.spawn(async move |weak, cx| {
+            timer.await;
+            let _ = weak.update(cx, |panel, cx| {
+                if let Some(tab) = panel.tabs.iter_mut().find(|t| t.id == tab_id)
+                    && tab
+                        .block_view_state
+                        .pending_native_completion
+                        .as_ref()
+                        .is_some_and(|p| p.request_id == req_id)
+                {
+                    tab.block_view_state.pending_native_completion = None;
+                    tab.block_view_state
+                        .perform_local_tab_completion(&tab.block_session);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn spawn_block_listener(
         tab_id: u64,
         rx: async_channel::Receiver<PtyEvent>,
@@ -146,6 +179,41 @@ impl TerminalTab {
                         let mut changed = false;
                         for ev in batch {
                             changed |= tab.block_session.handle_pty_event(ev);
+                        }
+                        let completion_batches: Vec<_> =
+                            tab.block_session.take_native_completion_batches().collect();
+                        for cbatch in completion_batches {
+                            let cursor = tab
+                                .block_view_state
+                                .cursor_pos
+                                .min(tab.block_view_state.input_text.len());
+                            let matches_pending = tab
+                                .block_view_state
+                                .pending_native_completion
+                                .as_ref()
+                                .is_some_and(|p| {
+                                    p.request_id == cbatch.request_id
+                                        && p.input_snapshot == tab.block_view_state.input_text
+                                        && p.cursor_pos == cursor
+                                });
+                            if matches_pending {
+                                tab.block_view_state.pending_native_completion = None;
+                                let result = native_matches_to_result(
+                                    cbatch.items,
+                                    &tab.block_view_state.input_text,
+                                    cursor,
+                                    &tab.block_session.current_directory,
+                                    tab.block_session.shell_kind(),
+                                );
+                                if result.items.is_empty() {
+                                    tab.block_view_state
+                                        .perform_local_tab_completion(&tab.block_session);
+                                } else {
+                                    tab.block_view_state
+                                        .apply_completion_result(result, CompletionSource::Native);
+                                }
+                                changed = true;
+                            }
                         }
                         if changed {
                             let sync_active = tab.block_session.is_alternate_buffer_active
