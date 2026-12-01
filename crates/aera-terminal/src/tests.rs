@@ -1,5 +1,6 @@
 //! Unit tests for `aera-terminal` core logic (screen, ANSI parser, completion).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -11,10 +12,13 @@ use std::sync::Arc;
 use crate::block_element::{
     BODY_PAD_BOTTOM, BODY_PAD_TOP, BORDER_HEIGHT, HEADER_HEIGHT, LINE_HEIGHT,
     TerminalInlineQuoteBlock, TerminalInlineQuoteSlot, TerminalPoint, TerminalQuoteHighlightRange,
-    TerminalScrollState, TerminalSelection, compute_block_ranges_with_slots, line_idx_for_body_y,
-    line_y_offset_in_block, slot_y_offset_in_block, word_range_at,
+    TerminalScrollState, TerminalSelection, TerminalShapeCache, compute_block_ranges_with_slots,
+    line_idx_for_body_y, line_y_offset_in_block, slot_y_offset_in_block, word_range_at,
 };
-use crate::block_session::{BlockStatus, BlockTerminalSession, TerminalBlock, Utf8ChunkDecoder};
+use crate::block_session::{
+    BlockStatus, BlockTerminalSession, MAX_BLOCK_LINES, MAX_COMMAND_HISTORY, MAX_TERMINAL_BLOCKS,
+    TerminalBlock, Utf8ChunkDecoder,
+};
 use crate::block_view::BlockViewState;
 use crate::color::TerminalColor;
 use crate::color::TerminalTheme;
@@ -170,7 +174,10 @@ fn terminal_selection_extracts_single_and_multi_block_text() {
         end_time: None,
         exit_code: Some(0),
         status: BlockStatus::Success,
-        lines: lines.iter().map(|s| BlockLine::from_plain(*s)).collect(),
+        lines: lines
+            .iter()
+            .map(|s| BlockLine::from_plain(*s))
+            .collect::<VecDeque<_>>(),
         version: 0,
         is_collapsed: false,
         is_alternate_buffer: false,
@@ -246,19 +253,19 @@ fn ansi_parser_handles_256_and_truecolor_sgr() {
     assert_eq!(lines[0].spans.len(), 3);
 
     let s0 = &lines[0].spans[0];
-    assert_eq!(&lines[0].raw_text[s0.range.clone()], "X");
-    assert!(s0.bold && s0.italic && s0.underline);
+    assert_eq!(&lines[0].raw_text[s0.range()], "X");
+    assert!(s0.bold() && s0.italic() && s0.underline());
     assert_eq!(s0.fg, TerminalColor::Indexed(196));
     assert_eq!(s0.bg, TerminalColor::Indexed(21));
 
     let s1 = &lines[0].spans[1];
-    assert_eq!(&lines[0].raw_text[s1.range.clone()], "Y");
+    assert_eq!(&lines[0].raw_text[s1.range()], "Y");
     assert_eq!(s1.fg, TerminalColor::Rgb(10, 20, 30));
     assert_eq!(s1.bg, TerminalColor::Rgb(40, 50, 60));
 
     let s2 = &lines[0].spans[2];
-    assert_eq!(&lines[0].raw_text[s2.range.clone()], "Z");
-    assert!(!s2.bold && !s2.italic && !s2.underline);
+    assert_eq!(&lines[0].raw_text[s2.range()], "Z");
+    assert!(!s2.bold() && !s2.italic() && !s2.underline());
     assert_eq!(s2.fg, TerminalColor::Default);
     assert_eq!(s2.bg, TerminalColor::Default);
 }
@@ -371,11 +378,11 @@ fn terminal_selection_skips_collapsed_blocks_and_preserves_empty_lines() {
             end_time: None,
             exit_code: Some(0),
             status: BlockStatus::Success,
-            lines: vec![
+            lines: VecDeque::from(vec![
                 BlockLine::from_plain("first"),
                 BlockLine::from_plain(""),
                 BlockLine::from_plain("third"),
-            ],
+            ]),
             version: 0,
             is_collapsed: false,
             is_alternate_buffer: false,
@@ -389,7 +396,7 @@ fn terminal_selection_skips_collapsed_blocks_and_preserves_empty_lines() {
             end_time: None,
             exit_code: Some(0),
             status: BlockStatus::Success,
-            lines: vec![BlockLine::from_plain("hidden")],
+            lines: VecDeque::from(vec![BlockLine::from_plain("hidden")]),
             version: 0,
             is_collapsed: true,
             is_alternate_buffer: false,
@@ -403,7 +410,7 @@ fn terminal_selection_skips_collapsed_blocks_and_preserves_empty_lines() {
             end_time: None,
             exit_code: Some(0),
             status: BlockStatus::Success,
-            lines: vec![BlockLine::from_plain("end")],
+            lines: VecDeque::from(vec![BlockLine::from_plain("end")]),
             version: 0,
             is_collapsed: false,
             is_alternate_buffer: false,
@@ -569,10 +576,10 @@ fn terminal_search_finds_navigates_and_skips_collapsed() {
             end_time: None,
             exit_code: Some(0),
             status: BlockStatus::Success,
-            lines: vec![
+            lines: VecDeque::from(vec![
                 BlockLine::from_plain("Error: first issue"),
                 BlockLine::from_plain("ok line"),
-            ],
+            ]),
             version: 0,
             is_collapsed: false,
             is_alternate_buffer: false,
@@ -586,7 +593,7 @@ fn terminal_search_finds_navigates_and_skips_collapsed() {
             end_time: None,
             exit_code: Some(0),
             status: BlockStatus::Success,
-            lines: vec![BlockLine::from_plain("error: collapsed")],
+            lines: VecDeque::from(vec![BlockLine::from_plain("error: collapsed")]),
             version: 0,
             is_collapsed: true,
             is_alternate_buffer: false,
@@ -600,7 +607,7 @@ fn terminal_search_finds_navigates_and_skips_collapsed() {
             end_time: None,
             exit_code: Some(0),
             status: BlockStatus::Success,
-            lines: vec![BlockLine::from_plain("second ERROR here")],
+            lines: VecDeque::from(vec![BlockLine::from_plain("second ERROR here")]),
             version: 0,
             is_collapsed: false,
             is_alternate_buffer: false,
@@ -678,11 +685,11 @@ fn open_search_prefills_from_block_and_input_selection() {
         end_time: None,
         exit_code: Some(0),
         status: BlockStatus::Success,
-        lines: vec![
+        lines: VecDeque::from(vec![
             BlockLine::from_plain("warning: unused var"),
             BlockLine::from_plain("error: failed here"),
             BlockLine::from_plain("another warning"),
-        ],
+        ]),
         version: 0,
         is_collapsed: false,
         is_alternate_buffer: false,
@@ -724,7 +731,7 @@ fn screen_handles_rep_bce_zero_width_and_sync_output() {
     parser.advance(&mut screen, b"\x1b[48;5;238m \x1b[4b");
     assert_eq!(screen.cursor_x, 5);
     for cell in screen.lines[0].cells.iter().take(5) {
-        assert_eq!(cell.ch, ' ');
+        assert_eq!(cell.ch(), ' ');
         assert_eq!(cell.bg, TerminalColor::Indexed(238));
     }
 
@@ -734,16 +741,16 @@ fn screen_handles_rep_bce_zero_width_and_sync_output() {
 
     // Zero-width variation selector U+FE0F after ⚠ does not advance cursor_x
     parser.advance(&mut screen, "\x1b[2;1H\x1b[0m⚠\u{FE0F} 2".as_bytes());
-    assert_eq!(screen.lines[1].cells[0].ch, '⚠');
-    assert_eq!(screen.lines[1].cells[1].ch, ' ');
-    assert_eq!(screen.lines[1].cells[2].ch, '2');
+    assert_eq!(screen.lines[1].cells[0].ch(), '⚠');
+    assert_eq!(screen.lines[1].cells[1].ch(), ' ');
+    assert_eq!(screen.lines[1].cells[2].ch(), '2');
     assert_eq!(screen.cursor_x, 3);
 
     // Colon-syntax SGR (ITU T.416) & 4:0 underline off
     parser.advance(&mut screen, b"\x1b[38:2::10:20:30;4:3mA\x1b[4:0mB");
     assert_eq!(screen.lines[1].cells[3].fg, TerminalColor::Rgb(10, 20, 30));
-    assert!(screen.lines[1].cells[3].attrs.underline);
-    assert!(!screen.lines[1].cells[4].attrs.underline);
+    assert!(screen.lines[1].cells[3].attrs().underline());
+    assert!(!screen.lines[1].cells[4].attrs().underline());
 
     // DSR (CSI 6 n), DA1 (CSI c), and DECRPM (CSI ? 2026 $ p)
     parser.advance(&mut screen, b"\x1b[?2026h\x1b[?2026$p\x1b[6n\x1b[c");
@@ -828,12 +835,12 @@ fn inline_quote_geometry_with_multiple_slots_and_collapsed_blocks() {
             end_time: None,
             exit_code: Some(0),
             status: BlockStatus::Success,
-            lines: vec![
+            lines: VecDeque::from(vec![
                 BlockLine::from_plain("line 0"),
                 BlockLine::from_plain("line 1"),
                 BlockLine::from_plain("line 2"),
                 BlockLine::from_plain("line 3"),
-            ],
+            ]),
             version: 0,
             is_collapsed: false,
             is_alternate_buffer: false,
@@ -847,7 +854,7 @@ fn inline_quote_geometry_with_multiple_slots_and_collapsed_blocks() {
             end_time: None,
             exit_code: Some(0),
             status: BlockStatus::Success,
-            lines: vec![BlockLine::from_plain("hidden line")],
+            lines: VecDeque::from(vec![BlockLine::from_plain("hidden line")]),
             version: 0,
             is_collapsed: true,
             is_alternate_buffer: false,
@@ -909,10 +916,10 @@ fn try_extract_quote_request_and_selection_arming() {
         end_time: None,
         exit_code: Some(0),
         status: BlockStatus::Success,
-        lines: vec![
+        lines: VecDeque::from(vec![
             BlockLine::from_plain("On branch main"),
             BlockLine::from_plain("modified: src/app.rs"),
-        ],
+        ]),
         version: 0,
         is_collapsed: false,
         is_alternate_buffer: false,
@@ -926,7 +933,7 @@ fn try_extract_quote_request_and_selection_arming() {
         end_time: None,
         exit_code: Some(1),
         status: BlockStatus::Failure,
-        lines: vec![BlockLine::from_plain("error: expected `;`")],
+        lines: VecDeque::from(vec![BlockLine::from_plain("error: expected `;`")]),
         version: 0,
         is_collapsed: false,
         is_alternate_buffer: false,
@@ -1040,10 +1047,10 @@ fn terminal_panel_inline_quote_lifecycle_and_removal_events(cx: &mut TestAppCont
             end_time: None,
             exit_code: Some(0),
             status: BlockStatus::Success,
-            lines: vec![
+            lines: VecDeque::from(vec![
                 BlockLine::from_plain("running 2 tests"),
                 BlockLine::from_plain("test foo ... FAILED"),
-            ],
+            ]),
             version: 0,
             is_collapsed: false,
             is_alternate_buffer: false,
@@ -1137,4 +1144,244 @@ fn terminal_panel_inline_quote_lifecycle_and_removal_events(cx: &mut TestAppCont
         });
     });
     assert_eq!(*removed_ids.borrow(), vec![77, 88]);
+}
+
+#[test]
+fn plain_block_lines_allocate_zero_spans_and_stay_compact() {
+    assert_eq!(std::mem::size_of::<crate::color::CellAttributes>(), 1);
+    assert_eq!(std::mem::size_of::<crate::screen::TerminalCell>(), 12);
+    assert_eq!(std::mem::size_of::<crate::ansi::StyledSpan>(), 20);
+    assert_eq!(std::mem::size_of::<BlockLine>(), 40);
+
+    let plain = BlockLine::from_plain("hello plain world");
+    assert!(plain.spans.is_empty());
+
+    let mut parser = AnsiOutputParser::new();
+    parser.push_str("plain line one\nplain line two\n\x1b[31mred\x1b[0m\n");
+    let lines = parser.snapshot_lines();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].spans.is_empty());
+    assert!(lines[1].spans.is_empty());
+    assert_eq!(lines[2].spans.len(), 1);
+    assert_eq!(lines[2].spans[0].fg, TerminalColor::Indexed(1));
+}
+
+#[test]
+fn block_session_caps_lines_blocks_and_command_history() {
+    let mut session = BlockTerminalSession::new_headless(PathBuf::from("."));
+    let (start_marker, prompt_marker) = {
+        let (s, p) = session.markers();
+        (s.to_owned(), p.to_owned())
+    };
+    session.handle_pty_event(PtyEvent::Output(
+        format!("{prompt_marker}:0:/tmp\n").into_bytes(),
+    ));
+
+    // Exceed MAX_BLOCK_LINES in a single block -> caps at MAX_BLOCK_LINES keeping the tail.
+    session.execute("seq 1 55000");
+    let mut big = String::with_capacity(55_000 * 8);
+    big.push_str(&start_marker);
+    big.push('\n');
+    for i in 0..(MAX_BLOCK_LINES + 500) {
+        big.push_str("row ");
+        big.push_str(&i.to_string());
+        big.push('\n');
+    }
+    big.push_str(&prompt_marker);
+    big.push_str(":0:/tmp\n");
+    session.handle_pty_event(PtyEvent::Output(big.into_bytes()));
+    assert_eq!(session.blocks.len(), 1);
+    assert_eq!(session.blocks[0].lines.len(), MAX_BLOCK_LINES);
+    assert_eq!(session.blocks[0].lines[0].raw_text, "row 500");
+    assert_eq!(
+        session.blocks[0].lines.back().map(|l| l.raw_text.as_str()),
+        Some("row 50499")
+    );
+
+    // Exceed MAX_TERMINAL_BLOCKS and MAX_COMMAND_HISTORY -> bounded cleanly.
+    for i in 0..(MAX_COMMAND_HISTORY + 50) {
+        let cmd = format!("echo {i}");
+        session.execute(&cmd);
+        let done = format!("{start_marker}\nok {i}\n{prompt_marker}:0:/tmp\n");
+        session.handle_pty_event(PtyEvent::Output(done.into_bytes()));
+    }
+    assert!(session.blocks.len() <= MAX_TERMINAL_BLOCKS);
+    assert_eq!(session.command_history.len(), MAX_COMMAND_HISTORY);
+    assert_eq!(
+        session.command_history.last().map(String::as_str),
+        Some("echo 1049")
+    );
+}
+
+#[test]
+fn terminal_screen_trims_scrollback_blanks_and_caps_scrollback() {
+    let mut screen = TerminalScreen::new(120, 4);
+    screen.max_scrollback = 10;
+    let mut parser = vte::Parser::new();
+
+    for i in 0..50 {
+        parser.advance(&mut screen, format!("line {i}\r\n").as_bytes());
+    }
+    assert_eq!(screen.scrollback.len(), 10);
+    assert_eq!(screen.lines.len(), 4);
+    // 50 CRLF lines push 47 rows into scrollback; last 10 start at line 37.
+    assert_eq!(screen.scrollback[0].plain_text(), "line 37");
+    // Trailing blank cells on 120-column line are trimmed in scrollback.
+    assert!(screen.scrollback[0].cells.len() < 120);
+    assert_eq!(screen.scrollback[0].cells.len(), "line 37".len());
+}
+
+#[test]
+fn terminal_shape_cache_soa_and_search_cursor_invariants() {
+    assert_eq!(
+        std::mem::size_of::<crate::block_element::ShapeCacheKey>(),
+        24
+    );
+    let mut cache = TerminalShapeCache::new();
+    assert!(cache.get(1, 0, 1, false).is_none());
+
+    cache.insert(1, 0, 1, false, gpui::ShapedLine::default());
+    assert!(cache.get(1, 0, 1, false).is_some());
+    assert!(cache.get(1, 0, 1, true).is_none());
+    assert!(cache.get(1, 0, 2, false).is_none());
+    assert!(cache.get(2, 0, 1, false).is_none());
+
+    let mut state = TerminalScrollState {
+        search_open: true,
+        search_query: "hit".to_owned(),
+        ..Default::default()
+    };
+    let mut blocks = Vec::new();
+    for b in 0..3 {
+        let mut lines = VecDeque::new();
+        for l in 0..500 {
+            lines.push_back(BlockLine::from_plain(if l % 2 == 0 {
+                "hit once hit twice"
+            } else {
+                "nope"
+            }));
+        }
+        blocks.push(TerminalBlock {
+            id: (b + 1) as u64,
+            command: format!("cmd {b}"),
+            working_directory: PathBuf::from("."),
+            git_branch: None,
+            lines,
+            status: BlockStatus::Success,
+            exit_code: Some(0),
+            start_time: Instant::now(),
+            end_time: Some(Instant::now()),
+            is_collapsed: false,
+            is_alternate_buffer: false,
+            version: 1,
+        });
+    }
+    state.update_search_matches(&blocks);
+    assert!(state.search_matches.len() > 1024);
+    for pair in state.search_matches.windows(2) {
+        assert!(
+            (pair[0].block_idx, pair[0].line_idx, pair[0].start_col)
+                < (pair[1].block_idx, pair[1].line_idx, pair[1].start_col)
+        );
+    }
+    state.close_search();
+    assert_eq!(state.search_matches.len(), 0);
+    assert_eq!(state.search_matches.capacity(), 0);
+}
+
+#[gpui::test]
+fn terminal_search_bar_uses_text_input_with_focus_and_sync(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+
+    let window = cx.add_window(|_, cx| {
+        let mut p = TerminalPanel::new_headless(PathBuf::from("."), TerminalTheme::default(), cx);
+        let tab = p.active_tab_mut().expect("active tab");
+        let mut lines = VecDeque::new();
+        lines.push_back(BlockLine::from_plain("skills tmp"));
+        lines.push_back(BlockLine::from_plain("src skills"));
+        tab.block_session.blocks.push(TerminalBlock {
+            id: 900,
+            command: "ls".to_owned(),
+            working_directory: PathBuf::from("."),
+            git_branch: None,
+            lines,
+            status: BlockStatus::Success,
+            exit_code: Some(0),
+            start_time: Instant::now(),
+            end_time: Some(Instant::now()),
+            is_collapsed: false,
+            is_alternate_buffer: false,
+            version: 1,
+        });
+        p
+    });
+
+    let panel = window.root(cx).expect("root panel");
+    let (input_focus, search_focus) = panel.read_with(cx, |p, _| {
+        let tab = p.active_tab().expect("active tab");
+        (tab.input_focus.clone(), tab.search_focus.clone())
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.focus(&input_focus, cx);
+    })
+    .expect("focus input");
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes(window.into(), "cmd-f");
+    cx.run_until_parked();
+
+    let (search_open, search_focused) = cx
+        .update_window(window.into(), |_, window, cx| {
+            let open = panel
+                .read(cx)
+                .active_tab()
+                .expect("tab")
+                .block_view_state
+                .scroll_state
+                .search_open;
+            (open, search_focus.is_focused(window))
+        })
+        .expect("window read");
+    assert!(search_open);
+    assert!(search_focused);
+
+    cx.simulate_input(window.into(), "skills");
+    cx.run_until_parked();
+
+    panel.read_with(cx, |p, cx| {
+        let tab = p.active_tab().expect("tab");
+        assert_eq!(tab.search_input.read(cx).value(), "skills");
+        assert_eq!(tab.block_view_state.scroll_state.search_query, "skills");
+        assert_eq!(tab.block_view_state.scroll_state.search_matches.len(), 2);
+        assert_eq!(tab.block_view_state.scroll_state.active_search_match, 0);
+    });
+
+    cx.simulate_keystrokes(window.into(), "enter");
+    cx.run_until_parked();
+    panel.read_with(cx, |p, _| {
+        let tab = p.active_tab().expect("tab");
+        assert_eq!(tab.block_view_state.scroll_state.active_search_match, 1);
+    });
+
+    cx.simulate_keystrokes(window.into(), "escape");
+    cx.run_until_parked();
+
+    let (closed, input_refocused) = cx
+        .update_window(window.into(), |_, window, cx| {
+            let p = panel.read(cx);
+            let tab = p.active_tab().expect("tab");
+            (
+                !tab.block_view_state.scroll_state.search_open
+                    && tab.search_input.read(cx).value().is_empty(),
+                input_focus.is_focused(window),
+            )
+        })
+        .expect("window read");
+    assert!(closed);
+    assert!(input_refocused);
+
+    let tab_id = panel.read_with(cx, |p, _| p.active_tab().expect("tab").id);
+    panel.update(cx, |p, cx| p.close_tab(tab_id, cx));
+    cx.run_until_parked();
 }

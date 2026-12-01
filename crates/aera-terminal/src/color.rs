@@ -113,15 +113,108 @@ impl TerminalTheme {
     }
 }
 
-/// Character cell text attributes set by ANSI SGR escape sequences.
+/// Bitpacked character cell text attributes set by ANSI SGR escape sequences.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct CellAttributes {
-    pub bold: bool,
-    pub dim: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub inverse: bool,
-    pub strikethrough: bool,
+pub struct CellAttributes(u8);
+
+impl CellAttributes {
+    pub const EMPTY: Self = Self(0);
+    const BOLD: u8 = 1 << 0;
+    const DIM: u8 = 1 << 1;
+    const ITALIC: u8 = 1 << 2;
+    const UNDERLINE: u8 = 1 << 3;
+    const INVERSE: u8 = 1 << 4;
+    const STRIKETHROUGH: u8 = 1 << 5;
+    const ALL_MASK: u8 = 0x3F;
+
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & Self::ALL_MASK)
+    }
+
+    #[inline]
+    pub const fn bold(self) -> bool {
+        (self.0 & Self::BOLD) != 0
+    }
+
+    #[inline]
+    pub const fn dim(self) -> bool {
+        (self.0 & Self::DIM) != 0
+    }
+
+    #[inline]
+    pub const fn italic(self) -> bool {
+        (self.0 & Self::ITALIC) != 0
+    }
+
+    #[inline]
+    pub const fn underline(self) -> bool {
+        (self.0 & Self::UNDERLINE) != 0
+    }
+
+    #[inline]
+    pub const fn inverse(self) -> bool {
+        (self.0 & Self::INVERSE) != 0
+    }
+
+    #[inline]
+    pub const fn strikethrough(self) -> bool {
+        (self.0 & Self::STRIKETHROUGH) != 0
+    }
+
+    #[inline]
+    pub const fn has_block_span_style(self) -> bool {
+        (self.0 & (Self::BOLD | Self::ITALIC | Self::UNDERLINE)) != 0
+    }
+
+    #[inline]
+    pub const fn with_block_span_flags(self) -> Self {
+        Self(self.0 & (Self::BOLD | Self::ITALIC | Self::UNDERLINE))
+    }
+
+    #[inline]
+    fn set_flag(&mut self, flag: u8, value: bool) {
+        if value {
+            self.0 |= flag;
+        } else {
+            self.0 &= !flag;
+        }
+    }
+
+    #[inline]
+    pub fn set_bold(&mut self, value: bool) {
+        self.set_flag(Self::BOLD, value);
+    }
+
+    #[inline]
+    pub fn set_dim(&mut self, value: bool) {
+        self.set_flag(Self::DIM, value);
+    }
+
+    #[inline]
+    pub fn set_italic(&mut self, value: bool) {
+        self.set_flag(Self::ITALIC, value);
+    }
+
+    #[inline]
+    pub fn set_underline(&mut self, value: bool) {
+        self.set_flag(Self::UNDERLINE, value);
+    }
+
+    #[inline]
+    pub fn set_inverse(&mut self, value: bool) {
+        self.set_flag(Self::INVERSE, value);
+    }
+
+    #[inline]
+    pub fn set_strikethrough(&mut self, value: bool) {
+        self.set_flag(Self::STRIKETHROUGH, value);
+    }
 }
 
 fn parse_extended_color_subparams(sub: &[u16]) -> Option<TerminalColor> {
@@ -195,20 +288,20 @@ pub fn apply_sgr_params(
                 *bg = TerminalColor::Default;
                 *attrs = CellAttributes::default();
             }
-            1 => attrs.bold = true,
-            2 => attrs.dim = true,
-            3 => attrs.italic = true,
-            4 => attrs.underline = !(param.len() > 1 && param[1] == 0),
-            7 => attrs.inverse = true,
-            9 => attrs.strikethrough = true,
+            1 => attrs.set_bold(true),
+            2 => attrs.set_dim(true),
+            3 => attrs.set_italic(true),
+            4 => attrs.set_underline(!(param.len() > 1 && param[1] == 0)),
+            7 => attrs.set_inverse(true),
+            9 => attrs.set_strikethrough(true),
             22 => {
-                attrs.bold = false;
-                attrs.dim = false;
+                attrs.set_bold(false);
+                attrs.set_dim(false);
             }
-            23 => attrs.italic = false,
-            24 => attrs.underline = false,
-            27 => attrs.inverse = false,
-            29 => attrs.strikethrough = false,
+            23 => attrs.set_italic(false),
+            24 => attrs.set_underline(false),
+            27 => attrs.set_inverse(false),
+            29 => attrs.set_strikethrough(false),
             30..=37 => {
                 *fg = TerminalColor::Indexed(u8::try_from(code - 30).unwrap_or(7));
             }

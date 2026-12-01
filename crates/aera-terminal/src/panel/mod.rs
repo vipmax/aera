@@ -129,7 +129,30 @@ impl TerminalPanel {
         options: TerminalOptions,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_tab = TerminalTab::new_with_options(working_dir.clone(), &options, cx);
+        Self::new_with_options_inner(working_dir, theme, options, true, cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_headless(
+        working_dir: PathBuf,
+        theme: TerminalTheme,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_options_inner(working_dir, theme, TerminalOptions::default(), false, cx)
+    }
+
+    fn new_with_options_inner(
+        working_dir: PathBuf,
+        theme: TerminalTheme,
+        options: TerminalOptions,
+        spawn_pty: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_tab = if spawn_pty {
+            TerminalTab::new_with_options(working_dir.clone(), &options, cx)
+        } else {
+            TerminalTab::new_headless(working_dir.clone(), &options, cx)
+        };
         let active_tab_id = initial_tab.id;
         let rename_input = cx.new(|cx| TextInput::new("", cx).with_compact(true));
         let rename_sub = cx.subscribe(&rename_input, |this, _, _: &SubmitPrompt, cx| {
@@ -813,7 +836,7 @@ impl Render for TerminalPanel {
         let tab_id = tab.id;
         if !tab.is_showing_interactive() {
             let input_focus = tab.input_focus.clone();
-            let search_focus = tab.search_focus.clone();
+            let search_input = tab.search_input.clone();
             let is_focused = input_focus.is_focused(window);
             return render_block_terminal(
                 tab_id,
@@ -822,7 +845,7 @@ impl Render for TerminalPanel {
                 theme,
                 &input_focus,
                 is_focused,
-                &search_focus,
+                &search_input,
                 |this: &Self| this.active_tab().map(|t| &t.block_session),
                 |this: &Self| this.active_tab().map(|t| &t.block_view_state.scroll_state),
                 |this: &mut Self| {
@@ -912,6 +935,13 @@ impl Render for TerminalPanel {
                             .handle_key_down(ev, &mut tab.block_session, cx)
                     {
                         if ev.keystroke.modifiers.platform && ev.keystroke.key == "f" {
+                            let query = tab.block_view_state.scroll_state.search_query.clone();
+                            tab.search_input.update(cx, |input, cx| {
+                                if input.value() != query {
+                                    input.set_value(query, cx);
+                                }
+                                input.select_all_text(cx);
+                            });
                             let sf = tab.search_focus.clone();
                             window.focus(&sf, cx);
                         } else if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.shift {
@@ -921,19 +951,6 @@ impl Render for TerminalPanel {
                     }
                     if let Some(id) = handled_tab {
                         this.prune_slots_if_empty(id, cx);
-                        cx.notify();
-                    }
-                },
-                |this, ev, window, cx| {
-                    if let Some(tab) = this.active_tab_mut()
-                        && tab
-                            .block_view_state
-                            .handle_search_key_down(ev, &tab.block_session, cx)
-                    {
-                        if !tab.block_view_state.scroll_state.search_open {
-                            let inf = tab.input_focus.clone();
-                            window.focus(&inf, cx);
-                        }
                         cx.notify();
                     }
                 },
@@ -954,10 +971,22 @@ impl Render for TerminalPanel {
                         }
                         SearchAction::Close => {
                             tab.block_view_state.scroll_state.close_search();
+                            tab.search_input.update(cx, |input, cx| {
+                                if !input.value().is_empty() {
+                                    input.set_value("", cx);
+                                }
+                            });
                             let inf = tab.input_focus.clone();
                             window.focus(&inf, cx);
                         }
                         SearchAction::FocusSearch => {
+                            let sf = tab.search_focus.clone();
+                            window.focus(&sf, cx);
+                        }
+                        SearchAction::SelectAll => {
+                            tab.search_input.update(cx, |input, cx| {
+                                input.select_all_text(cx);
+                            });
                             let sf = tab.search_focus.clone();
                             window.focus(&sf, cx);
                         }

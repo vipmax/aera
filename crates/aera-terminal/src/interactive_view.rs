@@ -23,7 +23,16 @@ pub struct GridPoint {
     pub col: usize,
 }
 
-pub type RowShapeCache = Rc<RefCell<Vec<Option<(u64, ShapedLine)>>>>;
+#[derive(Debug)]
+pub struct CachedGridRow {
+    hash: u64,
+    text: SharedString,
+    runs: Vec<TextRun>,
+    bg_quads: Vec<(usize, usize, gpui::Hsla)>,
+    shaped: Option<ShapedLine>,
+}
+
+pub type RowShapeCache = Rc<RefCell<Vec<Option<CachedGridRow>>>>;
 
 /// State for an interactive fullscreen terminal view.
 #[derive(Debug)]
@@ -107,7 +116,10 @@ impl InteractiveState {
                 line.cells.len()
             };
             if from_col < to_col {
-                let slice: String = line.cells[from_col..to_col].iter().map(|c| c.ch).collect();
+                let slice: String = line.cells[from_col..to_col]
+                    .iter()
+                    .map(|c| c.ch())
+                    .collect();
                 out.push_str(slice.trim_end());
             }
             if line_idx < end.line {
@@ -193,26 +205,44 @@ pub fn render_interactive_terminal<V: 'static>(
     let scroll_offset = state.scroll_offset;
     let line_height_f = line_height;
     let term_font = aera_ui::monospace_font();
-    let mut prepared_rows: Vec<PreparedGridRow> = Vec::with_capacity(visible_rows);
+    let mut paint_rows: Vec<(Option<usize>, Option<char>)> = Vec::with_capacity(visible_rows);
+    {
+        let mut cache = state.row_shape_cache.borrow_mut();
+        if cache.len() < visible_rows {
+            cache.resize_with(visible_rows, || None);
+        }
+        for row_idx in 0..visible_rows {
+            let global_line = top_line + row_idx;
+            let line_opt = screen.line_at(global_line);
+            let cells_opt = line_opt.map(|l| l.cells.as_slice());
+            let row_cursor_col = if show_cursor && global_line == cursor_global_line {
+                Some(cursor_x)
+            } else {
+                None
+            };
+            let cursor_char = row_cursor_col.and_then(|c| {
+                cells_opt
+                    .and_then(|cells| cells.get(c))
+                    .map(|cell| cell.ch())
+            });
+            paint_rows.push((row_cursor_col, cursor_char));
 
-    for row_idx in 0..visible_rows {
-        let global_line = top_line + row_idx;
-        let line_opt = screen.line_at(global_line);
-        let row_cursor_col = if show_cursor && global_line == cursor_global_line {
-            Some(cursor_x)
-        } else {
-            None
-        };
-        prepared_rows.push(prepare_grid_row(
-            line_opt.map(|l| l.cells.as_slice()),
-            global_line,
-            selection,
-            row_cursor_col,
-            is_focused,
-            theme,
-            font_size,
-            &term_font,
-        ));
+            let row_hash =
+                row_render_hash(cells_opt, global_line, selection, theme.is_dark, font_size);
+            let is_hit = cache[row_idx]
+                .as_ref()
+                .is_some_and(|entry| entry.hash == row_hash);
+            if !is_hit {
+                cache[row_idx] = Some(prepare_cached_grid_row(
+                    row_hash,
+                    cells_opt,
+                    global_line,
+                    selection,
+                    theme,
+                    &term_font,
+                ));
+            }
+        }
     }
 
     let prev_bounds = state.last_bounds;
@@ -278,10 +308,7 @@ pub fn render_interactive_terminal<V: 'static>(
 
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         let mut cache = row_shape_cache.borrow_mut();
-                        if cache.len() < prepared_rows.len() {
-                            cache.resize(prepared_rows.len(), None);
-                        }
-                        for (row_idx, row) in prepared_rows.iter().enumerate() {
+                        for (row_idx, &(cursor_col, cursor_char)) in paint_rows.iter().enumerate() {
                             let y = origin_y + px(row_idx as f32 * line_height);
                             if y + line_h < bounds.origin.y
                                 || y > bounds.origin.y + bounds.size.height
@@ -289,47 +316,49 @@ pub fn render_interactive_terminal<V: 'static>(
                                 continue;
                             }
 
-                            for &(col_start, col_end, bg_color) in &row.bg_quads {
-                                let q_bounds = Bounds::new(
-                                    point(origin_x + px(col_start as f32 * cell_w), y),
-                                    size(px((col_end - col_start) as f32 * cell_w), line_h),
-                                );
-                                window.paint_quad(fill(q_bounds, bg_color));
-                            }
-
-                            if !row.text.is_empty() && !row.runs.is_empty() {
-                                let shaped = if let Some((h, cached)) = &cache[row_idx]
-                                    && *h == row.hash
-                                {
-                                    cached.clone()
-                                } else {
-                                    let s = window.text_system().shape_line(
-                                        SharedString::from(row.text.clone()),
-                                        px(font_size),
-                                        &row.runs,
-                                        None,
+                            if let Some(Some(entry)) = cache.get_mut(row_idx) {
+                                for &(col_start, col_end, bg_color) in &entry.bg_quads {
+                                    let q_bounds = Bounds::new(
+                                        point(origin_x + px(col_start as f32 * cell_w), y),
+                                        size(px((col_end - col_start) as f32 * cell_w), line_h),
                                     );
-                                    cache[row_idx] = Some((row.hash, s.clone()));
-                                    s
-                                };
-                                let _ = shaped.paint(
-                                    point(origin_x, y),
-                                    line_h,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
+                                    window.paint_quad(fill(q_bounds, bg_color));
+                                }
+
+                                if entry.shaped.is_none()
+                                    && !entry.text.is_empty()
+                                    && !entry.runs.is_empty()
+                                {
+                                    let text = std::mem::take(&mut entry.text);
+                                    let runs = std::mem::take(&mut entry.runs);
+                                    entry.shaped = Some(window.text_system().shape_line(
+                                        text,
+                                        px(font_size),
+                                        &runs,
+                                        None,
+                                    ));
+                                }
+
+                                if let Some(shaped) = &entry.shaped {
+                                    let _ = shaped.paint(
+                                        point(origin_x, y),
+                                        line_h,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
 
-                            if let Some(cur) = row.cursor_col {
+                            if let Some(cur) = cursor_col {
                                 let cursor_bounds = Bounds::new(
                                     point(origin_x + px(cur as f32 * cell_w), y),
                                     size(px(cell_w), line_h),
                                 );
                                 if is_focused {
                                     window.paint_quad(fill(cursor_bounds, theme.cursor_color));
-                                    if let Some(ch) = row.cursor_char {
+                                    if let Some(ch) = cursor_char {
                                         let ch_str = ch.to_string();
                                         let run = TextRun {
                                             len: ch_str.len(),
@@ -393,49 +422,87 @@ pub fn render_interactive_terminal<V: 'static>(
         )
 }
 
-struct PreparedGridRow {
-    hash: u64,
-    text: String,
-    runs: Vec<TextRun>,
-    bg_quads: Vec<(usize, usize, gpui::Hsla)>,
-    cursor_col: Option<usize>,
-    cursor_char: Option<char>,
+#[inline]
+fn selection_cols_for_line(
+    line: usize,
+    max_cols: usize,
+    selection: Option<(GridPoint, GridPoint)>,
+) -> Option<(usize, usize)> {
+    let (start, end) = selection?;
+    if line < start.line || line > end.line {
+        return None;
+    }
+    let from = if line == start.line { start.col } else { 0 };
+    let to = if line == end.line {
+        end.col.min(max_cols)
+    } else {
+        max_cols
+    };
+    (from < to).then_some((from, to))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_grid_row(
+fn row_render_hash(
     cells_opt: Option<&[TerminalCell]>,
     global_line: usize,
     selection: Option<(GridPoint, GridPoint)>,
-    cursor_col: Option<usize>,
-    is_focused: bool,
-    theme: TerminalTheme,
+    is_dark: bool,
     font_size: f32,
-    term_font: &gpui::Font,
-) -> PreparedGridRow {
+) -> u64 {
     let Some(cells) = cells_opt else {
-        return PreparedGridRow {
-            hash: 0,
-            text: String::new(),
+        return 0;
+    };
+    let mut hasher = DefaultHasher::new();
+    is_dark.hash(&mut hasher);
+    font_size.to_bits().hash(&mut hasher);
+    let sel_cols = selection_cols_for_line(global_line, cells.len(), selection);
+    sel_cols.hash(&mut hasher);
+
+    let mut effective_len = cells.len();
+    while effective_len > 0 {
+        let idx = effective_len - 1;
+        let c = cells[idx];
+        let is_sel = sel_cols.is_some_and(|(s, e)| idx >= s && idx < e);
+        let is_default_blank = c.ch() == ' '
+            && c.bg == crate::color::TerminalColor::Default
+            && !c.attrs().inverse()
+            && !is_sel;
+        if is_default_blank {
+            effective_len -= 1;
+        } else {
+            break;
+        }
+    }
+    effective_len.hash(&mut hasher);
+    cells[..effective_len].hash(&mut hasher);
+    hasher.finish() | 1
+}
+
+fn prepare_cached_grid_row(
+    hash: u64,
+    cells_opt: Option<&[TerminalCell]>,
+    global_line: usize,
+    selection: Option<(GridPoint, GridPoint)>,
+    theme: TerminalTheme,
+    term_font: &gpui::Font,
+) -> CachedGridRow {
+    let Some(cells) = cells_opt else {
+        return CachedGridRow {
+            hash,
+            text: SharedString::default(),
             runs: Vec::new(),
             bg_quads: Vec::new(),
-            cursor_col,
-            cursor_char: None,
+            shaped: None,
         };
     };
-
-    let mut hasher = DefaultHasher::new();
-    theme.is_dark.hash(&mut hasher);
-    font_size.to_bits().hash(&mut hasher);
 
     let mut text = String::with_capacity(cells.len());
     let mut runs: Vec<TextRun> = Vec::new();
     let mut bg_quads: Vec<(usize, usize, gpui::Hsla)> = Vec::new();
-    let cursor_char = cursor_col.and_then(|c| cells.get(c)).map(|cell| cell.ch);
 
     let mut col = 0usize;
     while col < cells.len() {
         let cell = cells[col];
+        let attrs = cell.attrs();
         let is_selected = is_cell_selected(global_line, col, selection);
 
         let mut end = col + 1;
@@ -443,30 +510,32 @@ fn prepare_grid_row(
             && is_cell_selected(global_line, end, selection) == is_selected
             && cells[end].fg == cell.fg
             && cells[end].bg == cell.bg
-            && cells[end].attrs == cell.attrs
+            && cells[end].attrs() == attrs
         {
             end += 1;
         }
 
-        let seg: String = cells[col..end].iter().map(|c| c.ch).collect();
         let is_default_bg =
-            cell.bg == crate::color::TerminalColor::Default && !cell.attrs.inverse && !is_selected;
-        if end == cells.len() && is_default_bg && seg.trim().is_empty() {
+            cell.bg == crate::color::TerminalColor::Default && !attrs.inverse() && !is_selected;
+        if end == cells.len()
+            && is_default_bg
+            && cells[col..end].iter().all(|c| c.ch().is_whitespace())
+        {
             break;
         }
 
-        let (mut fg, bg) = if cell.attrs.inverse {
+        let (mut fg, bg) = if attrs.inverse() {
             (theme.resolve(cell.bg, false), theme.resolve(cell.fg, true))
         } else {
             (theme.resolve(cell.fg, true), theme.resolve(cell.bg, false))
         };
-        if cell.attrs.dim {
+        if attrs.dim() {
             fg = fg.alpha(0.6);
         }
 
         let explicit_bg: Option<gpui::Hsla> = if is_selected {
             Some(theme.selection_background.into())
-        } else if cell.bg != crate::color::TerminalColor::Default || cell.attrs.inverse {
+        } else if cell.bg != crate::color::TerminalColor::Default || attrs.inverse() {
             Some(bg.into())
         } else {
             None
@@ -483,28 +552,23 @@ fn prepare_grid_row(
         }
 
         let mut run_font = term_font.clone();
-        if cell.attrs.bold {
+        if attrs.bold() {
             run_font = run_font.bold();
         }
-        if cell.attrs.italic {
+        if attrs.italic() {
             run_font = run_font.italic();
         }
-        let underline = cell.attrs.underline.then(|| gpui::UnderlineStyle {
+        let underline = attrs.underline().then(|| gpui::UnderlineStyle {
             thickness: px(1.0),
             color: Some(fg.into()),
             wavy: false,
         });
 
-        let seg_len = seg.len();
-        seg_len.hash(&mut hasher);
-        cell.attrs.bold.hash(&mut hasher);
-        cell.attrs.italic.hash(&mut hasher);
-        cell.attrs.underline.hash(&mut hasher);
-        fg.r.to_bits().hash(&mut hasher);
-        fg.g.to_bits().hash(&mut hasher);
-        fg.b.to_bits().hash(&mut hasher);
-        fg.a.to_bits().hash(&mut hasher);
-        text.push_str(&seg);
+        let seg_start = text.len();
+        for c in &cells[col..end] {
+            text.push(c.ch());
+        }
+        let seg_len = text.len() - seg_start;
         runs.push(TextRun {
             len: seg_len,
             font: run_font,
@@ -517,15 +581,12 @@ fn prepare_grid_row(
         col = end;
     }
 
-    text.hash(&mut hasher);
-    let _ = is_focused;
-    PreparedGridRow {
-        hash: hasher.finish(),
-        text,
+    CachedGridRow {
+        hash,
+        text: SharedString::from(text),
         runs,
         bg_quads,
-        cursor_col,
-        cursor_char,
+        shaped: None,
     }
 }
 

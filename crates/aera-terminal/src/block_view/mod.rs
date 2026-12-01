@@ -60,6 +60,7 @@ pub enum SearchAction {
     Next,
     Close,
     FocusSearch,
+    SelectAll,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -531,7 +532,7 @@ impl BlockViewState {
         }
     }
 
-    fn refresh_search_and_scroll(&mut self, session: &BlockTerminalSession) {
+    pub(crate) fn refresh_search_and_scroll(&mut self, session: &BlockTerminalSession) {
         self.scroll_state.update_search_matches(&session.blocks);
         if let Some(m) = self
             .scroll_state
@@ -542,101 +543,6 @@ impl BlockViewState {
             self.scroll_state
                 .scroll_to_line(m.block_idx, m.line_idx, &session.blocks);
         }
-    }
-
-    /// Handles keyboard input when the terminal output search bar is focused.
-    pub fn handle_search_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        session: &BlockTerminalSession,
-        cx: &mut gpui::App,
-    ) -> bool {
-        let ks = &event.keystroke;
-        let mods = &ks.modifiers;
-
-        if mods.platform {
-            match ks.key.as_str() {
-                "f" => {
-                    self.open_search(session);
-                    return true;
-                }
-                "v" => {
-                    if let Some(item) = cx.read_from_clipboard()
-                        && let Some(text) = item.text()
-                    {
-                        let single = text.lines().next().unwrap_or("");
-                        if !single.is_empty() {
-                            self.scroll_state.search_query.push_str(single);
-                            self.refresh_search_and_scroll(session);
-                        }
-                    }
-                    return true;
-                }
-                "backspace" => {
-                    if !self.scroll_state.search_query.is_empty() {
-                        self.scroll_state.search_query.clear();
-                        self.refresh_search_and_scroll(session);
-                    }
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-
-        match ks.key.as_str() {
-            "escape" => {
-                self.scroll_state.close_search();
-                return true;
-            }
-            "enter" => {
-                if mods.shift {
-                    self.scroll_state.prev_search_match(&session.blocks);
-                } else {
-                    self.scroll_state.next_search_match(&session.blocks);
-                }
-                return true;
-            }
-            "up" => {
-                self.scroll_state.prev_search_match(&session.blocks);
-                return true;
-            }
-            "down" => {
-                self.scroll_state.next_search_match(&session.blocks);
-                return true;
-            }
-            "backspace" => {
-                if mods.alt {
-                    let q = &mut self.scroll_state.search_query;
-                    while q.chars().last().is_some_and(char::is_whitespace) {
-                        q.pop();
-                    }
-                    while q.chars().last().is_some_and(|c| !c.is_whitespace()) {
-                        q.pop();
-                    }
-                } else {
-                    self.scroll_state.search_query.pop();
-                }
-                self.refresh_search_and_scroll(session);
-                return true;
-            }
-            "space" => {
-                self.scroll_state.search_query.push(' ');
-                self.refresh_search_and_scroll(session);
-                return true;
-            }
-            _ => {}
-        }
-
-        if let Some(ch) = &ks.key_char
-            && !mods.control
-            && !mods.alt
-        {
-            self.scroll_state.search_query.push_str(ch);
-            self.refresh_search_and_scroll(session);
-            return true;
-        }
-
-        false
     }
 
     pub fn input_selection_range(&self) -> Option<(usize, usize)> {
@@ -906,7 +812,7 @@ pub fn render_block_terminal<V: 'static>(
     theme: TerminalTheme,
     input_focus: &FocusHandle,
     is_input_focused: bool,
-    search_focus: &FocusHandle,
+    search_input: &gpui::Entity<aera_ui::TextInput>,
     get_session: fn(&V) -> Option<&BlockTerminalSession>,
     get_scroll_state: fn(&V) -> Option<&TerminalScrollState>,
     get_scroll_state_mut: fn(&mut V) -> Option<&mut TerminalScrollState>,
@@ -921,7 +827,6 @@ pub fn render_block_terminal<V: 'static>(
     on_cancel: impl Fn(&mut V, &mut Window, &mut Context<V>) + Copy + 'static,
     on_switch_interactive: impl Fn(&mut V, &mut Window, &mut Context<V>) + Copy + 'static,
     on_input_key: impl Fn(&mut V, &KeyDownEvent, &mut Window, &mut Context<V>) + 'static,
-    on_search_key: impl Fn(&mut V, &KeyDownEvent, &mut Window, &mut Context<V>) + 'static,
     on_search_action: impl Fn(&mut V, SearchAction, &mut Window, &mut Context<V>) + Copy + 'static,
     on_folder_action: impl Fn(&mut V, FolderMenuAction, &mut Window, &mut Context<V>) + Copy + 'static,
     cx: &mut Context<V>,
@@ -951,7 +856,6 @@ pub fn render_block_terminal<V: 'static>(
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .track_focus(search_focus)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -959,26 +863,75 @@ pub fn render_block_terminal<V: 'static>(
                         on_search_action(this, SearchAction::FocusSearch, window, cx);
                     }),
                 )
-                .on_key_down(
-                    cx.listener(move |this, ev, window, cx| on_search_key(this, ev, window, cx)),
-                )
-                .child(
-                    div()
-                        .w(px(140.0))
-                        .font_family("Menlo")
-                        .text_size(px(11.5))
-                        .text_color(if state.scroll_state.search_query.is_empty() {
-                            theme.gutter_foreground
+                .capture_action(cx.listener(
+                    move |this, _: &aera_ui::text_input::Submit, window, cx| {
+                        on_search_action(this, SearchAction::Next, window, cx);
+                        cx.stop_propagation();
+                    },
+                ))
+                .capture_action(cx.listener(
+                    move |this, _: &aera_ui::text_input::Newline, window, cx| {
+                        on_search_action(this, SearchAction::Prev, window, cx);
+                        cx.stop_propagation();
+                    },
+                ))
+                .capture_action(cx.listener(
+                    move |this, _: &aera_ui::text_input::Up, window, cx| {
+                        on_search_action(this, SearchAction::Prev, window, cx);
+                        cx.stop_propagation();
+                    },
+                ))
+                .capture_action(cx.listener(
+                    move |this, _: &aera_ui::text_input::Down, window, cx| {
+                        on_search_action(this, SearchAction::Next, window, cx);
+                        cx.stop_propagation();
+                    },
+                ))
+                .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                    let ks = &ev.keystroke;
+                    let no_non_shift =
+                        !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt;
+                    let no_mods = no_non_shift && !ks.modifiers.shift;
+                    if no_mods && ks.key == "escape" {
+                        on_search_action(this, SearchAction::Close, window, cx);
+                        cx.stop_propagation();
+                    } else if no_non_shift && ks.key == "enter" {
+                        let action = if ks.modifiers.shift {
+                            SearchAction::Prev
                         } else {
-                            theme.foreground
-                        })
-                        .truncate()
-                        .child(if state.scroll_state.search_query.is_empty() {
-                            "Find in terminal...".to_owned()
+                            SearchAction::Next
+                        };
+                        on_search_action(this, action, window, cx);
+                        cx.stop_propagation();
+                    } else if no_mods && ks.key == "up" {
+                        on_search_action(this, SearchAction::Prev, window, cx);
+                        cx.stop_propagation();
+                    } else if no_mods && ks.key == "down" {
+                        on_search_action(this, SearchAction::Next, window, cx);
+                        cx.stop_propagation();
+                    } else if ks.modifiers.platform
+                        && !ks.modifiers.shift
+                        && !ks.modifiers.control
+                        && !ks.modifiers.alt
+                        && ks.key == "f"
+                    {
+                        on_search_action(this, SearchAction::SelectAll, window, cx);
+                        cx.stop_propagation();
+                    } else if ks.modifiers.platform
+                        && !ks.modifiers.control
+                        && !ks.modifiers.alt
+                        && ks.key == "g"
+                    {
+                        let action = if ks.modifiers.shift {
+                            SearchAction::Prev
                         } else {
-                            state.scroll_state.search_query.clone()
-                        }),
-                )
+                            SearchAction::Next
+                        };
+                        on_search_action(this, action, window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(div().w(px(160.0)).min_w_0().child(search_input.clone()))
                 .child(
                     div()
                         .w(px(56.0))

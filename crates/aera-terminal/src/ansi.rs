@@ -1,53 +1,95 @@
 //! Incremental ANSI escape parser for `MultiBuffer` command block output.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use vte::{Params, Perform};
 
 use crate::color::{CellAttributes, TerminalColor, apply_sgr_params};
 
-/// A styled run of text within a terminal block line, indexed as a UTF-8 byte range in [`BlockLine::raw_text`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A styled run of text within a terminal block line, indexed as UTF-8 `u32` byte offsets in [`BlockLine::raw_text`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StyledSpan {
-    pub range: Range<usize>,
+    pub start: u32,
+    pub end: u32,
     pub fg: TerminalColor,
     pub bg: TerminalColor,
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
+    pub attrs: CellAttributes,
 }
 
 impl StyledSpan {
-    pub fn plain(range: Range<usize>) -> Self {
+    #[inline]
+    pub fn new(
+        range: Range<usize>,
+        fg: TerminalColor,
+        bg: TerminalColor,
+        attrs: CellAttributes,
+    ) -> Self {
         Self {
-            range,
-            fg: TerminalColor::Default,
-            bg: TerminalColor::Default,
-            bold: false,
-            italic: false,
-            underline: false,
+            start: u32::try_from(range.start).unwrap_or(u32::MAX),
+            end: u32::try_from(range.end).unwrap_or(u32::MAX),
+            fg,
+            bg,
+            attrs: attrs.with_block_span_flags(),
         }
+    }
+
+    #[inline]
+    pub fn plain(range: Range<usize>) -> Self {
+        Self::new(
+            range,
+            TerminalColor::Default,
+            TerminalColor::Default,
+            CellAttributes::EMPTY,
+        )
+    }
+
+    #[inline]
+    pub fn range(&self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        (self.end as usize).saturating_sub(self.start as usize)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.start >= self.end
+    }
+
+    #[inline]
+    pub const fn bold(&self) -> bool {
+        self.attrs.bold()
+    }
+
+    #[inline]
+    pub const fn italic(&self) -> bool {
+        self.attrs.italic()
+    }
+
+    #[inline]
+    pub const fn underline(&self) -> bool {
+        self.attrs.underline()
     }
 }
 
 /// A single line of output inside a [`crate::block_session::TerminalBlock`].
+///
+/// An empty `spans` slice denotes a single unstyled plain span across the entire `raw_text`,
+/// avoiding per-line heap allocations for plain output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockLine {
     pub raw_text: String,
-    pub spans: Vec<StyledSpan>,
+    pub spans: Box<[StyledSpan]>,
 }
 
 impl BlockLine {
     pub fn from_plain(text: impl Into<String>) -> Self {
-        let raw = text.into();
-        let spans = if raw.is_empty() {
-            Vec::new()
-        } else {
-            vec![StyledSpan::plain(0..raw.len())]
-        };
         Self {
-            raw_text: raw,
-            spans,
+            raw_text: text.into(),
+            spans: Box::default(),
         }
     }
 }
@@ -114,6 +156,9 @@ impl AnsiOutputParser {
     pub fn reset(&mut self) {
         self.state.completed_lines.clear();
         self.state.current_row.clear();
+        if self.state.current_row.capacity() > 4096 {
+            self.state.current_row.shrink_to(1024);
+        }
         self.state.cursor_x = 0;
         self.state.style = StyleState::default();
         self.last_sync_had_trailing = false;
@@ -121,6 +166,7 @@ impl AnsiOutputParser {
 
     /// Incrementally drains newly completed lines into `target` and updates the trailing
     /// in-progress line in `O(delta)` without cloning previously committed lines.
+    #[cfg(test)]
     pub fn sync_into(&mut self, target: &mut Vec<BlockLine>) {
         if self.last_sync_had_trailing {
             target.pop();
@@ -130,6 +176,28 @@ impl AnsiOutputParser {
             self.last_sync_had_trailing = false;
         } else {
             target.push(ParserState::build_line(&self.state.current_row));
+            self.last_sync_had_trailing = true;
+        }
+    }
+
+    /// Incrementally drains newly completed lines into `target` while capping total lines in `O(delta)`.
+    pub fn sync_into_bounded(&mut self, target: &mut VecDeque<BlockLine>, max_lines: usize) {
+        if self.last_sync_had_trailing {
+            target.pop_back();
+        }
+        for line in self.state.completed_lines.drain(..) {
+            if max_lines > 0 && target.len() >= max_lines {
+                target.pop_front();
+            }
+            target.push_back(line);
+        }
+        if self.state.current_row.is_empty() {
+            self.last_sync_had_trailing = false;
+        } else {
+            if max_lines > 0 && target.len() >= max_lines {
+                target.pop_front();
+            }
+            target.push_back(ParserState::build_line(&self.state.current_row));
             self.last_sync_had_trailing = true;
         }
     }
@@ -153,26 +221,35 @@ impl ParserState {
             let byte_start = raw_text.len();
             raw_text.push(sc.ch);
             let byte_end = raw_text.len();
+            let span_attrs = sc.style.attrs.with_block_span_flags();
+            let is_plain_char = sc.style.fg == TerminalColor::Default
+                && sc.style.bg == TerminalColor::Default
+                && !span_attrs.has_block_span_style();
+            if spans.is_empty() && is_plain_char {
+                continue;
+            }
+            if spans.is_empty() && byte_start > 0 {
+                spans.push(StyledSpan::plain(0..byte_start));
+            }
             if let Some(last) = spans.last_mut()
                 && last.fg == sc.style.fg
                 && last.bg == sc.style.bg
-                && last.bold == sc.style.attrs.bold
-                && last.italic == sc.style.attrs.italic
-                && last.underline == sc.style.attrs.underline
+                && last.attrs == span_attrs
             {
-                last.range.end = byte_end;
+                last.end = u32::try_from(byte_end).unwrap_or(u32::MAX);
             } else {
-                spans.push(StyledSpan {
-                    range: byte_start..byte_end,
-                    fg: sc.style.fg,
-                    bg: sc.style.bg,
-                    bold: sc.style.attrs.bold,
-                    italic: sc.style.attrs.italic,
-                    underline: sc.style.attrs.underline,
-                });
+                spans.push(StyledSpan::new(
+                    byte_start..byte_end,
+                    sc.style.fg,
+                    sc.style.bg,
+                    span_attrs,
+                ));
             }
         }
-        BlockLine { raw_text, spans }
+        BlockLine {
+            raw_text,
+            spans: spans.into_boxed_slice(),
+        }
     }
 
     fn finish_line(&mut self) {

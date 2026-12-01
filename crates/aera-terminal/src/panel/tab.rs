@@ -1,7 +1,9 @@
+use gpui::{AppContext as _, Focusable as _};
+
 use super::{
     BlockTerminalSession, BlockViewState, Context, FocusHandle, InteractiveState, PathBuf,
     PtyEvent, PtySession, TerminalDisplayMode, TerminalInlineQuoteSlot, TerminalOptions,
-    TerminalPanel, TerminalScreen, folder_display_name, next_tab_id,
+    TerminalPanel, TerminalScreen, TextInput, folder_display_name, next_tab_id,
 };
 
 /// A single terminal tab owning both a persistent `MultiBuffer` session and an Interactive PTY.
@@ -12,7 +14,10 @@ pub struct TerminalTab {
     pub block_session: BlockTerminalSession,
     pub block_view_state: BlockViewState,
     pub input_focus: FocusHandle,
+    pub search_input: gpui::Entity<TextInput>,
     pub search_focus: FocusHandle,
+    #[expect(dead_code, reason = "kept alive for search input sync subscription")]
+    search_sub: gpui::Subscription,
     pub interactive_focus: FocusHandle,
 
     pub interactive_pty: Option<PtySession>,
@@ -46,15 +51,53 @@ impl TerminalTab {
         options: &TerminalOptions,
         cx: &mut Context<TerminalPanel>,
     ) -> Self {
+        Self::new_with_options_inner(working_dir, options, true, cx)
+    }
+
+    pub(super) fn new_headless(
+        working_dir: PathBuf,
+        options: &TerminalOptions,
+        cx: &mut Context<TerminalPanel>,
+    ) -> Self {
+        Self::new_with_options_inner(working_dir, options, false, cx)
+    }
+
+    fn new_with_options_inner(
+        working_dir: PathBuf,
+        options: &TerminalOptions,
+        spawn_pty: bool,
+        cx: &mut Context<TerminalPanel>,
+    ) -> Self {
         let id = next_tab_id();
-        let block_session = BlockTerminalSession::new(working_dir);
-        let rx = block_session.event_rx.clone();
-        Self::spawn_block_listener(id, rx, cx);
+        let block_session = if spawn_pty {
+            let session = BlockTerminalSession::new(working_dir);
+            let rx = session.event_rx.clone();
+            Self::spawn_block_listener(id, rx, cx);
+            session
+        } else {
+            BlockTerminalSession::new_headless(working_dir)
+        };
 
         let mut interactive_state = InteractiveState::default();
         if options.font_size.is_finite() {
             interactive_state.font_size = options.font_size.clamp(9.0, 24.0);
         }
+
+        let search_input =
+            cx.new(|cx| TextInput::new("Find in terminal...", cx).with_compact(true));
+        let search_focus = search_input.focus_handle(cx);
+        let search_sub = cx.observe(&search_input, move |panel, input, cx| {
+            let query = input.read(cx).value().to_owned();
+            if let Some(tab) = panel.tabs.iter_mut().find(|t| t.id == id)
+                && tab.block_view_state.scroll_state.search_open
+                && tab.block_view_state.scroll_state.search_query != query
+            {
+                tab.block_view_state.scroll_state.search_query = query;
+                tab.block_view_state
+                    .refresh_search_and_scroll(&tab.block_session);
+                cx.notify();
+            }
+        });
 
         let mut tab = Self {
             id,
@@ -63,7 +106,9 @@ impl TerminalTab {
             block_session,
             block_view_state: BlockViewState::default(),
             input_focus: cx.focus_handle(),
-            search_focus: cx.focus_handle(),
+            search_input,
+            search_focus,
+            search_sub,
             interactive_focus: cx.focus_handle(),
             interactive_pty: None,
             interactive_rx: None,
@@ -76,7 +121,7 @@ impl TerminalTab {
             shell_override: options.shell.clone(),
             sync_flush_generation: 0,
         };
-        if tab.display_mode == TerminalDisplayMode::Interactive {
+        if spawn_pty && tab.display_mode == TerminalDisplayMode::Interactive {
             tab.ensure_interactive_started(cx);
         }
         tab

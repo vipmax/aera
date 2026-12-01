@@ -28,23 +28,54 @@ pub enum MouseFormat {
     Sgr, // ?1006
 }
 
-/// A single character cell on the terminal screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const CHAR_MASK: u32 = 0x001F_FFFF;
+const ATTRS_SHIFT: u32 = 21;
+
+/// A single character cell on the terminal screen, packed into 12 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TerminalCell {
-    pub ch: char,
+    ch_attrs: u32,
     pub fg: TerminalColor,
     pub bg: TerminalColor,
-    pub attrs: CellAttributes,
+}
+
+impl TerminalCell {
+    pub const BLANK: Self = Self::new(
+        ' ',
+        TerminalColor::Default,
+        TerminalColor::Default,
+        CellAttributes::EMPTY,
+    );
+
+    #[inline]
+    pub const fn new(
+        ch: char,
+        fg: TerminalColor,
+        bg: TerminalColor,
+        attrs: CellAttributes,
+    ) -> Self {
+        Self {
+            ch_attrs: (ch as u32) | ((attrs.bits() as u32) << ATTRS_SHIFT),
+            fg,
+            bg,
+        }
+    }
+
+    #[inline]
+    pub fn ch(self) -> char {
+        char::from_u32(self.ch_attrs & CHAR_MASK).unwrap_or(' ')
+    }
+
+    #[inline]
+    pub const fn attrs(self) -> CellAttributes {
+        CellAttributes::from_bits(((self.ch_attrs >> ATTRS_SHIFT) & 0x3F) as u8)
+    }
 }
 
 impl Default for TerminalCell {
+    #[inline]
     fn default() -> Self {
-        Self {
-            ch: ' ',
-            fg: TerminalColor::Default,
-            bg: TerminalColor::Default,
-            attrs: CellAttributes::default(),
-        }
+        Self::BLANK
     }
 }
 
@@ -82,16 +113,33 @@ impl TerminalLine {
         self.cells.fill(blank);
     }
 
+    pub fn reset_to(&mut self, cols: usize, blank: TerminalCell) {
+        let target = cols.max(1);
+        self.cells.clear();
+        self.cells.resize(target, blank);
+    }
+
+    pub fn trim_trailing_default_blanks(&mut self) {
+        let mut end = self.cells.len();
+        while end > 0 && self.cells[end - 1] == TerminalCell::BLANK {
+            end -= 1;
+        }
+        self.cells.truncate(end);
+        if self.cells.capacity() > end.saturating_mul(2).saturating_add(16) {
+            self.cells.shrink_to_fit();
+        }
+    }
+
     /// Plain text representation trimming trailing default spaces.
     pub fn plain_text(&self) -> String {
         let mut end = self.cells.len();
         while end > 0
-            && self.cells[end - 1].ch == ' '
+            && self.cells[end - 1].ch() == ' '
             && self.cells[end - 1].bg == TerminalColor::Default
         {
             end -= 1;
         }
-        self.cells[..end].iter().map(|c| c.ch).collect()
+        self.cells[..end].iter().map(|c| c.ch()).collect()
     }
 }
 
@@ -109,7 +157,7 @@ struct SavedCursor {
 pub struct TerminalScreen {
     pub cols: usize,
     pub rows: usize,
-    pub lines: Vec<TerminalLine>,
+    pub lines: VecDeque<TerminalLine>,
     pub scrollback: VecDeque<TerminalLine>,
     pub max_scrollback: usize,
     pub cursor_x: usize,
@@ -133,7 +181,7 @@ pub struct TerminalScreen {
     wrap_next: bool,
     last_printed_char: Option<char>,
 
-    primary_lines: Option<Vec<TerminalLine>>,
+    primary_lines: Option<VecDeque<TerminalLine>>,
     primary_cursor: Option<SavedCursor>,
 }
 
@@ -144,7 +192,7 @@ impl TerminalScreen {
         Self {
             cols,
             rows,
-            lines: vec![TerminalLine::new(cols); rows],
+            lines: VecDeque::from(vec![TerminalLine::new(cols); rows]),
             scrollback: VecDeque::new(),
             max_scrollback: MAX_SCROLLBACK,
             cursor_x: 0,
@@ -182,7 +230,7 @@ impl TerminalScreen {
         }
         if new_rows > self.rows {
             while self.lines.len() < new_rows {
-                self.lines.push(TerminalLine::new(new_cols));
+                self.lines.push_back(TerminalLine::new(new_cols));
             }
         } else if new_rows < self.rows {
             let excess = self.rows - new_rows;
@@ -191,10 +239,9 @@ impl TerminalScreen {
             } else {
                 for _ in 0..excess {
                     if self.cursor_y < self.lines.len() - 1 {
-                        self.lines.pop();
-                    } else {
-                        let top = self.lines.remove(0);
-                        self.push_scrollback(top);
+                        self.lines.pop_back();
+                    } else if let Some(top) = self.lines.pop_front() {
+                        let _ = self.push_scrollback(top);
                         self.cursor_y = self.cursor_y.saturating_sub(1);
                     }
                 }
@@ -247,14 +294,18 @@ impl TerminalScreen {
         std::mem::take(&mut self.pending_responses)
     }
 
-    fn push_scrollback(&mut self, line: TerminalLine) {
+    fn push_scrollback(&mut self, mut line: TerminalLine) -> Option<TerminalLine> {
         if self.max_scrollback == 0 {
-            return;
+            return Some(line);
         }
-        if self.scrollback.len() >= self.max_scrollback {
-            self.scrollback.pop_front();
-        }
+        let evicted = if self.scrollback.len() >= self.max_scrollback {
+            self.scrollback.pop_front()
+        } else {
+            None
+        };
+        line.trim_trailing_default_blanks();
         self.scrollback.push_back(line);
+        evicted
     }
 
     fn scroll_up_region(&mut self, count: usize) {
@@ -265,13 +316,28 @@ impl TerminalScreen {
         }
         let count = count.min(bottom - top + 1);
         let blank = self.erase_cell();
+        let full_screen = top == 0 && bottom == self.rows - 1;
         for _ in 0..count {
-            let removed = self.lines.remove(top);
-            if top == 0 && !self.is_alternate_buffer {
-                self.push_scrollback(removed);
+            let removed = if full_screen {
+                self.lines.pop_front()
+            } else {
+                self.lines.remove(top)
+            };
+            let Some(removed) = removed else {
+                break;
+            };
+            let mut recycled = if top == 0 && !self.is_alternate_buffer {
+                self.push_scrollback(removed)
+                    .unwrap_or_else(|| TerminalLine::new_with(self.cols, blank))
+            } else {
+                removed
+            };
+            recycled.reset_to(self.cols, blank);
+            if full_screen {
+                self.lines.push_back(recycled);
+            } else {
+                self.lines.insert(bottom, recycled);
             }
-            self.lines
-                .insert(bottom, TerminalLine::new_with(self.cols, blank));
         }
     }
 
@@ -283,10 +349,22 @@ impl TerminalScreen {
         }
         let count = count.min(bottom - top + 1);
         let blank = self.erase_cell();
+        let full_screen = top == 0 && bottom == self.rows - 1;
         for _ in 0..count {
-            self.lines.remove(bottom);
-            self.lines
-                .insert(top, TerminalLine::new_with(self.cols, blank));
+            let removed = if full_screen {
+                self.lines.pop_back()
+            } else {
+                self.lines.remove(bottom)
+            };
+            let Some(mut recycled) = removed else {
+                break;
+            };
+            recycled.reset_to(self.cols, blank);
+            if full_screen {
+                self.lines.push_front(recycled);
+            } else {
+                self.lines.insert(top, recycled);
+            }
         }
     }
 
@@ -314,7 +392,7 @@ impl TerminalScreen {
         }
         self.primary_lines = Some(std::mem::replace(
             &mut self.lines,
-            vec![TerminalLine::new(self.cols); self.rows],
+            VecDeque::from(vec![TerminalLine::new(self.cols); self.rows]),
         ));
         self.primary_cursor = Some(SavedCursor {
             x: self.cursor_x,
@@ -343,7 +421,7 @@ impl TerminalScreen {
                 line.resize(self.cols);
             }
             while primary.len() < self.rows {
-                primary.push(TerminalLine::new(self.cols));
+                primary.push_back(TerminalLine::new(self.cols));
             }
             primary.truncate(self.rows);
             self.lines = primary;
@@ -378,12 +456,12 @@ impl TerminalScreen {
     }
 
     fn erase_cell(&self) -> TerminalCell {
-        TerminalCell {
-            ch: ' ',
-            fg: TerminalColor::Default,
-            bg: self.current_bg,
-            attrs: CellAttributes::default(),
-        }
+        TerminalCell::new(
+            ' ',
+            TerminalColor::Default,
+            self.current_bg,
+            CellAttributes::EMPTY,
+        )
     }
     fn is_zero_width(c: char) -> bool {
         matches!(
@@ -415,12 +493,8 @@ impl Perform for TerminalScreen {
         }
         let y = self.cursor_y.min(self.rows - 1);
         let x = self.cursor_x.min(self.cols - 1);
-        self.lines[y].cells[x] = TerminalCell {
-            ch: c,
-            fg: self.current_fg,
-            bg: self.current_bg,
-            attrs: self.current_attrs,
-        };
+        self.lines[y].cells[x] =
+            TerminalCell::new(c, self.current_fg, self.current_bg, self.current_attrs);
         if self.cursor_x + 1 < self.cols {
             self.cursor_x += 1;
             self.wrap_next = false;
@@ -765,9 +839,10 @@ impl Perform for TerminalScreen {
                 if self.cursor_y <= bottom {
                     let blank = self.erase_cell();
                     for _ in 0..count {
-                        self.lines.remove(bottom);
-                        self.lines
-                            .insert(self.cursor_y, TerminalLine::new_with(self.cols, blank));
+                        if let Some(mut recycled) = self.lines.remove(bottom) {
+                            recycled.reset_to(self.cols, blank);
+                            self.lines.insert(self.cursor_y, recycled);
+                        }
                     }
                 }
             }
@@ -777,9 +852,10 @@ impl Perform for TerminalScreen {
                 if self.cursor_y <= bottom {
                     let blank = self.erase_cell();
                     for _ in 0..count {
-                        self.lines.remove(self.cursor_y);
-                        self.lines
-                            .insert(bottom, TerminalLine::new_with(self.cols, blank));
+                        if let Some(mut recycled) = self.lines.remove(self.cursor_y) {
+                            recycled.reset_to(self.cols, blank);
+                            self.lines.insert(bottom, recycled);
+                        }
                     }
                 }
             }

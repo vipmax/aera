@@ -100,6 +100,9 @@ impl TerminalScrollState {
         self.scroll_to_bottom_pending = false;
         self.stick_to_bottom = true;
         self.search_matches.clear();
+        if self.search_matches.capacity() > 1024 {
+            self.search_matches.shrink_to(0);
+        }
         self.active_search_match = 0;
         self.clear_selection();
     }
@@ -250,6 +253,9 @@ impl TerminalScrollState {
         self.search_open = false;
         self.search_query.clear();
         self.search_matches.clear();
+        if self.search_matches.capacity() > 1024 {
+            self.search_matches.shrink_to(0);
+        }
         self.active_search_match = 0;
     }
 

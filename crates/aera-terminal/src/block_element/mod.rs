@@ -41,7 +41,7 @@ const MIN_THUMB_HEIGHT: f32 = 28.0;
 const SCROLLBAR_IDLE_TIMEOUT: Duration = Duration::from_millis(800);
 const SCROLLBAR_FADE_DURATION: f32 = 0.35;
 
-pub const SHAPE_CACHE_SLOTS: usize = 8192;
+pub const SHAPE_CACHE_SLOTS: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalScrollAxis {
@@ -167,7 +167,23 @@ pub struct TerminalQuoteSelection {
     pub context_text: String,
 }
 
-type CacheSlot = Option<(u64, usize, u64, bool, ShapedLine)>;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShapeCacheKey {
+    block_id: u64,
+    version: u64,
+    line_idx: u32,
+    flags: u8,
+}
+
+impl ShapeCacheKey {
+    const OCCUPIED: u8 = 1 << 0;
+    const DARK: u8 = 1 << 1;
+
+    #[inline]
+    const fn expected_flags(is_dark: bool) -> u8 {
+        Self::OCCUPIED | if is_dark { Self::DARK } else { 0 }
+    }
+}
 
 struct StickyHeaderShapeCache {
     block_id: u64,
@@ -178,16 +194,17 @@ struct StickyHeaderShapeCache {
     status_shaped: ShapedLine,
 }
 
-/// Direct-mapped cache of shaped terminal output lines (lazily allocated on first use).
+/// Direct-mapped `SoA` cache of shaped terminal output lines (lazily allocated on first use).
 pub struct TerminalShapeCache {
-    entries: Vec<CacheSlot>,
+    keys: Vec<ShapeCacheKey>,
+    values: Vec<Option<ShapedLine>>,
     sticky: Option<StickyHeaderShapeCache>,
 }
 
 impl std::fmt::Debug for TerminalShapeCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TerminalShapeCache")
-            .field("slots", &self.entries.len())
+            .field("slots", &self.keys.len())
             .finish_non_exhaustive()
     }
 }
@@ -201,7 +218,8 @@ impl Default for TerminalShapeCache {
 impl TerminalShapeCache {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            keys: Vec::new(),
+            values: Vec::new(),
             sticky: None,
         }
     }
@@ -219,17 +237,18 @@ impl TerminalShapeCache {
         version: u64,
         is_dark: bool,
     ) -> Option<&ShapedLine> {
-        if self.entries.is_empty() {
+        if self.keys.is_empty() {
             return None;
         }
+        let line_u32 = u32::try_from(line_idx).ok()?;
         let slot = Self::slot_index(block_id, line_idx);
-        if let Some((id, idx, ver, dark, shaped)) = &self.entries[slot]
-            && *id == block_id
-            && *idx == line_idx
-            && *ver == version
-            && *dark == is_dark
+        let key = self.keys[slot];
+        if key.block_id == block_id
+            && key.version == version
+            && key.line_idx == line_u32
+            && key.flags == ShapeCacheKey::expected_flags(is_dark)
         {
-            return Some(shaped);
+            return self.values[slot].as_ref();
         }
         None
     }
@@ -243,11 +262,22 @@ impl TerminalShapeCache {
         is_dark: bool,
         shaped: ShapedLine,
     ) {
-        if self.entries.is_empty() {
-            self.entries.resize_with(SHAPE_CACHE_SLOTS, || None);
+        let Ok(line_u32) = u32::try_from(line_idx) else {
+            return;
+        };
+        if self.keys.is_empty() {
+            self.keys
+                .resize(SHAPE_CACHE_SLOTS, ShapeCacheKey::default());
+            self.values.resize_with(SHAPE_CACHE_SLOTS, || None);
         }
         let slot = Self::slot_index(block_id, line_idx);
-        self.entries[slot] = Some((block_id, line_idx, version, is_dark, shaped));
+        self.keys[slot] = ShapeCacheKey {
+            block_id,
+            version,
+            line_idx: line_u32,
+            flags: ShapeCacheKey::expected_flags(is_dark),
+        };
+        self.values[slot] = Some(shaped);
     }
 }
 
@@ -1453,6 +1483,11 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                             viewport_bottom - lines_y_start,
                             inline_slots,
                         );
+                        let mut match_cursor = search_state.map_or(0, |(matches, _)| {
+                            matches.partition_point(|m| {
+                                (m.block_idx, m.line_idx) < (range.block_idx, line_range.start)
+                            })
+                        });
 
                         for line_idx in line_range {
                             let line = &block.lines[line_idx];
@@ -1501,17 +1536,28 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                 (x2 > x1).then_some((x1, x2))
                             });
                             let search_x_ranges = if let Some((matches, active_ix)) = search_state {
+                                while match_cursor < matches.len()
+                                    && (
+                                        matches[match_cursor].block_idx,
+                                        matches[match_cursor].line_idx,
+                                    ) < (range.block_idx, line_idx)
+                                {
+                                    match_cursor += 1;
+                                }
                                 let mut xs = Vec::new();
-                                for (m_ix, m) in matches.iter().enumerate() {
-                                    if m.block_idx == range.block_idx && m.line_idx == line_idx {
-                                        let from = clamp_char_boundary(&line.raw_text, m.start_col);
-                                        let to = clamp_char_boundary(&line.raw_text, m.end_col);
-                                        let x1 = shaped.x_for_index(from);
-                                        let x2 = shaped.x_for_index(to);
-                                        if x2 > x1 {
-                                            xs.push((x1, x2, m_ix == active_ix));
-                                        }
+                                while match_cursor < matches.len()
+                                    && matches[match_cursor].block_idx == range.block_idx
+                                    && matches[match_cursor].line_idx == line_idx
+                                {
+                                    let m = &matches[match_cursor];
+                                    let from = clamp_char_boundary(&line.raw_text, m.start_col);
+                                    let to = clamp_char_boundary(&line.raw_text, m.end_col);
+                                    let x1 = shaped.x_for_index(from);
+                                    let x2 = shaped.x_for_index(to);
+                                    if x2 > x1 {
+                                        xs.push((x1, x2, match_cursor == active_ix));
                                     }
+                                    match_cursor += 1;
                                 }
                                 xs
                             } else {

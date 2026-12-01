@@ -10,6 +10,11 @@ use crate::ansi::{AnsiOutputParser, BlockLine};
 use crate::pty::{PtyEvent, PtySession};
 use crate::screen::TerminalScreen;
 
+pub const MAX_TERMINAL_BLOCKS: usize = 200;
+pub const MAX_BLOCK_LINES: usize = 50_000;
+pub const MAX_SESSION_LINES: usize = 100_000;
+pub const MAX_COMMAND_HISTORY: usize = 1_000;
+
 static NEXT_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_block_id() -> u64 {
@@ -36,7 +41,7 @@ pub struct TerminalBlock {
     pub end_time: Option<Instant>,
     pub exit_code: Option<i32>,
     pub status: BlockStatus,
-    pub lines: Vec<BlockLine>,
+    pub lines: VecDeque<BlockLine>,
     pub version: u64,
     pub is_collapsed: bool,
     pub is_alternate_buffer: bool,
@@ -132,7 +137,7 @@ impl Utf8ChunkDecoder {
             combined.as_slice()
         };
 
-        let mut out = String::new();
+        let mut out = String::with_capacity(slice.len());
         let mut rest = slice;
         loop {
             match std::str::from_utf8(rest) {
@@ -384,6 +389,10 @@ impl BlockTerminalSession {
         }
 
         if self.command_history.last().map(String::as_str) != Some(trimmed) {
+            if self.command_history.len() >= MAX_COMMAND_HISTORY {
+                let excess = self.command_history.len() - MAX_COMMAND_HISTORY + 1;
+                self.command_history.drain(..excess);
+            }
             self.command_history.push(trimmed.to_owned());
         }
 
@@ -397,11 +406,15 @@ impl BlockTerminalSession {
             end_time: None,
             exit_code: None,
             status: BlockStatus::Running,
-            lines: Vec::new(),
+            lines: VecDeque::new(),
             version: 0,
             is_collapsed: false,
             is_alternate_buffer: false,
         };
+        if self.blocks.len() >= MAX_TERMINAL_BLOCKS {
+            let excess = self.blocks.len() - MAX_TERMINAL_BLOCKS + 1;
+            self.blocks.drain(..excess);
+        }
         self.blocks.push(block);
 
         if self.is_shell_ready && self.active_block_id.is_none() {
@@ -447,7 +460,7 @@ impl BlockTerminalSession {
                 if alt_now != was_alt {
                     self.is_alternate_buffer_active = alt_now;
                     if let Some(id) = self.active_block_id
-                        && let Some(block) = self.blocks.iter_mut().find(|b| b.id == id)
+                        && let Some(block) = Self::block_mut_by_id(&mut self.blocks, id)
                     {
                         block.is_alternate_buffer = alt_now;
                     }
@@ -566,6 +579,9 @@ impl BlockTerminalSession {
                     self.append_to_active_block(&ready);
                 }
             }
+            if self.stream_buffer.is_empty() && self.stream_buffer.capacity() > 64 * 1024 {
+                self.stream_buffer.shrink_to(4096);
+            }
             break;
         }
     }
@@ -631,22 +647,48 @@ impl BlockTerminalSession {
         }
     }
 
-    fn append_to_active_block(&mut self, text: &str) {
-        if self.active_block_id.is_none() {
+    #[inline]
+    fn block_mut_by_id(blocks: &mut [TerminalBlock], id: u64) -> Option<&mut TerminalBlock> {
+        if blocks.last().is_some_and(|b| b.id == id) {
+            return blocks.last_mut();
+        }
+        blocks.iter_mut().rev().find(|b| b.id == id)
+    }
+
+    fn enforce_session_line_budget(&mut self, active_id: u64) {
+        let mut total_lines: usize = self.blocks.iter().map(|b| b.lines.len()).sum();
+        if total_lines <= MAX_SESSION_LINES {
             return;
         }
+        let mut drop_count = 0usize;
+        while total_lines > MAX_SESSION_LINES && drop_count + 1 < self.blocks.len() {
+            if self.blocks[drop_count].id == active_id {
+                break;
+            }
+            total_lines = total_lines.saturating_sub(self.blocks[drop_count].lines.len());
+            drop_count += 1;
+        }
+        if drop_count > 0 {
+            self.blocks.drain(..drop_count);
+        }
+    }
+
+    fn append_to_active_block(&mut self, text: &str) {
+        let Some(id) = self.active_block_id else {
+            return;
+        };
         self.output_parser.push_str(text);
-        if let Some(id) = self.active_block_id
-            && let Some(block) = self.blocks.iter_mut().find(|b| b.id == id)
-        {
-            self.output_parser.sync_into(&mut block.lines);
+        if let Some(block) = Self::block_mut_by_id(&mut self.blocks, id) {
+            self.output_parser
+                .sync_into_bounded(&mut block.lines, MAX_BLOCK_LINES);
             block.version = block.version.wrapping_add(1);
+            self.enforce_session_line_budget(id);
         }
     }
 
     fn finish_active_block(&mut self, exit_code: Option<i32>, status: BlockStatus) {
         if let Some(id) = self.active_block_id.take()
-            && let Some(block) = self.blocks.iter_mut().find(|b| b.id == id)
+            && let Some(block) = Self::block_mut_by_id(&mut self.blocks, id)
         {
             block.end_time = Some(Instant::now());
             block.exit_code = exit_code;

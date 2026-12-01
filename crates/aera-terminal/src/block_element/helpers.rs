@@ -13,7 +13,7 @@ pub(super) fn shape_terminal_line(
     theme: &TerminalTheme,
     window: &mut Window,
 ) -> ShapedLine {
-    if line.spans.is_empty() {
+    if line.raw_text.is_empty() {
         let run = TextRun {
             len: 0,
             font: term_font.clone(),
@@ -30,28 +30,45 @@ pub(super) fn shape_terminal_line(
         );
     }
 
+    if line.spans.is_empty() {
+        let run = TextRun {
+            len: line.raw_text.len(),
+            font: term_font.clone(),
+            color: theme.foreground.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        return window.text_system().shape_line(
+            SharedString::from(line.raw_text.clone()),
+            px(FONT_SIZE),
+            &[run],
+            None,
+        );
+    }
+
     let mut runs = Vec::with_capacity(line.spans.len());
 
     for span in &line.spans {
-        if span.range.is_empty() {
+        if span.is_empty() {
             continue;
         }
         let mut span_font = term_font.clone();
-        if span.bold {
+        if span.bold() {
             span_font = span_font.bold();
         }
-        if span.italic {
+        if span.italic() {
             span_font = span_font.italic();
         }
         let fg: gpui::Hsla = theme.resolve(span.fg, true).into();
         let bg = (span.bg != TerminalColor::Default).then(|| theme.resolve(span.bg, false).into());
-        let underline = span.underline.then(|| gpui::UnderlineStyle {
+        let underline = span.underline().then(|| gpui::UnderlineStyle {
             thickness: px(1.0),
             color: Some(fg),
             wavy: false,
         });
         runs.push(TextRun {
-            len: span.range.len(),
+            len: span.len(),
             font: span_font,
             color: fg,
             background_color: bg,
