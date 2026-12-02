@@ -117,6 +117,7 @@ impl AeraApp {
         self.set_files_root(Some(resolved.clone()), cx);
 
         self.repo_root = Some(resolved.clone());
+        self.canonical_repo_root = Some(resolved.clone());
         self.repo_generation = self.repo_generation.wrapping_add(1);
         let generation = self.repo_generation;
         self.repo_watcher = None;
@@ -293,10 +294,7 @@ impl AeraApp {
             .trim()
             .to_ascii_lowercase();
 
-        let current_repo_canon = self
-            .repo_root
-            .as_deref()
-            .and_then(|p| std::fs::canonicalize(p).ok());
+        let current_repo_canon = self.canonical_repo_root.as_ref();
 
         let worktrees: Vec<_> = self
             .branch_popover
@@ -612,7 +610,7 @@ impl AeraApp {
                             .children(worktrees.into_iter().enumerate().map(|(ix, wt)| {
                                 let wt_canon = std::fs::canonicalize(&wt.path).ok();
                                 let is_active_wt =
-                                    current_repo_canon.is_some() && current_repo_canon == wt_canon;
+                                    current_repo_canon.is_some() && current_repo_canon == wt_canon.as_ref();
                                 let title = if wt.is_main {
                                     format!("{} (main)", wt.branch)
                                 } else {

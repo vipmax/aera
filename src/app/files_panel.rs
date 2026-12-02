@@ -275,13 +275,13 @@ impl AeraApp {
             .files
             .search_open
             .then(|| self.render_files_search_bar(panel_id, cx));
-        let visible_rows = self.files.tree.visible_rows().to_vec();
+        let snapshot = self.files.tree.visible_snapshot();
         let is_searching = !self.files.tree.search_query().trim().is_empty();
 
-        let list_body = if visible_rows.is_empty() {
+        let list_body = if snapshot.is_empty() {
             render_files_empty_state(self.files.tree.root_dir().is_none(), is_searching, theme)
         } else {
-            let count = visible_rows.len();
+            let count = snapshot.len();
             let app_entity = cx.entity().clone();
             let scroll_for_canvas = scroll_handle.clone();
             let git_status_map: HashMap<String, GitChangeStatus> = self
@@ -307,6 +307,11 @@ impl AeraApp {
                 .collect();
             let selected_file_path = self.files.tree.selected_file_path.clone();
             let repo_root = self.repo_root.clone();
+            let canonical_repo_root = self.canonical_repo_root.clone();
+            let repo_path_mode = self
+                .files
+                .tree
+                .repo_path_mode(repo_root.as_deref(), canonical_repo_root.as_deref());
 
             div()
                 .relative()
@@ -319,28 +324,62 @@ impl AeraApp {
                         count,
                         move |range, _window, _cx| {
                             range
-                                .map(|row_idx| {
-                                    let row = &visible_rows[row_idx];
-                                    let rel_path = repo_relative_path(
-                                        &row.entry.full_path,
-                                        &row.entry.relative_path,
-                                        repo_root.as_deref(),
-                                    );
-                                    let git_status = if row.entry.is_directory {
+                                .filter_map(|row_idx| {
+                                    let row = *snapshot.rows().get(row_idx)?;
+                                    let entry = snapshot.entry(row.entry)?;
+                                    let is_dir = row.is_directory();
+                                    let rel_path = if is_dir {
+                                        RowRelPath::None
+                                    } else {
+                                        match &repo_path_mode {
+                                            RepoPathMode::TreeRelative => {
+                                                RowRelPath::Shared(Arc::clone(&entry.relative_path))
+                                            }
+                                            RepoPathMode::Prefix(prefix) => {
+                                                if entry.relative_path.is_empty() {
+                                                    RowRelPath::Shared(Arc::clone(prefix))
+                                                } else {
+                                                    RowRelPath::Owned(format!(
+                                                        "{prefix}/{}",
+                                                        entry.relative_path
+                                                    ))
+                                                }
+                                            }
+                                            RepoPathMode::StripFromFullPath => {
+                                                match repo_relative_path(
+                                                    entry.full_path.as_ref(),
+                                                    entry.relative_path.as_ref(),
+                                                    repo_root.as_deref(),
+                                                    canonical_repo_root.as_deref(),
+                                                ) {
+                                                    std::borrow::Cow::Borrowed(_) => {
+                                                        RowRelPath::Shared(Arc::clone(
+                                                            &entry.relative_path,
+                                                        ))
+                                                    }
+                                                    std::borrow::Cow::Owned(s) => {
+                                                        RowRelPath::Owned(s)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    };
+                                    let rel_str = rel_path.as_str();
+                                    let git_status = if is_dir {
                                         None
                                     } else {
-                                        git_status_map.get(&rel_path).copied()
+                                        git_status_map.get(rel_str).copied()
                                     };
-                                    let is_open = !row.entry.is_directory
-                                        && open_file_paths.contains(rel_path.as_str());
-                                    let is_previewed = !row.entry.is_directory
-                                        && previewed_file_paths.contains(&rel_path);
-                                    let is_selected = !row.entry.is_directory
-                                        && selected_file_path.as_deref() == Some(rel_path.as_str());
-                                    render_file_tree_row(
+                                    let is_open = !is_dir && open_file_paths.contains(rel_str);
+                                    let is_previewed =
+                                        !is_dir && previewed_file_paths.contains(rel_str);
+                                    let is_selected =
+                                        !is_dir && selected_file_path.as_deref() == Some(rel_str);
+                                    Some(render_file_tree_row(
                                         panel_id,
                                         row_idx,
                                         row,
+                                        entry,
                                         rel_path,
                                         FileRowVisuals {
                                             git_status,
@@ -351,7 +390,7 @@ impl AeraApp {
                                         },
                                         theme,
                                         app_entity.clone(),
-                                    )
+                                    ))
                                 })
                                 .collect()
                         },
@@ -375,6 +414,31 @@ impl AeraApp {
             .when_some(search_bar, gpui::ParentElement::child)
             .child(list_body)
             .into_any_element()
+    }
+}
+
+enum RowRelPath {
+    None,
+    Shared(Arc<str>),
+    Owned(String),
+}
+
+impl RowRelPath {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::None => "",
+            Self::Shared(s) => s.as_ref(),
+            Self::Owned(s) => s.as_str(),
+        }
+    }
+
+    fn into_shared(self) -> Arc<str> {
+        match self {
+            Self::None => Arc::from(""),
+            Self::Shared(s) => s,
+            Self::Owned(s) => Arc::from(s.as_str()),
+        }
     }
 }
 
@@ -442,7 +506,7 @@ fn render_file_row_badges(visuals: FileRowVisuals, theme: &Theme) -> gpui::Div {
 }
 
 fn render_file_row_label(
-    name: String,
+    name: gpui::SharedString,
     search_parent: Option<String>,
     name_weight: gpui::FontWeight,
     name_color: gpui::Rgba,
@@ -479,11 +543,13 @@ fn render_file_row_label(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_file_tree_row(
     panel_id: PanelId,
     row_idx: usize,
-    row: &VisibleFileRow,
-    rel_path: String,
+    row: VisibleFileRow,
+    entry: &FileEntry,
+    rel_path: RowRelPath,
     visuals: FileRowVisuals,
     theme: &'static Theme,
     app_handle: Entity<AeraApp>,
@@ -494,17 +560,17 @@ fn render_file_tree_row(
     } else {
         theme.panel_bg()
     };
-    let indent_px = f32::from(u16::try_from(row.level.min(32)).unwrap_or(32)) * 14.0;
-    let is_dir = row.entry.is_directory;
+    let indent_px = f32::from(row.level.min(32)) * 14.0;
+    let is_dir = row.is_directory();
     let row_icon: gpui::AnyElement = if is_dir {
-        let icon = if row.is_expanded {
+        let icon = if row.is_expanded() {
             Icon::FolderOpen
         } else {
             Icon::Folder
         };
         crate::icons::render_icon(icon, 14.0, theme.accent.alpha(0.85)).into_any_element()
     } else {
-        aera_file_icons::render_file_icon(&row.entry.name, 14.0, theme.gutter_foreground)
+        aera_file_icons::render_file_icon(&entry.name, 14.0, theme.gutter_foreground)
     };
     let name_color = if !is_dir && let Some(status) = visuals.git_status {
         git_status_color(status, theme)
@@ -519,27 +585,21 @@ fn render_file_tree_row(
     let search_parent = visuals
         .is_searching
         .then(|| {
-            row.entry
+            entry
                 .relative_path
                 .rsplit_once('/')
                 .map(|(dir, _)| dir.to_string())
                 .filter(|dir| !dir.is_empty())
         })
         .flatten();
-    let full_path = row.entry.full_path.clone();
-    let name = row.entry.name.clone();
-    let can_preview_md = !is_dir && is_markdown_path(&name);
-    let ctx_app = app_handle.clone();
-    let ctx_full_path = full_path.clone();
-    let ctx_rel_path = rel_path.clone();
-    let preview_app = app_handle.clone();
-    let preview_full_path = full_path.clone();
-    let preview_rel_path = rel_path.clone();
-    let preview_selector = format!("file-tree-preview-{rel_path}");
-    let eye_color = if visuals.is_previewed {
-        theme.accent
+    let full_path = Arc::clone(&entry.full_path);
+    let name = gpui::SharedString::from(Arc::clone(&entry.name));
+    let can_preview_md = !is_dir && is_markdown_path(&entry.name);
+    let (md_rel_path, click_rel_path) = if can_preview_md {
+        let shared = rel_path.into_shared();
+        (Some(Arc::clone(&shared)), RowRelPath::Shared(shared))
     } else {
-        theme.gutter_foreground.alpha(0.75)
+        (None, rel_path)
     };
     let row_item_id = panel_id.index() * 100_000 + row_idx;
 
@@ -585,7 +645,17 @@ fn render_file_tree_row(
                             .flex()
                             .items_center()
                             .gap_1()
-                            .when(can_preview_md, |trailing| {
+                            .when_some(md_rel_path.as_ref(), |trailing, preview_rel_path| {
+                                let preview_app = app_handle.clone();
+                                let preview_full_path = Arc::clone(&full_path);
+                                let preview_rel_path = Arc::clone(preview_rel_path);
+                                let preview_selector =
+                                    format!("file-tree-preview-{preview_rel_path}");
+                                let eye_color = if visuals.is_previewed {
+                                    theme.accent
+                                } else {
+                                    theme.gutter_foreground.alpha(0.75)
+                                };
                                 trailing.child(
                                     div()
                                         .flex_shrink_0()
@@ -604,8 +674,8 @@ fn render_file_tree_row(
                                                     preview_app.update(cx, |this, cx| {
                                                         this.close_file_context_menu(cx);
                                                         this.open_markdown_preview(
-                                                            preview_full_path.clone(),
-                                                            preview_rel_path.clone(),
+                                                            preview_full_path.to_path_buf(),
+                                                            preview_rel_path.to_string(),
                                                             cx,
                                                         );
                                                     });
@@ -624,13 +694,15 @@ fn render_file_tree_row(
                     )
                 },
             )
-            .when(can_preview_md, |el| {
+            .when_some(md_rel_path, |el, ctx_rel_path| {
+                let ctx_app = app_handle.clone();
+                let ctx_full_path = Arc::clone(&full_path);
                 el.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                     cx.stop_propagation();
                     ctx_app.update(cx, |this, cx| {
                         this.open_file_context_menu(
-                            ctx_full_path.clone(),
-                            ctx_rel_path.clone(),
+                            ctx_full_path.to_path_buf(),
+                            ctx_rel_path.to_string(),
                             ev.position,
                             cx,
                         );
@@ -641,9 +713,13 @@ fn render_file_tree_row(
                 app_handle.update(cx, |this, cx| {
                     this.close_file_context_menu(cx);
                     if is_dir {
-                        this.toggle_files_dir(&full_path, cx);
+                        this.toggle_files_dir(full_path.as_ref(), cx);
                     } else {
-                        this.open_file_in_multibuffer(&full_path, &rel_path, cx);
+                        this.open_file_in_multibuffer(
+                            full_path.as_ref(),
+                            click_rel_path.as_str(),
+                            cx,
+                        );
                     }
                 });
             }),

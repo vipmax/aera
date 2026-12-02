@@ -425,7 +425,7 @@ fn markdown_preview_reloads_on_watch_and_working_tree_events(cx: &mut gpui::Test
 
     let (app, cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
-        app.repo_root = None;
+        app.set_repo_root(None);
         let root_gen = app.files.tree.root_generation();
         let batch = load_directories_batch(vec![dir.clone()], Some(&dir));
         app.files.tree.apply_loaded_dirs(root_gen, batch);

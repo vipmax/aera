@@ -31,8 +31,8 @@ use gpui::{
 
 use crate::content::PanelContent;
 use crate::files::{
-    FileSearchRequest, FileTreeState, VisibleFileRow, load_clean_file_buffer,
-    load_directories_batch, repo_relative_path, search_project_files,
+    FileEntry, FileSearchRequest, FileTreeState, RepoPathMode, VisibleFileRow,
+    load_clean_file_buffer, load_directories_batch, repo_relative_path, search_project_files,
 };
 use crate::git::{ComparisonTarget, GitBranchMetadata, GitChangeStatus, GitChangedFile};
 use crate::global_search::GlobalSearchState;
@@ -330,6 +330,7 @@ pub struct AeraApp {
     pub(crate) project_popover: ProjectPopoverState,
     pub(crate) branch_popover: BranchPopoverState,
     pub(crate) repo_root: Option<PathBuf>,
+    pub(crate) canonical_repo_root: Option<PathBuf>,
     repo_generation: u64,
     multi_buffer: Arc<MultiBuffer>,
     display_map: Arc<DisplayMap>,
@@ -507,6 +508,9 @@ impl AeraApp {
         .detach();
 
         let repo_root = project_path.as_deref().and_then(crate::git::find_repo_root);
+        let canonical_repo_root = repo_root
+            .as_deref()
+            .and_then(|p| std::fs::canonicalize(p).ok());
         let mut empty_mb = MultiBuffer::new();
         empty_mb.base_directory = repo_root.clone().or_else(|| project_path.clone());
         let empty_mb = Arc::new(empty_mb);
@@ -748,6 +752,7 @@ impl AeraApp {
                 scroll_handle: gpui::ScrollHandle::new(),
             },
             repo_root,
+            canonical_repo_root,
             repo_generation: 0,
             multi_buffer: empty_mb,
             display_map,
@@ -911,6 +916,7 @@ impl AeraApp {
                 worktree_error: None,
                 scroll_handle: gpui::ScrollHandle::new(),
             },
+            canonical_repo_root: std::fs::canonicalize(&project_dir).ok(),
             repo_root: Some(project_dir),
             repo_generation: 0,
             multi_buffer: empty_mb,
@@ -951,6 +957,11 @@ impl AeraApp {
         let mut app = app;
         app.sync_panel_entities(cx);
         app
+    }
+
+    pub(crate) fn set_repo_root(&mut self, root: Option<PathBuf>) {
+        self.canonical_repo_root = root.as_deref().and_then(|p| std::fs::canonicalize(p).ok());
+        self.repo_root = root;
     }
 
     pub(crate) fn save_settings(&self) {
