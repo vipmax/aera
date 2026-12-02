@@ -1,12 +1,13 @@
-use crate::display::{DisplayMap, ResolvedDisplayLine};
+use crate::display::DisplayMap;
 use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
 use crate::search::{SearchMatch, find_case_insensitive_ascii_or_utf8};
 use regex::{Regex, RegexBuilder};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 const DEFAULT_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -39,12 +40,52 @@ const DEFAULT_IGNORED_DIRS: &[&str] = &[
     "vendor",
 ];
 
-const BINARY_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "bmp", "ico", "icns", "tiff", "webp", "pdf", "zip", "tar", "gz",
-    "bz2", "7z", "rar", "dmg", "pkg", "exe", "dll", "dylib", "so", "a", "o", "obj", "class", "jar",
-    "pyc", "pyo", "mp3", "mp4", "mov", "wav", "avi", "mkv", "ttf", "otf", "woff", "woff2", "eot",
-    "sqlite", "db", "bin", "dat", "car",
+/// Sorted lowercase binary extensions for zero-allocation stack-lowercased binary search.
+const BINARY_EXTENSIONS_SORTED: &[&str] = &[
+    "7z", "a", "avi", "bin", "bmp", "bz2", "car", "class", "dat", "db", "dll", "dmg", "dylib",
+    "eot", "exe", "gif", "gz", "icns", "ico", "jar", "jpeg", "jpg", "mkv", "mov", "mp3", "mp4",
+    "o", "obj", "otf", "pdf", "pkg", "png", "pyc", "pyo", "rar", "so", "sqlite", "tar", "tiff",
+    "ttf", "wav", "webp", "woff", "woff2", "zip",
 ];
+
+static DEFAULT_IGNORED_DIR_SET: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| DEFAULT_IGNORED_DIRS.iter().copied().collect());
+
+#[inline]
+fn is_binary_extension(ext: &str) -> bool {
+    const MAX_BINARY_EXT_LEN: usize = 6; // "sqlite"
+    let bytes = ext.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_BINARY_EXT_LEN || !ext.is_ascii() {
+        return false;
+    }
+    let mut buf = [0u8; MAX_BINARY_EXT_LEN];
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) else {
+        return false;
+    };
+    BINARY_EXTENSIONS_SORTED.binary_search(&lower).is_ok()
+}
+
+#[inline]
+fn normalize_rel_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.contains('\\') {
+        raw.replace('\\', "/")
+    } else {
+        raw.into_owned()
+    }
+}
+
+#[inline]
+fn normalize_rel_str(rel: &str) -> Cow<'_, str> {
+    if rel.contains('\\') {
+        Cow::Owned(rel.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(rel)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectSearchQuery {
@@ -119,15 +160,26 @@ impl LineMatcher {
             Ok(LineMatcher::CaseSensitiveLiteral(query.query.clone()))
         } else {
             let query_lower = query.query.to_lowercase();
-            let query_chars = if query_lower.is_ascii() {
-                Vec::new()
-            } else {
-                query_lower.chars().collect()
-            };
+            // Always pre-collect `query_chars` once per query so non-ASCII lines in searched
+            // files never allocate a temporary `Vec<char>` during matching.
+            let query_chars = query_lower.chars().collect();
             Ok(LineMatcher::CaseInsensitiveLiteral {
                 query_lower,
                 query_chars,
             })
+        }
+    }
+
+    /// Cheap whole-file pre-check for literal matchers to skip non-matching files without
+    /// line-by-line splitting. Regexes return `true` so per-line `^`/`$` anchors stay exact.
+    fn file_may_have_match(&self, text: &str) -> bool {
+        match self {
+            LineMatcher::Regex(_) => true,
+            LineMatcher::CaseSensitiveLiteral(needle) => text.contains(needle.as_str()),
+            LineMatcher::CaseInsensitiveLiteral {
+                query_lower,
+                query_chars,
+            } => aera_text::has_case_insensitive_match(text, query_lower, query_chars),
         }
     }
 
@@ -138,11 +190,7 @@ impl LineMatcher {
             LineMatcher::CaseInsensitiveLiteral {
                 query_lower,
                 query_chars,
-            } => {
-                let mut tmp = Vec::new();
-                find_case_insensitive_ascii_or_utf8(text, query_lower, query_chars, 0, &mut tmp);
-                !tmp.is_empty()
-            }
+            } => aera_text::has_case_insensitive_match(text, query_lower, query_chars),
         }
     }
 
@@ -247,14 +295,15 @@ fn search_single_file(
     if bytes[..probe].contains(&0) {
         return None;
     }
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let lines: Vec<String> = text.lines().map(ToString::to_string).collect();
-    if lines.is_empty() {
+    let text = String::from_utf8(bytes).ok()?;
+    if text.is_empty() || !matcher.file_may_have_match(&text) {
         return None;
     }
 
     let mut matched_rows = Vec::new();
-    for (row_idx, line) in lines.iter().enumerate() {
+    let mut total_lines = 0usize;
+    for (row_idx, line) in text.lines().enumerate() {
+        total_lines = row_idx + 1;
         if matcher.line_has_match(line) {
             matched_rows.push(row_idx);
         }
@@ -263,8 +312,8 @@ fn search_single_file(
         return None;
     }
 
-    let ranges = merge_context_ranges(&matched_rows, lines.len(), query.context_lines);
-    let buf = Buffer::new(rel_path, lines, 1, 0, 0);
+    let ranges = merge_context_ranges(&matched_rows, total_lines, query.context_lines);
+    let buf = Buffer::from_disk_text(rel_path, text, None, None);
     let buf_id = buf.id;
     let excerpts = ranges
         .into_iter()
@@ -288,19 +337,20 @@ fn collect_display_matches(
     matcher: &LineMatcher,
     max_matches: usize,
 ) -> (Vec<SearchMatch>, bool) {
+    let total_display = display_map.total_display_lines();
+    if total_display == 0 || max_matches == 0 {
+        return (Vec::new(), max_matches == 0 && total_display > 0);
+    }
     let mut matches = Vec::new();
     let mut is_truncated = false;
-    let total_display = display_map.total_display_lines();
-    for row in 0..total_display {
+    let _ = display_map.try_for_each_code_line::<()>(0, total_display - 1, |row, text| {
         if matches.len() >= max_matches {
             is_truncated = true;
-            break;
+            return ControlFlow::Break(());
         }
-        if let Some(ResolvedDisplayLine::Code { text, .. }) = display_map.resolve_display_line(row)
-        {
-            matcher.find_matches_in_line(text, row, &mut matches);
-        }
-    }
+        matcher.find_matches_in_line(text, row, &mut matches);
+        ControlFlow::Continue(())
+    });
     if matches.len() > max_matches {
         matches.truncate(max_matches);
         is_truncated = true;
@@ -308,21 +358,17 @@ fn collect_display_matches(
     (matches, is_truncated)
 }
 
-fn file_passes_filters(
-    rel_path: &str,
-    ignored_dirs: &HashSet<&str>,
-    binary_exts: &HashSet<&str>,
-    include_globs: &[Regex],
-    exclude_globs: &[Regex],
-) -> bool {
-    if Path::new(rel_path)
-        .components()
-        .any(|c| ignored_dirs.contains(c.as_os_str().to_string_lossy().as_ref()))
-    {
+fn file_passes_filters(rel_path: &str, include_globs: &[Regex], exclude_globs: &[Regex]) -> bool {
+    let ignored_dirs = &*DEFAULT_IGNORED_DIR_SET;
+    if Path::new(rel_path).components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| ignored_dirs.contains(s))
+    }) {
         return false;
     }
     if let Some(ext) = Path::new(rel_path).extension().and_then(|e| e.to_str())
-        && binary_exts.contains(ext.to_ascii_lowercase().as_str())
+        && is_binary_extension(ext)
     {
         return false;
     }
@@ -366,25 +412,17 @@ pub fn update_project_search_files(
         }
     };
 
-    let ignored_dirs: HashSet<&str> = DEFAULT_IGNORED_DIRS.iter().copied().collect();
-    let binary_exts: HashSet<&str> = BINARY_EXTENSIONS.iter().copied().collect();
     let include_globs = compile_glob_list(&query.include_pattern);
     let exclude_globs = compile_glob_list(&query.exclude_pattern);
 
     let mut mb = existing.clone();
     for rel_path in changed_rel_paths {
-        let norm = rel_path.replace('\\', "/");
-        if !file_passes_filters(
-            &norm,
-            &ignored_dirs,
-            &binary_exts,
-            &include_globs,
-            &exclude_globs,
-        ) {
+        let norm = normalize_rel_str(rel_path);
+        if !file_passes_filters(&norm, &include_globs, &exclude_globs) {
             mb.replace_file(&norm, Vec::new(), Vec::new());
             continue;
         }
-        let disk_path = root.join(&norm);
+        let disk_path = root.join(norm.as_ref());
         if let Some((buf, excerpts, _)) = search_single_file(&disk_path, &norm, &matcher, query) {
             mb.replace_file(&norm, vec![buf], excerpts);
         } else {
@@ -433,8 +471,7 @@ pub fn search_project(root: &Path, query: &ProjectSearchQuery) -> ProjectSearchO
         }
     };
 
-    let ignored_dirs: HashSet<&str> = DEFAULT_IGNORED_DIRS.iter().copied().collect();
-    let binary_exts: HashSet<&str> = BINARY_EXTENSIONS.iter().copied().collect();
+    let ignored_dirs = &*DEFAULT_IGNORED_DIR_SET;
     let include_globs = compile_glob_list(&query.include_pattern);
     let exclude_globs = compile_glob_list(&query.exclude_pattern);
 
@@ -455,22 +492,18 @@ pub fn search_project(root: &Path, query: &ProjectSearchQuery) -> ProjectSearchO
             }
             let path = entry.path();
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
             if ft.is_dir() {
-                if !ignored_dirs.contains(name_str.as_ref()) {
+                let ignored = name.to_str().is_some_and(|s| ignored_dirs.contains(s));
+                if !ignored {
                     subdirs.push(path);
                 }
             } else if ft.is_file() {
                 if let Some(ext) = path.extension().and_then(|e| e.to_str())
-                    && binary_exts.contains(ext.to_ascii_lowercase().as_str())
+                    && is_binary_extension(ext)
                 {
                     continue;
                 }
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(&path));
                 if !include_globs.is_empty() && !include_globs.iter().any(|r| r.is_match(&rel)) {
                     continue;
                 }
@@ -637,6 +670,60 @@ mod tests {
         );
         assert_eq!(removed.total_files_matched, 1);
         assert_eq!(removed.matches.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_binary_extensions_sorted_and_case_insensitive_filter() {
+        assert!(
+            BINARY_EXTENSIONS_SORTED.windows(2).all(|w| w[0] < w[1]),
+            "BINARY_EXTENSIONS_SORTED must remain strictly sorted for binary_search"
+        );
+        assert!(is_binary_extension("png"));
+        assert!(is_binary_extension("PNG"));
+        assert!(is_binary_extension("Sqlite"));
+        assert!(is_binary_extension("7z"));
+        assert!(!is_binary_extension("rs"));
+        assert!(!is_binary_extension("typescript"));
+        assert!(!is_binary_extension(""));
+    }
+
+    #[test]
+    fn test_project_search_regex_line_anchors_unicode_and_truncation() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("test unwrap")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("aera_proj_search_adv_{nanos}"));
+        fs::create_dir_all(&root).expect("test unwrap");
+        fs::write(
+            root.join("code.rs"),
+            "// заголовок\nfn alpha() {}\n// комментарий — Alpha здесь\nfn alpha_two() {}\n",
+        )
+        .expect("test unwrap");
+        fs::write(root.join("miss.rs"), "// нет совпадений\nlet x = 1;\n").expect("test unwrap");
+
+        // Per-line ^ anchor must match line 2 even though it is not at byte 0 of the file.
+        let q_re = ProjectSearchQuery {
+            query: "^fn alpha".into(),
+            is_regex: true,
+            ..Default::default()
+        };
+        let out_re = search_project(&root, &q_re);
+        assert_eq!(out_re.total_files_matched, 1);
+        assert_eq!(out_re.matches.len(), 2);
+
+        // ASCII case-insensitive literal on Cyrillic lines + max_matches truncation.
+        let q_lit = ProjectSearchQuery {
+            query: "alpha".into(),
+            max_matches: 2,
+            ..Default::default()
+        };
+        let out_lit = search_project(&root, &q_lit);
+        assert_eq!(out_lit.total_files_matched, 1);
+        assert_eq!(out_lit.matches.len(), 2);
+        assert!(out_lit.is_truncated);
 
         let _ = fs::remove_dir_all(&root);
     }

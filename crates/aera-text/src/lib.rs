@@ -1,6 +1,6 @@
 //! Pure-Rust text, UTF-8 boundary, search, numeric clamping, and base64 utilities.
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::path::Path;
 
 /// Clamps `idx` down to the nearest valid UTF-8 character boundary within `0..=s.len()`.
@@ -170,36 +170,31 @@ pub fn next_word_boundary(s: &str, byte_offset: usize) -> usize {
     }
 }
 
-/// Finds non-overlapping case-insensitive matches of `query_lower` in `text`, invoking `on_match`
-/// with exact UTF-8 byte ranges in `text`.
-///
-/// `query_lower` must already be lowercased; `query_chars` may optionally supply its pre-collected
-/// `char` slice to avoid re-collecting across many lines.
-pub fn find_case_insensitive_ranges(
+fn scan_case_insensitive_ranges(
     text: &str,
     query_lower: &str,
     query_chars: &[char],
-    mut on_match: impl FnMut(Range<usize>),
-) {
+    mut on_match: impl FnMut(Range<usize>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     if query_lower.is_empty() || text.is_empty() {
-        return;
+        return ControlFlow::Continue(());
     }
     if text.is_ascii() && query_lower.is_ascii() {
         let tb = text.as_bytes();
         let qb = query_lower.as_bytes();
         if qb.len() > tb.len() {
-            return;
+            return ControlFlow::Continue(());
         }
         let mut i = 0;
         while i + qb.len() <= tb.len() {
             if tb[i..i + qb.len()].eq_ignore_ascii_case(qb) {
-                on_match(i..(i + qb.len()));
+                on_match(i..(i + qb.len()))?;
                 i += qb.len();
             } else {
                 i += 1;
             }
         }
-        return;
+        return ControlFlow::Continue(());
     }
 
     let owned_chars;
@@ -210,7 +205,7 @@ pub fn find_case_insensitive_ranges(
         query_chars
     };
     if q_slice.is_empty() {
-        return;
+        return ControlFlow::Continue(());
     }
 
     let mut iter = text.char_indices();
@@ -249,10 +244,36 @@ pub fn find_case_insensitive_ranges(
         }
 
         if matched && q_idx == q_slice.len() {
-            on_match(start_col..last_end);
+            on_match(start_col..last_end)?;
             iter = lookahead;
         }
     }
+    ControlFlow::Continue(())
+}
+
+/// Returns `true` if `text` contains at least one case-insensitive match of `query_lower`,
+/// short-circuiting immediately on the first hit with zero heap allocations when `query_chars`
+/// is supplied (or both inputs are ASCII).
+pub fn has_case_insensitive_match(text: &str, query_lower: &str, query_chars: &[char]) -> bool {
+    scan_case_insensitive_ranges(text, query_lower, query_chars, |_| ControlFlow::Break(()))
+        .is_break()
+}
+
+/// Finds non-overlapping case-insensitive matches of `query_lower` in `text`, invoking `on_match`
+/// with exact UTF-8 byte ranges in `text`.
+///
+/// `query_lower` must already be lowercased; `query_chars` may optionally supply its pre-collected
+/// `char` slice to avoid re-collecting across many lines.
+pub fn find_case_insensitive_ranges(
+    text: &str,
+    query_lower: &str,
+    query_chars: &[char],
+    mut on_match: impl FnMut(Range<usize>),
+) {
+    let _ = scan_case_insensitive_ranges(text, query_lower, query_chars, |range| {
+        on_match(range);
+        ControlFlow::Continue(())
+    });
 }
 
 /// Clamps `value` into `[min, max]`, safely handling `NaN`, non-finite values, and inverted bounds.
@@ -421,5 +442,39 @@ mod tests {
         assert_eq!(decode_base64(&b64).as_deref(), Some(data.as_slice()));
         let uri = format!("data:application/octet-stream;base64,{b64}");
         assert_eq!(decode_base64(&uri).as_deref(), Some(data.as_slice()));
+    }
+
+    #[test]
+    fn has_case_insensitive_match_covers_ascii_unicode_and_non_ascii_haystack() {
+        let q_ascii: Vec<char> = "needle".chars().collect();
+        assert!(has_case_insensitive_match(
+            "foo NEEDLE bar",
+            "needle",
+            &q_ascii
+        ));
+        assert!(has_case_insensitive_match(
+            "комментарий — Needle тут",
+            "needle",
+            &q_ascii
+        ));
+        assert!(!has_case_insensitive_match(
+            "комментарий без совпадений",
+            "needle",
+            &q_ascii
+        ));
+        assert!(!has_case_insensitive_match("", "needle", &q_ascii));
+        assert!(!has_case_insensitive_match("abc", "", &[]));
+
+        let q_cyr: Vec<char> = "привет".chars().collect();
+        assert!(has_case_insensitive_match(
+            "Скажем ПРИВЕТ миру",
+            "привет",
+            &q_cyr
+        ));
+        assert!(!has_case_insensitive_match(
+            "Скажем пока миру",
+            "привет",
+            &q_cyr
+        ));
     }
 }

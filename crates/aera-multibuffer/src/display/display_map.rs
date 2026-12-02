@@ -6,7 +6,7 @@ use crate::multibuffer::{
     Buffer, BufferId, BufferPoint, DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer,
     MultiBufferPoint, MultiBufferRow,
 };
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 fn clamp_utf8(s: &str, col: usize) -> usize {
@@ -1225,18 +1225,18 @@ impl DisplayMap {
     }
 
     /// Visits every `Code` display line in `start_row..=end_row` in `O(log E + K)` without
-    /// per-line binary searches, skipping headers, fold gaps, inline quote rows, and collapsed excerpts.
-    pub fn for_each_code_line(
+    /// per-line binary searches, supporting early termination via [`ControlFlow`].
+    pub fn try_for_each_code_line<B>(
         &self,
         start_row: usize,
         end_row: usize,
-        mut f: impl FnMut(usize, &str),
-    ) {
+        mut f: impl FnMut(usize, &str) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
         if start_row > end_row || self.excerpt_locations.is_empty() {
-            return;
+            return ControlFlow::Continue(());
         }
         let Some(start_loc_idx) = self.excerpt_index_for_display_line(start_row) else {
-            return;
+            return ControlFlow::Continue(());
         };
         for loc in &self.excerpt_locations[start_loc_idx..] {
             if loc.display_range.start > end_row {
@@ -1270,9 +1270,24 @@ impl DisplayMap {
                         .line(excerpt.buffer_range.start + offset)
                         .unwrap_or("")
                 };
-                f(row, text);
+                f(row, text)?;
             }
         }
+        ControlFlow::Continue(())
+    }
+
+    /// Visits every `Code` display line in `start_row..=end_row` in `O(log E + K)` without
+    /// per-line binary searches, skipping headers, fold gaps, inline quote rows, and collapsed excerpts.
+    pub fn for_each_code_line(
+        &self,
+        start_row: usize,
+        end_row: usize,
+        mut f: impl FnMut(usize, &str),
+    ) {
+        let _ = self.try_for_each_code_line::<()>(start_row, end_row, |row, text| {
+            f(row, text);
+            ControlFlow::Continue(())
+        });
     }
 
     /// Returns only the visible lines falling within the requested display range.
