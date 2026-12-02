@@ -1,10 +1,93 @@
+use std::collections::{HashMap, HashSet};
+
 use gpui::{
     Context, CursorStyle, Focusable as _, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Window, div, prelude::*,
     px, svg,
 };
 
+use crate::acp_registry::{ACPRegistryAgentEntry, InstalledAgent};
+
 use super::{AgentPanel, REFRESH_ICON_SVG, SEARCH_ICON_SVG};
+
+pub(super) struct RegistryEntryRow<'a> {
+    pub(super) entry: &'a ACPRegistryAgentEntry,
+    pub(super) rank: u8,
+    pub(super) is_installed: bool,
+    pub(super) has_update: bool,
+}
+
+fn contains_icase(haystack: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && query_lower.is_ascii() {
+        let q = query_lower.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(q.len())
+            .any(|w| w.eq_ignore_ascii_case(q))
+    } else {
+        haystack.to_lowercase().contains(query_lower)
+    }
+}
+
+fn registry_entry_matches_query(entry: &ACPRegistryAgentEntry, query_lower: &str) -> bool {
+    contains_icase(&entry.name, query_lower)
+        || contains_icase(&entry.id, query_lower)
+        || contains_icase(&entry.description, query_lower)
+        || entry.authors.as_ref().is_some_and(|authors| {
+            authors
+                .iter()
+                .any(|author| contains_icase(author, query_lower))
+        })
+}
+
+pub(super) fn filter_and_sort_registry_entries<'a>(
+    registry_agents: &'a [ACPRegistryAgentEntry],
+    installed_agents: &[InstalledAgent],
+    installed_only: bool,
+    query_lower: &str,
+) -> Vec<RegistryEntryRow<'a>> {
+    let mut installed_ids: HashSet<&str> = HashSet::with_capacity(installed_agents.len());
+    let mut installed_versions_by_root: HashMap<String, &str> =
+        HashMap::with_capacity(installed_agents.len());
+    for agent in installed_agents {
+        installed_ids.insert(agent.id.as_str());
+        installed_versions_by_root
+            .entry(agent.root_agent_id())
+            .or_insert(agent.version.as_str());
+    }
+
+    let mut filtered = Vec::with_capacity(registry_agents.len());
+    for entry in registry_agents {
+        let is_installed = installed_ids.contains(entry.id.as_str());
+        if installed_only && !is_installed {
+            continue;
+        }
+        if !query_lower.is_empty() && !registry_entry_matches_query(entry, query_lower) {
+            continue;
+        }
+        let has_update = installed_versions_by_root
+            .get(entry.id.as_str())
+            .is_some_and(|installed_ver| *installed_ver != entry.version.as_str());
+        let rank = if has_update {
+            0u8
+        } else if is_installed {
+            1u8
+        } else {
+            2u8
+        };
+        filtered.push(RegistryEntryRow {
+            entry,
+            rank,
+            is_installed,
+            has_update,
+        });
+    }
+    filtered.sort_by_key(|row| row.rank);
+    filtered
+}
 
 impl AgentPanel {
     pub fn open_registry(&mut self, cx: &mut Context<Self>) {
@@ -59,55 +142,26 @@ impl AgentPanel {
         let installing_id = store.installing_agent_id.clone();
         let install_progress = store.install_progress;
         let query = if self.registry_search_open {
-            self.registry_search
-                .read(cx)
-                .value()
-                .trim()
-                .to_ascii_lowercase()
+            let raw = self.registry_search.read(cx).value();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                trimmed.to_lowercase()
+            }
         } else {
             String::new()
         };
 
         let total_count = store.registry_agents().len();
-        let installed_ids: Vec<String> = store
-            .installed_agents()
-            .iter()
-            .map(|a| a.id.clone())
-            .collect();
-        let installed_count = installed_ids.len();
-        let installed_map = store.installed_agents().to_vec();
+        let installed_count = store.installed_agents().len();
         let installed_only = self.registry_installed_only;
-        let mut filtered: Vec<_> = store
-            .registry_agents()
-            .iter()
-            .filter(|entry| {
-                if installed_only && !installed_ids.contains(&entry.id) {
-                    return false;
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                entry.name.to_ascii_lowercase().contains(&query)
-                    || entry.id.to_ascii_lowercase().contains(&query)
-                    || entry.description.to_ascii_lowercase().contains(&query)
-                    || entry
-                        .authors
-                        .as_ref()
-                        .is_some_and(|a| a.iter().any(|s| s.to_ascii_lowercase().contains(&query)))
-            })
-            .cloned()
-            .collect();
-        filtered.sort_by_key(|entry| {
-            let has_update = store.has_update_available(entry);
-            let is_inst = installed_ids.contains(&entry.id);
-            if has_update {
-                0u8
-            } else if is_inst {
-                1u8
-            } else {
-                2u8
-            }
-        });
+        let filtered = filter_and_sort_registry_entries(
+            store.registry_agents(),
+            store.installed_agents(),
+            installed_only,
+            &query,
+        );
         let count_label = SharedString::from(format!("{installed_count}/{total_count}"));
         let search_open = self.registry_search_open;
 
@@ -327,42 +381,32 @@ impl AgentPanel {
                                         .child("No ACP agents found."),
                                 )
                             })
-                            .children(filtered.into_iter().enumerate().map(|(ix, entry)| {
-                                let is_installed = installed_ids.contains(&entry.id);
+                            .children(filtered.into_iter().enumerate().map(|(ix, row)| {
+                                let entry = row.entry;
+                                let is_installed = row.is_installed;
+                                let has_update = row.has_update;
                                 let is_installing =
                                     installing_id.as_deref() == Some(entry.id.as_str());
-                                let has_update = store.has_update_available(&entry);
                                 let is_updating = store.is_agent_updating(&entry.id);
                                 let icon_path = store.registry_icon_path(&entry.id);
-                                let monogram = SharedString::from(
-                                    entry
-                                        .name
-                                        .chars()
-                                        .next().map_or_else(|| "?".to_string(), |c| c.to_uppercase().to_string()),
-                                );
                                 let is_supported = entry.is_supported_on_current_platform();
                                 let dist_label = entry.distribution_label();
                                 let name = SharedString::from(entry.name.clone());
                                 let version = SharedString::from(format!("v{}", entry.version));
                                 let provider = SharedString::from(entry.provider_name());
                                 let desc = SharedString::from(entry.description.clone());
-                                let repo_url = entry
+                                let repo_trimmed = entry
                                     .repository
                                     .as_deref()
                                     .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string);
+                                    .filter(|s| !s.is_empty());
                                 let site_url = entry
                                     .website
                                     .as_deref()
                                     .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .filter(|s| repo_url.as_deref() != Some(*s))
+                                    .filter(|s| !s.is_empty() && repo_trimmed != Some(*s))
                                     .map(str::to_string);
-                                let entry_for_install = entry.clone();
-                                let installed_match =
-                                    installed_map.iter().find(|a| a.id == entry.id).cloned();
-                                let entry_id_remove = entry.id.clone();
+                                let repo_url = repo_trimmed.map(str::to_string);
 
                                 div()
                                     .id(("registry-agent-row", ix))
@@ -400,6 +444,12 @@ impl AgentPanel {
                                                                     .text_color(theme.muted),
                                                             )
                                                         } else {
+                                                            let monogram = SharedString::from(
+                                                                entry.name.chars().next().map_or_else(
+                                                                    || "?".to_string(),
+                                                                    |c| c.to_uppercase().to_string(),
+                                                                ),
+                                                            );
                                                             d.text_size(px(12.5))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(theme.muted)
@@ -495,8 +545,10 @@ impl AgentPanel {
                                                     .items_center()
                                                     .gap(px(6.))
                                                     .when(is_installed && !is_installing, |d| {
-                                                        let entry_for_update =
-                                                            entry_for_install.clone();
+                                                        let agent_id =
+                                                            SharedString::from(entry.id.clone());
+                                                        let agent_id_launch = agent_id.clone();
+                                                        let agent_id_remove = agent_id.clone();
                                                         d.when(is_updating, |d| {
                                                             d.child(
                                                                 div()
@@ -515,6 +567,8 @@ impl AgentPanel {
                                                                 && has_update
                                                                 && is_supported,
                                                             |d| {
+                                                                let agent_id_update =
+                                                                    agent_id.clone();
                                                                 d.child(
                                                                     div()
                                                                         .id(("reg-update", ix))
@@ -535,16 +589,19 @@ impl AgentPanel {
                                                                         )
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
-                                                                                let entry_c =
-                                                                                    entry_for_update
-                                                                                        .clone();
                                                                                 this.store.update(
                                                                                     cx,
                                                                                     |store, cx| {
-                                                                                        store
-                                                                                            .install_from_registry(
+                                                                                        if let Some(entry_c) = store
+                                                                                            .registry_agents()
+                                                                                            .iter()
+                                                                                            .find(|e| e.id == agent_id_update.as_ref())
+                                                                                            .cloned()
+                                                                                        {
+                                                                                            store.install_from_registry(
                                                                                                 entry_c, cx,
                                                                                             );
+                                                                                        }
                                                                                     },
                                                                                 );
                                                                             },
@@ -566,11 +623,17 @@ impl AgentPanel {
                                                                 .cursor(CursorStyle::PointingHand)
                                                                 .on_click(cx.listener(
                                                                     move |this, _, window, cx| {
-                                                                        if let Some(inst) =
-                                                                            &installed_match
+                                                                        let installed = this
+                                                                            .store
+                                                                            .read(cx)
+                                                                            .installed_agents()
+                                                                            .iter()
+                                                                            .find(|a| a.id == agent_id_launch.as_ref())
+                                                                            .cloned();
+                                                                        if let Some(inst) = installed
                                                                         {
                                                                             this.launch_acp_agent(
-                                                                                inst, window, cx,
+                                                                                &inst, window, cx,
                                                                             );
                                                                         }
                                                                     },
@@ -594,7 +657,7 @@ impl AgentPanel {
                                                                             cx,
                                                                             |store, cx| {
                                                                                 store.remove_agent(
-                                                                                    &entry_id_remove,
+                                                                                    agent_id_remove.as_ref(),
                                                                                     cx,
                                                                                 );
                                                                             },
@@ -609,6 +672,8 @@ impl AgentPanel {
                                                             && is_supported
                                                             && !is_installing,
                                                         |d| {
+                                                            let agent_id_install =
+                                                                entry.id.clone();
                                                             d.child(
                                                                 div()
                                                                     .id(("reg-install", ix))
@@ -625,16 +690,19 @@ impl AgentPanel {
                                                                     )
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
-                                                                            let entry_c =
-                                                                                entry_for_install
-                                                                                    .clone();
                                                                             this.store.update(
                                                                                 cx,
                                                                                 |store, cx| {
-                                                                                    store
-                                                                                        .install_from_registry(
+                                                                                    if let Some(entry_c) = store
+                                                                                        .registry_agents()
+                                                                                        .iter()
+                                                                                        .find(|e| e.id == agent_id_install)
+                                                                                        .cloned()
+                                                                                    {
+                                                                                        store.install_from_registry(
                                                                                             entry_c, cx,
                                                                                         );
+                                                                                    }
                                                                                 },
                                                                             );
                                                                         },
@@ -730,5 +798,119 @@ impl AgentPanel {
                         scrollbar_color,
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_entry(
+        id: &str,
+        name: &str,
+        version: &str,
+        desc: &str,
+        authors: &[&str],
+    ) -> ACPRegistryAgentEntry {
+        ACPRegistryAgentEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            version: version.to_string(),
+            description: desc.to_string(),
+            authors: (!authors.is_empty())
+                .then(|| authors.iter().map(|s| (*s).to_string()).collect()),
+            ..Default::default()
+        }
+    }
+
+    fn make_installed(id: &str, version: &str, profile: Option<&str>) -> InstalledAgent {
+        InstalledAgent {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: version.to_string(),
+            profile: profile.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn filter_and_sort_registry_orders_updates_installed_then_available() {
+        let registry = vec![
+            make_entry("fresh", "Fresh Agent", "1.0.0", "Brand new", &["Acme"]),
+            make_entry("cur", "Current Agent", "2.0.0", "Up to date", &["Beta"]),
+            make_entry(
+                "outdated",
+                "Outdated Agent",
+                "3.0.0",
+                "Needs bump",
+                &["Gamma"],
+            ),
+            make_entry("prof-only", "Profile Root", "1.2.0", "Profile update", &[]),
+        ];
+        let installed = vec![
+            make_installed("cur", "2.0.0", None),
+            make_installed("outdated", "2.5.0", None),
+            make_installed("prof-only-work", "1.0.0", Some("Work")),
+        ];
+
+        let rows = filter_and_sort_registry_entries(&registry, &installed, false, "");
+        let ids: Vec<(&str, u8, bool, bool)> = rows
+            .iter()
+            .map(|r| (r.entry.id.as_str(), r.rank, r.is_installed, r.has_update))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("outdated", 0, true, true),
+                ("prof-only", 0, false, true),
+                ("cur", 1, true, false),
+                ("fresh", 2, false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_and_sort_registry_matches_icase_across_fields_and_installed_only() {
+        let registry = vec![
+            make_entry("codex", "Codex CLI", "1.0.0", "OpenAI agent", &["OpenAI"]),
+            make_entry(
+                "claude",
+                "Claude Code",
+                "1.0.0",
+                "Anthropic coding",
+                &["Anthropic"],
+            ),
+            make_entry("ru", "Агент", "1.0.0", "Русское описание", &["Команда"]),
+        ];
+        let installed = vec![make_installed("claude", "1.0.0", None)];
+
+        assert_eq!(
+            filter_and_sort_registry_entries(&registry, &installed, true, "")
+                .into_iter()
+                .map(|r| r.entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude"]
+        );
+        assert_eq!(
+            filter_and_sort_registry_entries(&registry, &installed, false, "anthropic")
+                .into_iter()
+                .map(|r| r.entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude"]
+        );
+        assert_eq!(
+            filter_and_sort_registry_entries(&registry, &installed, false, "openai")
+                .into_iter()
+                .map(|r| r.entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex"]
+        );
+        assert_eq!(
+            filter_and_sort_registry_entries(&registry, &installed, false, "описание")
+                .into_iter()
+                .map(|r| r.entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ru"]
+        );
     }
 }
