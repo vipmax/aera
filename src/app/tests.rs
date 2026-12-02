@@ -1847,3 +1847,97 @@ fn terminal_tab_rename_double_click_in_aera_app(cx: &mut gpui::TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn editor_empty_state_renders_when_empty_and_clears_when_file_opens(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, ComparisonTarget, PanelContent, PanelId, init};
+    use crate::files::load_clean_file_buffer;
+    use crate::icons::Icon;
+    use gpui::Modifiers;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-editor-empty-state-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file_path = dir.join("hello.rs");
+    std::fs::write(&file_path, "fn hello() {}\n").expect("write hello.rs");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Editor, cx);
+        if !app.workspace.panel(PanelId::Center).visible {
+            app.workspace.toggle(PanelId::Center);
+        }
+        app
+    });
+    cx.run_until_parked();
+
+    // Verify all empty-state variants based on repo/project/branch state.
+    app.update(cx, |app, _| {
+        assert_eq!(
+            app.empty_editor_state(),
+            (Icon::Editor, "No uncommitted changes")
+        );
+
+        app.branch_popover.comparison_target = ComparisonTarget::Branch("main".to_string());
+        assert_eq!(
+            app.empty_editor_state(),
+            (Icon::GitBranch, "No branch differences")
+        );
+        app.branch_popover.comparison_target = ComparisonTarget::WorkingTree;
+
+        app.set_repo_root(None);
+        assert_eq!(app.empty_editor_state(), (Icon::Editor, "No files open"));
+
+        let saved_project = app.project_path.take();
+        assert_eq!(app.empty_editor_state(), (Icon::Folder, "No project open"));
+        app.project_path = saved_project;
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+    });
+
+    let empty_bounds = cx
+        .debug_bounds("editor-empty-state-center")
+        .expect("empty state bounds when editor has no excerpts");
+    assert!(f32::from(empty_bounds.size.width) > 0.0);
+    assert!(f32::from(empty_bounds.size.height) > 0.0);
+
+    // Clicking empty editor body tracks this panel as last_focused_editor_panel.
+    cx.simulate_click(empty_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| {
+        app.last_focused_editor_panel == Some(PanelId::Center)
+    }));
+
+    // Opening a file into MultiBuffer clears the empty state.
+    app.update(cx, |app, cx| {
+        let (buf, ex) = load_clean_file_buffer(&file_path, "hello.rs").expect("load clean");
+        std::sync::Arc::make_mut(&mut app.multi_buffer).replace_file(
+            "hello.rs",
+            vec![buf],
+            vec![ex],
+        );
+        app.files.manually_opened.insert("hello.rs".to_string());
+        app.refresh_display_map(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    assert!(
+        cx.debug_bounds("editor-empty-state-center").is_none(),
+        "empty state must disappear once an excerpt is present"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -363,18 +363,52 @@ impl AeraApp {
                     }
                     super::EditorMode::Code => {
                         if let Some(review) = &self.review_state {
+                            let is_empty = review
+                                .view
+                                .read(cx)
+                                .display_map
+                                .multi_buffer
+                                .excerpts
+                                .is_empty();
                             panel = panel
                                 .title("Review")
                                 .hide_icon(true)
                                 .header_extra(self.render_review_header_extra(id, review, cx))
-                                .body(review.view.clone());
+                                .body(self.render_editor_body_with_empty_state(
+                                    id,
+                                    review.view.clone(),
+                                    is_empty,
+                                    Icon::Changes,
+                                    "No review changes",
+                                    cx,
+                                ));
                         } else if let Some(commit_diff) = &self.commit_diff {
+                            let is_empty = commit_diff
+                                .view
+                                .read(cx)
+                                .display_map
+                                .multi_buffer
+                                .excerpts
+                                .is_empty();
                             panel = panel
                                 .title(commit_diff.commit.short_hash.clone())
                                 .hide_icon(true)
                                 .header_extra(self.render_commit_header_extra(id, commit_diff, cx))
-                                .body(commit_diff.view.clone());
+                                .body(self.render_editor_body_with_empty_state(
+                                    id,
+                                    commit_diff.view.clone(),
+                                    is_empty,
+                                    Icon::Changes,
+                                    "No changed files in commit",
+                                    cx,
+                                ));
                         } else {
+                            let is_empty = editor_panel
+                                .read(cx)
+                                .display_map
+                                .multi_buffer
+                                .excerpts
+                                .is_empty();
                             let editor_title = if self.changes.git_files.is_empty()
                                 && !self.files.manually_opened.is_empty()
                             {
@@ -382,11 +416,19 @@ impl AeraApp {
                             } else {
                                 "Uncommitted"
                             };
+                            let (icon, msg) = self.empty_editor_state();
                             panel = panel
                                 .title(editor_title)
                                 .hide_icon(true)
                                 .header_extra(self.render_editor_header_extra(id, editor_panel, cx))
-                                .body(editor_panel.clone());
+                                .body(self.render_editor_body_with_empty_state(
+                                    id,
+                                    editor_panel.clone(),
+                                    is_empty,
+                                    icon,
+                                    msg,
+                                    cx,
+                                ));
                         }
                     }
                 }
@@ -435,6 +477,86 @@ impl AeraApp {
             }
         }
         row
+    }
+
+    pub(super) fn empty_editor_state(&self) -> (Icon, &'static str) {
+        if self.repo_root.is_none() && self.project_path.is_none() {
+            (Icon::Folder, "No project open")
+        } else if self.repo_root.is_some() {
+            match self.branch_popover.comparison_target {
+                ComparisonTarget::WorkingTree => (Icon::Editor, "No uncommitted changes"),
+                ComparisonTarget::Branch(_) => (Icon::GitBranch, "No branch differences"),
+            }
+        } else {
+            (Icon::Editor, "No files open")
+        }
+    }
+
+    fn render_editor_body_with_empty_state(
+        &self,
+        panel_id: PanelId,
+        view: Entity<MultiBufferView>,
+        is_empty: bool,
+        icon: Icon,
+        message: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .relative()
+            .size_full()
+            .child(view)
+            .when(is_empty, |d| {
+                d.child(self.render_editor_empty_state(panel_id, icon, message, cx))
+            })
+    }
+
+    fn render_editor_empty_state(
+        &self,
+        panel_id: PanelId,
+        icon: Icon,
+        message: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let selector = match panel_id {
+            PanelId::Left => "editor-empty-state-left",
+            PanelId::Center => "editor-empty-state-center",
+            PanelId::Right => "editor-empty-state-right",
+        };
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_string())
+            .absolute()
+            .inset_0()
+            .bg(theme.panel_bg())
+            .cursor(CursorStyle::Arrow)
+            .occlude()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2p5()
+            .px_4()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.last_focused_editor_panel = Some(panel_id);
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
+            .child(crate::icons::render_icon(
+                icon,
+                28.0,
+                theme.gutter_foreground.alpha(0.55),
+            ))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.gutter_foreground)
+                    .text_center()
+                    .child(message),
+            )
     }
 
     pub(super) fn open_image_viewer(
