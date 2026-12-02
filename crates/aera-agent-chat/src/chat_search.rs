@@ -26,10 +26,13 @@ pub struct ChatSearchState {
     pub input: Entity<TextInput>,
     pub results: Option<ChatSearchResults>,
     pub last_query: String,
+    pub has_cached_scan: bool,
+    pub last_is_streaming: bool,
     pub last_current_anchor: Option<(u64, usize)>,
     pub pending_reveal_match: Option<ChatSearchMatch>,
     pub pending_reveal_retries: u8,
-    pub dirty: Cell<bool>,
+    /// Earliest item index modified since the last search scan (`None` = clean).
+    pub dirty_from_idx: Cell<Option<usize>>,
 }
 
 impl ChatSearchState {
@@ -39,11 +42,22 @@ impl ChatSearchState {
             input,
             results: None,
             last_query: String::new(),
+            has_cached_scan: false,
+            last_is_streaming: false,
             last_current_anchor: None,
             pending_reveal_match: None,
             pending_reveal_retries: 0,
-            dirty: Cell::new(false),
+            dirty_from_idx: Cell::new(None),
         }
+    }
+
+    pub fn mark_dirty_from(&self, idx: usize) {
+        let next = self.dirty_from_idx.get().map_or(idx, |prev| prev.min(idx));
+        self.dirty_from_idx.set(Some(next));
+    }
+
+    pub fn clear_dirty(&self) {
+        self.dirty_from_idx.set(None);
     }
 }
 
@@ -72,12 +86,36 @@ pub(crate) fn recompute_matches(
     recompute_matches_with_cache(items, query, anchor_item_idx, false, None)
 }
 
+#[cfg(test)]
 pub(crate) fn recompute_matches_with_cache(
     items: &[ChatBlockItem],
     query: &str,
     anchor_item_idx: Option<usize>,
     is_streaming: bool,
     render_cache: Option<&ChatRenderCache>,
+) -> Option<ChatSearchResults> {
+    recompute_matches_incremental_with_cache(
+        items,
+        query,
+        anchor_item_idx,
+        is_streaming,
+        render_cache,
+        None,
+        0,
+    )
+}
+
+/// Incrementally updates search results by keeping cached matches with `item_idx < scan_from`
+/// and scanning only `scan_from..items.len()`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recompute_matches_incremental_with_cache(
+    items: &[ChatBlockItem],
+    query: &str,
+    anchor_item_idx: Option<usize>,
+    is_streaming: bool,
+    render_cache: Option<&ChatRenderCache>,
+    prev_matches: Option<&[ChatSearchMatch]>,
+    scan_from: usize,
 ) -> Option<ChatSearchResults> {
     if query.is_empty() {
         return None;
@@ -92,14 +130,26 @@ pub(crate) fn recompute_matches_with_cache(
     let text_cache = render_cache.map(|c| c.text.borrow());
     let table_cache = render_cache.map(|c| c.table.borrow());
 
-    let mut found = Vec::new();
-    for (idx, item) in items.iter().enumerate() {
+    let start_idx = scan_from.min(items.len());
+    let mut found = if let Some(prev) = prev_matches
+        && start_idx > 0
+    {
+        let keep_end = prev.partition_point(|m| m.item_idx < start_idx);
+        let mut v = Vec::with_capacity(keep_end + 8);
+        v.extend_from_slice(&prev[..keep_end]);
+        v
+    } else {
+        Vec::new()
+    };
+    for (offset, item) in items[start_idx..].iter().enumerate() {
+        let idx = start_idx + offset;
         let allow_incomplete_links = is_streaming && idx + 1 == items.len();
         match item.kind() {
             BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
                 let is_heading = item.kind() == BlockKind::Heading;
                 let markdown = item.markdown();
                 if let Some(entry) = text_cache.as_ref().and_then(|c| c.peek(item.id))
+                    && !entry.is_focused_quote
                     && entry.is_heading == is_heading
                     && entry.allow_incomplete_links == allow_incomplete_links
                     && entry.source == markdown
@@ -123,7 +173,19 @@ pub(crate) fn recompute_matches_with_cache(
                 }
             }
             BlockKind::Quote => {
-                if let Some(focused) = crate::quote::extract_focused_quote(item.raw_text()) {
+                let raw = item.raw_text();
+                if let Some(entry) = text_cache.as_ref().and_then(|c| c.peek(item.id))
+                    && entry.is_focused_quote
+                    && entry.source == raw
+                {
+                    find_case_insensitive_in_text(
+                        entry.plain.as_ref(),
+                        &query_lower,
+                        &query_chars,
+                        idx,
+                        &mut found,
+                    );
+                } else if let Some(focused) = crate::quote::extract_focused_quote(raw) {
                     find_case_insensitive_in_text(
                         &focused.context_text,
                         &query_lower,
@@ -134,6 +196,7 @@ pub(crate) fn recompute_matches_with_cache(
                 } else {
                     let markdown = item.markdown();
                     if let Some(entry) = text_cache.as_ref().and_then(|c| c.peek(item.id))
+                        && !entry.is_focused_quote
                         && !entry.is_heading
                         && !entry.allow_incomplete_links
                         && entry.source == markdown
@@ -356,6 +419,8 @@ mod tests {
                 source: items[0].markdown().to_string(),
                 is_heading: false,
                 allow_incomplete_links: false,
+                is_focused_quote: false,
+                quote_highlight: None,
                 base_color: gpui::black(),
                 bold_color: gpui::black(),
                 plain: parse_markdown_inline_plain(items[0].markdown(), false)
@@ -397,6 +462,8 @@ mod tests {
                 source: items[5].markdown().to_string(),
                 is_heading: false,
                 allow_incomplete_links: false,
+                is_focused_quote: false,
+                quote_highlight: None,
                 base_color: gpui::black(),
                 bold_color: gpui::black(),
                 plain: "STALE_WITHOUT_NEEDLE".into(),
@@ -409,6 +476,46 @@ mod tests {
             recompute_matches_with_cache(&items, "target", Some(0), true, Some(&render_cache))
                 .expect("should ignore stale allow_incomplete_links entry");
         assert_eq!(after_stale.matches.as_ref(), uncached.matches.as_ref());
+    }
+
+    #[test]
+    fn test_incremental_search_matches_full_rescan_on_tail_updates() {
+        let mk = |id, text| {
+            ChatBlockItem::text(
+                id,
+                1,
+                AuthorRole::Agent,
+                crate::model::TextKind::Paragraph,
+                text,
+                None,
+            )
+        };
+        let mut items = vec![
+            mk(1, "alpha needle one"),
+            mk(2, "no match here"),
+            mk(3, "beta needle two"),
+            mk(4, "streaming tail"),
+        ];
+        let initial = recompute_matches_with_cache(&items, "needle", Some(0), true, None)
+            .expect("initial matches");
+        assert_eq!(initial.matches.len(), 2);
+
+        // Mutate only the tail item and run incremental scan from index 3.
+        items[3] = mk(4, "streaming tail needle three");
+        let inc = recompute_matches_incremental_with_cache(
+            &items,
+            "needle",
+            None,
+            true,
+            None,
+            Some(&initial.matches),
+            3,
+        )
+        .expect("incremental matches");
+        let full =
+            recompute_matches_with_cache(&items, "needle", None, true, None).expect("full matches");
+        assert_eq!(inc.matches.as_ref(), full.matches.as_ref());
+        assert_eq!(inc.matches.len(), 3);
     }
 
     #[gpui::test]

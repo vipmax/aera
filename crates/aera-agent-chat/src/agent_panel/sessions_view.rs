@@ -23,32 +23,51 @@ impl AgentPanel {
         cx.notify();
     }
 
-    pub(super) fn cached_session_snippets(&self, query: &str, cx: &App) -> HashMap<String, String> {
+    fn contains_icase(haystack: &str, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        if haystack.is_ascii() && query_lower.is_ascii() {
+            let q = query_lower.as_bytes();
+            haystack
+                .as_bytes()
+                .windows(q.len())
+                .any(|w| w.eq_ignore_ascii_case(q))
+        } else {
+            haystack.to_lowercase().contains(query_lower)
+        }
+    }
+
+    pub(super) fn cached_session_snippets(
+        &self,
+        query: &str,
+        cx: &App,
+    ) -> Rc<HashMap<String, String>> {
         let store_ref = self.store.read(cx);
         let show_all = store_ref.show_all_projects_sessions();
         let all_saved = store_ref.saved_sessions();
         let saved_len = all_saved.len();
-        let top_id = all_saved.first().map(|s| s.id.clone());
+        let top_id = all_saved.first().map(|s| s.id.as_str());
         let top_updated = all_saved.first().map_or(0, |s| s.updated_at);
 
         if let Some(cached) = self.sessions_search_cache.borrow().as_ref()
             && cached.query == query
             && cached.show_all == show_all
             && cached.saved_len == saved_len
-            && cached.top_id == top_id
+            && cached.top_id.as_deref() == top_id
             && cached.top_updated == top_updated
         {
-            return cached.snippets.clone();
+            return Rc::clone(&cached.snippets);
         }
 
-        let snippets = store_ref.search_saved_session_snippets(query);
+        let snippets = Rc::new(store_ref.search_saved_session_snippets(query));
         *self.sessions_search_cache.borrow_mut() = Some(CachedSessionsSearch {
             query: query.to_string(),
             show_all,
             saved_len,
-            top_id,
+            top_id: top_id.map(str::to_string),
             top_updated,
-            snippets: snippets.clone(),
+            snippets: Rc::clone(&snippets),
         });
         snippets
     }
@@ -68,42 +87,24 @@ impl AgentPanel {
         let danger_hover_bg = theme.danger.opacity(0.28);
         let all_saved = store_ref.saved_sessions();
         let total_saved = all_saved.len();
-        let saved: Vec<(SavedAgentSession, Option<String>)> = if query.is_empty() {
-            all_saved.iter().cloned().map(|item| (item, None)).collect()
-        } else {
-            let snippets = snippet_matches.as_ref();
-            all_saved
-                .iter()
-                .filter_map(|item| {
-                    let display_title = crate::model::clean_saved_session_title(&item.title);
-                    let meta_match = display_title
-                        .as_deref()
-                        .is_some_and(|t| t.to_lowercase().contains(&query))
-                        || item.agent_name.to_lowercase().contains(&query)
-                        || item.profile.to_lowercase().contains(&query)
-                        || item.id.to_lowercase().contains(&query);
-                    let snippet = snippets.and_then(|map| map.get(&item.id).cloned());
-                    if meta_match || snippet.is_some() {
-                        Some((item.clone(), snippet))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
         let show_all = store_ref.show_all_projects_sessions();
-        let worktrees = store_ref.worktrees().to_vec();
-        let active_running_by_persistent: Vec<(String, usize, Arc<Image>, bool, bool)> = store_ref
-            .sessions()
+
+        let mut running_by_pid: HashMap<&str, (usize, Arc<Image>, bool, bool)> =
+            HashMap::with_capacity(store_ref.sessions().len());
+        for s in store_ref.sessions() {
+            if let Some(pid) = s.persistent_id.as_deref() {
+                let avatar = s.chat.read(cx).avatars.agent_avatar.clone();
+                let streaming = s.is_streaming(cx);
+                let connecting = s.connecting_tick(cx).is_some();
+                running_by_pid.insert(pid, (s.id, avatar, streaming, connecting));
+            }
+        }
+
+        let worktree_by_path: HashMap<&std::path::Path, &str> = store_ref
+            .worktrees()
             .iter()
-            .filter_map(|s| {
-                s.persistent_id.clone().map(|pid| {
-                    let avatar = s.chat.read(cx).avatars.agent_avatar.clone();
-                    let streaming = s.is_streaming(cx);
-                    let connecting = s.connecting_tick(cx).is_some();
-                    (pid, s.id, avatar, streaming, connecting)
-                })
-            })
+            .filter(|w| !w.is_main)
+            .map(|w| (w.path.as_path(), w.branch.as_str()))
             .collect();
 
         let mut list = div()
@@ -117,14 +118,34 @@ impl AgentPanel {
             .flex_col()
             .gap(px(4.));
 
-        let is_empty_saved = saved.is_empty();
-        for (ix, (item, snippet)) in saved.into_iter().enumerate() {
-            let running_info = active_running_by_persistent
-                .iter()
-                .find(|(pid, _, _, _, _)| pid == &item.id)
-                .map(|(_, sid, avatar, streaming, connecting)| {
-                    (*sid, avatar.clone(), *streaming, *connecting)
-                });
+        let mut rendered_count = 0usize;
+        for (ix, item) in all_saved.iter().enumerate() {
+            let display_title = crate::model::clean_saved_session_title(&item.title);
+            let snippet = if query.is_empty() {
+                None
+            } else {
+                let meta_match = display_title
+                    .as_deref()
+                    .is_some_and(|t| Self::contains_icase(t, &query))
+                    || Self::contains_icase(&item.agent_name, &query)
+                    || Self::contains_icase(&item.profile, &query)
+                    || Self::contains_icase(&item.id, &query);
+                let snip = snippet_matches
+                    .as_ref()
+                    .and_then(|map| map.get(&item.id).cloned());
+                if !meta_match && snip.is_none() {
+                    continue;
+                }
+                snip
+            };
+            rendered_count += 1;
+
+            let running_info =
+                running_by_pid
+                    .get(item.id.as_str())
+                    .map(|(sid, avatar, streaming, connecting)| {
+                        (*sid, avatar.clone(), *streaming, *connecting)
+                    });
             let running_session_id = running_info.as_ref().map(|(sid, _, _, _)| *sid);
             let short_id: String = item.id.chars().take(8).collect();
             let mut meta_line = if item.profile.is_empty() || item.profile == "Default" {
@@ -134,24 +155,17 @@ impl AgentPanel {
             };
             let mut wt_branch_label: Option<String> = None;
             if !item.cwd.is_empty() {
-                let wt_branch = worktrees
-                    .iter()
-                    .find(|w| w.path == std::path::Path::new(&item.cwd) && !w.is_main)
-                    .map(|w| w.branch.as_str())
-                    .or_else(|| {
-                        item.cwd
-                            .contains("/worktrees/")
-                            .then(|| {
-                                std::path::Path::new(&item.cwd)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                            })
-                            .flatten()
-                    });
+                let cwd_path = std::path::Path::new(&item.cwd);
+                let wt_branch = worktree_by_path.get(cwd_path).copied().or_else(|| {
+                    item.cwd
+                        .contains("/worktrees/")
+                        .then(|| cwd_path.file_name().and_then(|n| n.to_str()))
+                        .flatten()
+                });
                 if let Some(branch) = wt_branch {
                     wt_branch_label = Some(branch.to_string());
                 } else if show_all {
-                    let project = std::path::Path::new(&item.cwd)
+                    let project = cwd_path
                         .file_name()
                         .and_then(|n| n.to_str())
                         .filter(|s| !s.is_empty())
@@ -160,7 +174,7 @@ impl AgentPanel {
                 }
             }
             let time_line = format!("{short_id} · {}", format_relative_time(item.updated_at));
-            let item_for_click = item.clone();
+            let saved_id_for_click = item.id.clone();
             let id_for_delete = item.id.clone();
             let is_close_armed = running_session_id.is_some_and(|sid| {
                 self.armed_session_action == Some(ArmedSessionAction::CloseRunning(sid))
@@ -186,12 +200,21 @@ impl AgentPanel {
                     .gap(px(10.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.armed_session_action = None;
-                        let new_id = this.store.update(cx, |store, cx| {
-                            store.restore_saved_session(&item_for_click, window, cx)
-                        });
-                        this.active_session = Some(new_id);
-                        this.last_selected = Some(new_id);
-                        cx.notify();
+                        let target = this
+                            .store
+                            .read(cx)
+                            .saved_sessions()
+                            .iter()
+                            .find(|s| s.id == saved_id_for_click)
+                            .cloned();
+                        if let Some(saved_item) = target {
+                            let new_id = this.store.update(cx, |store, cx| {
+                                store.restore_saved_session(&saved_item, window, cx)
+                            });
+                            this.active_session = Some(new_id);
+                            this.last_selected = Some(new_id);
+                            cx.notify();
+                        }
                     }))
                     .when_some(running_info, |d, (sid, avatar, streaming, connecting)| {
                         d.child(Self::render_avatar_with_status(
@@ -218,12 +241,9 @@ impl AgentPanel {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
                                     .truncate()
-                                    .child(
-                                        crate::model::clean_saved_session_title(&item.title)
-                                            .unwrap_or_else(|| {
-                                                format!("{} · {short_id}", item.agent_name)
-                                            }),
-                                    ),
+                                    .child(display_title.unwrap_or_else(|| {
+                                        format!("{} · {short_id}", item.agent_name)
+                                    })),
                             )
                             .when_some(snippet, |d, snip| {
                                 d.child(
@@ -375,7 +395,7 @@ impl AgentPanel {
             );
         }
 
-        if is_empty_saved {
+        if rendered_count == 0 {
             let msg = if total_saved == 0 {
                 "No saved sessions yet"
             } else {

@@ -393,6 +393,7 @@ impl ChatView {
         {
             let cache = self.render_cache.text.borrow();
             if let Some(entry) = cache.get(item.id)
+                && !entry.is_focused_quote
                 && entry.is_heading == is_heading
                 && entry.allow_incomplete_links == allow_incomplete_links
                 && entry.base_color == base_color
@@ -425,6 +426,8 @@ impl ChatView {
                 source: markdown.to_string(),
                 is_heading,
                 allow_incomplete_links,
+                is_focused_quote: false,
+                quote_highlight: None,
                 base_color,
                 bold_color,
                 plain: plain.clone(),
@@ -452,7 +455,7 @@ impl ChatView {
             let cache = self.render_cache.code.borrow();
             if let Some(entry) = cache.get(item.id)
                 && entry.code_lang == code_blk.lang.as_ref()
-                && entry.raw_text.as_ref() == code_blk.code.as_ref()
+                && entry.raw_text.as_ref() == code_blk.code.as_str()
             {
                 return CachedCodeRender {
                     raw: entry.raw_text.clone(),
@@ -461,7 +464,7 @@ impl ChatView {
                 };
             }
         }
-        let raw: SharedString = code_blk.code.to_string().into();
+        let raw: SharedString = code_blk.code.clone().into();
         let lang: SharedString = code_blk.lang.to_uppercase().into();
         let highlights = self.render_cache.intern_highlights(highlight_code_block(
             &code_blk.code,
@@ -693,6 +696,101 @@ impl ChatView {
             .into_any_element()
     }
 
+    fn cached_focused_quote_render(
+        &self,
+        item: &ChatBlockItem,
+    ) -> Option<(CachedTextRender, Vec<Range<usize>>)> {
+        let t = &self.theme;
+        let raw = item.raw_text();
+        {
+            let cache = self.render_cache.text.borrow();
+            if let Some(entry) = cache.get(item.id)
+                && entry.is_focused_quote
+                && entry.base_color == t.muted
+                && entry.bold_color == t.fg
+                && entry.source == raw
+            {
+                let quotes = entry.quote_highlight.clone().into_iter().collect();
+                return Some((
+                    CachedTextRender {
+                        plain: entry.plain.clone(),
+                        highlights: Rc::clone(&entry.highlights),
+                        links: Rc::clone(&entry.links),
+                    },
+                    quotes,
+                ));
+            }
+        }
+        let focused = extract_focused_quote(raw)?;
+        let text: SharedString = focused.context_text.into();
+        let mut hl = Vec::new();
+        let quote_highlight = focused.highlight_range;
+        if let Some(ref r) = quote_highlight {
+            if r.start > 0 {
+                hl.push((
+                    0..r.start,
+                    HighlightStyle {
+                        color: Some(t.muted),
+                        ..Default::default()
+                    },
+                ));
+            }
+            hl.push((
+                r.clone(),
+                HighlightStyle {
+                    color: Some(t.fg),
+                    font_weight: Some(FontWeight::MEDIUM),
+                    ..Default::default()
+                },
+            ));
+            if r.end < text.len() {
+                hl.push((
+                    r.end..text.len(),
+                    HighlightStyle {
+                        color: Some(t.muted),
+                        ..Default::default()
+                    },
+                ));
+            }
+        } else if !text.is_empty() {
+            hl.push((
+                0..text.len(),
+                HighlightStyle {
+                    color: Some(t.text),
+                    ..Default::default()
+                },
+            ));
+        }
+        let highlights = self.render_cache.intern_highlights(hl);
+        let links = Rc::clone(&self.render_cache.empty_links);
+        let quotes = quote_highlight.clone().into_iter().collect();
+        let limit = self.model.items.len().saturating_add(64).max(64);
+        self.render_cache.text.borrow_mut().insert_bounded(
+            item.id,
+            CachedTextBlock {
+                source: raw.to_string(),
+                is_heading: false,
+                allow_incomplete_links: false,
+                is_focused_quote: true,
+                quote_highlight,
+                base_color: t.muted,
+                bold_color: t.fg,
+                plain: text.clone(),
+                highlights: Rc::clone(&highlights),
+                links: Rc::clone(&links),
+            },
+            limit,
+        );
+        Some((
+            CachedTextRender {
+                plain: text,
+                highlights,
+                links,
+            },
+            quotes,
+        ))
+    }
+
     fn render_quote_block(
         &self,
         idx: usize,
@@ -702,55 +800,8 @@ impl ChatView {
     ) -> AnyElement {
         let t = &self.theme;
         let (content, extra_quote_ranges) =
-            if let Some(focused) = extract_focused_quote(item.raw_text()) {
-                let text: SharedString = focused.context_text.into();
-                let mut hl = Vec::new();
-                let mut quotes = Vec::new();
-                if let Some(r) = focused.highlight_range {
-                    if r.start > 0 {
-                        hl.push((
-                            0..r.start,
-                            HighlightStyle {
-                                color: Some(t.muted),
-                                ..Default::default()
-                            },
-                        ));
-                    }
-                    hl.push((
-                        r.clone(),
-                        HighlightStyle {
-                            color: Some(t.fg),
-                            font_weight: Some(FontWeight::MEDIUM),
-                            ..Default::default()
-                        },
-                    ));
-                    if r.end < text.len() {
-                        hl.push((
-                            r.end..text.len(),
-                            HighlightStyle {
-                                color: Some(t.muted),
-                                ..Default::default()
-                            },
-                        ));
-                    }
-                    quotes.push(r);
-                } else if !text.is_empty() {
-                    hl.push((
-                        0..text.len(),
-                        HighlightStyle {
-                            color: Some(t.text),
-                            ..Default::default()
-                        },
-                    ));
-                }
-                (
-                    CachedTextRender {
-                        plain: text,
-                        highlights: self.render_cache.intern_highlights(hl),
-                        links: Rc::clone(&self.render_cache.empty_links),
-                    },
-                    quotes,
-                )
+            if let Some(cached) = self.cached_focused_quote_render(item) {
+                cached
             } else {
                 (
                     self.cached_text_render(item, false, false, t.muted, t.text),

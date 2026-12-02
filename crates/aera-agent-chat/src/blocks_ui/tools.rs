@@ -802,14 +802,8 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_tool_multibuffer(&self, item: &ChatBlockItem, cx: &mut Context<Self>) -> AnyElement {
-        let Some(tool) = item.as_tool_call() else {
-            return div().into_any_element();
-        };
-        let has_diffs = !tool.diffs.is_empty();
-        let detail = if has_diffs {
-            String::new()
-        } else if tool.badge == ToolBadge::Run && !tool.title.trim().is_empty() {
+    fn format_tool_multibuffer_detail(tool: &crate::model::ToolCallBlock) -> String {
+        if tool.badge == ToolBadge::Run && !tool.title.trim().is_empty() {
             let cmd = tool.title.trim();
             let body = tool.detail.trim();
             let prefixed_cmd = format!("$ {cmd}");
@@ -826,43 +820,47 @@ impl ChatView {
                 format!("{prefixed_cmd}\n{body}")
             }
         } else {
-            tool.detail.to_string()
-        };
-        let cache_key_len = if has_diffs {
-            tool.diffs
-                .iter()
-                .map(|d| {
-                    d.path.len() + d.old_text.as_deref().map_or(0, str::len) + d.new_text.len()
-                })
-                .sum::<usize>()
-                + 1
+            tool.detail.clone()
+        }
+    }
+
+    fn build_tool_multibuffer_map(
+        tool: &crate::model::ToolCallBlock,
+    ) -> Arc<aera_multibuffer::DisplayMap> {
+        if tool.diffs.is_empty() {
+            let file_label = extract_file_label(&tool.title, tool.badge);
+            let detail = Self::format_tool_multibuffer_detail(tool);
+            build_tool_display_map(&file_label, &detail)
         } else {
-            detail.len()
+            build_tool_diff_display_map(&tool.diffs)
+        }
+    }
+
+    fn render_tool_multibuffer(&self, item: &ChatBlockItem, cx: &mut Context<Self>) -> AnyElement {
+        let Some(tool) = item.as_tool_call() else {
+            return div().into_any_element();
         };
-        let file_label = extract_file_label(&tool.title, tool.badge);
+        let cache_key: crate::chat_view::ToolMultibufferCacheKey = (
+            tool.content_revision,
+            tool.diffs.len(),
+            tool.detail.len(),
+            tool.title.len(),
+        );
 
         let mut cache = self.render_cache.tool_multibuffers.borrow_mut();
         let (view, total_display_lines, inline_quote_lines) =
-            if let Some((cached_len, entity)) = cache.get_mut(&item.id) {
-                if *cached_len != cache_key_len {
-                    let dm = if has_diffs {
-                        build_tool_diff_display_map(&tool.diffs)
-                    } else {
-                        build_tool_display_map(&file_label, &detail)
-                    };
+            if let Some((cached_key, entity)) = cache.get_mut(&item.id) {
+                if *cached_key != cache_key {
+                    let dm = Self::build_tool_multibuffer_map(tool);
                     entity.update(cx, |v, cx| v.set_display_map(dm, cx));
-                    *cached_len = cache_key_len;
+                    *cached_key = cache_key;
                 }
                 let r = entity.read(cx);
                 let lines = r.display_map.total_display_lines();
                 let iq_lines = r.inline_quote_total_lines();
                 (entity.clone(), lines, iq_lines)
             } else {
-                let dm = if has_diffs {
-                    build_tool_diff_display_map(&tool.diffs)
-                } else {
-                    build_tool_display_map(&file_label, &detail)
-                };
+                let dm = Self::build_tool_multibuffer_map(tool);
                 let theme = self.render_cache.tool_mb_theme.clone();
                 let line_h = theme.line_height;
                 let weak_chat = cx.weak_entity();
@@ -990,7 +988,7 @@ impl ChatView {
                     .tool_multibuffer_subs
                     .borrow_mut()
                     .insert(item.id, vec![sub_ev, sub_obs]);
-                cache.insert(item.id, (cache_key_len, entity.clone()));
+                cache.insert(item.id, (cache_key, entity.clone()));
                 (entity, lines, iq_lines)
             };
 

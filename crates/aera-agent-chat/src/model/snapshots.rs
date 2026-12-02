@@ -430,11 +430,15 @@ impl ChatSessionModel {
         if summary.files.is_empty() {
             return self.remove_edited_files_for_turn(turn_id);
         }
-        if let Some(existing_idx) = self
-            .items
+        let turn_range = self.turn_slice_range(turn_id);
+        if turn_range.is_empty() {
+            return Vec::new();
+        }
+        if let Some(rel_idx) = self.items[turn_range.clone()]
             .iter()
-            .position(|b| b.turn_id == turn_id && b.kind() == BlockKind::EditedFiles)
+            .rposition(|b| b.kind() == BlockKind::EditedFiles)
         {
+            let existing_idx = turn_range.start + rel_idx;
             if let Some(existing) = self.items[existing_idx].as_edited_files_mut() {
                 if existing.is_reverted || existing == &summary {
                     return Vec::new();
@@ -445,18 +449,8 @@ impl ChatSessionModel {
             return vec![ListOp::Remeasure(existing_idx..existing_idx + 1)];
         }
 
-        let first_ix = self.items.partition_point(|b| b.turn_id < turn_id);
-        if self
-            .items
-            .get(first_ix)
-            .is_none_or(|b| b.turn_id != turn_id)
-        {
-            return Vec::new();
-        }
-        let mut end_ix = first_ix + 1;
-        while end_ix < self.items.len() && self.items[end_ix].turn_id == turn_id {
-            end_ix += 1;
-        }
+        let first_ix = turn_range.start;
+        let end_ix = turn_range.end;
         let insert_idx = if self.items[end_ix - 1].is_loading() {
             end_ix - 1
         } else {

@@ -212,6 +212,12 @@ impl ChatView {
         {
             self.scroll.restore_tail_on_inline_quote_dismiss = false;
         }
+        {
+            let mut blocks = self.selection_state.rendered_texts.borrow_mut();
+            if !blocks.is_sorted_by_key(|b| (b.idx, b.base_offset)) {
+                blocks.sort_by_key(|b| (b.idx, b.base_offset));
+            }
+        }
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
 
@@ -226,12 +232,15 @@ impl ChatView {
     }
 
     pub fn apply_ops_raw(&self, ops: Vec<ListOp>) {
-        if self.search.open && !ops.is_empty() {
-            self.search.dirty.set(true);
-        }
+        let track_search = self.search.open;
         for op in ops {
             match op {
                 ListOp::Splice { range, count } => {
+                    if track_search {
+                        // Also rescan the item immediately before a tail splice because its
+                        // `allow_incomplete_links` status may change when a new tail block arrives.
+                        self.search.mark_dirty_from(range.start.saturating_sub(1));
+                    }
                     let old_len = range.end.saturating_sub(range.start);
                     self.selection_state
                         .rendered_row_bounds
@@ -249,9 +258,15 @@ impl ChatView {
                     self.list_state.splice(range, count);
                 }
                 ListOp::Remeasure(range) => {
+                    if track_search {
+                        self.search.mark_dirty_from(range.start);
+                    }
                     self.list_state.remeasure_items(range);
                 }
                 ListOp::Reset(count) => {
+                    if track_search {
+                        self.search.mark_dirty_from(0);
+                    }
                     self.selection_state
                         .rendered_row_bounds
                         .borrow_mut()

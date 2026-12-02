@@ -63,10 +63,11 @@ impl ChatView {
         self.search.open = false;
         self.search.results = None;
         self.search.last_query.clear();
+        self.search.has_cached_scan = false;
         self.search.last_current_anchor = None;
         self.search.pending_reveal_match = None;
         self.search.pending_reveal_retries = 0;
-        self.search.dirty.set(false);
+        self.search.clear_dirty();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -119,9 +120,27 @@ impl ChatView {
     }
 
     pub(super) fn recompute_search_matches(&mut self, jump_to_nearest: bool, cx: &App) {
+        self.recompute_search_matches_from(0, jump_to_nearest, cx);
+    }
+
+    pub(super) fn recompute_search_matches_from(
+        &mut self,
+        dirty_from: usize,
+        jump_to_nearest: bool,
+        cx: &App,
+    ) {
         let query = self.search.input.read(cx).value();
-        self.search.last_query = query.to_string();
-        self.search.dirty.set(false);
+        let can_reuse_prefix = dirty_from > 0
+            && !jump_to_nearest
+            && self.search.has_cached_scan
+            && self.search.last_query == query;
+        let scan_from = if can_reuse_prefix { dirty_from } else { 0 };
+        if self.search.last_query != query {
+            self.search.last_query = query.to_string();
+        }
+        self.search.has_cached_scan = !query.is_empty();
+        self.search.last_is_streaming = self.model.is_streaming;
+        self.search.clear_dirty();
         let prev_anchor = if jump_to_nearest {
             None
         } else {
@@ -145,12 +164,17 @@ impl ChatView {
         } else {
             None
         };
-        self.search.results = recompute_matches_with_cache(
+        let prev_matches = can_reuse_prefix
+            .then(|| self.search.results.as_ref().map(|r| Arc::clone(&r.matches)))
+            .flatten();
+        self.search.results = recompute_matches_incremental_with_cache(
             &self.model.items,
             query,
             anchor_item_idx,
             self.model.is_streaming,
             Some(&self.render_cache),
+            prev_matches.as_deref(),
+            scan_from,
         );
         if jump_to_nearest && let Some(ref results) = self.search.results {
             let vp = self.list_state.viewport_bounds();

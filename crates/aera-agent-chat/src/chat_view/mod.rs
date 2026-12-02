@@ -33,7 +33,7 @@ use crate::acp_mock;
 use crate::blocks_ui::AuraState;
 use crate::chat_list::{ChatListState, chat_list};
 use crate::chat_search::{
-    ChatSearchMatch, ChatSearchResults, ChatSearchState, recompute_matches_with_cache,
+    ChatSearchMatch, ChatSearchResults, ChatSearchState, recompute_matches_incremental_with_cache,
 };
 use crate::chat_selection::SelectionMode;
 use crate::image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested};
@@ -226,6 +226,8 @@ pub(crate) struct CachedTextBlock {
     pub(crate) source: String,
     pub(crate) is_heading: bool,
     pub(crate) allow_incomplete_links: bool,
+    pub(crate) is_focused_quote: bool,
+    pub(crate) quote_highlight: Option<std::ops::Range<usize>>,
     pub(crate) base_color: Hsla,
     pub(crate) bold_color: Hsla,
     pub(crate) plain: SharedString,
@@ -459,6 +461,7 @@ pub(crate) struct ChatScrollState {
 
 pub(crate) struct ChatSelectionState {
     pub(crate) selection: Option<ChatSelection>,
+    pub(crate) resolved_index_hint: Cell<Option<(u64, usize, u64, usize)>>,
     pub(crate) mode: SelectionMode,
     pub(crate) is_selecting: bool,
     pub(crate) drag_pos: Option<Point<Pixels>>,
@@ -497,9 +500,18 @@ pub(crate) struct ChatUiOverlays {
     pub(crate) saved_config_options: BTreeMap<String, String>,
 }
 
+pub(crate) type ToolMultibufferCacheKey = (u64, usize, usize, usize);
+
 pub(crate) struct ChatRenderCache {
-    pub(crate) tool_multibuffers:
-        RefCell<BTreeMap<u64, (usize, Entity<aera_multibuffer::MultiBufferView>)>>,
+    pub(crate) tool_multibuffers: RefCell<
+        BTreeMap<
+            u64,
+            (
+                ToolMultibufferCacheKey,
+                Entity<aera_multibuffer::MultiBufferView>,
+            ),
+        >,
+    >,
     pub(crate) tool_multibuffer_subs: RefCell<BTreeMap<u64, Vec<Subscription>>>,
     pub(crate) tool_mb_theme: Arc<aera_multibuffer::MultiBufferTheme>,
     pub(crate) text: RefCell<BoundedBlockCache<CachedTextBlock>>,
@@ -1033,6 +1045,7 @@ impl ChatView {
             },
             selection_state: ChatSelectionState {
                 selection: None,
+                resolved_index_hint: Cell::new(None),
                 mode: SelectionMode::Char,
                 is_selecting: false,
                 drag_pos: None,
@@ -1156,18 +1169,29 @@ impl Render for ChatView {
         } else if let Some(focus) = self.scroll.pending_focus_handle.take() {
             window.focus(&focus, cx);
         }
-        if self.search.open && self.search.dirty.replace(false) {
-            self.recompute_search_matches(false, cx);
+        if self.search.open {
+            if self.search.last_is_streaming != self.model.is_streaming
+                && !self.model.items.is_empty()
+            {
+                self.search
+                    .mark_dirty_from(self.model.items.len().saturating_sub(1));
+            }
+            if let Some(dirty_from) = self.search.dirty_from_idx.take() {
+                self.recompute_search_matches_from(dirty_from, false, cx);
+            }
         }
         let block_count = self.model.items.len();
         let is_streaming = self.model.is_streaming;
-        let status_text = SharedString::from(self.model.status_text.clone());
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
-        let resolved_sel = self
-            .selection_state
-            .selection
-            .and_then(|sel| sel.resolve(&self.model.items));
+        let resolved_sel = self.selection_state.selection.and_then(|sel| {
+            let (resolved, hint) = sel.resolve_with_hint(
+                &self.model.items,
+                self.selection_state.resolved_index_hint.get(),
+            )?;
+            self.selection_state.resolved_index_hint.set(Some(hint));
+            Some(resolved)
+        });
         self.scroll.last_render_sticky = sticky.clone();
         self.scroll.last_render_scrolled_up = scrolled_up;
 
@@ -1237,6 +1261,7 @@ impl Render for ChatView {
             .bg(self.theme.bg)
             .text_color(self.theme.text)
             .when(self.show_titlebar, |d| {
+                let status_text = SharedString::from(self.model.status_text.clone());
                 d.child(self.render_titlebar(block_count, is_streaming, cx))
                     .child(self.render_subheader(is_streaming, status_text))
             })

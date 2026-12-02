@@ -1247,12 +1247,13 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
                     badge: ToolBadge::Edit,
                     status: ToolStatus::Completed,
                     title: "Edit src/lib.rs".into(),
-                    detail: Box::from(""),
+                    detail: String::new(),
                     diffs: vec![ToolDiff::new(
                         "src/lib.rs",
                         None,
                         "pub fn demo() {\n    let x = 1;\n}".to_string(),
                     )],
+                    content_revision: 0,
                 },
             )
             .with_group_id(1)

@@ -27,31 +27,25 @@ impl ChatSessionModel {
     }
 
     pub fn turn_has_tool_calls(&self, turn_id: i32) -> bool {
-        self.items.iter().any(|b| {
-            if b.turn_id != turn_id {
-                return false;
-            }
-            match &b.payload {
-                BlockPayload::ToolCall(tool) => tool.badge != ToolBadge::Think,
-                BlockPayload::ToolGroup { .. } => {
-                    self.collapsed_groups.get(&b.group_id).is_some_and(|kids| {
-                        kids.iter().any(|c| {
-                            c.as_tool_call()
-                                .is_some_and(|t| t.badge != ToolBadge::Think)
-                        })
+        let range = self.turn_slice_range(turn_id);
+        self.items[range].iter().any(|b| match &b.payload {
+            BlockPayload::ToolCall(tool) => tool.badge != ToolBadge::Think,
+            BlockPayload::ToolGroup { .. } => {
+                self.collapsed_groups.get(&b.group_id).is_some_and(|kids| {
+                    kids.iter().any(|c| {
+                        c.as_tool_call()
+                            .is_some_and(|t| t.badge != ToolBadge::Think)
                     })
-                }
-                _ => false,
+                })
             }
+            _ => false,
         })
     }
 
     pub fn turn_tool_diffs(&self, turn_id: i32) -> Vec<ToolDiff> {
+        let range = self.turn_slice_range(turn_id);
         let mut diffs = Vec::new();
-        for item in &self.items {
-            if item.turn_id != turn_id {
-                continue;
-            }
+        for item in &self.items[range] {
             match &item.payload {
                 BlockPayload::ToolCall(tool) => diffs.extend(tool.diffs.iter().cloned()),
                 BlockPayload::ToolGroup { .. } => {
@@ -303,34 +297,77 @@ impl ChatSessionModel {
         self.active_msg_start_idx = None;
         self.active_msg_len = 0;
         self.active_markdown_buf.clear();
+        self.active_tail_is_open_code = false;
+        self.active_code_had_trailing_nl = false;
+    }
+
+    fn trim_thought_detail_end(tool: &mut ToolCallBlock) -> bool {
+        let trimmed_len = tool.detail.trim_end().len();
+        if trimmed_len == tool.detail.len() {
+            false
+        } else {
+            tool.detail.truncate(trimmed_len);
+            tool.bump_revision();
+            true
+        }
+    }
+
+    fn find_collapsed_tool_mut<'a>(
+        collapsed_groups: &'a mut std::collections::HashMap<i32, Vec<ChatBlockItem>>,
+        hint_group_id: Option<i32>,
+        tool_id: &str,
+    ) -> Option<&'a mut ToolCallBlock> {
+        let (gid, child_ix) = hint_group_id
+            .and_then(|gid| {
+                collapsed_groups
+                    .get(&gid)?
+                    .iter()
+                    .rposition(|c| c.tool_id() == tool_id)
+                    .map(|ix| (gid, ix))
+            })
+            .or_else(|| {
+                collapsed_groups.iter().find_map(|(&gid, children)| {
+                    children
+                        .iter()
+                        .rposition(|c| c.tool_id() == tool_id)
+                        .map(|ix| (gid, ix))
+                })
+            })?;
+        collapsed_groups
+            .get_mut(&gid)?
+            .get_mut(child_ix)?
+            .as_tool_call_mut()
     }
 
     pub(super) fn finish_active_thought(&mut self, ops: &mut Vec<ListOp>) {
         let Some(thought_id) = self.active_thought_id.take() else {
             self.active_thought_msg_key = None;
             self.active_thought_buf.clear();
+            self.active_thought_title_locked = false;
+            self.active_thought_group_id = None;
             return;
         };
+        let hint_gid = self.active_thought_group_id.take();
         self.active_thought_msg_key = None;
         self.active_thought_buf.clear();
+        self.active_thought_title_locked = false;
 
         if let Some(&idx) = self.tool_index_by_id.get(&thought_id)
             && let Some(item) = self.items.get_mut(idx)
             && let Some(tool) = item.as_tool_call_mut()
         {
-            if tool.status != ToolStatus::Completed {
+            let trimmed = Self::trim_thought_detail_end(tool);
+            if tool.status != ToolStatus::Completed || trimmed {
                 tool.status = ToolStatus::Completed;
                 ops.push(ListOp::Remeasure(idx..idx + 1));
             }
             return;
         }
-        for children in self.collapsed_groups.values_mut() {
-            if let Some(item) = children.iter_mut().find(|c| c.tool_id() == thought_id)
-                && let Some(tool) = item.as_tool_call_mut()
-            {
-                tool.status = ToolStatus::Completed;
-                break;
-            }
+        if let Some(tool) =
+            Self::find_collapsed_tool_mut(&mut self.collapsed_groups, hint_gid, &thought_id)
+        {
+            Self::trim_thought_detail_end(tool);
+            tool.status = ToolStatus::Completed;
         }
     }
 
@@ -411,6 +448,8 @@ impl ChatSessionModel {
         self.active_thought_id = None;
         self.active_thought_msg_key = None;
         self.active_thought_buf.clear();
+        self.active_thought_title_locked = false;
+        self.active_thought_group_id = None;
         self.active_plan_idx = None;
         self.loading_placeholder_idx = None;
         self.clear_active_tool_group();
@@ -453,7 +492,12 @@ impl ChatSessionModel {
                     let card_idx = loading_idx - 1;
                     self.items.swap(card_idx, loading_idx);
                     self.recompute_turn_boundaries_around(card_idx..=loading_idx);
-                    self.rebuild_tool_and_group_indices();
+                    // Only `EditedFiles` moved to `loading_idx`; it has no `tool_id`, and no
+                    // indices `< card_idx` shifted.
+                    let tid = self.items[card_idx].tool_id();
+                    if !tid.is_empty() {
+                        self.tool_index_by_id.insert(tid.to_string(), card_idx);
+                    }
                     ops.push(ListOp::Remeasure(card_idx..loading_idx + 1));
                     return card_idx;
                 }
@@ -479,9 +523,14 @@ impl ChatSessionModel {
             let card_idx = self.items.len() - 1;
             item.is_first_in_turn = false;
             item.is_last_in_turn = false;
+            let tid = (!item.tool_id().is_empty()).then(|| item.tool_id().to_string());
             self.items.insert(card_idx, item);
             self.recompute_turn_boundaries_around(card_idx..=(card_idx + 1));
-            self.rebuild_tool_and_group_indices();
+            // Only the trailing `EditedFiles` card shifted from `card_idx` to `card_idx + 1`;
+            // it has no `tool_id` and no earlier tool/group indices moved.
+            if let Some(tid) = tid {
+                self.tool_index_by_id.insert(tid, card_idx);
+            }
             ops.push(ListOp::Splice {
                 range: card_idx..card_idx,
                 count: 1,
@@ -520,19 +569,27 @@ impl ChatSessionModel {
         let mut ops = Vec::new();
         let diff = ToolDiff::new(path, old_text.clone(), new_text.clone());
 
-        for (idx, item) in self.items.iter_mut().enumerate().rev() {
-            if let Some(tool) = item.as_tool_call_mut()
+        // Fast path 1: check active turn items first (typically a handful of blocks).
+        let cur_range = self.turn_slice_range(self.current_turn_id);
+        for offset in (0..cur_range.len()).rev() {
+            let idx = cur_range.start + offset;
+            if let Some(tool) = self.items[idx].as_tool_call_mut()
                 && tool.badge == ToolBadge::Edit
                 && tool.diffs.is_empty()
                 && paths_match_loose(&tool.title, path)
             {
                 self.pending_edit_snapshots.remove(tool.tool_id.as_ref());
                 tool.diffs = vec![diff];
+                tool.bump_revision();
                 ops.push(ListOp::Remeasure(idx..idx + 1));
                 return ops;
             }
         }
-        for children in self.collapsed_groups.values_mut() {
+
+        // Fast path 2: check active collapsed group before scanning older history.
+        if let Some(gid) = self.active_group_id
+            && let Some(children) = self.collapsed_groups.get_mut(&gid)
+        {
             for item in children.iter_mut().rev() {
                 if let Some(tool) = item.as_tool_call_mut()
                     && tool.badge == ToolBadge::Edit
@@ -541,6 +598,38 @@ impl ChatSessionModel {
                 {
                     self.pending_edit_snapshots.remove(tool.tool_id.as_ref());
                     tool.diffs = vec![diff];
+                    tool.bump_revision();
+                    return ops;
+                }
+            }
+        }
+
+        for idx in (0..cur_range.start).rev() {
+            if let Some(tool) = self.items[idx].as_tool_call_mut()
+                && tool.badge == ToolBadge::Edit
+                && tool.diffs.is_empty()
+                && paths_match_loose(&tool.title, path)
+            {
+                self.pending_edit_snapshots.remove(tool.tool_id.as_ref());
+                tool.diffs = vec![diff];
+                tool.bump_revision();
+                ops.push(ListOp::Remeasure(idx..idx + 1));
+                return ops;
+            }
+        }
+        for (&gid, children) in &mut self.collapsed_groups {
+            if self.active_group_id == Some(gid) {
+                continue;
+            }
+            for item in children.iter_mut().rev() {
+                if let Some(tool) = item.as_tool_call_mut()
+                    && tool.badge == ToolBadge::Edit
+                    && tool.diffs.is_empty()
+                    && paths_match_loose(&tool.title, path)
+                {
+                    self.pending_edit_snapshots.remove(tool.tool_id.as_ref());
+                    tool.diffs = vec![diff];
+                    tool.bump_revision();
                     return ops;
                 }
             }
@@ -671,35 +760,47 @@ impl ChatSessionModel {
                     self.active_thought_msg_key = next_msg_key;
                 }
 
-                push_text_from_block(&chunk.content, &mut self.active_thought_buf);
-                if self.active_thought_id.is_none() && self.active_thought_buf.trim().is_empty() {
-                    return ops;
-                }
-
-                let title = thought_title_from_buf(&self.active_thought_buf).into_boxed_str();
-                let detail = self.active_thought_buf.trim().to_string().into_boxed_str();
-
                 if let Some(thought_id) = self.active_thought_id.clone() {
+                    let mut append_chunk = |tool: &mut ToolCallBlock| {
+                        let prev_len = tool.detail.len();
+                        push_text_from_block(&chunk.content, &mut tool.detail);
+                        if tool.detail.len() == prev_len {
+                            return false;
+                        }
+                        if !self.active_thought_title_locked {
+                            let (title, locked) = thought_title_from_prefix(&tool.detail);
+                            tool.title = title.into_boxed_str();
+                            self.active_thought_title_locked = locked;
+                        }
+                        tool.bump_revision();
+                        true
+                    };
+
                     if let Some(&idx) = self.tool_index_by_id.get(&thought_id)
                         && let Some(item) = self.items.get_mut(idx)
                         && let Some(tool) = item.as_tool_call_mut()
                     {
-                        tool.title = title;
-                        tool.detail = detail;
-                        ops.push(ListOp::Remeasure(idx..idx + 1));
-                    } else {
-                        for children in self.collapsed_groups.values_mut() {
-                            if let Some(item) =
-                                children.iter_mut().find(|c| c.tool_id() == thought_id)
-                                && let Some(tool) = item.as_tool_call_mut()
-                            {
-                                tool.title = title;
-                                tool.detail = detail;
-                                break;
-                            }
+                        if append_chunk(tool) {
+                            ops.push(ListOp::Remeasure(idx..idx + 1));
                         }
+                    } else if let Some(tool) = Self::find_collapsed_tool_mut(
+                        &mut self.collapsed_groups,
+                        self.active_thought_group_id,
+                        &thought_id,
+                    ) {
+                        append_chunk(tool);
                     }
                 } else {
+                    push_text_from_block(&chunk.content, &mut self.active_thought_buf);
+                    let trimmed_start = self.active_thought_buf.trim_start();
+                    if trimmed_start.is_empty() {
+                        return ops;
+                    }
+                    let detail = trimmed_start.to_string();
+                    self.active_thought_buf.clear();
+                    let (title, locked) = thought_title_from_prefix(&detail);
+                    self.active_thought_title_locked = locked;
+
                     self.next_thought_seq += 1;
                     let thought_id = format!("__aera_thought_{}", self.next_thought_seq);
                     let id = self.alloc_id();
@@ -710,12 +811,14 @@ impl ChatSessionModel {
                             tool_id: thought_id.clone().into_boxed_str(),
                             badge: ToolBadge::Think,
                             status: ToolStatus::InProgress,
-                            title,
+                            title: title.into_boxed_str(),
                             detail,
                             diffs: Vec::new(),
+                            content_revision: 0,
                         },
                     );
                     self.push_item_into_active_tool_group("think", new_item, &mut ops);
+                    self.active_thought_group_id = self.active_group_id;
                     self.active_thought_id = Some(thought_id);
                 }
             }
@@ -739,11 +842,58 @@ impl ChatSessionModel {
                     self.active_msg_key = Some(msg_key);
                 }
 
+                let prev_buf_len = self.active_markdown_buf.len();
                 push_text_from_block(&chunk.content, &mut self.active_markdown_buf);
+                let added = &self.active_markdown_buf[prev_buf_len..];
+                if added.is_empty() {
+                    return ops;
+                }
+
+                // Fast path: while streaming inside an unclosed ``` fenced code block, append
+                // directly into the tail `CodeBlock` in O(chunk_len) instead of re-parsing the
+                // entire code block on every token.
+                if self.active_tail_is_open_code
+                    && !added.contains('\r')
+                    && !self.active_markdown_buf[..prev_buf_len].ends_with('\r')
+                    && let Some(base_idx) = self.active_msg_start_idx
+                    && self.active_msg_len > 0
+                {
+                    let last_idx = base_idx + self.active_msg_len - 1;
+                    let check_from = self.active_markdown_buf[..prev_buf_len]
+                        .rfind('\n')
+                        .map_or(0, |i| i + 1);
+                    let closes_fence = self.active_markdown_buf[check_from..]
+                        .split('\n')
+                        .any(|line| line.trim().starts_with("```"));
+                    if !closes_fence
+                        && let Some(code_blk) = self
+                            .items
+                            .get_mut(last_idx)
+                            .and_then(ChatBlockItem::as_code_mut)
+                    {
+                        if self.active_code_had_trailing_nl {
+                            code_blk.code.push('\n');
+                        }
+                        code_blk.code.push_str(added);
+                        if code_blk.code.ends_with('\n') {
+                            code_blk.code.pop();
+                            self.active_code_had_trailing_nl = true;
+                        } else {
+                            self.active_code_had_trailing_nl = false;
+                        }
+                        ops.push(ListOp::Remeasure(last_idx..last_idx + 1));
+                        return ops;
+                    }
+                }
+
                 let tracked = split_markdown_blocks_tracked(&self.active_markdown_buf);
                 if tracked.is_empty() {
                     return ops;
                 }
+                let last_block_start = tracked.last().map_or(0, |t| t.start_byte);
+                let last_is_code = tracked
+                    .last()
+                    .is_some_and(|t| t.block.kind == ParsedBlockKind::Code);
 
                 let mut start_idx = self.active_msg_start_idx;
                 let prev_len = self.active_msg_len;
@@ -825,6 +975,15 @@ impl ChatSessionModel {
                     parsed_len -= freeze_advance;
                 }
 
+                let tail_start = last_block_start.saturating_sub(drain_bytes);
+                let (open_code, had_trailing_nl) =
+                    if last_is_code && tail_start < self.active_markdown_buf.len() {
+                        detect_open_code_fence_tail(&self.active_markdown_buf[tail_start..])
+                    } else {
+                        (false, false)
+                    };
+                self.active_tail_is_open_code = open_code;
+                self.active_code_had_trailing_nl = had_trailing_nl;
                 self.active_msg_start_idx = start_idx;
                 self.active_msg_len = parsed_len;
             }
@@ -892,8 +1051,9 @@ impl ChatSessionModel {
                         badge,
                         status,
                         title: resolved_title.into_boxed_str(),
-                        detail: detail.into_boxed_str(),
+                        detail,
                         diffs: tool_diffs,
+                        content_revision: 0,
                     },
                 );
 
@@ -1064,7 +1224,7 @@ fn make_text_block_with_id(
 fn item_matches_parsed_block(existing: &ChatBlockItem, block: &ParsedBlock) -> bool {
     match (&existing.payload, &block.kind) {
         (BlockPayload::Code(code), ParsedBlockKind::Code) => {
-            code.lang.as_ref() == block.code_lang && code.code.as_ref() == block.raw_text
+            code.lang.as_ref() == block.code_lang && code.code == block.raw_text
         }
         (
             BlockPayload::Text {
@@ -1131,21 +1291,49 @@ fn item_matches_parsed_block(existing: &ChatBlockItem, block: &ParsedBlock) -> b
     }
 }
 
-fn thought_title_from_buf(buf: &str) -> String {
-    let trimmed = buf.trim();
-    let first_line = trimmed
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    if first_line.is_empty() {
-        return "Thought Process".to_string();
+/// Extracts the thought title from the first non-empty line only and reports whether
+/// that line is already newline-terminated (so subsequent chunks cannot change the title).
+fn thought_title_from_prefix(buf: &str) -> (String, bool) {
+    let trimmed_start = buf.trim_start();
+    if trimmed_start.is_empty() {
+        return ("Thought Process".to_string(), false);
     }
-    first_line
+    let (raw_line, has_newline) = match trimmed_start.find('\n') {
+        Some(nl) => (&trimmed_start[..nl], true),
+        None => (trimmed_start, false),
+    };
+    let first_line = raw_line.trim();
+    if first_line.is_empty() {
+        return ("Thought Process".to_string(), false);
+    }
+    let title = first_line
         .strip_prefix("**")
         .and_then(|s| s.strip_suffix("**"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(first_line)
-        .to_string()
+        .to_string();
+    (title, has_newline)
+}
+
+/// Returns `(is_open_code_fence, had_trailing_nl)` for a tail markdown slice whose last
+/// parsed block is a `Code` block.
+fn detect_open_code_fence_tail(tail: &str) -> (bool, bool) {
+    let Some(first_nl) = tail.find('\n') else {
+        return (false, false);
+    };
+    let opening = tail[..first_nl].trim();
+    if !opening.starts_with("```") {
+        return (false, false);
+    }
+    if tail.contains('\r') {
+        return (false, false);
+    }
+    let body = &tail[first_nl + 1..];
+    let closed = body.split('\n').any(|l| l.trim().starts_with("```"));
+    if closed {
+        (false, false)
+    } else {
+        (true, body.ends_with('\n'))
+    }
 }

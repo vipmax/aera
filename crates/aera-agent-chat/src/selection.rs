@@ -395,14 +395,54 @@ impl ChatSelection {
         }
     }
 
-    pub fn resolve(&self, items: &[ChatBlockItem]) -> Option<ResolvedSelection> {
-        let (start_ix, end_ix, start, end) = self.ordered(items)?;
-        Some(ResolvedSelection {
-            start_ix,
-            end_ix,
-            start_offset: start.offset,
-            end_offset: end.offset,
-        })
+    /// Resolves selection indices in O(1) when the cached `(anchor_id, anchor_ix, focus_id, focus_ix)`
+    /// hint still matches `items`, falling back to a reverse scan from the visible tail.
+    pub fn resolve_with_hint(
+        &self,
+        items: &[ChatBlockItem],
+        hint: Option<(u64, usize, u64, usize)>,
+    ) -> Option<(ResolvedSelection, (u64, usize, u64, usize))> {
+        let mut a_ix = hint.and_then(|(aid, aix, _, _)| {
+            (aid == self.anchor.item_id
+                && items.get(aix).is_some_and(|b| b.id == self.anchor.item_id))
+            .then_some(aix)
+        });
+        let mut f_ix = hint.and_then(|(_, _, fid, fix)| {
+            (fid == self.focus.item_id
+                && items.get(fix).is_some_and(|b| b.id == self.focus.item_id))
+            .then_some(fix)
+        });
+        if a_ix.is_none() || f_ix.is_none() {
+            for (ix, item) in items.iter().enumerate().rev() {
+                if a_ix.is_none() && item.id == self.anchor.item_id {
+                    a_ix = Some(ix);
+                }
+                if f_ix.is_none() && item.id == self.focus.item_id {
+                    f_ix = Some(ix);
+                }
+                if a_ix.is_some() && f_ix.is_some() {
+                    break;
+                }
+            }
+        }
+        let (a_ix, f_ix) = (a_ix?, f_ix?);
+        let next_hint = (self.anchor.item_id, a_ix, self.focus.item_id, f_ix);
+        let resolved = if (a_ix, self.anchor.offset) <= (f_ix, self.focus.offset) {
+            ResolvedSelection {
+                start_ix: a_ix,
+                end_ix: f_ix,
+                start_offset: self.anchor.offset,
+                end_offset: self.focus.offset,
+            }
+        } else {
+            ResolvedSelection {
+                start_ix: f_ix,
+                end_ix: a_ix,
+                start_offset: self.focus.offset,
+                end_offset: self.anchor.offset,
+            }
+        };
+        Some((resolved, next_hint))
     }
 
     pub fn extract_text(&self, items: &[ChatBlockItem]) -> String {
@@ -434,12 +474,11 @@ impl ChatSelection {
 
 pub use aera_text::{clamp_char_boundary, word_range_at};
 
-/// Strict hit-test for double/triple clicks: only matches when `pos` lands
-/// directly on a text block's rendered text, never falling back to a neighboring block.
-pub fn hit_test_direct(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Option<TextAnchor> {
-    let mut sorted: Vec<&RenderedTextBlock> = blocks.iter().collect();
-    sorted.sort_by_key(|b| (b.idx, b.base_offset));
-    for blk in &sorted {
+fn hit_test_direct_ordered<'a>(
+    blocks: impl Iterator<Item = &'a RenderedTextBlock>,
+    pos: Point<Pixels>,
+) -> Option<TextAnchor> {
+    for blk in blocks {
         if blk.bounds.contains(&pos)
             && let Ok(idx) = blk.layout.index_for_position(pos)
         {
@@ -450,6 +489,17 @@ pub fn hit_test_direct(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
         }
     }
     None
+}
+
+/// Strict hit-test for double/triple clicks: only matches when `pos` lands
+/// directly on a text block's rendered text, never falling back to a neighboring block.
+pub fn hit_test_direct(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Option<TextAnchor> {
+    if blocks.is_sorted_by_key(|b| (b.idx, b.base_offset)) {
+        return hit_test_direct_ordered(blocks.iter(), pos);
+    }
+    let mut sorted: Vec<&RenderedTextBlock> = blocks.iter().collect();
+    sorted.sort_by_key(|b| (b.idx, b.base_offset));
+    hit_test_direct_ordered(sorted.into_iter(), pos)
 }
 
 pub fn hit_test_link(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Option<String> {
@@ -478,15 +528,12 @@ fn horizontal_distance(bounds: Bounds<Pixels>, x: Pixels) -> Pixels {
     }
 }
 
-pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Option<TextAnchor> {
-    if blocks.is_empty() {
-        return None;
-    }
-    let mut sorted: Vec<&RenderedTextBlock> = blocks.iter().collect();
-    sorted.sort_by_key(|b| (b.idx, b.base_offset));
-
+fn hit_test_blocks_ordered<'a>(
+    blocks: impl DoubleEndedIterator<Item = &'a RenderedTextBlock> + Clone,
+    pos: Point<Pixels>,
+) -> Option<TextAnchor> {
     // Exact 2D containment (handles multi-column table cells sharing a Y band)
-    for blk in &sorted {
+    for blk in blocks.clone() {
         if blk.bounds.contains(&pos) {
             let idx = match blk.layout.index_for_position(pos) {
                 Ok(i) | Err(i) => i,
@@ -500,7 +547,7 @@ pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
 
     // Vertical band overlap: pick the cell/block closest in X (identical to first match for 1D blocks)
     let mut y_match: Option<(&RenderedTextBlock, Pixels)> = None;
-    for &blk in &sorted {
+    for blk in blocks.clone() {
         if pos.y >= blk.bounds.top() && pos.y <= blk.bounds.bottom() {
             let dx = horizontal_distance(blk.bounds, pos.x);
             if y_match.is_none_or(|(_, best_dx)| dx < best_dx) {
@@ -519,10 +566,10 @@ pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
     }
 
     // Above first visible text block -> start of first block; in gap -> start of next block (closest column in X)
-    if let Some(&first_after) = sorted.iter().find(|blk| pos.y < blk.bounds.top()) {
+    if let Some(first_after) = blocks.clone().find(|blk| pos.y < blk.bounds.top()) {
         let mut best = first_after;
         let mut best_dx = horizontal_distance(first_after.bounds, pos.x);
-        for &blk in &sorted {
+        for blk in blocks.clone() {
             if blk.item_id == first_after.item_id
                 && pos.y < blk.bounds.top()
                 && blk.bounds.top() < first_after.bounds.bottom()
@@ -541,11 +588,23 @@ pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Opti
     }
 
     // Below last visible text block -> end of last block
-    let last = sorted.last()?;
+    let last = blocks.last()?;
     Some(TextAnchor {
         item_id: last.item_id,
         offset: last.base_offset + last.plain.len(),
     })
+}
+
+pub fn hit_test_blocks(blocks: &[RenderedTextBlock], pos: Point<Pixels>) -> Option<TextAnchor> {
+    if blocks.is_empty() {
+        return None;
+    }
+    if blocks.is_sorted_by_key(|b| (b.idx, b.base_offset)) {
+        return hit_test_blocks_ordered(blocks.iter(), pos);
+    }
+    let mut sorted: Vec<&RenderedTextBlock> = blocks.iter().collect();
+    sorted.sort_by_key(|b| (b.idx, b.base_offset));
+    hit_test_blocks_ordered(sorted.iter().copied(), pos)
 }
 
 #[cfg(test)]
@@ -637,5 +696,79 @@ mod tests {
             },
         };
         assert_eq!(sel.extract_text(&[item]), "Alpha\t# 1");
+    }
+
+    #[test]
+    fn resolve_with_hint_uses_cached_indices_and_recovers_after_splice() {
+        let mut items = vec![
+            ChatBlockItem::text(
+                10,
+                1,
+                crate::model::AuthorRole::User,
+                crate::model::TextKind::Paragraph,
+                "aaa",
+                None,
+            ),
+            ChatBlockItem::text(
+                20,
+                1,
+                crate::model::AuthorRole::Agent,
+                crate::model::TextKind::Paragraph,
+                "bbb",
+                None,
+            ),
+            ChatBlockItem::text(
+                30,
+                2,
+                crate::model::AuthorRole::Agent,
+                crate::model::TextKind::Paragraph,
+                "ccc",
+                None,
+            ),
+        ];
+        let sel = ChatSelection {
+            anchor: TextAnchor {
+                item_id: 30,
+                offset: 2,
+            },
+            focus: TextAnchor {
+                item_id: 20,
+                offset: 1,
+            },
+        };
+        let (r1, hint1) = sel.resolve_with_hint(&items, None).expect("resolve");
+        assert_eq!(
+            (r1.start_ix, r1.end_ix, r1.start_offset, r1.end_offset),
+            (1, 2, 1, 2)
+        );
+        assert_eq!(hint1, (30, 2, 20, 1));
+
+        // Reuse hint directly.
+        let (r2, hint2) = sel
+            .resolve_with_hint(&items, Some(hint1))
+            .expect("cached resolve");
+        assert_eq!((r2.start_ix, r2.end_ix), (1, 2));
+        assert_eq!(hint2, hint1);
+
+        // Insert a new item before index 1 so cached indices become stale.
+        items.insert(
+            0,
+            ChatBlockItem::text(
+                5,
+                0,
+                crate::model::AuthorRole::User,
+                crate::model::TextKind::Paragraph,
+                "zzz",
+                None,
+            ),
+        );
+        let (r3, hint3) = sel
+            .resolve_with_hint(&items, Some(hint2))
+            .expect("recovered resolve");
+        assert_eq!(
+            (r3.start_ix, r3.end_ix, r3.start_offset, r3.end_offset),
+            (2, 3, 1, 2)
+        );
+        assert_eq!(hint3, (30, 3, 20, 2));
     }
 }

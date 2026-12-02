@@ -140,7 +140,7 @@ struct CachedSessionsSearch {
     saved_len: usize,
     top_id: Option<String>,
     top_updated: i64,
-    snippets: HashMap<String, String>,
+    snippets: Rc<HashMap<String, String>>,
 }
 
 /// Per-panel view that switches between the "Choose an Agent" picker and

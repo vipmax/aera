@@ -202,7 +202,7 @@ impl ToolDiff {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeBlock {
-    pub code: Box<str>,
+    pub code: String,
     #[serde(default, skip_serializing_if = "str::is_empty")]
     pub lang: Box<str>,
 }
@@ -216,9 +216,18 @@ pub struct ToolCallBlock {
     #[serde(default, skip_serializing_if = "str::is_empty")]
     pub title: Box<str>,
     #[serde(default, skip_serializing_if = "str::is_empty")]
-    pub detail: Box<str>,
+    pub detail: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diffs: Vec<ToolDiff>,
+    #[serde(skip)]
+    pub content_revision: u64,
+}
+
+impl ToolCallBlock {
+    #[inline]
+    pub fn bump_revision(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,7 +344,7 @@ impl ChatBlockItem {
             turn_id,
             author,
             BlockPayload::Code(Box::new(CodeBlock {
-                code: code.into(),
+                code: code.into().into_string(),
                 lang: lang.into(),
             })),
         )
@@ -494,6 +503,14 @@ impl ChatBlockItem {
     #[must_use]
     pub fn as_code(&self) -> Option<&CodeBlock> {
         match &self.payload {
+            BlockPayload::Code(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_code_mut(&mut self) -> Option<&mut CodeBlock> {
+        match &mut self.payload {
             BlockPayload::Code(code) => Some(code),
             _ => None,
         }
@@ -821,10 +838,14 @@ pub struct ChatSessionModel {
     active_msg_start_idx: Option<usize>,
     active_msg_len: usize,
     active_markdown_buf: String,
+    active_tail_is_open_code: bool,
+    active_code_had_trailing_nl: bool,
     next_thought_seq: u64,
     active_thought_id: Option<String>,
     active_thought_msg_key: Option<String>,
     active_thought_buf: String,
+    active_thought_title_locked: bool,
+    active_thought_group_id: Option<i32>,
     active_plan_idx: Option<usize>,
     loading_placeholder_idx: Option<usize>,
 
@@ -862,10 +883,14 @@ impl Default for ChatSessionModel {
             active_msg_start_idx: None,
             active_msg_len: 0,
             active_markdown_buf: String::new(),
+            active_tail_is_open_code: false,
+            active_code_had_trailing_nl: false,
             next_thought_seq: 0,
             active_thought_id: None,
             active_thought_msg_key: None,
             active_thought_buf: String::new(),
+            active_thought_title_locked: false,
+            active_thought_group_id: None,
             active_plan_idx: None,
             loading_placeholder_idx: None,
             next_group_id: 1,
@@ -939,6 +964,14 @@ impl ChatSessionModel {
         }
         opt.current_value = value;
         true
+    }
+
+    /// O(log N) slice range of items belonging to `turn_id` (since `items` are monotonic by `turn_id`).
+    #[must_use]
+    pub fn turn_slice_range(&self, turn_id: i32) -> std::ops::Range<usize> {
+        let start = self.items.partition_point(|b| b.turn_id < turn_id);
+        let end = self.items[start..].partition_point(|b| b.turn_id == turn_id) + start;
+        start..end
     }
 
     /// O(1) count of non-loading items in `self.items`.

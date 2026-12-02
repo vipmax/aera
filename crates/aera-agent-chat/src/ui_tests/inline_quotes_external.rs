@@ -29,12 +29,13 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
                     badge: ToolBadge::Edit,
                     status: ToolStatus::Completed,
                     title: "Edit src/demo.rs".into(),
-                    detail: Box::from(""),
+                    detail: String::new(),
                     diffs: vec![ToolDiff::new(
                         "src/demo.rs",
                         Some("fn demo() {\n    let a = 1;\n    let b = 2;\n}".to_string()),
                         "fn demo() {\n    let a = 10;\n    let b = 20;\n}".to_string(),
                     )],
+                    content_revision: 0,
                 },
             )
             .with_turn_bounds(true, true)
@@ -186,12 +187,13 @@ fn test_multibuffer_inline_quote_escape_dismisses_and_restores_focus(cx: &mut Te
                     badge: ToolBadge::Edit,
                     status: ToolStatus::Completed,
                     title: "Edit src/lib.rs".into(),
-                    detail: Box::from(""),
+                    detail: String::new(),
                     diffs: vec![ToolDiff::new(
                         "src/lib.rs",
                         None,
                         "pub fn hello() {\n    println!(\"hi\");\n}".to_string(),
                     )],
+                    content_revision: 0,
                 },
             )
             .with_turn_bounds(true, true)

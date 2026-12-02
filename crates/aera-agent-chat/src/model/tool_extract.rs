@@ -50,6 +50,7 @@ pub(super) fn apply_snapshot_diff(
         old_text,
         new_text,
     )];
+    tool.bump_revision();
     true
 }
 
@@ -91,8 +92,9 @@ pub(super) fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCal
         tool.diffs = updated_diffs;
     }
     if !updated_detail.is_empty() {
-        tool.detail = updated_detail.into_boxed_str();
+        tool.detail = updated_detail;
     }
+    tool.bump_revision();
 }
 
 pub(super) fn sanitize_server_title(raw: &str) -> Option<&str> {

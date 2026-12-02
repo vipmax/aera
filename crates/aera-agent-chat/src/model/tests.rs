@@ -305,7 +305,7 @@ fn thought_chunks_group_inside_worked_and_stream_across_expand_collapse() {
     assert_eq!(think.badge, ToolBadge::Think);
     assert_eq!(think.title.as_ref(), "Inspecting");
     assert_eq!(
-        think.detail.as_ref(),
+        think.detail.as_str(),
         "**Inspecting**\nChecking src/model.rs next."
     );
     assert_eq!(think.status, ToolStatus::InProgress);
@@ -942,4 +942,218 @@ fn streaming_thematic_break_rollback_merges_cleanly_without_stale_blocks() {
         .map(ChatBlockItem::raw_text)
         .collect();
     assert_eq!(agent_texts, vec!["Intro", "foo ---x"]);
+}
+
+#[test]
+fn open_code_fence_fast_path_matches_full_markdown_parse() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let sid = SessionId::new("s-code-fast");
+    let chunks = [
+        "Intro paragraph.\n\n```ru",
+        "st\n",
+        "fn main() {",
+        "\n",
+        "\n",
+        "    println!(\"hi\");",
+        "\n",
+        "}\n",
+        "```\n\nAfter code.",
+    ];
+
+    let mut model = ChatSessionModel::default();
+    let mut full_md = String::new();
+    for (i, ch) in chunks.iter().enumerate() {
+        full_md.push_str(ch);
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(
+                ContentChunk::new(ContentBlock::Text(TextContent::new(*ch))).message_id("m-code"),
+            ),
+        ));
+        let expected = crate::markdown::split_markdown_blocks(&full_md);
+        assert_eq!(
+            model.items.len(),
+            expected.len(),
+            "block count mismatch after chunk {i} ({ch:?})"
+        );
+        for (item, exp) in model.items.iter().zip(expected.iter()) {
+            assert_eq!(
+                item.raw_text(),
+                exp.raw_text.as_str(),
+                "raw_text mismatch after chunk {i} ({ch:?})"
+            );
+            if let Some(code) = item.as_code() {
+                assert_eq!(code.lang.as_ref(), exp.code_lang.as_str());
+            }
+        }
+    }
+}
+
+#[test]
+fn open_code_fence_multiline_initial_chunk_enables_fast_path() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let sid = SessionId::new("s-code-multi");
+    let chunks = [
+        "```rust\nfn main() {\n    let x = 1;\n",
+        "    let y = 2;\n",
+        "\n",
+        "    println!(\"{x} {y}\");\n",
+        "}\n```\n\nDone.",
+    ];
+
+    let mut model = ChatSessionModel::default();
+    let mut full_md = String::new();
+    for (i, ch) in chunks.iter().enumerate() {
+        full_md.push_str(ch);
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(
+                ContentChunk::new(ContentBlock::Text(TextContent::new(*ch)))
+                    .message_id("m-code-multi"),
+            ),
+        ));
+        if i == 0 || i == 1 {
+            assert!(
+                model.active_tail_is_open_code,
+                "multiline initial fence chunk should activate fast path at chunk {i}"
+            );
+        }
+        let expected = crate::markdown::split_markdown_blocks(&full_md);
+        assert_eq!(model.items.len(), expected.len());
+        for (item, exp) in model.items.iter().zip(expected.iter()) {
+            assert_eq!(
+                item.raw_text(),
+                exp.raw_text.as_str(),
+                "mismatch at chunk {i}"
+            );
+        }
+    }
+    assert!(!model.active_tail_is_open_code);
+}
+
+#[test]
+fn thought_chunks_lock_title_append_in_place_and_trim_on_finish() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let sid = SessionId::new("s-thought-fast");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("explain");
+
+    for part in [
+        "  \n",
+        "**Plan",
+        "ning**\n",
+        "Step 1: read code.\n",
+        "Step 2: optimize.   ",
+    ] {
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentThoughtChunk(
+                ContentChunk::new(ContentBlock::Text(TextContent::new(part))).message_id("th-opt"),
+            ),
+        ));
+    }
+
+    // Expand group and check in-progress state before finish.
+    let group_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("thought group");
+    model.toggle_expanded(group_idx);
+    let think_idx = group_idx + 1;
+    let rev_before_finish = model.items[think_idx]
+        .as_tool_call()
+        .expect("think")
+        .content_revision;
+    assert!(rev_before_finish > 0);
+    assert_eq!(
+        model.items[think_idx]
+            .as_tool_call()
+            .expect("think")
+            .title
+            .as_ref(),
+        "Planning"
+    );
+
+    model.finish_acp_turn("Ready");
+    let think = model.items[think_idx].as_tool_call().expect("think");
+    assert_eq!(think.status, ToolStatus::Completed);
+    assert_eq!(
+        think.detail.as_str(),
+        "**Planning**\nStep 1: read code.\nStep 2: optimize."
+    );
+}
+
+#[test]
+fn push_block_before_edited_files_keeps_tool_index_valid() {
+    use crate::turn_diff::{EditedFileItem, EditedFilesSummary};
+    use agent_client_protocol::v1::schema::{
+        SessionId, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    };
+
+    let sid = SessionId::new("s-ef-idx");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("edit and run");
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("t-1", "Edit a.rs")
+                .kind(ToolKind::Edit)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+    let turn_id = model.items.last().expect("agent item").turn_id;
+    let group_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("tool group");
+    model.toggle_expanded(group_idx);
+
+    let summary = EditedFilesSummary {
+        files: vec![EditedFileItem {
+            path: "a.rs".to_string(),
+            additions: 2,
+            deletions: 1,
+        }],
+        can_revert: true,
+        ..Default::default()
+    };
+    let _ = model.upsert_edited_files_for_turn(turn_id, summary);
+    assert_eq!(
+        model.items.last().expect("tail").kind(),
+        BlockKind::EditedFiles
+    );
+
+    // Push a second tool call into the expanded group while EditedFiles is pinned at tail.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("t-2", "cargo test")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::InProgress),
+        ),
+    ));
+    assert_eq!(
+        model.items.last().expect("tail").kind(),
+        BlockKind::EditedFiles
+    );
+
+    // Updating t-2 must find it via `tool_index_by_id` without a full rebuild.
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "t-2",
+            ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+        )),
+    ));
+    let t2 = model
+        .items
+        .iter()
+        .find_map(|b| b.as_tool_call().filter(|t| t.tool_id.as_ref() == "t-2"))
+        .expect("t-2 item");
+    assert_eq!(t2.status, ToolStatus::Completed);
 }
