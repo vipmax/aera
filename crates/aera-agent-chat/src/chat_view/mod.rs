@@ -181,6 +181,21 @@ impl EventEmitter<OpenFileRequested> for ChatView {}
 
 impl EventEmitter<OpenImageViewerRequested> for ChatView {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentAttentionReason {
+    TurnFinished,
+    TurnFailed,
+    PermissionRequested,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentAttentionRequested {
+    pub reason: AgentAttentionReason,
+    pub sound_enabled: bool,
+}
+
+impl EventEmitter<AgentAttentionRequested> for ChatView {}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CheckpointMenuState {
     pub turn_id: i32,
@@ -598,6 +613,7 @@ pub struct ChatView {
     pub search: ChatSearchState,
     pub theme: ChatTheme,
     pub layout_widths: ChatLayoutWidths,
+    pub notifications_enabled: bool,
     show_titlebar: bool,
     pub(crate) scroll: ChatScrollState,
     pub(crate) selection_state: ChatSelectionState,
@@ -644,6 +660,11 @@ mod turn_diff_ui;
 pub(crate) use queue::{primary_allow_option_index, should_stack_permission_options};
 
 impl ChatView {
+    pub fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
+        self.notifications_enabled = !self.notifications_enabled;
+        cx.notify();
+    }
+
     pub fn can_send(&self, cx: &App) -> bool {
         !self.model.is_streaming
             && !self.turn_diff.finalizing
@@ -1023,6 +1044,7 @@ impl ChatView {
             search,
             theme,
             layout_widths: ChatLayoutWidths::default(),
+            notifications_enabled: false,
             show_titlebar: init.show_titlebar,
             scroll: ChatScrollState {
                 autoscroll_active: false,

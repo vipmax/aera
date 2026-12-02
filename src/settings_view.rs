@@ -11,8 +11,8 @@ use crate::app::{AeraApp, OverlayScrollbar};
 use crate::icons::{Icon, render_icon};
 use crate::layout::PanelId;
 use crate::settings::{
-    AppSettings, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, MAX_FONT_SIZE, MAX_LINE_HEIGHT,
-    MIN_FONT_SIZE, MIN_LINE_HEIGHT, SettingCategory, SettingDescriptor, SettingId,
+    AppSettings, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, DockBounceMode, MAX_FONT_SIZE,
+    MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT, SettingCategory, SettingDescriptor, SettingId,
     TerminalModeSetting, filter_settings, filter_shortcuts, filter_themes,
 };
 use crate::theme::Theme;
@@ -705,6 +705,11 @@ impl AeraApp {
                 .child(self.render_agent_system_prompt_control(scope_id, cx))
                 .into_any_element(),
 
+            SettingId::AgentDockBounce => card
+                .child(header)
+                .child(self.render_agent_dock_bounce_control(scope_id, cx))
+                .into_any_element(),
+
             SettingId::RestoreLastProject => card
                 .child(
                     div()
@@ -1242,6 +1247,64 @@ impl AeraApp {
                     .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_terminal_default_mode(mode, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(label),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_agent_dock_bounce_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current = self.settings.agent_dock_bounce;
+        let options = [
+            (DockBounceMode::Off, "Off"),
+            (DockBounceMode::Once, "Once"),
+            (DockBounceMode::Continuous, "Continuous"),
+        ];
+
+        let mut row = div()
+            .flex()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, (mode, label)) in options.into_iter().enumerate() {
+            let active = current == mode;
+            row = row.child(
+                div()
+                    .id(("settings-agent-dock-bounce", scope_id * 10 + idx))
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_agent_dock_bounce(mode, cx);
                     }))
                     .child(
                         div()

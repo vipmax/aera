@@ -1031,3 +1031,41 @@ fn inline_image_clone_shares_arc_bytes_and_has_sendable_content_matches_parts(
         }
     });
 }
+
+#[gpui::test]
+fn per_chat_bell_defaults_off_and_toggles_independently_before_send_button(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{AppContext as _, IntoElement as _};
+
+    cx.update(crate::init);
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    window.update(|window, cx| {
+        let id1 = store.update(cx, |s, cx| s.launch_mock_agent(window, cx));
+        let id2 = store.update(cx, |s, cx| s.launch_mock_agent(window, cx));
+        panel.update(cx, |p, cx| p.open_session(id1, window, cx));
+
+        let chat1 = store.read(cx).get(id1).expect("chat1").chat.clone();
+        let chat2 = store.read(cx).get(id2).expect("chat2").chat.clone();
+        assert!(!chat1.read(cx).notifications_enabled);
+        assert!(!chat2.read(cx).notifications_enabled);
+
+        chat1.update(cx, crate::ChatView::toggle_notifications);
+        assert!(chat1.read(cx).notifications_enabled);
+        assert!(!chat2.read(cx).notifications_enabled);
+
+        // Verify bell SVG renders cleanly in header selector alongside send button.
+        let header_el = panel.read(cx).render_header_selector(
+            store.read(cx).theme().accent,
+            store.read(cx).theme().dim,
+            cx,
+        );
+        assert!(header_el.is_some());
+        if let Some(el) = header_el {
+            let _ = el.into_any_element();
+        }
+        window.draw(cx).clear(cx);
+    });
+}

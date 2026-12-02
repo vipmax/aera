@@ -30,7 +30,7 @@ use gpui::{
 use gpui_platform::application;
 
 use app::AeraApp;
-use settings::AppSettings;
+use settings::{AppSettings, DockBounceMode};
 
 const WINDOW_SIZE: (f32, f32) = (1160.0, 760.0);
 const WINDOW_MIN_SIZE: (f32, f32) = (720.0, 420.0);
@@ -55,6 +55,95 @@ fn set_macos_dock_icon() {
     unsafe {
         NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image));
     }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) fn request_macos_dock_bounce(mode: DockBounceMode) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSRequestUserAttentionType};
+
+    let request_type = match mode {
+        DockBounceMode::Off => return,
+        DockBounceMode::Once => NSRequestUserAttentionType::InformationalRequest,
+        DockBounceMode::Continuous => NSRequestUserAttentionType::CriticalRequest,
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    if !app.isActive() {
+        let _ = app.requestUserAttention(request_type);
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn request_macos_dock_bounce(_mode: DockBounceMode) {}
+
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) fn play_attention_sound(
+    reason: aera_agent_chat::AgentAttentionReason,
+    _cx: &mut gpui::App,
+) {
+    use std::cell::RefCell;
+
+    use aera_agent_chat::AgentAttentionReason;
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSSound;
+    use objc2_foundation::NSString;
+
+    struct CachedSounds {
+        tink: Option<Retained<NSSound>>,
+        basso: Option<Retained<NSSound>>,
+        pop: Option<Retained<NSSound>>,
+    }
+
+    thread_local! {
+        static SOUNDS: RefCell<Option<CachedSounds>> = const { RefCell::new(None) };
+    }
+
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+
+    SOUNDS.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let sounds = guard.get_or_insert_with(|| CachedSounds {
+            tink: NSSound::soundNamed(&NSString::from_str("Tink")),
+            basso: NSSound::soundNamed(&NSString::from_str("Basso")),
+            pop: NSSound::soundNamed(&NSString::from_str("Pop")),
+        });
+        let sound = match reason {
+            AgentAttentionReason::TurnFinished => sounds.tink.as_deref(),
+            AgentAttentionReason::TurnFailed => sounds.basso.as_deref(),
+            AgentAttentionReason::PermissionRequested => sounds.pop.as_deref(),
+        };
+        if let Some(sound) = sound {
+            if sound.isPlaying() {
+                let _ = sound.stop();
+            }
+            let _ = sound.play();
+        }
+    });
+}
+
+#[cfg(all(not(target_os = "macos"), not(test)))]
+pub(crate) fn play_attention_sound(
+    _reason: aera_agent_chat::AgentAttentionReason,
+    cx: &mut gpui::App,
+) {
+    if let Some(handle) = cx.windows().into_iter().next() {
+        let _ = handle.update(cx, |_, window, _| {
+            window.play_system_bell();
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn play_attention_sound(
+    _reason: aera_agent_chat::AgentAttentionReason,
+    _cx: &mut gpui::App,
+) {
 }
 
 fn main() {

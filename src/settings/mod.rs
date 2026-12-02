@@ -43,6 +43,15 @@ impl From<TerminalModeSetting> for TerminalDisplayMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockBounceMode {
+    Off,
+    #[default]
+    Once,
+    Continuous,
+}
+
 /// Persisted user-facing preferences for `aera`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,6 +67,7 @@ pub struct AppSettings {
     pub agent_chat_tool_width: Option<f32>,
     pub agent_system_prompt: String,
     pub agent_system_prompt_mode: AgentSystemPromptMode,
+    pub agent_dock_bounce: DockBounceMode,
     pub restore_last_project: bool,
     pub remember_window_bounds: bool,
 }
@@ -76,6 +86,7 @@ impl Default for AppSettings {
             agent_chat_tool_width: None,
             agent_system_prompt: String::new(),
             agent_system_prompt_mode: AgentSystemPromptMode::Append,
+            agent_dock_bounce: DockBounceMode::Once,
             restore_last_project: true,
             remember_window_bounds: true,
         }

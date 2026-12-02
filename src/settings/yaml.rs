@@ -1,7 +1,7 @@
 use aera_agent_chat::{AgentSystemPromptMode, clamp_optional_chat_width};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{AppSettings, TerminalModeSetting};
+use super::{AppSettings, DockBounceMode, TerminalModeSetting};
 use crate::theme::Theme;
 
 /// Settings imported from or exported to a YAML configuration file.
@@ -64,6 +64,54 @@ impl From<YamlSystemPromptMode> for AgentSystemPromptMode {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum YamlDockBounceMode {
+    #[serde(alias = "none", alias = "disabled")]
+    Off,
+    #[serde(alias = "informational", alias = "single")]
+    Once,
+    #[serde(alias = "critical", alias = "repeat", alias = "always")]
+    Continuous,
+}
+
+impl From<DockBounceMode> for YamlDockBounceMode {
+    fn from(mode: DockBounceMode) -> Self {
+        match mode {
+            DockBounceMode::Off => Self::Off,
+            DockBounceMode::Once => Self::Once,
+            DockBounceMode::Continuous => Self::Continuous,
+        }
+    }
+}
+
+impl From<YamlDockBounceMode> for DockBounceMode {
+    fn from(mode: YamlDockBounceMode) -> Self {
+        match mode {
+            YamlDockBounceMode::Off => Self::Off,
+            YamlDockBounceMode::Once => Self::Once,
+            YamlDockBounceMode::Continuous => Self::Continuous,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(untagged)]
+enum YamlDockBounceInput {
+    Mode(YamlDockBounceMode),
+    Bool(bool),
+}
+
+impl From<YamlDockBounceInput> for DockBounceMode {
+    fn from(input: YamlDockBounceInput) -> Self {
+        match input {
+            YamlDockBounceInput::Mode(mode) => mode.into(),
+            YamlDockBounceInput::Bool(false) => Self::Off,
+            YamlDockBounceInput::Bool(true) => Self::Once,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum FullKeyword {
     #[serde(alias = "Full", alias = "FULL")]
@@ -119,6 +167,7 @@ struct YamlExport<'a> {
     agent_chat_tool_width: YamlChatWidth,
     agent_system_prompt: &'a str,
     agent_system_prompt_mode: YamlSystemPromptMode,
+    agent_dock_bounce: YamlDockBounceMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_avatar_size: Option<f32>,
     restore_last_project: bool,
@@ -150,6 +199,8 @@ struct YamlImport {
     agent_system_prompt: Option<Nullable<String>>,
     #[serde(deserialize_with = "some")]
     agent_system_prompt_mode: Option<YamlSystemPromptMode>,
+    #[serde(deserialize_with = "some")]
+    agent_dock_bounce: Option<YamlDockBounceInput>,
     #[serde(deserialize_with = "some")]
     agent_avatar_size: Option<Nullable<f32>>,
     #[serde(deserialize_with = "some")]
@@ -189,6 +240,7 @@ pub(super) fn format_yaml_bundle(settings: &AppSettings, agent_avatar_size: Opti
         agent_chat_tool_width: YamlChatWidth::from_option(normalized.agent_chat_tool_width),
         agent_system_prompt: &normalized.agent_system_prompt,
         agent_system_prompt_mode: normalized.agent_system_prompt_mode.into(),
+        agent_dock_bounce: normalized.agent_dock_bounce.into(),
         agent_avatar_size: clamped_avatar,
         restore_last_project: normalized.restore_last_project,
         remember_window_bounds: normalized.remember_window_bounds,
@@ -260,6 +312,10 @@ pub(super) fn parse_yaml_bundle(yaml: &str) -> Result<YamlSettingsBundle, String
     }
     if let Some(mode) = doc.agent_system_prompt_mode {
         settings.agent_system_prompt_mode = mode.into();
+        matched = true;
+    }
+    if let Some(bounce) = doc.agent_dock_bounce {
+        settings.agent_dock_bounce = bounce.into();
         matched = true;
     }
     if let Some(avatar) = doc.agent_avatar_size {

@@ -55,7 +55,7 @@ use crate::markdown_preview::{
 };
 use crate::panel::{EventHandler, PanelEvent, PanelView};
 use crate::settings::{
-    AppSettings, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT,
+    AppSettings, DockBounceMode, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT,
     TerminalModeSetting, YamlSettingsBundle, chat_theme_from, markdown_preview_theme_from,
     multibuffer_theme_from,
 };
@@ -506,6 +506,13 @@ impl AeraApp {
             },
         )
         .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::AgentAttentionRequested, cx| {
+                this.handle_agent_attention_requested(*ev, cx);
+            },
+        )
+        .detach();
 
         let repo_root = project_path.as_deref().and_then(crate::git::find_repo_root);
         let canonical_repo_root = repo_root
@@ -867,6 +874,13 @@ impl AeraApp {
             &agent_store,
             |this, _, ev: &aera_agent_chat::OpenFileRequested, cx| {
                 this.open_chat_file_link_in_multibuffer(&ev.path, ev.line, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::AgentAttentionRequested, cx| {
+                this.handle_agent_attention_requested(*ev, cx);
             },
         )
         .detach();

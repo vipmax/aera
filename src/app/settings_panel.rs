@@ -437,6 +437,21 @@ impl AeraApp {
         self.update_settings(cx, |s| s.agent_system_prompt.clear());
     }
 
+    pub(crate) fn set_agent_dock_bounce(&mut self, mode: DockBounceMode, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| s.agent_dock_bounce = mode);
+    }
+
+    pub(super) fn handle_agent_attention_requested(
+        &self,
+        ev: aera_agent_chat::AgentAttentionRequested,
+        cx: &mut Context<Self>,
+    ) {
+        crate::request_macos_dock_bounce(self.settings.agent_dock_bounce);
+        if ev.sound_enabled {
+            crate::play_attention_sound(ev.reason, cx);
+        }
+    }
+
     pub(crate) fn toggle_restore_last_project(&mut self, cx: &mut Context<Self>) {
         self.update_settings(cx, |s| s.restore_last_project = !s.restore_last_project);
     }

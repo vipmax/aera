@@ -80,6 +80,16 @@ impl ChatView {
         drain_queue: bool,
         cx: &mut Context<Self>,
     ) {
+        self.finalize_turn_diff_with_attention(prev_turn, drain_queue, drain_queue, cx);
+    }
+
+    pub(crate) fn finalize_turn_diff_with_attention(
+        &mut self,
+        prev_turn: Option<i32>,
+        drain_queue: bool,
+        notify_on_idle: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.turn_diff.live_in_flight = false;
         self.turn_diff.live_pending = false;
         self.turn_diff.live_diff_task = None;
@@ -119,11 +129,22 @@ impl ChatView {
                                 view.emit_live_review_update(snap_turn, cx);
                             }
                         }
-                        if drain_queue
-                            && !view.dispatch_next_queued_if_ready(cx)
-                            && !view.queue.queued_prompts.is_empty()
-                        {
-                            view.remeasure_composer_row();
+                        if drain_queue {
+                            let dispatched = view.dispatch_next_queued_if_ready(cx);
+                            if !dispatched {
+                                if !view.queue.queued_prompts.is_empty() {
+                                    view.remeasure_composer_row();
+                                }
+                                if notify_on_idle
+                                    && view.turn_diff.generation == diff_gen
+                                    && !view.model.is_streaming
+                                {
+                                    cx.emit(AgentAttentionRequested {
+                                        reason: AgentAttentionReason::TurnFinished,
+                                        sound_enabled: view.notifications_enabled,
+                                    });
+                                }
+                            }
                         }
                         view.sync_input_placeholder(cx);
                         cx.notify();
@@ -144,11 +165,19 @@ impl ChatView {
             }
         }
 
-        if drain_queue
-            && !self.dispatch_next_queued_if_ready(cx)
-            && !self.queue.queued_prompts.is_empty()
-        {
-            self.remeasure_composer_row();
+        if drain_queue {
+            let dispatched = self.dispatch_next_queued_if_ready(cx);
+            if !dispatched {
+                if !self.queue.queued_prompts.is_empty() {
+                    self.remeasure_composer_row();
+                }
+                if notify_on_idle && !self.model.is_streaming {
+                    cx.emit(AgentAttentionRequested {
+                        reason: AgentAttentionReason::TurnFinished,
+                        sound_enabled: self.notifications_enabled,
+                    });
+                }
+            }
         }
     }
 

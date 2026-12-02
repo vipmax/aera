@@ -14,6 +14,7 @@ fn defaults_and_clamping_handle_invalid_inputs() {
         agent_chat_tool_width: Some(f32::NAN),
         agent_system_prompt: "  Be concise.\nUse Rust.  ".to_string(),
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
+        agent_dock_bounce: DockBounceMode::Continuous,
         restore_last_project: false,
         remember_window_bounds: true,
     }
@@ -37,6 +38,7 @@ fn defaults_and_clamping_handle_invalid_inputs() {
             mode: AgentSystemPromptMode::Override,
         })
     );
+    assert_eq!(bad.agent_dock_bounce, DockBounceMode::Continuous);
 }
 
 #[test]
@@ -52,6 +54,7 @@ fn partial_json_deserializes_with_defaults() {
         AgentSystemPromptMode::Append
     );
     assert_eq!(parsed.agent_system_prompt_config(), None);
+    assert_eq!(parsed.agent_dock_bounce, DockBounceMode::Once);
     assert!(parsed.restore_last_project);
 }
 
@@ -73,6 +76,7 @@ fn saves_and_loads_from_sqlite() {
         agent_chat_tool_width: Some(960.0),
         agent_system_prompt: "Always write unit tests.".to_string(),
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
+        agent_dock_bounce: DockBounceMode::Off,
         restore_last_project: false,
         remember_window_bounds: false,
     };
@@ -105,6 +109,10 @@ fn search_filters_by_keywords_and_theme_names() {
     assert_eq!(sys_prompt.len(), 1);
     assert_eq!(sys_prompt[0].id, SettingId::AgentSystemPrompt);
 
+    let dock_bounce = filter_settings("dock bounce");
+    assert_eq!(dock_bounce.len(), 1);
+    assert_eq!(dock_bounce[0].id, SettingId::AgentDockBounce);
+
     assert!(filter_settings("zzzz_no_such_setting_xyz").is_empty());
 }
 
@@ -136,6 +144,7 @@ fn yaml_round_trip_preserves_all_settings() {
         agent_chat_tool_width: None,
         agent_system_prompt: "Line 1\nLine 2".to_string(),
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
+        agent_dock_bounce: DockBounceMode::Continuous,
         restore_last_project: false,
         remember_window_bounds: true,
     };
@@ -143,6 +152,14 @@ fn yaml_round_trip_preserves_all_settings() {
     let parsed = AppSettings::from_yaml(&yaml).expect("valid exported YAML");
     assert_eq!(parsed.settings, original);
     assert_eq!(parsed.agent_avatar_size, Some(36.0));
+
+    let off_yaml = AppSettings {
+        agent_dock_bounce: DockBounceMode::Off,
+        ..original
+    }
+    .to_yaml(None);
+    let parsed_off = AppSettings::from_yaml(&off_yaml).expect("valid exported YAML with off");
+    assert_eq!(parsed_off.settings.agent_dock_bounce, DockBounceMode::Off);
 }
 
 #[test]
@@ -181,6 +198,28 @@ fn yaml_import_rejects_invalid_syntax_unknown_theme_and_empty_input() {
     assert!(AppSettings::from_yaml("history_show_graph: maybe\n").is_err());
     assert!(AppSettings::from_yaml("terminal_default_mode: weird\n").is_err());
     assert!(AppSettings::from_yaml("agent_system_prompt_mode: replace\n").is_err());
+    assert!(AppSettings::from_yaml("agent_dock_bounce: turbo\n").is_err());
+}
+
+#[test]
+fn yaml_import_parses_agent_dock_bounce_modes_and_aliases() {
+    for (raw, expected) in [
+        ("agent_dock_bounce: off\n", DockBounceMode::Off),
+        ("agent_dock_bounce: \"off\"\n", DockBounceMode::Off),
+        ("agent_dock_bounce: false\n", DockBounceMode::Off),
+        ("agent_dock_bounce: disabled\n", DockBounceMode::Off),
+        ("agent_dock_bounce: once\n", DockBounceMode::Once),
+        ("agent_dock_bounce: true\n", DockBounceMode::Once),
+        ("agent_dock_bounce: informational\n", DockBounceMode::Once),
+        (
+            "agent_dock_bounce: continuous\n",
+            DockBounceMode::Continuous,
+        ),
+        ("agent_dock_bounce: critical\n", DockBounceMode::Continuous),
+    ] {
+        let parsed = AppSettings::from_yaml(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+        assert_eq!(parsed.settings.agent_dock_bounce, expected, "{raw}");
+    }
 }
 
 #[test]

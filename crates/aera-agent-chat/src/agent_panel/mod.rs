@@ -32,6 +32,8 @@ pub(super) const ARROW_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/sv
 pub(super) const GIT_BRANCH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13.5V8.5L4 4.5"/><path d="M4 7.5V4.5H7"/><path d="M9.7 6.8L12 4.5"/><path d="M9 4.5H12V7.5"/></svg>"#;
 pub(super) const CLOSE_SVG: &[u8] = include_bytes!("../../assets/icons/close.svg");
 pub(super) const TRASH_SVG: &[u8] = br#"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><path d="M2.75 4.25h10.5"/><path d="M6 4.25V2.75a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 .75.75v1.5"/><path d="M4.25 4.25l.6 8.25a1 1 0 0 0 1 .92h4.3a1 1 0 0 0 1-.92l.6-8.25"/><path d="M6.75 7v3.75M9.25 7v3.75"/></svg>"#;
+pub(super) const BELL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M12.2 5.75a4.2 4.2 0 1 0-8.4 0c0 4-1.55 5.15-1.55 5.15h11.5c0 0-1.55-1.15-1.55-5.15"/><path d="M6.65 13.95a1.55 1.55 0 0 0 2.7 0"/></svg>"#;
+pub(super) const BELL_OFF_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M5.9 2.11A4.2 4.2 0 0 1 12.2 5.75c0 1.85.32 3.15.72 3.95"/><path d="M4.13 4.13A4.2 4.2 0 0 0 3.8 5.75c0 4-1.55 5.15-1.55 5.15h7.6"/><path d="M6.65 13.95a1.55 1.55 0 0 0 2.7 0"/><path d="M2.25 2.25l11.5 11.5"/></svg>"#;
 
 pub(super) struct HeaderTooltip {
     text: SharedString,
@@ -354,6 +356,7 @@ impl AgentPanel {
         let label = chat_ref.model.selected_model_label().to_string();
         let is_streaming = chat_ref.model.is_streaming;
         let can_send = chat_ref.can_send(cx);
+        let notifications_enabled = chat_ref.notifications_enabled;
         let context_usage = chat_ref.model.context_usage;
         let context_pct = context_usage.map_or(0, |u| u.percentage());
         let context_tooltip: SharedString = context_usage
@@ -363,6 +366,7 @@ impl AgentPanel {
         let bounds_for_canvas = Rc::clone(&self.selector_bounds);
         let bounds_for_click = Rc::clone(&self.selector_bounds);
         let chat_for_menu = chat.clone();
+        let chat_for_bell = chat.clone();
         let chat_for_action = chat.clone();
         let panel_for_new = self.self_handle.clone();
 
@@ -502,6 +506,43 @@ impl AgentPanel {
                 .h(px(13.)),
             );
 
+        let bell_tooltip = if notifications_enabled {
+            "Sound notifications enabled (Click to mute)"
+        } else {
+            "Sound notifications disabled (Click to enable)"
+        };
+        let bell_btn = div()
+            .id(("header-bell-btn", id))
+            .w(px(24.))
+            .h(px(22.))
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |s| s.bg(hover_bg))
+            .tooltip(move |_, cx| HeaderTooltip::new(bell_tooltip, cx))
+            .child(
+                svg()
+                    .data(if notifications_enabled {
+                        BELL_SVG
+                    } else {
+                        BELL_OFF_SVG
+                    })
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .text_color(if notifications_enabled {
+                        accent
+                    } else {
+                        icon_color.opacity(0.75)
+                    }),
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                chat_for_bell.update(cx, super::chat_view::ChatView::toggle_notifications);
+            });
+
         let send_or_stop = if is_streaming {
             div()
                 .id(("header-stop-btn", id))
@@ -609,6 +650,7 @@ impl AgentPanel {
                 .gap(px(2.))
                 .when_some(model_selector, gpui::ParentElement::child)
                 .child(context_ring)
+                .child(bell_btn)
                 .child(send_or_stop)
                 .child(new_session_btn)
                 .into_any_element(),

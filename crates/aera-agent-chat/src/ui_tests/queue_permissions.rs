@@ -585,3 +585,194 @@ fn test_permission_card_reduces_preceding_agent_row_gap(cx: &mut TestAppContext)
     });
     assert_eq!(restored_h, without_perm_h);
 }
+
+#[gpui::test]
+fn test_agent_attention_events_for_turn_finish_queue_error_and_permission(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::acp_client::{AcpCommand, AcpEvent, PermissionKind, PermissionOptionChoice};
+    use crate::chat_view::{AgentAttentionReason, AgentAttentionRequested};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v.model.is_streaming = true;
+        v
+    });
+
+    assert!(
+        !view.read_with(cx, |v, _| v.notifications_enabled),
+        "per-chat sound notifications must be disabled by default"
+    );
+
+    let events: Rc<RefCell<Vec<(AgentAttentionReason, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let events_sub = events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &AgentAttentionRequested, _| {
+            events_sub.borrow_mut().push((ev.reason, ev.sound_enabled));
+        })
+        .detach();
+    });
+
+    let (perm_tx, _perm_rx) = async_channel::bounded(1);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::PermissionPrompt {
+                    title: "Run command?".to_string(),
+                    tool_kind: None,
+                    detail: None,
+                    options: vec![PermissionOptionChoice {
+                        option_id: "allow".to_string(),
+                        name: "Allow".to_string(),
+                        kind: PermissionKind::AllowOnce,
+                    }],
+                    reply: perm_tx,
+                },
+                cx,
+            );
+        });
+    });
+    assert_eq!(
+        *events.borrow(),
+        vec![(AgentAttentionReason::PermissionRequested, false)]
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.respond_permission(Some("allow".to_string()), cx);
+            v.toggle_notifications(cx);
+        });
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(AcpEvent::Error("boom".to_string()), cx);
+        });
+    });
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            (AgentAttentionReason::PermissionRequested, false),
+            (AgentAttentionReason::TurnFailed, true),
+        ]
+    );
+
+    // Queue a prompt while streaming, then finish the current turn: must auto-dispatch without emitting TurnFinished.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.model.is_streaming = true;
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("queued follow-up", cx);
+            });
+            v.submit_input(cx);
+            assert_eq!(v.queue.queued_prompts.len(), 1);
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+    });
+    assert!(matches!(cmd_rx.try_recv(), Ok(AcpCommand::SendPrompt(_))));
+    assert_eq!(
+        events.borrow().len(),
+        2,
+        "must not emit TurnFinished while queued prompt auto-dispatched"
+    );
+
+    // Cancelled turn should not emit TurnFinished.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "cancelled".to_string(),
+                },
+                cx,
+            );
+        });
+    });
+    assert_eq!(events.borrow().len(), 2);
+
+    // Final idle turn completion emits TurnFinished.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+    });
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            (AgentAttentionReason::PermissionRequested, false),
+            (AgentAttentionReason::TurnFailed, true),
+            (AgentAttentionReason::TurnFinished, true),
+        ]
+    );
+}
+
+#[gpui::test]
+fn test_agent_session_store_forwards_attention_events(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::AppContext as _;
+
+    use crate::chat_view::{AgentAttentionReason, AgentAttentionRequested};
+    use crate::{AgentPanel, AgentSessionStore};
+
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let events: Rc<RefCell<Vec<(AgentAttentionReason, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let events_sub = events.clone();
+
+    let chat = window.update(|window, cx| {
+        cx.subscribe(&store, move |_, ev: &AgentAttentionRequested, _| {
+            events_sub.borrow_mut().push((ev.reason, ev.sound_enabled));
+        })
+        .detach();
+        let id = store.update(cx, |s, cx| s.launch_mock_agent(window, cx));
+        store
+            .read(cx)
+            .sessions()
+            .iter()
+            .find(|s| s.id == id)
+            .expect("mock session")
+            .chat
+            .clone()
+    });
+
+    cx.update(|cx| {
+        chat.update(cx, |v, cx| {
+            v.toggle_notifications(cx);
+            v.input_state
+                .update(cx, |input, cx| input.set_value("hello mock", cx));
+            v.submit_input(cx);
+        });
+    });
+    for _ in 0..30 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+        if !chat.read_with(cx, |v, _| v.model.is_streaming) {
+            break;
+        }
+    }
+
+    assert_eq!(
+        *events.borrow(),
+        vec![(AgentAttentionReason::TurnFinished, true)]
+    );
+}

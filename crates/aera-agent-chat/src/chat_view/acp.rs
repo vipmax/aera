@@ -367,16 +367,21 @@ impl ChatView {
                 }
                 self.sync_input_placeholder(cx);
                 self.remeasure_permission_rows();
+                cx.emit(AgentAttentionRequested {
+                    reason: AgentAttentionReason::PermissionRequested,
+                    sound_enabled: self.notifications_enabled,
+                });
             }
             AcpEvent::ConfigOptionsUpdated(opts) => {
                 self.model.config_options = opts;
             }
             AcpEvent::TurnFinished { stop_reason } => {
                 let prev_turn = self.model.active_streaming_turn_id();
+                let notify_on_idle = !stop_reason.eq_ignore_ascii_case("cancelled");
                 let ops = self.model.finish_acp_turn(format!("Ready · {stop_reason}"));
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
-                self.finalize_turn_diff(prev_turn, true, cx);
+                self.finalize_turn_diff_with_attention(prev_turn, true, notify_on_idle, cx);
                 self.sync_input_placeholder(cx);
             }
             AcpEvent::Error(err) => {
@@ -390,6 +395,10 @@ impl ChatView {
                 if !self.queue.queued_prompts.is_empty() {
                     self.remeasure_composer_row();
                 }
+                cx.emit(AgentAttentionRequested {
+                    reason: AgentAttentionReason::TurnFailed,
+                    sound_enabled: self.notifications_enabled,
+                });
             }
             AcpEvent::Disconnected => {
                 let prev_turn = self.model.active_streaming_turn_id();

@@ -14,9 +14,9 @@ use crate::acp_registry::{
     install_agent, is_cache_fresh, remove_agent_bin, run_on_tokio,
 };
 use crate::chat_view::{
-    AvatarSettingsChanged, ChatLayoutWidths, ChatView, ConfigMenuOpened, ConfigOptionSelected,
-    OpenFileRequested, PreviewMarkdownRequested, RenderFileIconFn, ReviewDiffsRequested,
-    WorkingTreeChanged,
+    AgentAttentionRequested, AvatarSettingsChanged, ChatLayoutWidths, ChatView, ConfigMenuOpened,
+    ConfigOptionSelected, OpenFileRequested, PreviewMarkdownRequested, RenderFileIconFn,
+    ReviewDiffsRequested, WorkingTreeChanged,
 };
 use crate::image_viewer::OpenImageViewerRequested;
 use crate::model::AuthorRole;
@@ -236,6 +236,7 @@ impl EventEmitter<WorkingTreeChanged> for AgentSessionStore {}
 impl EventEmitter<PreviewMarkdownRequested> for AgentSessionStore {}
 impl EventEmitter<OpenFileRequested> for AgentSessionStore {}
 impl EventEmitter<OpenImageViewerRequested> for AgentSessionStore {}
+impl EventEmitter<AgentAttentionRequested> for AgentSessionStore {}
 
 impl AgentSessionStore {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -1153,6 +1154,7 @@ impl AgentSessionStore {
             is_connecting: bool,
             connecting_tick: u8,
             can_send: bool,
+            notifications_enabled: bool,
             metadata_revision: u64,
             context_usage: Option<crate::model::ContextUsage>,
             config_options_len: usize,
@@ -1169,6 +1171,7 @@ impl AgentSessionStore {
                     is_connecting: view.acp.is_connecting,
                     connecting_tick: view.acp.connecting_tick,
                     can_send: view.can_send(cx),
+                    notifications_enabled: view.notifications_enabled,
                     metadata_revision: view.model.metadata_revision,
                     context_usage: view.model.context_usage,
                     config_options_len: view.model.config_options.len(),
@@ -1184,6 +1187,7 @@ impl AgentSessionStore {
                     && self.is_connecting == view.acp.is_connecting
                     && self.connecting_tick == view.acp.connecting_tick
                     && self.can_send == view.can_send(cx)
+                    && self.notifications_enabled == view.notifications_enabled
                     && self.metadata_revision == view.model.metadata_revision
                     && self.context_usage == view.model.context_usage
                     && self.config_options_len == view.model.config_options.len()
@@ -1226,6 +1230,9 @@ impl AgentSessionStore {
         let sub_file = cx.subscribe(chat, |_, _, ev: &OpenFileRequested, cx| {
             cx.emit(ev.clone());
         });
+        let sub_attention = cx.subscribe(chat, |_, _, ev: &AgentAttentionRequested, cx| {
+            cx.emit(*ev);
+        });
         self.chat_subscriptions.extend([
             (id, sub),
             (id, sub_cfg),
@@ -1236,6 +1243,7 @@ impl AgentSessionStore {
             (id, sub_img),
             (id, sub_md),
             (id, sub_file),
+            (id, sub_attention),
         ]);
     }
 
