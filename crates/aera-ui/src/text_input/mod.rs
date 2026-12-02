@@ -17,7 +17,7 @@ use gpui::{
 };
 
 use self::element::{
-    PrepaintTextSegment, TextSegmentLayout, cursor_screen_pos_in_segments,
+    PrepaintTextSegment, TextSegmentLayout, TextSegmentLayoutCache, cursor_screen_pos_in_segments,
     index_for_segment_mouse_position, paint_text_segment, prepaint_text_segment,
     request_text_segment_layout,
 };
@@ -193,6 +193,8 @@ pub struct TextEditCore<E = ()> {
     pub selection_mode: TextSelectionMode,
     pub cursor_visible: bool,
     pub last_activity_at: Instant,
+    activity_epoch: u64,
+    content_revision: u64,
     undo_stack: Vec<TextUndoSnapshot<E>>,
     redo_stack: Vec<TextUndoSnapshot<E>>,
     last_undo_at: Instant,
@@ -213,11 +215,26 @@ impl<E: Clone> TextEditCore<E> {
             selection_mode: TextSelectionMode::Char,
             cursor_visible: true,
             last_activity_at: now,
+            activity_epoch: 0,
+            content_revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_undo_at: now,
             last_edit_was_typing_burst: false,
         }
+    }
+
+    /// Monotonically increasing revision bumped whenever buffer content changes.
+    /// Caret blinks and selection/cursor movements do not increment this counter.
+    #[inline]
+    pub const fn content_revision(&self) -> u64 {
+        self.content_revision
+    }
+
+    /// Explicitly marks the buffer content as changed (for callers that mutate `content` directly).
+    #[inline]
+    pub fn bump_content_revision(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
     }
 
     /// Returns a snapshot of the current text, `extra` state, and selection.
@@ -238,12 +255,22 @@ impl<E: Clone> TextEditCore<E> {
         self.selection_reversed = snap.selection_reversed;
         self.marked_range = None;
         self.last_edit_was_typing_burst = false;
+        self.bump_content_revision();
         self.reset_cursor_blink();
         snap.extra
     }
 
     /// Records an undo snapshot, coalescing rapid single-character non-whitespace typing.
+    ///
+    /// Prefer [`Self::push_undo_with`] when constructing `extra` is non-trivial so coalesced
+    /// typing bursts skip allocating or cloning `extra`.
     pub fn push_undo(&mut self, typing_burst: bool, extra: E) {
+        self.push_undo_with(typing_burst, || extra);
+    }
+
+    /// Records an undo snapshot, calling `make_extra` only when the edit is not coalesced into
+    /// an active typing burst.
+    pub fn push_undo_with(&mut self, typing_burst: bool, make_extra: impl FnOnce() -> E) {
         self.redo_stack.clear();
         let coalesce = typing_burst
             && self.last_edit_was_typing_burst
@@ -253,7 +280,8 @@ impl<E: Clone> TextEditCore<E> {
             if self.undo_stack.len() >= MAX_UNDO_HISTORY {
                 self.undo_stack.remove(0);
             }
-            self.undo_stack.push(self.snapshot(extra));
+            let snap = self.snapshot(make_extra());
+            self.undo_stack.push(snap);
         }
         self.last_undo_at = Instant::now();
         self.last_edit_was_typing_burst = typing_burst;
@@ -279,6 +307,7 @@ impl<E: Clone> TextEditCore<E> {
     pub fn reset_cursor_blink(&mut self) {
         self.cursor_visible = true;
         self.last_activity_at = Instant::now();
+        self.activity_epoch = self.activity_epoch.wrapping_add(1);
     }
 
     /// Clears undo/redo stacks (used after programmatic `set_value` / `set_parts`).
@@ -308,14 +337,24 @@ impl<E: Clone> TextEditCore<E> {
         self.selection_reversed = false;
         self.marked_range = None;
         self.clear_history();
+        self.bump_content_revision();
         self.reset_cursor_blink();
+    }
+
+    fn splice_content(&mut self, range: &Range<usize>, new_text: &str) {
+        let prefix = &self.content[0..range.start];
+        let suffix = &self.content[range.end..];
+        let mut next = String::with_capacity(prefix.len() + new_text.len() + suffix.len());
+        next.push_str(prefix);
+        next.push_str(new_text);
+        next.push_str(suffix);
+        self.content = next.into();
+        self.bump_content_revision();
     }
 
     /// Replaces `range` with `new_text`, clears `marked_range`, and collapses selection to end of insert.
     pub fn apply_replace(&mut self, range: Range<usize>, new_text: &str) {
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+        self.splice_content(&range, new_text);
         let next_pos = range.start + new_text.len();
         self.selected_range = next_pos..next_pos;
         self.selection_reversed = false;
@@ -331,9 +370,7 @@ impl<E: Clone> TextEditCore<E> {
         new_selected_range_utf16: Option<Range<usize>>,
     ) {
         let new_selected = new_selected_range_utf16.map(|r| self.range_from_utf16(&r));
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+        self.splice_content(&range, new_text);
         if new_text.is_empty() {
             self.marked_range = None;
         } else {
@@ -612,28 +649,62 @@ impl<E: Clone> TextEditCore<E> {
     }
 }
 
-/// Spawns the 530ms caret-blink timer for an entity owning a [`TextEditCore`].
-pub fn spawn_caret_blink<V: 'static, E: Clone + 'static>(
+/// Keeps the 530ms caret-blink timer running only while `focus_handle` is focused.
+///
+/// Unfocused or hidden inputs keep `blink_task` as `None`, incurring zero background timers
+/// and zero idle `cx.notify()` calls.
+pub fn sync_caret_blink<V: 'static, E: Clone + 'static>(
+    blink_task: &mut Option<Task<()>>,
+    focus_handle: &FocusHandle,
+    core: &mut TextEditCore<E>,
+    window: &Window,
     cx: &mut Context<V>,
-    get_core: fn(&mut V) -> &mut TextEditCore<E>,
-) -> Task<()> {
-    cx.spawn(async move |this, cx| {
+    get_state: fn(&mut V) -> (&mut TextEditCore<E>, &mut Option<Task<()>>),
+) {
+    if !focus_handle.is_focused(window) {
+        if blink_task.take().is_some() {
+            core.cursor_visible = true;
+        }
+        return;
+    }
+    if blink_task.is_some() {
+        return;
+    }
+    core.reset_cursor_blink();
+    let mut last_seen_epoch = core.activity_epoch;
+    let focus = focus_handle.clone();
+    *blink_task = Some(cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor().timer(CARET_BLINK_INTERVAL).await;
-            let alive = this
+            let is_focused = cx.update(|cx| {
+                cx.windows().iter().any(|w| {
+                    w.update(cx, |_, window, _| focus.is_focused(window))
+                        .unwrap_or(false)
+                })
+            });
+            let keep_going = this
                 .update(cx, |view, cx| {
-                    let core = get_core(view);
-                    if core.last_activity_at.elapsed() >= CARET_BLINK_INTERVAL {
+                    let (core, task_slot) = get_state(view);
+                    if !is_focused {
+                        core.cursor_visible = true;
+                        *task_slot = None;
+                        return false;
+                    }
+                    if core.activity_epoch == last_seen_epoch {
                         core.cursor_visible = !core.cursor_visible;
                         cx.notify();
+                    } else {
+                        last_seen_epoch = core.activity_epoch;
+                        core.cursor_visible = true;
                     }
+                    true
                 })
-                .is_ok();
-            if !alive {
+                .unwrap_or(false);
+            if !keep_going {
                 break;
             }
         }
-    })
+    }));
 }
 
 /// Reusable plain-text single/multi-line GPUI input field with IME, selection, and undo/redo.
@@ -643,8 +714,7 @@ pub struct TextInput {
     segment_layout: Option<TextSegmentLayout>,
     compact: bool,
     top_padding: Option<f32>,
-    #[expect(dead_code, reason = "kept alive for caret blink timer")]
-    blink_task: Task<()>,
+    blink_task: Option<Task<()>>,
 }
 
 impl std::fmt::Debug for TextInput {
@@ -667,14 +737,13 @@ impl Focusable for TextInput {
 impl TextInput {
     /// Creates an empty [`TextInput`] displaying `placeholder`.
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
-        let blink_task = spawn_caret_blink(cx, |this| &mut this.core);
         Self {
             focus_handle: cx.focus_handle(),
             core: TextEditCore::new(placeholder),
             segment_layout: None,
             compact: false,
             top_padding: None,
-            blink_task,
+            blink_task: None,
         }
     }
 
@@ -695,6 +764,12 @@ impl TextInput {
     /// Returns the current text content.
     pub fn value(&self) -> &str {
         &self.core.content
+    }
+
+    /// Monotonically increasing revision bumped whenever buffer content changes.
+    #[inline]
+    pub const fn content_revision(&self) -> u64 {
+        self.core.content_revision()
     }
 
     /// Updates placeholder text if changed.
@@ -1151,7 +1226,7 @@ struct PlainTextElement {
 }
 
 impl Element for PlainTextElement {
-    type RequestLayoutState = ();
+    type RequestLayoutState = TextSegmentLayoutCache;
     type PrepaintState = PrepaintTextSegment;
 
     fn id(&self) -> Option<ElementId> {
@@ -1171,13 +1246,17 @@ impl Element for PlainTextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let theme = TextInputTheme::global(cx);
         let input = self.input.read(cx);
-        let (display_text, color) = if input.core.content.is_empty() {
-            (input.core.placeholder.clone(), theme.placeholder)
-        } else {
-            (input.core.content.clone(), theme.text)
-        };
-        let layout_id = request_text_segment_layout(display_text, color, window);
-        (layout_id, ())
+        let seg_range = 0..input.core.content.len();
+        let show_placeholder = input.core.content.is_empty();
+        request_text_segment_layout(
+            &input.core.content,
+            &input.core.placeholder,
+            &seg_range,
+            show_placeholder,
+            input.core.marked_range.as_ref(),
+            &theme,
+            window,
+        )
     }
 
     fn prepaint(
@@ -1185,7 +1264,7 @@ impl Element for PlainTextElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _state: &mut Self::RequestLayoutState,
+        state: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
@@ -1204,6 +1283,7 @@ impl Element for PlainTextElement {
                 input.core.cursor_offset(),
                 bounds,
                 &theme,
+                state,
                 window,
             )
         };
@@ -1249,7 +1329,15 @@ impl Element for PlainTextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_caret_blink(
+            &mut self.blink_task,
+            &self.focus_handle,
+            &mut self.core,
+            window,
+            cx,
+            |this| (&mut this.core, &mut this.blink_task),
+        );
         div()
             .id("text-input")
             .relative()

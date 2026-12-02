@@ -90,7 +90,7 @@ impl ChatView {
             inp
         });
         let sub_submit = cx.subscribe(&input, move |this, ent, _: &SubmitPrompt, cx| {
-            if ent.read(cx).parts().is_empty() {
+            if !ent.read(cx).has_sendable_content() {
                 this.remove_queued_prompt(id, cx);
             }
             this.scroll.pending_restore_focus = true;

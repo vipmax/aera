@@ -867,3 +867,167 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
         assert!(store.read(cx).saved_sessions()[0].updated_at > 2000);
     });
 }
+
+#[gpui::test]
+fn caret_blink_and_subsequent_typing_do_not_cascade_notifications(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    cx.update(crate::init);
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, cx) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let chat = cx.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        let id = panel.read(cx).active_session_id().expect("mock session");
+        store.read(cx).get(id).expect("session").chat.clone()
+    });
+
+    let input = chat.read_with(cx, |chat, _| chat.input_state.clone());
+
+    let input_notifies = Rc::new(Cell::new(0usize));
+    let chat_notifies = Rc::new(Cell::new(0usize));
+    let store_notifies = Rc::new(Cell::new(0usize));
+
+    let in_c = Rc::clone(&input_notifies);
+    let ch_c = Rc::clone(&chat_notifies);
+    let st_c = Rc::clone(&store_notifies);
+
+    let _subs = cx.update(|_, cx| {
+        (
+            cx.observe(&input, move |_, _| in_c.set(in_c.get() + 1)),
+            cx.observe(&chat, move |_, _| ch_c.set(ch_c.get() + 1)),
+            cx.observe(&store, move |_, _| st_c.set(st_c.get() + 1)),
+        )
+    });
+
+    // Draw once with input focused so the focus-gated blink timer is active.
+    cx.update(|window, cx| {
+        let focus = input.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    input_notifies.set(0);
+    chat_notifies.set(0);
+    store_notifies.set(0);
+
+    // Advance past several 530ms caret blink intervals: input blinks, but ChatView and
+    // AgentSessionStore must NOT receive any notifications.
+    for _ in 0..3 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+    }
+    assert!(
+        input_notifies.get() >= 1,
+        "focused input should still blink its caret"
+    );
+    assert_eq!(
+        chat_notifies.get(),
+        0,
+        "caret blink must not notify ChatView"
+    );
+    assert_eq!(
+        store_notifies.get(),
+        0,
+        "caret blink must not notify AgentSessionStore"
+    );
+
+    // Typing the first character flips `can_send` false -> true, so store notifies once.
+    store_notifies.set(0);
+    input.update(cx, |inp, cx| inp.insert_text_at_cursor("a", cx));
+    cx.run_until_parked();
+    assert_eq!(store_notifies.get(), 1);
+
+    // Subsequent characters leave `can_send` and header fields unchanged, so store stays silent.
+    store_notifies.set(0);
+    input.update(cx, |inp, cx| inp.insert_text_at_cursor("b", cx));
+    input.update(cx, |inp, cx| inp.insert_text_at_cursor("c", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        store_notifies.get(),
+        0,
+        "typing characters after the first must not broadcast AgentSessionStore::notify"
+    );
+
+    // Blurring the input stops its caret-blink timer completely.
+    cx.update(|window, cx| {
+        window.blur(cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    input_notifies.set(0);
+    for _ in 0..3 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        input_notifies.get(),
+        0,
+        "unfocused input must not fire caret blink notifications"
+    );
+}
+
+#[gpui::test]
+fn inline_image_clone_shares_arc_bytes_and_has_sendable_content_matches_parts(
+    cx: &mut TestAppContext,
+) {
+    use crate::inline_image::InlineImage;
+    use crate::text_input::PromptPart;
+
+    cx.update(crate::init);
+    let input = cx.new(|cx| crate::text_input::PromptInput::new("Ask…", cx));
+
+    // Empty and whitespace-only states.
+    input.read_with(cx, |inp, _| {
+        assert!(!inp.has_sendable_content());
+        assert!(inp.parts().is_empty());
+    });
+    input.update(cx, |inp, cx| {
+        inp.set_value("   \n\t  ", cx);
+    });
+    input.read_with(cx, |inp, _| {
+        assert!(!inp.has_sendable_content());
+        assert!(inp.parts().is_empty());
+    });
+
+    // Non-empty text.
+    input.update(cx, |inp, cx| inp.set_value("hello", cx));
+    input.read_with(cx, |inp, _| {
+        assert!(inp.has_sendable_content());
+        assert!(!inp.parts().is_empty());
+    });
+
+    // Image-only payload: cloning shares Arc<[u8]> without copying bytes.
+    let raw: Arc<[u8]> = Arc::from(vec![1u8, 2, 3, 4]);
+    let img = InlineImage {
+        id: 7,
+        bytes: Arc::clone(&raw),
+        mime_type: "image/png".to_string(),
+        width: 2,
+        height: 2,
+        gpui_image: Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            vec![1u8, 2, 3, 4],
+        )),
+    };
+    let cloned = img.clone();
+    assert!(Arc::ptr_eq(&img.bytes, &cloned.bytes));
+
+    input.update(cx, |inp, cx| {
+        inp.set_parts(vec![PromptPart::Image(img)], cx);
+    });
+    input.read_with(cx, |inp, _| {
+        assert!(inp.has_sendable_content());
+        let parts = inp.parts();
+        assert_eq!(parts.len(), 1);
+        match &parts[0] {
+            PromptPart::Image(part_img) => assert!(Arc::ptr_eq(&part_img.bytes, &raw)),
+            PromptPart::Text(_) => panic!("expected image part"),
+        }
+    });
+}

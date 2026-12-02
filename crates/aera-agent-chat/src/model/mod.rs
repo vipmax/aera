@@ -941,6 +941,16 @@ impl ChatSessionModel {
         true
     }
 
+    /// O(1) count of non-loading items in `self.items`.
+    #[must_use]
+    pub fn non_loading_item_count(&self) -> usize {
+        let has_loading = self
+            .loading_placeholder_idx
+            .and_then(|idx| self.items.get(idx))
+            .is_some_and(ChatBlockItem::is_loading);
+        self.items.len().saturating_sub(usize::from(has_loading))
+    }
+
     pub fn clear_for_replay(&mut self) -> ListOp {
         self.items.clear();
         self.next_item_id = 1;

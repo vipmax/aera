@@ -598,20 +598,13 @@ impl AgentSessionStore {
         chat: &Entity<ChatView>,
         cx: &mut Context<Self>,
     ) {
-        let (is_streaming, is_connecting, msg_count, metadata_rev, acp_sid) = {
+        let (is_streaming, is_connecting, msg_count, metadata_rev) = {
             let view = chat.read(cx);
-            let count = view
-                .model
-                .items
-                .iter()
-                .filter(|item| !item.is_loading())
-                .count();
             (
                 view.model.is_streaming,
                 view.acp.is_connecting,
-                count,
+                view.model.non_loading_item_count(),
                 view.model.metadata_revision,
-                view.model.session_id.0.to_string(),
             )
         };
 
@@ -623,12 +616,22 @@ impl AgentSessionStore {
             return;
         };
 
+        let needs_acp_sid = self.sessions[ix].agent.is_some() && !is_connecting;
+        let acp_sid = needs_acp_sid
+            .then(|| {
+                let view = chat.read(cx);
+                let sid = view.model.session_id.0.as_ref();
+                (!sid.is_empty() && self.sessions[ix].persistent_id.as_deref() != Some(sid))
+                    .then(|| sid.to_string())
+            })
+            .flatten();
+
         let mut activity_bumped = false;
         let needs_persist = {
             let next_seq = self.next_activity_seq.wrapping_add(1);
             let sess = &mut self.sessions[ix];
-            if sess.agent.is_some() && !is_connecting && !acp_sid.is_empty() {
-                sess.persistent_id = Some(acp_sid);
+            if let Some(sid) = acp_sid {
+                sess.persistent_id = Some(sid);
             } else if sess.agent.is_none() && sess.persistent_id.is_none() {
                 sess.persistent_id = Some(format!("mock-{}", sess.short_id));
             }
@@ -1142,7 +1145,60 @@ impl AgentSessionStore {
         chat: &Entity<ChatView>,
         cx: &mut Context<Self>,
     ) {
+        #[derive(PartialEq, Eq)]
+        struct ChatHeaderSnapshot {
+            items_len: usize,
+            non_loading_count: usize,
+            is_streaming: bool,
+            is_connecting: bool,
+            connecting_tick: u8,
+            can_send: bool,
+            metadata_revision: u64,
+            context_usage: Option<crate::model::ContextUsage>,
+            config_options_len: usize,
+            selected_model_label: String,
+            session_id: String,
+        }
+
+        impl ChatHeaderSnapshot {
+            fn capture(view: &ChatView, cx: &App) -> Self {
+                Self {
+                    items_len: view.model.items.len(),
+                    non_loading_count: view.model.non_loading_item_count(),
+                    is_streaming: view.model.is_streaming,
+                    is_connecting: view.acp.is_connecting,
+                    connecting_tick: view.acp.connecting_tick,
+                    can_send: view.can_send(cx),
+                    metadata_revision: view.model.metadata_revision,
+                    context_usage: view.model.context_usage,
+                    config_options_len: view.model.config_options.len(),
+                    selected_model_label: view.model.selected_model_label().to_string(),
+                    session_id: view.model.session_id.0.to_string(),
+                }
+            }
+
+            fn matches(&self, view: &ChatView, cx: &App) -> bool {
+                self.items_len == view.model.items.len()
+                    && self.non_loading_count == view.model.non_loading_item_count()
+                    && self.is_streaming == view.model.is_streaming
+                    && self.is_connecting == view.acp.is_connecting
+                    && self.connecting_tick == view.acp.connecting_tick
+                    && self.can_send == view.can_send(cx)
+                    && self.metadata_revision == view.model.metadata_revision
+                    && self.context_usage == view.model.context_usage
+                    && self.config_options_len == view.model.config_options.len()
+                    && self.selected_model_label == view.model.selected_model_label()
+                    && self.session_id == view.model.session_id.0.as_ref()
+            }
+        }
+
+        let mut last_snap = ChatHeaderSnapshot::capture(chat.read(cx), cx);
         let sub = cx.observe(chat, move |store, chat, cx| {
+            let changed = !last_snap.matches(chat.read(cx), cx);
+            if !changed {
+                return;
+            }
+            last_snap = ChatHeaderSnapshot::capture(chat.read(cx), cx);
             store.on_chat_updated(id, &chat, cx);
             cx.notify();
         });

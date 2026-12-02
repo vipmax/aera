@@ -48,10 +48,23 @@ impl ChatView {
         peer: Entity<PromptInput>,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        let mut last_zoom_rev = source.read(cx).zoom_revision();
+        let (mut last_content_rev, mut last_zoom_rev) = {
+            let inp = source.read(cx);
+            (inp.content_revision(), inp.zoom_revision())
+        };
         cx.observe(source, move |this, ent, cx| {
+            let (content_rev, zoom_rev) = {
+                let inp = ent.read(cx);
+                (inp.content_revision(), inp.zoom_revision())
+            };
+            if content_rev == last_content_rev && zoom_rev == last_zoom_rev {
+                return;
+            }
+            let content_changed = content_rev != last_content_rev;
+            last_content_rev = content_rev;
             let snap = QuoteInputSnapshot::read(&ent, cx);
-            let synced = peer.update(cx, |p, cx| p.sync_from_peer(&snap.val, &snap.imgs, cx));
+            let synced = content_changed
+                && peer.update(cx, |p, cx| p.sync_from_peer(&snap.val, &snap.imgs, cx));
             let mut size_changed = snap.zoom_rev != last_zoom_rev;
             last_zoom_rev = snap.zoom_rev;
 
@@ -221,7 +234,8 @@ impl ChatView {
 
     pub fn has_sendable_inline_quotes(&self, cx: &App) -> bool {
         self.queue.inline_quote_drafts.iter().any(|d| {
-            !d.input.read(cx).parts().is_empty() || !d.composer_input.read(cx).parts().is_empty()
+            d.input.read(cx).has_sendable_content()
+                || d.composer_input.read(cx).has_sendable_content()
         })
     }
 
@@ -894,7 +908,8 @@ impl ChatView {
         };
         let has_content = {
             let d = &self.queue.inline_quote_drafts[pos];
-            !d.input.read(cx).parts().is_empty() || !d.composer_input.read(cx).parts().is_empty()
+            d.input.read(cx).has_sendable_content()
+                || d.composer_input.read(cx).has_sendable_content()
         };
         if !has_content {
             self.dismiss_inline_quote(draft_id, None, cx);

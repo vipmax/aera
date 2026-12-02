@@ -574,20 +574,43 @@ impl AeraApp {
             }));
         }
 
-        let changes_search_input = cx.new(|cx| TextInput::new("Filter changes...", cx));
-        cx.observe(&changes_search_input, |_, _, cx| cx.notify())
+        let observe_text_notify = |input: &Entity<TextInput>, cx: &mut Context<Self>| {
+            let mut last_rev = input.read(cx).content_revision();
+            cx.observe(input, move |_, ent, cx| {
+                let rev = ent.read(cx).content_revision();
+                if rev != last_rev {
+                    last_rev = rev;
+                    cx.notify();
+                }
+            })
             .detach();
+        };
+
+        let changes_search_input = cx.new(|cx| TextInput::new("Filter changes...", cx));
+        observe_text_notify(&changes_search_input, cx);
 
         let history_search_input =
             cx.new(|cx| TextInput::new("Filter commits (message, author, hash)...", cx));
-        cx.observe(&history_search_input, |this, input, cx| {
+        let mut last_history_search_rev = history_search_input.read(cx).content_revision();
+        cx.observe(&history_search_input, move |this, input, cx| {
+            let rev = input.read(cx).content_revision();
+            if rev == last_history_search_rev {
+                return;
+            }
+            last_history_search_rev = rev;
             let query = input.read(cx).value().to_string();
             this.trigger_history_search(&query, cx);
         })
         .detach();
 
         let files_search_input = cx.new(|cx| TextInput::new("Filter files...", cx));
-        cx.observe(&files_search_input, |this, input, cx| {
+        let mut last_files_search_rev = files_search_input.read(cx).content_revision();
+        cx.observe(&files_search_input, move |this, input, cx| {
+            let rev = input.read(cx).content_revision();
+            if rev == last_files_search_rev {
+                return;
+            }
+            last_files_search_rev = rev;
             let query = input.read(cx).value().to_string();
             this.update_files_search_query(&query, cx);
         })
@@ -614,20 +637,17 @@ impl AeraApp {
         }
 
         let project_path_input = cx.new(|cx| TextInput::new("~/path/to/project or /Users/...", cx));
-        cx.observe(&project_path_input, |_, _, cx| cx.notify())
-            .detach();
+        observe_text_notify(&project_path_input, cx);
         cx.subscribe(&project_path_input, |this, _, _: &SubmitPrompt, cx| {
             this.submit_project_path(cx);
         })
         .detach();
 
         let branch_filter_input = cx.new(|cx| TextInput::new("Filter branches...", cx));
-        cx.observe(&branch_filter_input, |_, _, cx| cx.notify())
-            .detach();
+        observe_text_notify(&branch_filter_input, cx);
 
         let new_worktree_branch_input = cx.new(|cx| TextInput::new("New branch name...", cx));
-        cx.observe(&new_worktree_branch_input, |_, _, cx| cx.notify())
-            .detach();
+        observe_text_notify(&new_worktree_branch_input, cx);
         cx.subscribe(
             &new_worktree_branch_input,
             |this, _, _: &SubmitPrompt, cx| {
@@ -637,8 +657,7 @@ impl AeraApp {
         .detach();
 
         let new_worktree_base_input = cx.new(|cx| TextInput::new("Base ref (optional)", cx));
-        cx.observe(&new_worktree_base_input, |_, _, cx| cx.notify())
-            .detach();
+        observe_text_notify(&new_worktree_base_input, cx);
         cx.subscribe(&new_worktree_base_input, |this, _, _: &SubmitPrompt, cx| {
             this.create_new_worktree(cx);
         })
@@ -646,8 +665,7 @@ impl AeraApp {
 
         let settings_search_input =
             cx.new(|cx| TextInput::new("Search settings...", cx).with_compact(true));
-        cx.observe(&settings_search_input, |_, _, cx| cx.notify())
-            .detach();
+        observe_text_notify(&settings_search_input, cx);
 
         let settings_shell_input =
             cx.new(|cx| TextInput::new("System default ($SHELL)", cx).with_compact(true));
@@ -655,8 +673,7 @@ impl AeraApp {
             let initial_shell = settings.terminal_shell.clone();
             settings_shell_input.update(cx, |input, cx| input.set_value(initial_shell, cx));
         }
-        cx.observe(&settings_shell_input, |_, _, cx| cx.notify())
-            .detach();
+        observe_text_notify(&settings_shell_input, cx);
         cx.subscribe(&settings_shell_input, |this, _, _: &SubmitPrompt, cx| {
             this.apply_terminal_shell_from_input(cx);
         })
@@ -674,8 +691,7 @@ impl AeraApp {
             settings_system_prompt_input
                 .update(cx, |input, cx| input.set_value(initial_prompt, cx));
         }
-        cx.observe(&settings_system_prompt_input, |_, _, cx| cx.notify())
-            .detach();
+        observe_text_notify(&settings_system_prompt_input, cx);
         cx.subscribe(
             &settings_system_prompt_input,
             |this, _, _: &SubmitPrompt, cx| {

@@ -257,8 +257,8 @@ impl ChatView {
                             for d in &self.queue.inline_quote_drafts {
                                 let keep = d.item_id == u64::MAX
                                     || remapped_ids.contains_key(&d.id)
-                                    || !d.input.read(cx).parts().is_empty()
-                                    || !d.composer_input.read(cx).parts().is_empty();
+                                    || d.input.read(cx).has_sendable_content()
+                                    || d.composer_input.read(cx).has_sendable_content();
                                 keep_flags.push(keep);
                             }
                             let mut idx = 0usize;

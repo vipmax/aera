@@ -136,3 +136,73 @@ fn mouse_double_and_triple_click_select_words_and_lines_with_drag() {
     );
     core.end_mouse_selection();
 }
+
+#[test]
+fn push_undo_with_skips_extra_builder_during_typing_burst() {
+    let mut core = TextEditCore::<usize>::new("");
+    let mut calls = 0usize;
+
+    for ch in ["h", "e", "l", "l", "o"] {
+        let range = core.selected_range.clone();
+        let burst = TextEditCore::<usize>::is_typing_burst(&range, ch);
+        assert!(burst);
+        core.push_undo_with(burst, || {
+            calls += 1;
+            calls
+        });
+        core.apply_replace(range, ch);
+    }
+    assert_eq!(
+        calls, 1,
+        "coalesced typing burst must not invoke make_extra again"
+    );
+    assert_eq!(core.undo_stack.len(), 1);
+
+    // Whitespace breaks the typing burst and triggers a fresh snapshot.
+    let range = core.selected_range.clone();
+    let burst = TextEditCore::<usize>::is_typing_burst(&range, " ");
+    assert!(!burst);
+    core.push_undo_with(burst, || {
+        calls += 1;
+        calls
+    });
+    core.apply_replace(range, " ");
+    assert_eq!(calls, 2);
+    assert_eq!(core.undo_stack.len(), 2);
+}
+
+#[test]
+fn content_revision_advances_only_on_content_mutations() {
+    let mut core = TextEditCore::<()>::new("Placeholder");
+    let r0 = core.content_revision();
+
+    core.move_to(0);
+    core.select_all();
+    core.reset_cursor_blink();
+    core.cursor_visible = !core.cursor_visible;
+    assert_eq!(core.content_revision(), r0);
+
+    core.push_undo(false, ());
+    core.apply_replace(0..0, "abc");
+    let r1 = core.content_revision();
+    assert!(r1 > r0);
+
+    core.move_to(1);
+    core.select_to(3);
+    assert_eq!(core.content_revision(), r1);
+
+    core.apply_replace_and_mark(1..3, "xy", None);
+    let r2 = core.content_revision();
+    assert!(r2 > r1);
+
+    assert!(core.undo(()).is_some());
+    let r3 = core.content_revision();
+    assert!(r3 > r2);
+
+    assert!(core.redo(()).is_some());
+    let r4 = core.content_revision();
+    assert!(r4 > r3);
+
+    core.reset_value("done");
+    assert!(core.content_revision() > r4);
+}

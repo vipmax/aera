@@ -1,6 +1,8 @@
 //! Shared GPUI text-segment shaping, prepaint, paint, and hit-testing primitives.
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
@@ -39,14 +41,143 @@ impl std::fmt::Debug for PrepaintTextSegment {
     }
 }
 
-/// Requests GPUI layout for a text segment using the window's active text style.
+struct CachedShapedSegment {
+    wrap_width: Pixels,
+    font_size: Pixels,
+    lines: Arc<Vec<WrappedLine>>,
+}
+
+/// Layout-phase shaped-line cache handed from `request_layout` to `prepaint` so a text
+/// segment is shaped once per frame instead of re-shaping when the final width matches.
+#[derive(Default)]
+pub struct TextSegmentLayoutCache {
+    cached: Rc<RefCell<Option<CachedShapedSegment>>>,
+}
+
+impl std::fmt::Debug for TextSegmentLayoutCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextSegmentLayoutCache")
+            .field("populated", &self.cached.borrow().is_some())
+            .finish()
+    }
+}
+
+impl TextSegmentLayoutCache {
+    fn take_if_matching(
+        &mut self,
+        wrap_width: Pixels,
+        font_size: Pixels,
+    ) -> Option<Arc<Vec<WrappedLine>>> {
+        let mut slot = self.cached.borrow_mut();
+        let entry = slot.as_ref()?;
+        if (entry.wrap_width - wrap_width).abs() < px(0.5)
+            && (entry.font_size - font_size).abs() < px(0.01)
+        {
+            slot.take().map(|e| e.lines)
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns `content.clone()` (O(1)) when `seg_range` covers the full buffer; otherwise allocates a subslice.
+fn slice_segment_text(content: &SharedString, seg_range: &Range<usize>) -> SharedString {
+    if seg_range.start == 0 && seg_range.end == content.len() {
+        content.clone()
+    } else {
+        content[seg_range.clone()].to_string().into()
+    }
+}
+
+fn build_segment_runs(
+    text_len: usize,
+    seg_range: &Range<usize>,
+    show_placeholder: bool,
+    marked_range: Option<&Range<usize>>,
+    theme: &TextInputTheme,
+    font: &gpui::Font,
+) -> Vec<TextRun> {
+    if text_len == 0 {
+        return Vec::new();
+    }
+    if show_placeholder {
+        return vec![TextRun {
+            len: text_len,
+            font: font.clone(),
+            color: theme.placeholder,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+    }
+
+    let mut runs = Vec::new();
+    if let Some(marked) = marked_range {
+        let overlap_start = marked.start.max(seg_range.start);
+        let overlap_end = marked.end.min(seg_range.end);
+        if overlap_start < overlap_end {
+            if overlap_start > seg_range.start {
+                runs.push(TextRun {
+                    len: overlap_start - seg_range.start,
+                    font: font.clone(),
+                    color: theme.text,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            runs.push(TextRun {
+                len: overlap_end - overlap_start,
+                font: font.clone(),
+                color: theme.text,
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(theme.text),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            });
+            if overlap_end < seg_range.end {
+                runs.push(TextRun {
+                    len: seg_range.end - overlap_end,
+                    font: font.clone(),
+                    color: theme.text,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+        }
+    }
+    if runs.is_empty() {
+        runs.push(TextRun {
+            len: text_len,
+            font: font.clone(),
+            color: theme.text,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    runs
+}
+
+/// Requests GPUI layout for a text segment using the window's active text style and returns
+/// a [`TextSegmentLayoutCache`] to reuse the shaped lines during `prepaint`.
+#[allow(clippy::too_many_arguments)]
 pub fn request_text_segment_layout(
-    display_text: SharedString,
-    color: gpui::Hsla,
+    content: &SharedString,
+    placeholder: &SharedString,
+    seg_range: &Range<usize>,
+    show_placeholder: bool,
+    marked_range: Option<&Range<usize>>,
+    theme: &TextInputTheme,
     window: &mut Window,
-) -> gpui::LayoutId {
+) -> (gpui::LayoutId, TextSegmentLayoutCache) {
     let font_size = window.text_style().font_size.to_pixels(window.rem_size());
     let line_height = window.line_height();
+    let font = window.text_style().font();
     let style = Style {
         size: gpui::Size {
             width: relative(1.).into(),
@@ -55,17 +186,25 @@ pub fn request_text_segment_layout(
         ..Default::default()
     };
 
-    let text_len = display_text.len();
-    let run = TextRun {
-        len: text_len,
-        font: window.text_style().font(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
+    let display_text = if show_placeholder {
+        placeholder.clone()
+    } else {
+        slice_segment_text(content, seg_range)
     };
+    let text_len = display_text.len();
+    let runs = build_segment_runs(
+        text_len,
+        seg_range,
+        show_placeholder,
+        marked_range,
+        theme,
+        &font,
+    );
 
-    window.request_measured_layout(style, move |known, available, window, _| {
+    let cache = TextSegmentLayoutCache::default();
+    let cache_slot = Rc::clone(&cache.cached);
+
+    let layout_id = window.request_measured_layout(style, move |known, available, window, _| {
         let wrap_width = known
             .width
             .or(match available.width {
@@ -75,19 +214,40 @@ pub fn request_text_segment_layout(
             .unwrap_or(px(400.))
             .max(px(40.));
 
-        let shaped = if text_len == 0 {
-            Vec::new()
+        let cached_hit = {
+            let slot = cache_slot.borrow();
+            slot.as_ref().and_then(|entry| {
+                ((entry.wrap_width - wrap_width).abs() < px(0.5)
+                    && (entry.font_size - font_size).abs() < px(0.01))
+                .then(|| Arc::clone(&entry.lines))
+            })
+        };
+
+        let shaped = if let Some(lines) = cached_hit {
+            lines
         } else {
-            window
-                .text_system()
-                .shape_text(
-                    display_text.clone(),
-                    font_size,
-                    std::slice::from_ref(&run),
-                    Some(wrap_width),
-                    None,
+            let lines: Arc<Vec<WrappedLine>> = if text_len == 0 {
+                Arc::new(Vec::new())
+            } else {
+                Arc::new(
+                    window
+                        .text_system()
+                        .shape_text(
+                            display_text.clone(),
+                            font_size,
+                            &runs,
+                            Some(wrap_width),
+                            None,
+                        )
+                        .map_or_else(|_| Vec::new(), |v| v.into_iter().collect()),
                 )
-                .map_or_else(|_| Vec::new(), |v| v.into_iter().collect())
+            };
+            *cache_slot.borrow_mut() = Some(CachedShapedSegment {
+                wrap_width,
+                font_size,
+                lines: Arc::clone(&lines),
+            });
+            lines
         };
 
         let total_h: Pixels = if shaped.is_empty() {
@@ -99,13 +259,16 @@ pub fn request_text_segment_layout(
                 .fold(px(0.), |a, b| a + b)
         };
         size(wrap_width, total_h)
-    })
+    });
+
+    (layout_id, cache)
 }
 
-/// Re-shapes a segment at final `bounds` width and builds selection and cursor quads.
+/// Prepares selection and cursor quads for a segment, reusing `layout_cache` from
+/// `request_layout` whenever its wrap width and font size match `bounds`.
 #[allow(clippy::too_many_arguments)]
 pub fn prepaint_text_segment(
-    content: &str,
+    content: &SharedString,
     placeholder: &SharedString,
     seg_range: &Range<usize>,
     show_placeholder: bool,
@@ -114,101 +277,49 @@ pub fn prepaint_text_segment(
     cursor_offset: usize,
     bounds: Bounds<Pixels>,
     theme: &TextInputTheme,
+    layout_cache: &mut TextSegmentLayoutCache,
     window: &mut Window,
 ) -> PrepaintTextSegment {
     let line_height = window.line_height();
     let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+    let target_wrap_width = bounds.size.width.max(px(40.));
 
-    // Re-shape at exact final bounds width so cursor/selection math matches paint 1:1.
-    let shaped = if show_placeholder {
-        if placeholder.is_empty() {
-            Vec::new()
-        } else {
-            let run = TextRun {
-                len: placeholder.len(),
-                font: window.text_style().font(),
-                color: theme.placeholder,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
+    // Reuse lines shaped during `request_layout` when width & font size match;
+    // otherwise re-shape at exact final bounds width so cursor/selection math matches paint 1:1.
+    let shaped = layout_cache
+        .take_if_matching(target_wrap_width, font_size)
+        .unwrap_or_else(|| {
+            let display_text = if show_placeholder {
+                placeholder.clone()
+            } else {
+                slice_segment_text(content, seg_range)
             };
-            window
-                .text_system()
-                .shape_text(
-                    placeholder.clone(),
-                    font_size,
-                    &[run],
-                    Some(bounds.size.width.max(px(40.))),
-                    None,
+            if display_text.is_empty() {
+                Arc::new(Vec::new())
+            } else {
+                let font = window.text_style().font();
+                let runs = build_segment_runs(
+                    display_text.len(),
+                    seg_range,
+                    show_placeholder,
+                    marked_range,
+                    theme,
+                    &font,
+                );
+                Arc::new(
+                    window
+                        .text_system()
+                        .shape_text(
+                            display_text,
+                            font_size,
+                            &runs,
+                            Some(target_wrap_width),
+                            None,
+                        )
+                        .map_or_else(|_| Vec::new(), |v| v.into_iter().collect()),
                 )
-                .map_or_else(|_| Vec::new(), |v| v.into_iter().collect())
-        }
-    } else {
-        let slice: SharedString = content[seg_range.clone()].to_string().into();
-        if slice.is_empty() {
-            Vec::new()
-        } else {
-            let mut runs = Vec::new();
-            if let Some(marked) = marked_range {
-                let overlap_start = marked.start.max(seg_range.start);
-                let overlap_end = marked.end.min(seg_range.end);
-                if overlap_start < overlap_end {
-                    if overlap_start > seg_range.start {
-                        runs.push(TextRun {
-                            len: overlap_start - seg_range.start,
-                            font: window.text_style().font(),
-                            color: theme.text,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        });
-                    }
-                    runs.push(TextRun {
-                        len: overlap_end - overlap_start,
-                        font: window.text_style().font(),
-                        color: theme.text,
-                        background_color: None,
-                        underline: Some(UnderlineStyle {
-                            thickness: px(1.),
-                            color: Some(theme.text),
-                            wavy: false,
-                        }),
-                        strikethrough: None,
-                    });
-                    if overlap_end < seg_range.end {
-                        runs.push(TextRun {
-                            len: seg_range.end - overlap_end,
-                            font: window.text_style().font(),
-                            color: theme.text,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        });
-                    }
-                }
             }
-            if runs.is_empty() {
-                runs.push(TextRun {
-                    len: slice.len(),
-                    font: window.text_style().font(),
-                    color: theme.text,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
-            }
-            window
-                .text_system()
-                .shape_text(
-                    slice,
-                    font_size,
-                    &runs,
-                    Some(bounds.size.width.max(px(40.))),
-                    None,
-                )
-                .map_or_else(|_| Vec::new(), |v| v.into_iter().collect())
-        }
-    };
+        });
 
     let mut selections = Vec::new();
     let mut cursor = None;
@@ -223,7 +334,7 @@ pub fn prepaint_text_segment(
     } else {
         let mut cur_y = bounds.top();
         let mut byte_acc = seg_range.start;
-        for line in &shaped {
+        for line in shaped.iter() {
             let line_len = line.len();
             let line_start = byte_acc;
             let line_end = (byte_acc + line_len).min(seg_range.end);
@@ -302,7 +413,7 @@ pub fn prepaint_text_segment(
     }
 
     PrepaintTextSegment {
-        lines: Arc::new(shaped),
+        lines: shaped,
         cursor,
         selections,
         line_height,

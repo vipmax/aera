@@ -636,7 +636,7 @@ impl ChatView {
         !self.model.is_streaming
             && !self.turn_diff.finalizing
             && (!self.acp.is_acp || self.acp.cmd_tx.is_some())
-            && (!self.input_state.read(cx).parts().is_empty()
+            && (self.input_state.read(cx).has_sendable_content()
                 || self.has_sendable_inline_quotes(cx))
     }
 
@@ -994,8 +994,8 @@ impl ChatView {
             if rev != last_input_layout_rev {
                 last_input_layout_rev = rev;
                 this.remeasure_composer_row();
+                cx.notify();
             }
-            cx.notify();
         });
         let (search, sub_search) = Self::init_search(cx);
 

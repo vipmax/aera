@@ -228,10 +228,24 @@ impl AgentPanel {
         });
 
         let registry_search = cx.new(|cx| TextInput::new("Search ACP agents…", cx));
-        let search_sub = cx.observe(&registry_search, |_, _, cx| cx.notify());
+        let mut last_registry_rev = registry_search.read(cx).content_revision();
+        let search_sub = cx.observe(&registry_search, move |_, input, cx| {
+            let rev = input.read(cx).content_revision();
+            if rev != last_registry_rev {
+                last_registry_rev = rev;
+                cx.notify();
+            }
+        });
 
         let sessions_search = cx.new(|cx| TextInput::new("Search sessions…", cx));
-        let sessions_search_sub = cx.observe(&sessions_search, |_, _, cx| cx.notify());
+        let mut last_sessions_rev = sessions_search.read(cx).content_revision();
+        let sessions_search_sub = cx.observe(&sessions_search, move |_, input, cx| {
+            let rev = input.read(cx).content_revision();
+            if rev != last_sessions_rev {
+                last_sessions_rev = rev;
+                cx.notify();
+            }
+        });
 
         let profile_name_input = cx.new(|cx| TextInput::new("Profile name (e.g. Work)…", cx));
         let profile_sub = cx.subscribe(&profile_name_input, |this, _, _: &SubmitPrompt, cx| {
@@ -239,7 +253,14 @@ impl AgentPanel {
         });
 
         let work_in_filter = cx.new(|cx| TextInput::new("Filter worktrees…", cx));
-        let work_in_sub = cx.observe(&work_in_filter, |_, _, cx| cx.notify());
+        let mut last_work_in_rev = work_in_filter.read(cx).content_revision();
+        let work_in_sub = cx.observe(&work_in_filter, move |_, input, cx| {
+            let rev = input.read(cx).content_revision();
+            if rev != last_work_in_rev {
+                last_work_in_rev = rev;
+                cx.notify();
+            }
+        });
 
         Self {
             store,

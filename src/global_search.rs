@@ -68,7 +68,13 @@ impl GlobalSearchState {
             cx.new(|cx| TextInput::new("Exclude (e.g. *.lock)", cx).with_compact(true));
 
         let idx = panel_id.index();
-        let sub_q = cx.observe(&query_input, move |this: &mut AeraApp, _, cx| {
+        let mut last_q_rev = query_input.read(cx).content_revision();
+        let sub_q = cx.observe(&query_input, move |this: &mut AeraApp, ent, cx| {
+            let rev = ent.read(cx).content_revision();
+            if rev == last_q_rev {
+                return;
+            }
+            last_q_rev = rev;
             let Some(gs) = this.slots[idx].global_search.as_mut() else {
                 return;
             };
@@ -81,7 +87,13 @@ impl GlobalSearchState {
                 }
             }
         });
-        let sub_inc = cx.observe(&include_input, move |this: &mut AeraApp, _, cx| {
+        let mut last_inc_rev = include_input.read(cx).content_revision();
+        let sub_inc = cx.observe(&include_input, move |this: &mut AeraApp, ent, cx| {
+            let rev = ent.read(cx).content_revision();
+            if rev == last_inc_rev {
+                return;
+            }
+            last_inc_rev = rev;
             let Some(gs) = this.slots[idx].global_search.as_mut() else {
                 return;
             };
@@ -93,7 +105,13 @@ impl GlobalSearchState {
                 }
             }
         });
-        let sub_exc = cx.observe(&exclude_input, move |this: &mut AeraApp, _, cx| {
+        let mut last_exc_rev = exclude_input.read(cx).content_revision();
+        let sub_exc = cx.observe(&exclude_input, move |this: &mut AeraApp, ent, cx| {
+            let rev = ent.read(cx).content_revision();
+            if rev == last_exc_rev {
+                return;
+            }
+            last_exc_rev = rev;
             let Some(gs) = this.slots[idx].global_search.as_mut() else {
                 return;
             };

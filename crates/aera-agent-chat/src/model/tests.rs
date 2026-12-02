@@ -361,7 +361,7 @@ fn serialize_and_restore_preserves_image_blocks() {
         PromptPart::Text("Look at screenshot".to_string()),
         PromptPart::Image(InlineImage {
             id: 1,
-            bytes: png.clone(),
+            bytes: png.clone().into(),
             mime_type: "image/png".to_string(),
             width: 4,
             height: 2,
@@ -409,7 +409,7 @@ fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed
         PromptPart::Text("first prompt".to_string()),
         PromptPart::Image(InlineImage {
             id: 1,
-            bytes: png.clone(),
+            bytes: png.clone().into(),
             mime_type: "image/png".to_string(),
             width: 4,
             height: 2,
@@ -426,7 +426,7 @@ fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed
 
     model.begin_user_parts_and_agent_turn(&[PromptPart::Image(InlineImage {
         id: 2,
-        bytes: png.clone(),
+        bytes: png.clone().into(),
         mime_type: "image/png".to_string(),
         width: 4,
         height: 2,

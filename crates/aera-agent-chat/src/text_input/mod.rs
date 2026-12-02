@@ -17,7 +17,7 @@ pub use aera_ui::text_input::{
 use aera_ui::text_input::{
     TextEditCore,
     element::{TextSegmentLayout, cursor_screen_pos_in_segments, index_for_segment_mouse_position},
-    spawn_caret_blink,
+    sync_caret_blink,
 };
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, EntityInputHandler,
@@ -71,8 +71,7 @@ pub struct PromptInput {
     compact: bool,
     inline_line_height: Option<f32>,
     top_padding: Option<f32>,
-    #[expect(dead_code, reason = "kept alive for caret blink timer")]
-    blink_task: Task<()>,
+    blink_task: Option<Task<()>>,
 }
 
 impl std::fmt::Debug for PromptInput {
@@ -96,7 +95,6 @@ impl Focusable for PromptInput {
 
 impl PromptInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
-        let blink_task = spawn_caret_blink(cx, |this| &mut this.core);
         Self {
             focus_handle: cx.focus_handle(),
             core: TextEditCore::new(placeholder),
@@ -111,7 +109,7 @@ impl PromptInput {
             compact: false,
             inline_line_height: None,
             top_padding: None,
-            blink_task,
+            blink_task: None,
         }
     }
 
@@ -141,6 +139,10 @@ impl PromptInput {
 
     pub fn layout_revision(&self) -> u64 {
         self.layout_revision
+    }
+
+    pub const fn content_revision(&self) -> u64 {
+        self.core.content_revision()
     }
 
     pub fn zoom_revision(&self) -> u64 {
@@ -253,17 +255,16 @@ impl PromptInput {
     ) -> bool {
         let same_text = self.core.content.as_ref() == value;
         let same_images = self.images.len() == images.len()
-            && self
-                .images
-                .iter()
-                .zip(images.iter())
-                .all(|(a, b)| a.id == b.id && a.bytes == b.bytes);
+            && self.images.iter().zip(images.iter()).all(|(a, b)| {
+                a.id == b.id && (Arc::ptr_eq(&a.bytes, &b.bytes) || a.bytes == b.bytes)
+            });
         if same_text && same_images {
             return false;
         }
         let next: SharedString = value.to_string().into();
         let len = next.len();
         self.core.content = next;
+        self.core.bump_content_revision();
         self.images = images.to_vec();
         self.prune_image_zooms();
         self.core.selected_range = len..len;
@@ -290,9 +291,10 @@ impl PromptInput {
             return;
         }
         let range = self.core.selected_range.clone();
-        self.core.push_undo(
+        let images = &self.images;
+        self.core.push_undo_with(
             TextEditCore::<Vec<InlineImage>>::is_typing_burst(&range, text),
-            self.images.clone(),
+            || images.clone(),
         );
         self.drain_images_in_range(&range);
         self.core.apply_replace(range, text);
@@ -333,6 +335,7 @@ impl PromptInput {
         }
         let len = content.len();
         self.core.content = content.into();
+        self.core.bump_content_revision();
         self.images = images;
         self.image_zooms.clear();
         self.zoom_pill.clear();
@@ -342,6 +345,21 @@ impl PromptInput {
         self.layout_revision = self.layout_revision.wrapping_add(1);
         self.core.reset_cursor_blink();
         cx.notify();
+    }
+
+    /// Allocation-free check matching `!self.parts().is_empty()`.
+    pub fn has_sendable_content(&self) -> bool {
+        let has_images = !self.images.is_empty();
+        for ch in self.core.content.chars() {
+            if ch == INLINE_IMAGE_MARKER {
+                if has_images {
+                    return true;
+                }
+            } else if !ch.is_whitespace() {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn parts(&self) -> Vec<PromptPart> {
@@ -449,7 +467,7 @@ impl PromptInput {
 
         let inline_img = InlineImage {
             id,
-            bytes: normalized.bytes,
+            bytes: normalized.bytes.into(),
             mime_type: normalized.mime_type,
             width: normalized.width,
             height: normalized.height,
@@ -471,9 +489,13 @@ impl PromptInput {
         let marker_len = marker.len();
         if self.core.content.get(byte_offset..byte_offset + marker_len) == Some(marker) {
             self.core.push_undo(false, self.images.clone());
-            self.core.content = (self.core.content[..byte_offset].to_owned()
-                + &self.core.content[byte_offset + marker_len..])
-                .into();
+            let prefix = &self.core.content[..byte_offset];
+            let suffix = &self.core.content[byte_offset + marker_len..];
+            let mut next = String::with_capacity(prefix.len() + suffix.len());
+            next.push_str(prefix);
+            next.push_str(suffix);
+            self.core.content = next.into();
+            self.core.bump_content_revision();
             if image_ix < self.images.len() {
                 let removed = self.images.remove(image_ix);
                 self.image_zooms.remove(&removed.id);
@@ -908,9 +930,10 @@ impl EntityInputHandler for PromptInput {
             .or(self.core.marked_range.clone())
             .unwrap_or(self.core.selected_range.clone());
 
-        self.core.push_undo(
+        let images = &self.images;
+        self.core.push_undo_with(
             TextEditCore::<Vec<InlineImage>>::is_typing_burst(&range, new_text),
-            self.images.clone(),
+            || images.clone(),
         );
         self.drain_images_in_range(&range);
         self.core.apply_replace(range, new_text);
@@ -977,7 +1000,15 @@ impl EntityInputHandler for PromptInput {
 }
 
 impl Render for PromptInput {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_caret_blink(
+            &mut self.blink_task,
+            &self.focus_handle,
+            &mut self.core,
+            window,
+            cx,
+            |this| (&mut this.core, &mut this.blink_task),
+        );
         let theme = ChatTheme::global(cx);
         let segs = self.segments();
         let is_empty = self.core.content.is_empty();

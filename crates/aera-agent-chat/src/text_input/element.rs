@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use aera_ui::TextInputTheme;
 use aera_ui::text_input::element::{
-    PrepaintTextSegment, TextSegmentLayout, paint_text_segment, prepaint_text_segment,
-    request_text_segment_layout,
+    PrepaintTextSegment, TextSegmentLayout, TextSegmentLayoutCache, paint_text_segment,
+    prepaint_text_segment, request_text_segment_layout,
 };
 use gpui::{
     App, Bounds, Element, ElementId, Entity, GlobalElementId, InspectorElementId, LayoutId, Pixels,
-    SharedString, Window,
+    Window,
 };
 
 use super::PromptInput;
@@ -28,7 +28,7 @@ pub(super) struct TextSegmentElement {
 }
 
 impl Element for TextSegmentElement {
-    type RequestLayoutState = ();
+    type RequestLayoutState = TextSegmentLayoutCache;
     type PrepaintState = PrepaintTextSegment;
 
     fn id(&self) -> Option<ElementId> {
@@ -48,18 +48,15 @@ impl Element for TextSegmentElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let theme = TextInputTheme::global(cx);
         let input = self.input.read(cx);
-        let (display_text, color): (SharedString, gpui::Hsla) = if self.show_placeholder {
-            (input.core.placeholder.clone(), theme.placeholder)
-        } else {
-            (
-                input.core.content[self.byte_range.clone()]
-                    .to_string()
-                    .into(),
-                theme.text,
-            )
-        };
-        let layout_id = request_text_segment_layout(display_text, color, window);
-        (layout_id, ())
+        request_text_segment_layout(
+            &input.core.content,
+            &input.core.placeholder,
+            &self.byte_range,
+            self.show_placeholder,
+            input.core.marked_range.as_ref(),
+            &theme,
+            window,
+        )
     }
 
     fn prepaint(
@@ -67,7 +64,7 @@ impl Element for TextSegmentElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _state: &mut Self::RequestLayoutState,
+        state: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
@@ -84,6 +81,7 @@ impl Element for TextSegmentElement {
                 input.core.cursor_offset(),
                 bounds,
                 &theme,
+                state,
                 window,
             )
         };

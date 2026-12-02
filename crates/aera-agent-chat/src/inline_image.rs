@@ -358,7 +358,7 @@ pub(crate) fn build_inline_image_container(
 #[derive(Clone, Debug)]
 pub struct InlineImage {
     pub id: u64,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<[u8]>,
     pub mime_type: String,
     pub width: u32,
     pub height: u32,
