@@ -943,7 +943,7 @@ fn clean_file_edit_renders_live_diff_and_promotes_to_git_changes_on_save(
 
     app.read_with(cx, |app, _| {
         assert_eq!(app.changes.git_files.len(), 1);
-        assert_eq!(app.changes.git_files[0].path, "clean.rs");
+        assert_eq!(app.changes.git_files[0].path.as_ref(), "clean.rs");
         assert_eq!(app.changes.git_files[0].additions, 1);
         assert_eq!(app.changes.git_files[0].deletions, 1);
         assert_eq!(

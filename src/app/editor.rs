@@ -69,7 +69,11 @@ impl AeraApp {
                     {
                         continue;
                     }
-                    let has_git_diff = app.changes.git_files.iter().any(|f| f.path == rel_path);
+                    let has_git_diff = app
+                        .changes
+                        .git_files
+                        .iter()
+                        .any(|f| f.path.as_ref() == rel_path);
                     if has_git_diff {
                         continue;
                     }
@@ -218,8 +222,8 @@ impl AeraApp {
                 if self.multi_buffer.is_file_dirty(&path)
                     && let Some((adds, dels)) = self.multi_buffer.full_file_diff_counts(&path)
                 {
-                    changed_file.additions = adds;
-                    changed_file.deletions = dels;
+                    changed_file.additions = u32::try_from(adds).unwrap_or(u32::MAX);
+                    changed_file.deletions = u32::try_from(dels).unwrap_or(u32::MAX);
                 }
                 let target_status = diff
                     .excerpts
@@ -228,19 +232,24 @@ impl AeraApp {
                 if Arc::make_mut(&mut self.multi_buffer).set_file_status(&path, target_status) {
                     status_changed = true;
                 }
-                if let Some(existing) = self.changes.git_files.iter_mut().find(|f| f.path == path) {
+                if let Some(existing) = self
+                    .changes
+                    .git_files
+                    .iter_mut()
+                    .find(|f| f.path.as_ref() == path)
+                {
                     *existing = changed_file;
                 } else {
                     let pos = self
                         .changes
                         .git_files
                         .iter()
-                        .position(|f| f.path > path)
+                        .position(|f| f.path.as_ref() > path.as_str())
                         .unwrap_or(self.changes.git_files.len());
                     self.changes.git_files.insert(pos, changed_file);
                 }
             } else if !self.multi_buffer.is_file_dirty(&path) {
-                self.changes.git_files.retain(|f| f.path != path);
+                self.changes.git_files.retain(|f| f.path.as_ref() != path);
                 if Arc::make_mut(&mut self.multi_buffer)
                     .set_file_status(&path, FileDiffStatus::Unmodified)
                 {
@@ -281,10 +290,10 @@ impl AeraApp {
                         .changes
                         .git_files
                         .iter_mut()
-                        .find(|f| f.path == *edited_path)
+                        .find(|f| f.path.as_ref() == edited_path.as_str())
                 {
-                    file.additions = adds;
-                    file.deletions = dels;
+                    file.additions = u32::try_from(adds).unwrap_or(u32::MAX);
+                    file.deletions = u32::try_from(dels).unwrap_or(u32::MAX);
                 }
             }
         }
@@ -515,19 +524,24 @@ impl AeraApp {
                     diff.buffers,
                     diff.excerpts,
                 );
-                if let Some(existing) = self.changes.git_files.iter_mut().find(|f| f.path == path) {
+                if let Some(existing) = self
+                    .changes
+                    .git_files
+                    .iter_mut()
+                    .find(|f| f.path.as_ref() == path)
+                {
                     *existing = changed_file;
                 } else {
                     let pos = self
                         .changes
                         .git_files
                         .iter()
-                        .position(|f| f.path > path)
+                        .position(|f| f.path.as_ref() > path.as_str())
                         .unwrap_or(self.changes.git_files.len());
                     self.changes.git_files.insert(pos, changed_file);
                 }
             } else {
-                self.changes.git_files.retain(|f| f.path != path);
+                self.changes.git_files.retain(|f| f.path.as_ref() != path);
                 if self.files.manually_opened.contains(&path) {
                     clean_to_reload.push(path);
                 } else {
@@ -1124,7 +1138,7 @@ impl AeraApp {
             .git_files
             .iter()
             .fold((0usize, 0usize), |(adds, dels), f| {
-                (adds + f.additions, dels + f.deletions)
+                (adds + f.additions as usize, dels + f.deletions as usize)
             });
 
         let editor_handle = editor_panel.clone();

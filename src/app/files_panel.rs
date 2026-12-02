@@ -284,11 +284,11 @@ impl AeraApp {
             let count = snapshot.len();
             let app_entity = cx.entity().clone();
             let scroll_for_canvas = scroll_handle.clone();
-            let git_status_map: HashMap<String, GitChangeStatus> = self
+            let git_status_map: HashMap<Arc<str>, GitChangeStatus> = self
                 .changes
                 .git_files
                 .iter()
-                .map(|f| (f.path.clone(), f.status))
+                .map(|f| (Arc::clone(&f.path), f.status))
                 .collect();
             let open_file_paths: HashSet<Arc<str>> = self
                 .multi_buffer

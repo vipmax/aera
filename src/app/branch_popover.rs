@@ -230,8 +230,17 @@ impl AeraApp {
         let Some(root) = self.repo_root.clone() else {
             return;
         };
-        let switching_away = std::fs::canonicalize(&root).ok().as_ref()
-            == std::fs::canonicalize(&wt_path).ok().as_ref();
+        let wt_canon = self
+            .branch_popover
+            .metadata
+            .worktrees
+            .iter()
+            .find(|w| w.path == wt_path)
+            .and_then(|w| w.canonical_path.as_ref());
+        let switching_away = match (self.canonical_repo_root.as_ref(), wt_canon) {
+            (Some(canon_root), Some(wt_canon)) => wt_canon == canon_root,
+            _ => wt_path == root,
+        };
         let main_wt = self
             .branch_popover
             .metadata
@@ -241,7 +250,7 @@ impl AeraApp {
             .map(|w| w.path.clone());
 
         let cmd_root = if switching_away {
-            main_wt.clone().unwrap_or_else(|| root.clone())
+            main_wt.clone().unwrap_or(root)
         } else {
             root
         };
@@ -286,40 +295,31 @@ impl AeraApp {
     ) -> impl IntoElement {
         let theme = self.theme;
         let border_color = theme.gutter_foreground.alpha(0.24);
-        let query = self
-            .branch_popover
-            .filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_ascii_lowercase();
-
         let current_repo_canon = self.canonical_repo_root.as_ref();
 
-        let worktrees: Vec<_> = self
-            .branch_popover
-            .metadata
-            .worktrees
-            .iter()
-            .filter(|w| {
-                query.is_empty()
-                    || w.branch.to_ascii_lowercase().contains(&query)
-                    || w.path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&query)
-            })
-            .cloned()
-            .collect();
-
-        let branches: Vec<_> = self
-            .branch_popover
-            .metadata
-            .local_branches
-            .iter()
-            .filter(|b| query.is_empty() || b.to_ascii_lowercase().contains(&query))
-            .cloned()
-            .collect();
+        let (worktrees, branches): (Vec<&crate::git::GitWorktree>, Vec<&str>) = {
+            let query = self.branch_popover.filter_input.read(cx).value().trim();
+            let worktrees = self
+                .branch_popover
+                .metadata
+                .worktrees
+                .iter()
+                .filter(|w| {
+                    query.is_empty()
+                        || crate::files::contains_ignore_case(&w.branch, query)
+                        || crate::files::contains_ignore_case(&w.path.to_string_lossy(), query)
+                })
+                .collect();
+            let branches = self
+                .branch_popover
+                .metadata
+                .local_branches
+                .iter()
+                .filter(|b| query.is_empty() || crate::files::contains_ignore_case(b, query))
+                .map(String::as_str)
+                .collect();
+            (worktrees, branches)
+        };
 
         let is_working_tree_target = matches!(
             self.branch_popover.comparison_target,
@@ -608,9 +608,8 @@ impl AeraApp {
                                 )
                             })
                             .children(worktrees.into_iter().enumerate().map(|(ix, wt)| {
-                                let wt_canon = std::fs::canonicalize(&wt.path).ok();
-                                let is_active_wt =
-                                    current_repo_canon.is_some() && current_repo_canon == wt_canon.as_ref();
+                                let is_active_wt = current_repo_canon.is_some()
+                                    && current_repo_canon == wt.canonical_path.as_ref();
                                 let title = if wt.is_main {
                                     format!("{} (main)", wt.branch)
                                 } else {
@@ -757,14 +756,16 @@ impl AeraApp {
                                                 branch == self.branch_popover.metadata.current_branch;
                                             let is_selected_target = matches!(
                                                 &self.branch_popover.comparison_target,
-                                                ComparisonTarget::Branch(b) if b == &branch
+                                                ComparisonTarget::Branch(b) if b == branch
                                             );
                                             let subtitle = if is_current {
                                                 "Active checkout".to_string()
                                             } else {
                                                 format!("Compare against {branch}")
                                             };
-                                            let target_branch = branch.clone();
+                                            let branch_label = branch.to_string();
+                                            let target_branch =
+                                                (!is_current).then(|| branch.to_string());
 
                                             div()
                                                 .id(("branch-row", ix))
@@ -784,16 +785,16 @@ impl AeraApp {
                                                 .cursor(CursorStyle::PointingHand)
                                                 .hover(|s| s.bg(theme.row_hover_bg()))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if is_current {
+                                                    if let Some(ref target) = target_branch {
                                                         this.select_comparison_target(
-                                                            ComparisonTarget::WorkingTree,
+                                                            ComparisonTarget::Branch(
+                                                                target.clone(),
+                                                            ),
                                                             cx,
                                                         );
                                                     } else {
                                                         this.select_comparison_target(
-                                                            ComparisonTarget::Branch(
-                                                                target_branch.clone(),
-                                                            ),
+                                                            ComparisonTarget::WorkingTree,
                                                             cx,
                                                         );
                                                     }
@@ -830,7 +831,7 @@ impl AeraApp {
                                                                         .overflow_hidden()
                                                                         .text_ellipsis()
                                                                         .whitespace_nowrap()
-                                                                        .child(branch),
+                                                                        .child(branch_label),
                                                                 )
                                                                 .child(
                                                                     div()

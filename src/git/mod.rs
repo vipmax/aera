@@ -32,11 +32,13 @@ impl GitChangeStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitChangedFile {
-    pub path: String,
+    pub path: Arc<str>,
     pub status: GitChangeStatus,
-    pub additions: usize,
-    pub deletions: usize,
+    pub additions: u32,
+    pub deletions: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<GitChangedFile>() == 32);
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum ComparisonTarget {
@@ -48,6 +50,7 @@ pub enum ComparisonTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitWorktree {
     pub path: PathBuf,
+    pub canonical_path: Option<PathBuf>,
     pub branch: String,
     pub is_main: bool,
 }

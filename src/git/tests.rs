@@ -17,7 +17,7 @@ index 1234567..89abcdef 100644
 ";
     let (mb, files) = parse_diff_bytes(diff, &HashSet::new(), false);
     assert_eq!(files.len(), 1);
-    assert_eq!(files[0].path, "src/lib.rs");
+    assert_eq!(files[0].path.as_ref(), "src/lib.rs");
     assert_eq!(files[0].additions, 2);
     assert_eq!(files[0].deletions, 1);
     assert_eq!(mb.excerpts.len(), 1);
@@ -65,7 +65,7 @@ index 1234567..89abcdef 100644
 ";
     let (mb, files) = parse_diff_bytes(diff, &HashSet::new(), false);
     assert_eq!(files.len(), 1);
-    assert_eq!(files[0].path, "docs/my notes b/draft.txt");
+    assert_eq!(files[0].path.as_ref(), "docs/my notes b/draft.txt");
     assert_eq!(
         mb.excerpts[0].file_path.as_ref(),
         "docs/my notes b/draft.txt"
@@ -574,6 +574,233 @@ fn revert_aborts_atomically_on_missing_base_ref_and_restore_handles_binary_with_
         std::fs::read(repo.join("image.bin")).expect("read image.bin"),
         bin_bytes
     );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn load_repo_snapshot_and_file_diff_handle_untracked_text_spaces_empty_and_binary() {
+    let repo = std::env::temp_dir().join(format!(
+        "aera-untracked-diff-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(repo.join("docs")).expect("mkdir");
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run(&["init"]);
+    std::fs::write(repo.join("README.md"), "init\n").expect("write");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    std::fs::write(repo.join("docs/my notes.txt"), "line1\nline2").expect("write text");
+    std::fs::write(repo.join(" leading-space.txt"), "padded\n").expect("write leading space");
+    std::fs::write(repo.join("empty.txt"), "").expect("write empty");
+    std::fs::write(repo.join("blob.bin"), [0x89, b'P', b'N', b'G', 0x00, 0xff])
+        .expect("write binary");
+
+    let snap = load_repo_snapshot(&repo);
+    assert_eq!(snap.files.len(), 4);
+
+    let notes = snap
+        .files
+        .iter()
+        .find(|f| f.path.as_ref() == "docs/my notes.txt")
+        .expect("notes file");
+    assert_eq!(notes.status, GitChangeStatus::Added);
+    assert_eq!(notes.additions, 2);
+    assert_eq!(notes.deletions, 0);
+
+    let leading = snap
+        .files
+        .iter()
+        .find(|f| f.path.as_ref() == " leading-space.txt")
+        .expect("leading-space file");
+    assert_eq!(leading.status, GitChangeStatus::Added);
+    assert_eq!(leading.additions, 1);
+
+    let empty = snap
+        .files
+        .iter()
+        .find(|f| f.path.as_ref() == "empty.txt")
+        .expect("empty file");
+    assert_eq!(empty.status, GitChangeStatus::Added);
+    assert_eq!(empty.additions, 0);
+
+    let bin = snap
+        .files
+        .iter()
+        .find(|f| f.path.as_ref() == "blob.bin")
+        .expect("binary file");
+    assert_eq!(bin.status, GitChangeStatus::Added);
+    assert_eq!(bin.additions, 0);
+
+    let single = load_file_diff(&repo, "docs/my notes.txt", false);
+    let single_file = single.file.expect("single file");
+    assert_eq!(single_file.path.as_ref(), "docs/my notes.txt");
+    assert_eq!(single_file.additions, 2);
+    assert_eq!(single.excerpts.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn turn_diff_batches_multiple_untracked_files_for_summary_revert_and_checkpoint() {
+    use aera_agent_chat::TurnDiffBackend as _;
+
+    let repo = std::env::temp_dir().join(format!(
+        "aera-turn-diff-batch-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run(&["init"]);
+    std::fs::write(repo.join("base.txt"), "base\n").expect("write");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    // Pre-turn untracked files: one untouched, one modified during turn, one deleted during turn.
+    std::fs::write(repo.join("untouched.txt"), "same\n").expect("write");
+    std::fs::write(repo.join("mod_u1.txt"), "v1\n").expect("write");
+    std::fs::write(repo.join("mod_u2.txt"), "a1\n").expect("write");
+    std::fs::write(repo.join("del_u.txt"), "gone\n").expect("write");
+
+    let backend = GitTurnDiffBackend;
+    let snapshot = backend.capture_snapshot(&repo).expect("snapshot");
+    let cp = backend.snapshot_to_checkpoint(&snapshot).expect("cp");
+
+    std::fs::write(repo.join("mod_u1.txt"), "v1\nv2\n").expect("modify 1");
+    std::fs::write(repo.join("mod_u2.txt"), "a1\na2\n").expect("modify 2");
+    std::fs::remove_file(repo.join("del_u.txt")).expect("delete");
+    std::fs::write(repo.join("new_u.txt"), "brand new\n").expect("create");
+
+    let mut summary = backend.compute_summary(&repo, &snapshot).expect("summary");
+    let paths: Vec<&str> = summary.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(!paths.contains(&"untouched.txt"));
+    assert!(paths.contains(&"mod_u1.txt"));
+    assert!(paths.contains(&"mod_u2.txt"));
+    assert!(paths.contains(&"del_u.txt"));
+    assert!(paths.contains(&"new_u.txt"));
+
+    assert!(backend.revert_turn(Some(&repo), &mut summary));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("mod_u1.txt")).expect("r"),
+        "v1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("mod_u2.txt")).expect("r"),
+        "a1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("del_u.txt")).expect("r"),
+        "gone\n"
+    );
+    assert!(!repo.join("new_u.txt").exists());
+
+    assert!(backend.restore_turn(Some(&repo), &mut summary));
+    assert!(!repo.join("del_u.txt").exists());
+    assert!(repo.join("new_u.txt").exists());
+
+    assert!(backend.restore_checkpoint(&repo, &cp));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("mod_u1.txt")).expect("r"),
+        "v1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("del_u.txt")).expect("r"),
+        "gone\n"
+    );
+    assert!(!repo.join("new_u.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn turn_diff_batch_check_rejects_invalid_shas_and_reads_large_blobs_across_chunks() {
+    use super::turn_diff::{batch_cat_file_blobs, batch_check_objects_exist};
+
+    let repo = std::env::temp_dir().join(format!(
+        "aera-turn-diff-chunks-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["init"]);
+
+    // Create 120 blobs (~5 KiB of stdin > 4 KiB chunk budget), with several > 64 KiB payloads.
+    let mut shas = Vec::with_capacity(120);
+    let mut expected_sizes = Vec::with_capacity(120);
+    for i in 0..120usize {
+        let name = format!("f_{i}.txt");
+        let body = if i < 4 {
+            format!("blob-{i}-{}", "x".repeat(80_000))
+        } else {
+            format!("small-{i}\n")
+        };
+        expected_sizes.push(body.len());
+        std::fs::write(repo.join(&name), &body).expect("write");
+        let sha = run(&["hash-object", "-w", "--", &name]);
+        shas.push(sha);
+    }
+
+    assert!(batch_check_objects_exist(
+        &repo,
+        shas.iter().map(String::as_str)
+    ));
+    assert!(!batch_check_objects_exist(&repo, ["", shas[0].as_str()]));
+    assert!(!batch_check_objects_exist(
+        &repo,
+        [shas[0].as_str(), "bad sha"]
+    ));
+    assert!(!batch_check_objects_exist(
+        &repo,
+        [shas[0].as_str(), "0000000000000000000000000000000000000000"]
+    ));
+
+    let blobs = batch_cat_file_blobs(&repo, shas.iter().map(String::as_str));
+    assert_eq!(blobs.len(), shas.len());
+    for (sha, expected_len) in shas.iter().zip(expected_sizes) {
+        let bytes = blobs.get(sha).expect("blob present");
+        assert_eq!(bytes.len(), expected_len);
+    }
 
     let _ = std::fs::remove_dir_all(&repo);
 }

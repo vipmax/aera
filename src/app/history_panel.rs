@@ -240,7 +240,7 @@ impl AeraApp {
                     .files
                     .iter()
                     .fold((0usize, 0usize), |(adds, dels), f| {
-                        (adds + f.additions, dels + f.deletions)
+                        (adds + f.additions as usize, dels + f.deletions as usize)
                     });
                 let dm = Arc::new(DisplayMap::new(snapshot.multi_buffer.clone()));
                 let theme = app.multibuffer_theme.clone();

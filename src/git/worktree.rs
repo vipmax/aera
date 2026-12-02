@@ -73,9 +73,11 @@ fn parse_worktrees_porcelain(raw: &str) -> Vec<GitWorktree> {
             && !*is_bare
         {
             let is_main = out.is_empty();
+            let canonical_path = std::fs::canonicalize(&path).ok();
             let branch = cur_branch.take().unwrap_or_else(|| "HEAD".to_string());
             out.push(GitWorktree {
                 path,
+                canonical_path,
                 branch,
                 is_main,
             });

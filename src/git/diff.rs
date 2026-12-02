@@ -1,8 +1,12 @@
+use std::io::Read;
+
 use super::{
     Arc, Buffer, Command, ComparisonTarget, DiffHunk, DiffLineKind, DiffLineMeta, Excerpt,
     FileDiffStatus, FileDiskState, GitChangeStatus, GitChangedFile, GitRepoSnapshot, HashSet,
     MultiBuffer, Path, SingleFileDiff, Stdio, Write,
 };
+
+const BINARY_CHECK_LEN: u64 = 8192;
 
 /// Loads full `git diff` + untracked files for `repo_root` into a [`MultiBuffer`] and file list.
 pub fn load_repo_snapshot(repo_root: &Path) -> GitRepoSnapshot {
@@ -65,20 +69,20 @@ pub fn load_file_diff(repo_root: &Path, rel_path: &str, collapsed: bool) -> Sing
 
     if raw_bytes.is_empty() {
         let is_untracked = Command::new("git")
-            .args(["ls-files", "--others", "--exclude-standard", "--", rel_path])
+            .args([
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                rel_path,
+            ])
             .current_dir(repo_root)
             .output()
-            .is_ok_and(|out| {
-                out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
-            });
+            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
 
-        if is_untracked
-            && let Ok(out) = Command::new("git")
-                .args(["diff", "--no-index", "--", "/dev/null", rel_path])
-                .current_dir(repo_root)
-                .output()
-        {
-            raw_bytes = out.stdout;
+        if is_untracked {
+            append_untracked_file_diff_bytes(repo_root, rel_path, &mut raw_bytes);
         }
     }
 
@@ -135,31 +139,114 @@ fn read_repo_diff_bytes(repo_path: &Path) -> Vec<u8> {
 }
 
 fn append_untracked_diff_bytes(repo_path: &Path, raw_bytes: &mut Vec<u8>) {
-    if let Ok(untracked_out) = Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard"])
+    let Ok(untracked_out) = Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .current_dir(repo_path)
         .output()
-        && untracked_out.status.success()
-        && !untracked_out.stdout.is_empty()
-    {
-        let untracked_str = String::from_utf8_lossy(&untracked_out.stdout);
-        for file_path in untracked_str.lines() {
-            let file_path = file_path.trim();
-            if file_path.is_empty() {
-                continue;
-            }
-            if let Ok(diff_out) = Command::new("git")
-                .args(["diff", "--no-index", "--", "/dev/null", file_path])
-                .current_dir(repo_path)
-                .output()
-                && !diff_out.stdout.is_empty()
-            {
-                if !raw_bytes.is_empty() && !raw_bytes.ends_with(b"\n") {
-                    raw_bytes.push(b'\n');
-                }
-                raw_bytes.extend_from_slice(&diff_out.stdout);
-            }
+    else {
+        return;
+    };
+    if !untracked_out.status.success() || untracked_out.stdout.is_empty() {
+        return;
+    }
+
+    for raw_path in untracked_out.stdout.split(|&b| b == 0) {
+        if raw_path.is_empty() {
+            continue;
         }
+        let Ok(file_path) = std::str::from_utf8(raw_path) else {
+            continue;
+        };
+        append_untracked_file_diff_bytes(repo_path, file_path, raw_bytes);
+    }
+}
+
+fn ensure_trailing_newline(raw_bytes: &mut Vec<u8>) {
+    if !raw_bytes.is_empty() && !raw_bytes.ends_with(b"\n") {
+        raw_bytes.push(b'\n');
+    }
+}
+
+fn append_untracked_file_diff_bytes(repo_path: &Path, rel_path: &str, raw_bytes: &mut Vec<u8>) {
+    let full_path = repo_path.join(rel_path);
+    let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+        return;
+    };
+
+    if meta.file_type().is_symlink() {
+        if let Ok(target) = std::fs::read_link(&full_path) {
+            ensure_trailing_newline(raw_bytes);
+            let target_str = target.to_string_lossy();
+            let _ = writeln!(raw_bytes, "diff --git a/{rel_path} b/{rel_path}");
+            let _ = writeln!(raw_bytes, "new file mode 120000");
+            let _ = writeln!(raw_bytes, "--- /dev/null");
+            let _ = writeln!(raw_bytes, "+++ b/{rel_path}");
+            let _ = writeln!(raw_bytes, "@@ -0,0 +1,1 @@");
+            let _ = writeln!(raw_bytes, "+{target_str}");
+            let _ = writeln!(raw_bytes, "\\ No newline at end of file");
+        }
+        return;
+    }
+
+    if !meta.is_file() {
+        return;
+    }
+
+    let Ok(mut file) = std::fs::File::open(&full_path) else {
+        return;
+    };
+
+    let initial_cap = usize::try_from(meta.len().min(BINARY_CHECK_LEN)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    if (&mut file)
+        .take(BINARY_CHECK_LEN)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return;
+    }
+
+    let mut is_binary = buf.contains(&0);
+    if !is_binary && buf.len() as u64 == BINARY_CHECK_LEN {
+        let checked_len = buf.len();
+        if file.read_to_end(&mut buf).is_err() {
+            return;
+        }
+        is_binary = buf[checked_len..].contains(&0);
+    }
+
+    ensure_trailing_newline(raw_bytes);
+    let _ = writeln!(raw_bytes, "diff --git a/{rel_path} b/{rel_path}");
+    let _ = writeln!(raw_bytes, "new file mode 100644");
+
+    if buf.is_empty() {
+        return;
+    }
+
+    let text = if is_binary {
+        None
+    } else {
+        std::str::from_utf8(&buf).ok()
+    };
+
+    let Some(text) = text else {
+        let _ = writeln!(raw_bytes, "Binary files /dev/null and b/{rel_path} differ");
+        return;
+    };
+
+    let has_trailing_nl = text.ends_with('\n');
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let line_count = body.split('\n').count();
+    let _ = writeln!(raw_bytes, "--- /dev/null");
+    let _ = writeln!(raw_bytes, "+++ b/{rel_path}");
+    let _ = writeln!(raw_bytes, "@@ -0,0 +1,{line_count} @@");
+    for line in body.split('\n') {
+        raw_bytes.push(b'+');
+        raw_bytes.extend_from_slice(line.as_bytes());
+        raw_bytes.push(b'\n');
+    }
+    if !has_trailing_nl {
+        raw_bytes.extend_from_slice(b"\\ No newline at end of file\n");
     }
 }
 
@@ -244,12 +331,11 @@ fn query_check_ignore(repo_path: &Path, raw_bytes: &[u8]) -> HashSet<String> {
 }
 
 struct CurrentFile {
-    display_path: String,
     path_arc: Arc<str>,
     status: FileDiffStatus,
     change_status: GitChangeStatus,
-    additions: usize,
-    deletions: usize,
+    additions: u32,
+    deletions: u32,
     in_hunk: bool,
     total_lines: usize,
     hunks: Vec<DiffHunk>,
@@ -260,11 +346,9 @@ struct CurrentFile {
 }
 
 impl CurrentFile {
-    fn new(display_path: String) -> Self {
-        let path_arc: Arc<str> = Arc::from(display_path.as_str());
+    fn new(display_path: &str) -> Self {
         Self {
-            display_path,
-            path_arc,
+            path_arc: Arc::from(display_path),
             status: FileDiffStatus::Modified,
             change_status: GitChangeStatus::Modified,
             additions: 0,
@@ -321,7 +405,7 @@ impl CurrentFile {
     ) {
         self.flush_hunk();
         changed_files.push(GitChangedFile {
-            path: self.display_path,
+            path: Arc::clone(&self.path_arc),
             status: self.change_status,
             additions: self.additions,
             deletions: self.deletions,
@@ -331,8 +415,8 @@ impl CurrentFile {
             Arc::clone(&self.path_arc),
             1,
             self.total_lines,
-            self.additions,
-            self.deletions,
+            self.additions as usize,
+            self.deletions as usize,
         );
         let buf_id = mb.add_buffer(buffer);
 
@@ -385,7 +469,7 @@ pub fn parse_diff_bytes(
                 continue;
             }
 
-            current_file = Some(CurrentFile::new(display.to_string()));
+            current_file = Some(CurrentFile::new(display));
             continue;
         }
 
@@ -414,12 +498,12 @@ pub fn parse_diff_bytes(
                 f.change_status = GitChangeStatus::Renamed;
             }
         } else if let Some(added) = line.strip_prefix('+') {
-            f.additions += 1;
+            f.additions = f.additions.saturating_add(1);
             f.push_hunk_line(DiffLineKind::Added, added, None, Some(new_line_num));
             new_line_num += 1;
             f.cur_new_range.end = new_line_num;
         } else if let Some(deleted) = line.strip_prefix('-') {
-            f.deletions += 1;
+            f.deletions = f.deletions.saturating_add(1);
             f.push_hunk_line(DiffLineKind::Deleted, deleted, Some(old_line_num), None);
             old_line_num += 1;
             f.cur_old_range.end = old_line_num;

@@ -1,5 +1,12 @@
+use std::collections::HashMap;
+
 use super::diff::parse_diff_git_header;
 use super::{Command, DiffLineKind, HashSet, Path, PathBuf, Stdio, Write};
+
+const HASH_OBJECT_CHUNK: usize = 200;
+/// Cap each `git cat-file --batch*` stdin payload to 4 KiB (~95 SHA lines),
+/// which fits inside even the minimum OS pipe buffer without needing a writer thread.
+const CAT_FILE_STDIN_BUDGET: usize = 4096;
 
 /// Git-backed implementation of [`aera_agent_chat::TurnDiffBackend`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -115,6 +122,249 @@ fn run_git_string(working_dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
+fn batch_hash_object(working_dir: &Path, paths: &[&str], write: bool) -> HashMap<String, String> {
+    let mut out_map = HashMap::new();
+    if paths.is_empty() {
+        return out_map;
+    }
+
+    let mut unique = Vec::with_capacity(paths.len());
+    let mut seen = HashSet::with_capacity(paths.len());
+    for &p in paths {
+        if seen.insert(p) {
+            unique.push(p);
+        }
+    }
+
+    for chunk in unique.chunks(HASH_OBJECT_CHUNK) {
+        let mut args = Vec::with_capacity(chunk.len() + 3);
+        args.push("hash-object");
+        if write {
+            args.push("-w");
+        }
+        args.push("--");
+        args.extend_from_slice(chunk);
+
+        if let Some(out) = run_git_string(working_dir, &args) {
+            let shas: Vec<&str> = out
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if shas.len() == chunk.len() {
+                for (&path, sha) in chunk.iter().zip(shas) {
+                    out_map.insert(path.to_string(), sha.to_string());
+                }
+                continue;
+            }
+        }
+
+        for &path in chunk {
+            let single_args: &[&str] = if write {
+                &["hash-object", "-w", "--", path]
+            } else {
+                &["hash-object", "--", path]
+            };
+            if let Some(sha) = run_git_string(working_dir, single_args)
+                && !sha.is_empty()
+            {
+                out_map.insert(path.to_string(), sha);
+            }
+        }
+    }
+
+    out_map
+}
+
+fn dedup_non_empty<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        if !item.is_empty() && seen.insert(item) {
+            unique.push(item);
+        }
+    }
+    unique
+}
+
+/// Splits `lines` into chunks whose serialized stdin payload (`line + '\n'`)
+/// stays within [`CAT_FILE_STDIN_BUDGET`] bytes (always taking at least one line).
+fn split_stdin_chunks<'a>(lines: &'a [&'a str]) -> Vec<&'a [&'a str]> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < lines.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < lines.len() {
+            let line_bytes = lines[end].len() + 1;
+            if end > start && bytes + line_bytes > CAT_FILE_STDIN_BUDGET {
+                break;
+            }
+            bytes += line_bytes;
+            end += 1;
+        }
+        chunks.push(&lines[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+fn run_git_with_stdin_lines(working_dir: &Path, args: &[&str], lines: &[&str]) -> Option<Vec<u8>> {
+    let mut payload = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
+    for line in lines {
+        payload.push_str(line);
+        payload.push('\n');
+    }
+
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(working_dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    // Write the entire small chunk in one call and close stdin immediately before
+    // waiting on stdout so git receives EOF without needing a background thread.
+    let write_ok = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload.as_bytes()).is_ok()
+    } else {
+        false
+    };
+
+    let output = child.wait_with_output().ok()?;
+    (write_ok && output.status.success()).then_some(output.stdout)
+}
+
+pub(super) fn batch_cat_file_blobs<'a>(
+    working_dir: &Path,
+    shas: impl IntoIterator<Item = &'a str>,
+) -> HashMap<String, Vec<u8>> {
+    let mut out_map = HashMap::new();
+    let unique = dedup_non_empty(shas);
+    if unique.is_empty() {
+        return out_map;
+    }
+
+    for chunk in split_stdin_chunks(&unique) {
+        let Some(out) = run_git_with_stdin_lines(working_dir, &["cat-file", "--batch"], chunk)
+        else {
+            continue;
+        };
+
+        let mut pos = 0usize;
+        while pos < out.len() {
+            let Some(nl_rel) = out[pos..].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let header = std::str::from_utf8(&out[pos..pos + nl_rel])
+                .unwrap_or("")
+                .trim_end_matches('\r');
+            pos += nl_rel + 1;
+
+            if header.is_empty() || header.ends_with(" missing") {
+                continue;
+            }
+            let mut parts = header.split_ascii_whitespace();
+            let (Some(oid), Some(kind), Some(size_str)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(size) = size_str.parse::<usize>() else {
+                break;
+            };
+            if pos + size > out.len() {
+                break;
+            }
+            if kind == "blob" {
+                out_map.insert(oid.to_string(), out[pos..pos + size].to_vec());
+            }
+            pos += size;
+            if out.get(pos) == Some(&b'\n') {
+                pos += 1;
+            }
+        }
+    }
+
+    out_map
+}
+
+pub(super) fn batch_check_objects_exist<'a>(
+    working_dir: &Path,
+    shas: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for sha in shas {
+        // Reject empty or malformed SHAs instead of silently skipping them.
+        if sha.is_empty() || sha.bytes().any(|b| b.is_ascii_whitespace()) {
+            return false;
+        }
+        if seen.insert(sha) {
+            unique.push(sha);
+        }
+    }
+    if unique.is_empty() {
+        return true;
+    }
+
+    for chunk in split_stdin_chunks(&unique) {
+        let Some(stdout_bytes) =
+            run_git_with_stdin_lines(working_dir, &["cat-file", "--batch-check"], chunk)
+        else {
+            return false;
+        };
+
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let mut valid_count = 0usize;
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Existing objects format as "<oid> <type> <size>"; missing/ambiguous ones do not.
+            let mut parts = trimmed.split_ascii_whitespace();
+            let (Some(_oid), Some(_kind), Some(size_str), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            if size_str.parse::<u64>().is_err() {
+                return false;
+            }
+            valid_count += 1;
+        }
+        if valid_count != chunk.len() {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn batch_ls_tree_paths(working_dir: &Path, tree_ref: &str, paths: &[&str]) -> HashSet<String> {
+    let mut found = HashSet::new();
+    for chunk in paths.chunks(HASH_OBJECT_CHUNK) {
+        let mut args = Vec::with_capacity(chunk.len() + 5);
+        args.extend(["ls-tree", "-z", "--name-only", tree_ref, "--"]);
+        args.extend_from_slice(chunk);
+        if let Some(bytes) = run_git_bytes(working_dir, &args, &[0]) {
+            for raw in bytes.split(|&b| b == 0) {
+                if !raw.is_empty() {
+                    let p = String::from_utf8_lossy(raw);
+                    if !p.is_empty() {
+                        found.insert(p.into_owned());
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 fn resolve_git_root(working_dir: &Path) -> Option<PathBuf> {
     if !working_dir.exists() {
         return None;
@@ -224,27 +474,14 @@ fn capture_pre_turn_snapshot(working_dir: &Path) -> Option<PreTurnGitSnapshot> {
         )
     };
 
-    let mut blob_hashes = std::collections::BTreeMap::new();
-    if !untracked_list.is_empty() {
-        for chunk in untracked_list.chunks(200) {
-            let mut args = vec!["hash-object", "-w", "--"];
-            for p in chunk {
-                args.push(p.as_str());
-            }
-            if let Some(out) = run_git_string(working_dir, &args) {
-                let shas: Vec<&str> = out
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if shas.len() == chunk.len() {
-                    for (path, sha) in chunk.iter().zip(shas) {
-                        blob_hashes.insert(path.clone(), sha.to_string());
-                    }
-                }
-            }
-        }
-    }
+    let blob_hashes = if untracked_list.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        let path_refs: Vec<&str> = untracked_list.iter().map(String::as_str).collect();
+        batch_hash_object(working_dir, &path_refs, true)
+            .into_iter()
+            .collect()
+    };
 
     Some(PreTurnGitSnapshot {
         base_commit_hash,
@@ -432,6 +669,16 @@ fn build_text_file_patch(
     }
 }
 
+fn is_mtime_unchanged(working_dir: &Path, snapshot: &PreTurnGitSnapshot, path: &str) -> bool {
+    let current_ms = file_mtime_ms(&working_dir.join(path)).unwrap_or(0);
+    let old_ms = snapshot
+        .untracked_mod_times_ms
+        .get(path)
+        .copied()
+        .unwrap_or(0);
+    current_ms <= old_ms.saturating_add(500)
+}
+
 fn compute_turn_summary(
     working_dir: &Path,
     snapshot: &PreTurnGitSnapshot,
@@ -441,6 +688,92 @@ fn compute_turn_summary(
     }
     let repo_root = resolve_git_root(working_dir)?;
     let working_dir = repo_root.as_path();
+
+    let raw_diff_info = snapshot.base_commit_hash.as_deref().and_then(|base_ref| {
+        let raw_bytes = run_git_bytes(
+            working_dir,
+            &["diff", "--raw", "-z", "--no-renames", base_ref],
+            &[0],
+        )?;
+        let raw_entries = parse_raw_diff_z(&raw_bytes);
+        let numstat = run_git_bytes(
+            working_dir,
+            &["diff", "--numstat", "-z", "--no-renames", base_ref],
+            &[0],
+        )
+        .map_or_default(|b| parse_numstat_z(&b));
+        Some((raw_entries, numstat))
+    });
+    let current_untracked = list_untracked_files(working_dir);
+
+    // Check each pre-turn untracked candidate once: if mtime changed, treat as modified;
+    // otherwise batch-hash it to catch same-second edits.
+    let mut modified_pre_untracked: HashSet<&str> = HashSet::new();
+    let mut paths_to_hash: Vec<&str> = Vec::new();
+    let mut checked_candidates: HashSet<&str> = HashSet::new();
+    let mut check_candidate = |path: &str| {
+        let Some(snapshot_path) = snapshot.untracked_files.get(path).map(String::as_str) else {
+            return;
+        };
+        if !checked_candidates.insert(snapshot_path) {
+            return;
+        }
+        if !is_mtime_unchanged(working_dir, snapshot, snapshot_path) {
+            modified_pre_untracked.insert(snapshot_path);
+        } else if snapshot.untracked_blob_hashes.contains_key(snapshot_path) {
+            paths_to_hash.push(snapshot_path);
+        }
+    };
+
+    if let Some((raw_entries, _)) = &raw_diff_info {
+        for (status_char, path) in raw_entries {
+            if *status_char == 'A' {
+                check_candidate(path);
+            }
+        }
+    }
+    if let Some(untracked) = &current_untracked {
+        for path in untracked {
+            check_candidate(path);
+        }
+    }
+
+    let current_hashes = batch_hash_object(working_dir, &paths_to_hash, false);
+    for path in paths_to_hash {
+        if let Some(old_sha) = snapshot.untracked_blob_hashes.get(path)
+            && let Some(new_sha) = current_hashes.get(path)
+            && new_sha != old_sha
+        {
+            modified_pre_untracked.insert(path);
+        }
+    }
+
+    let mut shas_to_fetch: Vec<&str> = modified_pre_untracked
+        .iter()
+        .filter_map(|path| {
+            snapshot
+                .untracked_blob_hashes
+                .get(*path)
+                .map(String::as_str)
+        })
+        .collect();
+    let current_set: HashSet<&str> = current_untracked
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if current_untracked.is_some() {
+        for old_path in &snapshot.untracked_files {
+            if !current_set.contains(old_path.as_str())
+                && !working_dir.join(old_path).exists()
+                && let Some(old_sha) = snapshot.untracked_blob_hashes.get(old_path)
+            {
+                shas_to_fetch.push(old_sha.as_str());
+            }
+        }
+    }
+    let old_blobs = batch_cat_file_blobs(working_dir, shas_to_fetch);
 
     let mut items: Vec<aera_agent_chat::EditedFileItem> = Vec::new();
     let mut created_files: Vec<String> = Vec::new();
@@ -452,49 +785,20 @@ fn compute_turn_summary(
         std::collections::BTreeMap::new();
     let mut tracked_diff_paths: Vec<String> = Vec::new();
 
-    if let Some(base_ref) = snapshot.base_commit_hash.as_deref()
-        && let Some(raw_bytes) = run_git_bytes(
-            working_dir,
-            &["diff", "--raw", "-z", "--no-renames", base_ref],
-            &[0],
-        )
-    {
-        let raw_entries = parse_raw_diff_z(&raw_bytes);
-        let numstat = run_git_bytes(
-            working_dir,
-            &["diff", "--numstat", "-z", "--no-renames", base_ref],
-            &[0],
-        )
-        .map_or_default(|b| parse_numstat_z(&b));
-
+    if let Some((raw_entries, numstat)) = raw_diff_info {
         for (status_char, path) in raw_entries {
             if status_char == 'A' && snapshot.untracked_files.contains(&path) {
-                let full_path = working_dir.join(&path);
-                let current_ms = file_mtime_ms(&full_path).unwrap_or(0);
-                let old_ms = snapshot
-                    .untracked_mod_times_ms
-                    .get(&path)
-                    .copied()
-                    .unwrap_or(0);
-                let mut was_modified = current_ms > old_ms.saturating_add(500);
-                if !was_modified
-                    && let Some(old_sha) = snapshot.untracked_blob_hashes.get(&path)
-                    && let Some(new_sha) =
-                        run_git_string(working_dir, &["hash-object", "--", &path])
-                {
-                    was_modified = new_sha != *old_sha;
-                }
-                if was_modified {
+                if modified_pre_untracked.contains(path.as_str()) {
+                    let full_path = working_dir.join(&path);
                     if let Some(old_sha) = snapshot.untracked_blob_hashes.get(&path)
-                        && let Some(old_bytes) =
-                            run_git_bytes(working_dir, &["cat-file", "blob", old_sha], &[0])
+                        && let Some(old_bytes) = old_blobs.get(old_sha)
                         && let Ok(new_bytes) = std::fs::read(&full_path)
                     {
-                        if old_bytes != new_bytes {
+                        if old_bytes.as_slice() != new_bytes.as_slice() {
                             modified_files.push(path.clone());
                             pre_turn_untracked_blobs.insert(path.clone(), old_sha.clone());
                             let (adds, dels, patch) =
-                                build_text_file_patch(&path, Some(&old_bytes), Some(&new_bytes));
+                                build_text_file_patch(&path, Some(old_bytes), Some(&new_bytes));
                             if !patch.is_empty() {
                                 cached_patches.insert(path.clone(), patch);
                             }
@@ -536,10 +840,8 @@ fn compute_turn_summary(
         }
     }
 
-    if let Some(current_untracked) = list_untracked_files(working_dir) {
-        let current_set: HashSet<String> = current_untracked.iter().cloned().collect();
-
-        for path in &current_untracked {
+    if let Some(current_untracked) = &current_untracked {
+        for path in current_untracked {
             let full_path = working_dir.join(path);
             if !snapshot.untracked_files.contains(path) {
                 created_files.push(path.clone());
@@ -553,44 +855,30 @@ fn compute_turn_summary(
                     additions: adds,
                     deletions: dels,
                 });
-            } else if let Some(old_sha) = snapshot.untracked_blob_hashes.get(path) {
-                let current_ms = file_mtime_ms(&full_path).unwrap_or(0);
-                let old_ms = snapshot
-                    .untracked_mod_times_ms
-                    .get(path)
-                    .copied()
-                    .unwrap_or(0);
-                let mut changed = current_ms > old_ms.saturating_add(500);
-                if !changed
-                    && let Some(new_sha) = run_git_string(working_dir, &["hash-object", "--", path])
-                {
-                    changed = new_sha != *old_sha;
+            } else if let Some(old_sha) = snapshot.untracked_blob_hashes.get(path)
+                && modified_pre_untracked.contains(path.as_str())
+                && let Some(old_bytes) = old_blobs.get(old_sha)
+                && let Ok(new_bytes) = std::fs::read(&full_path)
+                && old_bytes.as_slice() != new_bytes.as_slice()
+            {
+                modified_files.push(path.clone());
+                pre_turn_untracked_blobs.insert(path.clone(), old_sha.clone());
+                let (adds, dels, patch) =
+                    build_text_file_patch(path, Some(old_bytes), Some(&new_bytes));
+                if !patch.is_empty() {
+                    cached_patches.insert(path.clone(), patch);
                 }
-                if changed
-                    && let Some(old_bytes) =
-                        run_git_bytes(working_dir, &["cat-file", "blob", old_sha], &[0])
-                    && let Ok(new_bytes) = std::fs::read(&full_path)
-                    && old_bytes != new_bytes
-                {
-                    modified_files.push(path.clone());
-                    pre_turn_untracked_blobs.insert(path.clone(), old_sha.clone());
-                    let (adds, dels, patch) =
-                        build_text_file_patch(path, Some(&old_bytes), Some(&new_bytes));
-                    if !patch.is_empty() {
-                        cached_patches.insert(path.clone(), patch);
-                    }
-                    items.push(aera_agent_chat::EditedFileItem {
-                        path: path.clone(),
-                        additions: adds,
-                        deletions: dels,
-                    });
-                }
+                items.push(aera_agent_chat::EditedFileItem {
+                    path: path.clone(),
+                    additions: adds,
+                    deletions: dels,
+                });
             }
         }
 
         let tracked_seen: HashSet<String> = items.iter().map(|i| i.path.clone()).collect();
         for old_path in &snapshot.untracked_files {
-            if current_set.contains(old_path) || tracked_seen.contains(old_path) {
+            if current_set.contains(old_path.as_str()) || tracked_seen.contains(old_path) {
                 continue;
             }
             if working_dir.join(old_path).exists() {
@@ -600,10 +888,8 @@ fn compute_turn_summary(
             let mut dels = 0usize;
             if let Some(old_sha) = snapshot.untracked_blob_hashes.get(old_path) {
                 pre_turn_untracked_blobs.insert(old_path.clone(), old_sha.clone());
-                if let Some(old_bytes) =
-                    run_git_bytes(working_dir, &["cat-file", "blob", old_sha], &[0])
-                {
-                    let (_, d, patch) = build_text_file_patch(old_path, Some(&old_bytes), None);
+                if let Some(old_bytes) = old_blobs.get(old_sha) {
+                    let (_, d, patch) = build_text_file_patch(old_path, Some(old_bytes), None);
                     dels = d;
                     if !patch.is_empty() {
                         cached_patches.insert(old_path.clone(), patch);
@@ -628,7 +914,7 @@ fn compute_turn_summary(
     {
         tracked_diff_paths.sort();
         tracked_diff_paths.dedup();
-        for chunk in tracked_diff_paths.chunks(200) {
+        for chunk in tracked_diff_paths.chunks(HASH_OBJECT_CHUNK) {
             let mut args = vec!["diff", "-U3", "--no-renames", base_ref, "--"];
             for p in chunk {
                 args.push(p.as_str());
@@ -742,7 +1028,7 @@ fn reset_index_paths(working_dir: &Path, index_ref: Option<&str>, paths: &[Strin
     let valid_ref = index_ref.filter(|r| {
         !r.is_empty() && run_git_bytes(working_dir, &["rev-parse", "--verify", r], &[0]).is_some()
     });
-    for chunk in paths.chunks(200) {
+    for chunk in paths.chunks(HASH_OBJECT_CHUNK) {
         if let Some(r) = valid_ref {
             let mut args = vec!["reset", "-q", r, "--"];
             for p in chunk {
@@ -761,7 +1047,7 @@ fn reset_index_paths(working_dir: &Path, index_ref: Option<&str>, paths: &[Strin
 
 fn checkout_ref_paths(working_dir: &Path, commit_ref: &str, paths: &[String]) -> bool {
     let mut all_ok = true;
-    for chunk in paths.chunks(200) {
+    for chunk in paths.chunks(HASH_OBJECT_CHUNK) {
         let mut args = vec!["checkout", commit_ref, "--"];
         for p in chunk {
             args.push(p.as_str());
@@ -844,10 +1130,10 @@ fn revert_turn_with_git(
         .collect();
 
     if to_delete.is_empty() && to_restore.is_empty() && !summary.files.is_empty() {
+        let summary_paths: Vec<&str> = summary.files.iter().map(|i| i.path.as_str()).collect();
+        let in_base_tree = batch_ls_tree_paths(&resolved_root, &base_ref, &summary_paths);
         for item in &summary.files {
-            if let Some(out) = run_git_string(&resolved_root, &["ls-tree", &base_ref, &item.path])
-                && !out.is_empty()
-            {
+            if in_base_tree.contains(&item.path) {
                 to_restore.insert(item.path.clone());
             } else {
                 to_delete.insert(item.path.clone());
@@ -872,12 +1158,12 @@ fn revert_turn_with_git(
         }
     }
 
-    for rel in &to_restore {
-        if let Some(blob_sha) = state.pre_turn_untracked_blobs.get(rel)
-            && run_git_bytes(&resolved_root, &["cat-file", "-e", blob_sha], &[0]).is_none()
-        {
-            return false;
-        }
+    let required_blobs: Vec<&str> = to_restore
+        .iter()
+        .filter_map(|rel| state.pre_turn_untracked_blobs.get(rel).map(String::as_str))
+        .collect();
+    if !batch_check_objects_exist(&resolved_root, required_blobs) {
+        return false;
     }
 
     if has_tracked_to_restore
@@ -912,14 +1198,18 @@ fn revert_turn_with_git(
         paths_to_unstage.push(rel.clone());
     }
 
-    let blob_paths: Vec<String> = state.pre_turn_untracked_blobs.keys().cloned().collect();
-    for rel in blob_paths {
-        if !to_restore.remove(&rel) {
-            continue;
-        }
-        let Some(blob_sha) = state.pre_turn_untracked_blobs.get(&rel).cloned() else {
-            continue;
-        };
+    let blob_entries: Vec<(String, String)> = state
+        .pre_turn_untracked_blobs
+        .iter()
+        .filter(|(rel, _)| to_restore.remove(*rel))
+        .map(|(rel, sha)| (rel.clone(), sha.clone()))
+        .collect();
+    let restored_blobs = batch_cat_file_blobs(
+        &resolved_root,
+        blob_entries.iter().map(|(_, sha)| sha.as_str()),
+    );
+
+    for (rel, blob_sha) in blob_entries {
         let full = resolved_root.join(&rel);
         if full.exists()
             && let Ok(bytes) = std::fs::read(&full)
@@ -928,9 +1218,7 @@ fn revert_turn_with_git(
                 .saved_created_files
                 .insert(rel.clone(), SavedFileContent::from_bytes(&bytes));
         }
-        if let Some(restored_bytes) =
-            run_git_bytes(&resolved_root, &["cat-file", "blob", &blob_sha], &[0])
-        {
+        if let Some(restored_bytes) = restored_blobs.get(&blob_sha) {
             if let Some(parent) = full.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -1141,7 +1429,7 @@ impl aera_agent_chat::TurnDiffBackend for GitTurnDiffBackend {
         let state = GitTurnState::from_summary(summary);
         let base_ref = state.base_commit_hash?;
         let mut combined = String::new();
-        for chunk in summary.files.chunks(200) {
+        for chunk in summary.files.chunks(HASH_OBJECT_CHUNK) {
             let mut args = vec!["diff", "-U3", "--no-renames", &base_ref, "--"];
             for f in chunk {
                 args.push(f.path.as_str());
@@ -1227,10 +1515,11 @@ fn restore_checkpoint_with_git(working_dir: &Path, snapshot: &PreTurnGitSnapshot
         return false;
     }
 
-    for blob_sha in snapshot.untracked_blob_hashes.values() {
-        if run_git_bytes(&resolved_root, &["cat-file", "-e", blob_sha], &[0]).is_none() {
-            return false;
-        }
+    if !batch_check_objects_exist(
+        &resolved_root,
+        snapshot.untracked_blob_hashes.values().map(String::as_str),
+    ) {
+        return false;
     }
 
     let mut all_ok = true;
@@ -1276,10 +1565,12 @@ fn restore_checkpoint_with_git(working_dir: &Path, snapshot: &PreTurnGitSnapshot
         }
     }
 
+    let restored_blobs = batch_cat_file_blobs(
+        &resolved_root,
+        snapshot.untracked_blob_hashes.values().map(String::as_str),
+    );
     for (rel, blob_sha) in &snapshot.untracked_blob_hashes {
-        let Some(restored_bytes) =
-            run_git_bytes(&resolved_root, &["cat-file", "blob", blob_sha], &[0])
-        else {
+        let Some(restored_bytes) = restored_blobs.get(blob_sha) else {
             all_ok = false;
             continue;
         };

@@ -34,8 +34,8 @@ impl AeraApp {
                     crate::git::parse_diff_bytes(patch.as_bytes(), &HashSet::new(), false);
                 let count = files.len();
                 if count > 0 {
-                    let adds = files.iter().map(|f| f.additions).sum();
-                    let dels = files.iter().map(|f| f.deletions).sum();
+                    let adds = files.iter().map(|f| f.additions as usize).sum();
+                    let dels = files.iter().map(|f| f.deletions as usize).sum();
                     (Arc::new(DisplayMap::new(mb)), count, adds, dels)
                 } else if !diffs.is_empty() {
                     let (dm, adds, dels) = aera_agent_chat::build_review_display_map(diffs);
