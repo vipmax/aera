@@ -1,6 +1,7 @@
 //! History panel UI: topological Git graph, commit rows, details popover, and context menu.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use aera_multibuffer::{MultiBuffer, MultiBufferView};
 use aera_ui::TextInput;
@@ -14,7 +15,7 @@ use gpui::{
 
 use crate::git::GitChangedFile;
 use crate::history::{
-    CommitFileChange, GRAPH_PALETTE_SIZE, GitCommit, GitRef, GitRefType, GraphRow,
+    CommitFileChange, GRAPH_PALETTE_SIZE, GitCommit, GitRef, GitRefType, GraphLayout,
     format_popover_date, format_relative_date, now_unix_seconds,
 };
 use crate::icons::{Icon, render_icon};
@@ -69,8 +70,8 @@ pub struct CommitContextMenuState {
 /// State owned by `AeraApp` for the History panel.
 #[derive(Debug)]
 pub struct HistoryState {
-    pub commits: Vec<GitCommit>,
-    pub graph_rows: Vec<GraphRow>,
+    pub commits: Arc<[GitCommit]>,
+    pub graph_layout: Arc<GraphLayout>,
     pub is_loading: bool,
     pub is_loading_more: bool,
     pub has_more: bool,
@@ -86,8 +87,8 @@ pub struct HistoryState {
 impl HistoryState {
     pub fn new(search_input: Entity<TextInput>) -> Self {
         Self {
-            commits: Vec::new(),
-            graph_rows: Vec::new(),
+            commits: Arc::from([]),
+            graph_layout: Arc::new(GraphLayout::default()),
             is_loading: false,
             is_loading_more: false,
             has_more: true,
@@ -102,8 +103,8 @@ impl HistoryState {
     }
 
     pub fn reset(&mut self) {
-        self.commits.clear();
-        self.graph_rows.clear();
+        self.commits = Arc::from([]);
+        self.graph_layout = Arc::new(GraphLayout::default());
         self.is_loading = false;
         self.is_loading_more = false;
         self.has_more = true;
@@ -148,21 +149,17 @@ impl Render for HistoryTooltip {
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "lane indices are small non-negative integers"
-)]
-fn graph_x_position(lane: usize) -> f32 {
-    GRAPH_INITIAL_MARGIN + lane as f32 * GRAPH_LANE_WIDTH
+fn graph_x_position(lane: u16) -> f32 {
+    GRAPH_INITIAL_MARGIN + f32::from(lane) * GRAPH_LANE_WIDTH
 }
 
-fn graph_preferred_width(total_lanes: usize) -> f32 {
+fn graph_preferred_width(total_lanes: u16) -> f32 {
     let max_lane = total_lanes.saturating_sub(1);
     graph_x_position(max_lane) + 8.0
 }
 
-fn graph_color(index: usize) -> Rgba {
-    rgb(GRAPH_PALETTE[index % GRAPH_PALETTE.len()])
+fn graph_color(index: u8) -> Rgba {
+    rgb(GRAPH_PALETTE[usize::from(index) % GRAPH_PALETTE.len()])
 }
 
 const fn diff_add_color(theme: &Theme) -> Rgba {
@@ -171,6 +168,28 @@ const fn diff_add_color(theme: &Theme) -> Rgba {
 
 const fn diff_del_color(theme: &Theme) -> Rgba {
     theme.diff_deleted_gutter
+}
+
+fn paint_vertical_line(
+    origin: Point<Pixels>,
+    x: f32,
+    y_top: f32,
+    y_bottom: f32,
+    color: Rgba,
+    window: &mut Window,
+) {
+    let half = GRAPH_LINE_WIDTH * 0.5;
+    window.paint_quad(quad(
+        Bounds::new(
+            point(origin.x + px(x - half), origin.y + px(y_top)),
+            size(px(GRAPH_LINE_WIDTH), px((y_bottom - y_top).max(0.0))),
+        ),
+        Corners::default(),
+        color,
+        Edges::default(),
+        transparent_black(),
+        BorderStyle::default(),
+    ));
 }
 
 fn paint_circle_fill(center: Point<Pixels>, radius: f32, color: Rgba, window: &mut Window) {
@@ -235,7 +254,10 @@ fn paint_dashed_circle(
     }
 }
 
-pub fn render_graph_track(row: GraphRow, panel_bg: Rgba) -> impl IntoElement {
+pub fn render_graph_track(layout: Arc<GraphLayout>, row_idx: usize, panel_bg: Rgba) -> AnyElement {
+    let Some(&row) = layout.rows.get(row_idx) else {
+        return div().flex_shrink_0().into_any_element();
+    };
     let width = graph_preferred_width(row.total_lanes);
     canvas(
         |_, _, _| {},
@@ -244,29 +266,29 @@ pub fn render_graph_track(row: GraphRow, panel_bg: Rgba) -> impl IntoElement {
             let height = f32::from(bounds.size.height);
             let mid_y = height / 2.0;
 
-            // 1. Pass-through tracks (straight vertical lines)
-            for track in &row.pass_through_tracks {
+            // 1. Pass-through tracks (straight vertical lines via quad, no path tessellation)
+            for track in layout.pass_through_tracks(&row) {
                 let x = graph_x_position(track.lane);
                 let color = graph_color(track.color_index);
-                let mut builder = PathBuilder::stroke(px(GRAPH_LINE_WIDTH));
-                builder.move_to(point(origin.x + px(x), origin.y - px(1.0)));
-                builder.line_to(point(origin.x + px(x), origin.y + px(height + 1.0)));
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color);
-                }
+                paint_vertical_line(origin, x, -1.0, height + 1.0, color, window);
             }
 
             // 2. Inbound segments (top -> mid_y)
-            for seg in &row.inbound_segments {
+            for seg in layout.inbound_segments(&row) {
                 let from_x = graph_x_position(seg.from_lane);
-                let to_x = graph_x_position(seg.to_lane);
                 let color = graph_color(seg.color_index);
+                if seg.from_lane == seg.to_lane && !seg.is_dashed {
+                    paint_vertical_line(origin, from_x, -1.0, mid_y, color, window);
+                    continue;
+                }
+
+                let to_x = graph_x_position(seg.to_lane);
                 let mut builder = PathBuilder::stroke(px(GRAPH_LINE_WIDTH));
                 if seg.is_dashed {
                     builder = builder.dash_array(&[px(3.0), px(3.0)]);
                 }
                 builder.move_to(point(origin.x + px(from_x), origin.y - px(1.0)));
-                if (from_x - to_x).abs() < f32::EPSILON {
+                if seg.from_lane == seg.to_lane {
                     builder.line_to(point(origin.x + px(to_x), origin.y + px(mid_y)));
                 } else {
                     let cp1 = point(origin.x + px(from_x), origin.y + px(mid_y * 0.55));
@@ -283,16 +305,21 @@ pub fn render_graph_track(row: GraphRow, panel_bg: Rgba) -> impl IntoElement {
             }
 
             // 3. Outbound segments (mid_y -> bottom)
-            for seg in &row.outbound_segments {
+            for seg in layout.outbound_segments(&row) {
                 let from_x = graph_x_position(seg.from_lane);
-                let to_x = graph_x_position(seg.to_lane);
                 let color = graph_color(seg.color_index);
+                if seg.from_lane == seg.to_lane && !seg.is_dashed {
+                    paint_vertical_line(origin, from_x, mid_y, height + 1.0, color, window);
+                    continue;
+                }
+
+                let to_x = graph_x_position(seg.to_lane);
                 let mut builder = PathBuilder::stroke(px(GRAPH_LINE_WIDTH));
                 if seg.is_dashed {
                     builder = builder.dash_array(&[px(3.0), px(3.0)]);
                 }
                 builder.move_to(point(origin.x + px(from_x), origin.y + px(mid_y)));
-                if (from_x - to_x).abs() < f32::EPSILON {
+                if seg.from_lane == seg.to_lane {
                     builder.line_to(point(origin.x + px(to_x), origin.y + px(height + 1.0)));
                 } else {
                     let span = height - mid_y;
@@ -332,6 +359,7 @@ pub fn render_graph_track(row: GraphRow, panel_bg: Rgba) -> impl IntoElement {
     .w(px(width))
     .h(px(HISTORY_ROW_HEIGHT))
     .flex_shrink_0()
+    .into_any_element()
 }
 
 fn render_ref_badge(git_ref: &GitRef, theme: &Theme) -> AnyElement {
@@ -379,9 +407,9 @@ fn render_ref_badge(git_ref: &GitRef, theme: &Theme) -> AnyElement {
 /// Callback actions emitted by history rows so `history_view` stays decoupled from `AeraApp`.
 pub struct HistoryRowCallbacks {
     pub on_select_working_changes: Box<dyn Fn(&mut Window, &mut App)>,
-    pub on_select_commit: Box<dyn Fn(&GitCommit, &mut Window, &mut App)>,
-    pub on_show_details: Box<dyn Fn(&GitCommit, Point<Pixels>, &mut Window, &mut App)>,
-    pub on_context_menu: Box<dyn Fn(&GitCommit, Point<Pixels>, &mut Window, &mut App)>,
+    pub on_select_commit: Box<dyn Fn(u32, &mut Window, &mut App)>,
+    pub on_show_details: Box<dyn Fn(u32, Point<Pixels>, &mut Window, &mut App)>,
+    pub on_context_menu: Box<dyn Fn(u32, Point<Pixels>, &mut Window, &mut App)>,
 }
 
 #[expect(
@@ -390,7 +418,7 @@ pub struct HistoryRowCallbacks {
 )]
 pub fn render_history_row(
     row_idx: usize,
-    row: GraphRow,
+    layout: &Arc<GraphLayout>,
     is_selected: bool,
     working_changes_count: usize,
     graph_visible: bool,
@@ -398,6 +426,9 @@ pub fn render_history_row(
     theme: &'static Theme,
     callbacks: &Rc<HistoryRowCallbacks>,
 ) -> AnyElement {
+    let Some(&row) = layout.rows.get(row_idx) else {
+        return div().h(px(HISTORY_ROW_HEIGHT)).w_full().into_any_element();
+    };
     let selection_bg = theme.accent.alpha(0.18);
     let hover_bg = if is_selected {
         selection_bg
@@ -415,10 +446,13 @@ pub fn render_history_row(
     let dot_color = theme.foreground.alpha(0.35);
 
     let graph_element = if graph_visible {
-        render_graph_track(row.clone(), theme.panel_bg()).into_any_element()
+        render_graph_track(Arc::clone(layout), row_idx, theme.panel_bg())
     } else {
         div().w(px(10.0)).flex_shrink_0().into_any_element()
     };
+
+    let commit_opt = layout.commit_for_row(&row);
+    let has_commit = commit_opt.is_some();
 
     let content_column = if row.is_working_changes {
         let count_label = if working_changes_count > 0 {
@@ -497,7 +531,7 @@ pub fn render_history_row(
                     ),
             )
             .into_any_element()
-    } else if let Some(commit) = row.commit.clone() {
+    } else if let Some(commit) = commit_opt {
         let rel_time = format_relative_date(commit.timestamp, &commit.formatted_date, now_secs);
         let full_date_tip: SharedString = commit.formatted_date.clone().into();
         let author = if commit.author_name.is_empty() {
@@ -516,8 +550,7 @@ pub fn render_history_row(
         let add_color = diff_add_color(theme);
         let del_color = diff_del_color(theme);
         let cb_info = Rc::clone(callbacks);
-        let commit_for_info = commit.clone();
-        let refs_to_show: Vec<GitRef> = commit.refs.iter().take(2).cloned().collect();
+        let commit_idx = row.commit_idx;
 
         div()
             .flex_1()
@@ -534,14 +567,20 @@ pub fn render_history_row(
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .when(!refs_to_show.is_empty(), |top| {
+                    .when(!commit.refs.is_empty(), |top| {
                         top.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(3.0))
                                 .flex_shrink_0()
-                                .children(refs_to_show.iter().map(|r| render_ref_badge(r, theme))),
+                                .children(
+                                    commit
+                                        .refs
+                                        .iter()
+                                        .take(2)
+                                        .map(|r| render_ref_badge(r, theme)),
+                                ),
                         )
                     })
                     .child(
@@ -666,7 +705,7 @@ pub fn render_history_row(
                                 cx.stop_propagation();
                                 let anchor =
                                     point(ev.position().x - px(6.0), ev.position().y + px(12.0));
-                                (cb_info.on_show_details)(&commit_for_info, anchor, window, cx);
+                                (cb_info.on_show_details)(commit_idx, anchor, window, cx);
                             })
                             .child(render_icon(Icon::Info, 12.0, theme.foreground.alpha(0.45))),
                     ),
@@ -679,8 +718,7 @@ pub fn render_history_row(
     let cb_left = Rc::clone(callbacks);
     let cb_right = Rc::clone(callbacks);
     let is_wc = row.is_working_changes;
-    let commit_for_left = row.commit.clone();
-    let commit_for_right = row.commit;
+    let commit_idx = row.commit_idx;
 
     div()
         .id(("history-row", row_idx))
@@ -713,16 +751,16 @@ pub fn render_history_row(
         .on_click(move |_, window, cx| {
             if is_wc {
                 (cb_left.on_select_working_changes)(window, cx);
-            } else if let Some(ref commit) = commit_for_left {
-                (cb_left.on_select_commit)(commit, window, cx);
+            } else if has_commit {
+                (cb_left.on_select_commit)(commit_idx, window, cx);
             }
         })
         .on_mouse_down(
             MouseButton::Right,
             move |ev: &MouseDownEvent, window, cx| {
-                if let Some(ref commit) = commit_for_right {
+                if has_commit {
                     cx.stop_propagation();
-                    (cb_right.on_context_menu)(commit, ev.position, window, cx);
+                    (cb_right.on_context_menu)(commit_idx, ev.position, window, cx);
                 }
             },
         )

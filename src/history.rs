@@ -1,8 +1,9 @@
 //! Git commit history reader, search, and topological graph layout engine.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Number of graph lane colors in the palette.
@@ -10,6 +11,8 @@ pub const GRAPH_PALETTE_SIZE: usize = 8;
 
 /// Default batch size per page of git log commits.
 pub const HISTORY_BATCH_SIZE: usize = 150;
+
+const WORKING_CHANGES_COMMIT_IDX: u32 = u32::MAX;
 
 /// Type of Git reference attached to a commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,112 +87,178 @@ impl CommitFileChange {
     }
 }
 
-/// A visual connection line or curve between lanes in a graph row.
+/// A visual connection line or curve between lanes in a graph row (6 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphSegment {
-    pub from_lane: usize,
-    pub to_lane: usize,
-    pub color_index: usize,
+    pub from_lane: u16,
+    pub to_lane: u16,
+    pub color_index: u8,
     pub is_dashed: bool,
 }
 
-/// A vertical track passing straight through a row on a specific lane.
+/// A vertical track passing straight through a row on a specific lane (4 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassThroughTrack {
-    pub lane: usize,
-    pub color_index: usize,
+    pub lane: u16,
+    pub color_index: u8,
 }
 
-/// Layout information for a single row in the Git Graph.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Compact, cache-friendly layout for a single row in the Git Graph (28 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphRow {
-    pub id: String,
-    pub row: usize,
-    pub commit: Option<GitCommit>,
+    pub commit_idx: u32,
+    pass_through_start: u32,
+    segment_start: u32,
+    pass_through_len: u16,
+    inbound_len: u16,
+    outbound_len: u16,
+    pub node_lane: u16,
+    pub total_lanes: u16,
+    pub node_color_index: u8,
     pub is_working_changes: bool,
     pub is_merge_commit: bool,
-    pub node_lane: usize,
-    pub node_color_index: usize,
-    pub pass_through_tracks: Vec<PassThroughTrack>,
-    pub inbound_segments: Vec<GraphSegment>,
-    pub outbound_segments: Vec<GraphSegment>,
-    pub total_lanes: usize,
+}
+
+/// Precomputed graph rows and flat segment arenas, cheaply shareable across UI closures.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphLayout {
+    pub commits: Arc<[GitCommit]>,
+    pub rows: Box<[GraphRow]>,
+    pass_through_tracks: Box<[PassThroughTrack]>,
+    segments: Box<[GraphSegment]>,
+}
+
+impl GraphLayout {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn commit_for_row(&self, row: &GraphRow) -> Option<&GitCommit> {
+        if row.is_working_changes {
+            None
+        } else {
+            self.commits.get(row.commit_idx as usize)
+        }
+    }
+
+    pub fn pass_through_tracks(&self, row: &GraphRow) -> &[PassThroughTrack] {
+        let start = row.pass_through_start as usize;
+        let end = start + row.pass_through_len as usize;
+        self.pass_through_tracks.get(start..end).unwrap_or(&[])
+    }
+
+    pub fn inbound_segments(&self, row: &GraphRow) -> &[GraphSegment] {
+        let start = row.segment_start as usize;
+        let end = start + row.inbound_len as usize;
+        self.segments.get(start..end).unwrap_or(&[])
+    }
+
+    pub fn outbound_segments(&self, row: &GraphRow) -> &[GraphSegment] {
+        let start = row.segment_start as usize + row.inbound_len as usize;
+        let end = start + row.outbound_len as usize;
+        self.segments.get(start..end).unwrap_or(&[])
+    }
+}
+
+fn lane_u16(lane: usize) -> u16 {
+    u16::try_from(lane).unwrap_or(u16::MAX)
+}
+
+fn lane_color(lane: usize) -> u8 {
+    u8::try_from(lane % GRAPH_PALETTE_SIZE).unwrap_or(0)
 }
 
 /// Generates graph rows with node positions, pass-through lines, and curves.
-pub fn build_graph_layout(commits: &[GitCommit], include_working_changes: bool) -> Vec<GraphRow> {
+pub fn build_graph_layout(commits: Arc<[GitCommit]>, include_working_changes: bool) -> GraphLayout {
     if commits.is_empty() && !include_working_changes {
-        return Vec::new();
+        return GraphLayout::default();
     }
 
     let mut rows = Vec::with_capacity(commits.len() + usize::from(include_working_changes));
+    let mut all_pass_through = Vec::with_capacity(commits.len() * 2);
+    let mut all_segments = Vec::with_capacity(commits.len() * 2);
 
-    let mut remaining_hashes: HashSet<&str> = commits.iter().map(|c| c.hash.as_str()).collect();
-    let mut lanes: Vec<Option<String>> = Vec::new();
-    let mut current_row_idx = 0usize;
+    let mut hash_to_idx: HashMap<&str, u32> = HashMap::with_capacity(commits.len());
+    for (idx, commit) in commits.iter().enumerate() {
+        let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+        hash_to_idx.entry(commit.hash.as_str()).or_insert(idx_u32);
+    }
+
+    let mut seen = vec![false; commits.len()];
+    let mut lanes: Vec<Option<u32>> = Vec::new();
+    let mut matching_lanes: Vec<usize> = Vec::new();
+    let mut reachable_parents: Vec<u32> = Vec::new();
 
     // 1. Optional Working Changes top node (connected via dashed line to HEAD commit)
     if include_working_changes {
-        let working_color = 0usize;
-        let head_lane = 0usize;
-        if let Some(first) = commits.first() {
-            lanes.push(Some(first.hash.clone()));
+        if !commits.is_empty() {
+            lanes.push(Some(0));
         }
 
-        let outbound = vec![GraphSegment {
-            from_lane: head_lane,
-            to_lane: head_lane,
-            color_index: working_color,
+        let seg_start = u32::try_from(all_segments.len()).unwrap_or(u32::MAX);
+        all_segments.push(GraphSegment {
+            from_lane: 0,
+            to_lane: 0,
+            color_index: 0,
             is_dashed: true,
-        }];
+        });
 
         rows.push(GraphRow {
-            id: "working-changes".to_string(),
-            row: current_row_idx,
-            commit: None,
+            commit_idx: WORKING_CHANGES_COMMIT_IDX,
+            pass_through_start: 0,
+            segment_start: seg_start,
+            pass_through_len: 0,
+            inbound_len: 0,
+            outbound_len: 1,
+            node_lane: 0,
+            total_lanes: 1,
+            node_color_index: 0,
             is_working_changes: true,
             is_merge_commit: false,
-            node_lane: head_lane,
-            node_color_index: working_color,
-            pass_through_tracks: Vec::new(),
-            inbound_segments: Vec::new(),
-            outbound_segments: outbound,
-            total_lanes: 1,
         });
-        current_row_idx += 1;
     }
 
     // 2. Process all commits in topological order
-    for commit in commits {
-        let commit_hash = commit.hash.as_str();
-        remaining_hashes.remove(commit_hash);
+    for (commit_idx, commit) in commits.iter().enumerate() {
+        let commit_u32 = u32::try_from(commit_idx).unwrap_or(u32::MAX);
+        if let Some(&mapped_idx) = hash_to_idx.get(commit.hash.as_str()) {
+            seen[mapped_idx as usize] = true;
+        }
 
-        let mut matching_lanes = Vec::new();
+        matching_lanes.clear();
         for (idx, expected) in lanes.iter().enumerate() {
-            if expected.as_deref() == Some(commit_hash) {
+            if *expected == Some(commit_u32) {
                 matching_lanes.push(idx);
             }
         }
 
-        let node_lane = if let Some(&primary) = matching_lanes.iter().min() {
+        let node_lane = if let Some(&primary) = matching_lanes.first() {
             primary
         } else if let Some(free_idx) = lanes.iter().position(Option::is_none) {
-            lanes[free_idx] = Some(commit.hash.clone());
+            lanes[free_idx] = Some(commit_u32);
             free_idx
         } else {
-            lanes.push(Some(commit.hash.clone()));
+            lanes.push(Some(commit_u32));
             lanes.len() - 1
         };
 
-        let node_color = node_lane % GRAPH_PALETTE_SIZE;
+        let node_lane_u16 = lane_u16(node_lane);
+        let node_color = lane_color(node_lane);
+        let seg_start_usize = all_segments.len();
+        let seg_start = u32::try_from(seg_start_usize).unwrap_or(u32::MAX);
 
         // Inbound segments: incoming line from previous row
-        let mut inbound = Vec::new();
-        let is_first_commit_under_working_changes = include_working_changes && current_row_idx == 1;
-        if matching_lanes.contains(&node_lane) || is_first_commit_under_working_changes {
-            inbound.push(GraphSegment {
-                from_lane: node_lane,
-                to_lane: node_lane,
+        let is_first_commit_under_working_changes = include_working_changes && rows.len() == 1;
+        if matching_lanes.first().copied() == Some(node_lane)
+            || is_first_commit_under_working_changes
+        {
+            all_segments.push(GraphSegment {
+                from_lane: node_lane_u16,
+                to_lane: node_lane_u16,
                 color_index: node_color,
                 is_dashed: is_first_commit_under_working_changes,
             });
@@ -197,154 +266,158 @@ pub fn build_graph_layout(commits: &[GitCommit], include_working_changes: bool) 
 
         for &other_lane in &matching_lanes {
             if other_lane != node_lane {
-                inbound.push(GraphSegment {
-                    from_lane: other_lane,
-                    to_lane: node_lane,
-                    color_index: other_lane % GRAPH_PALETTE_SIZE,
+                all_segments.push(GraphSegment {
+                    from_lane: lane_u16(other_lane),
+                    to_lane: node_lane_u16,
+                    color_index: lane_color(other_lane),
                     is_dashed: false,
                 });
                 lanes[other_lane] = None;
             }
         }
+        let inbound_len = u16::try_from(all_segments.len() - seg_start_usize).unwrap_or(u16::MAX);
 
-        // Pass-through tracks: active lanes not belonging to this commit
-        let mut pass_through = Vec::new();
+        // Pass-through tracks: active lanes not belonging to this commit (already sorted by lane)
+        let pass_start_usize = all_pass_through.len();
+        let pass_start = u32::try_from(pass_start_usize).unwrap_or(u32::MAX);
         for (idx, expected) in lanes.iter().enumerate() {
-            if idx != node_lane && !matching_lanes.contains(&idx) && expected.is_some() {
-                pass_through.push(PassThroughTrack {
-                    lane: idx,
-                    color_index: idx % GRAPH_PALETTE_SIZE,
+            if idx != node_lane && expected.is_some() {
+                all_pass_through.push(PassThroughTrack {
+                    lane: lane_u16(idx),
+                    color_index: lane_color(idx),
                 });
             }
         }
+        let pass_through_len =
+            u16::try_from(all_pass_through.len() - pass_start_usize).unwrap_or(u16::MAX);
 
         // Outbound segments: connecting this commit down to its reachable parent(s)
-        let mut outbound = Vec::new();
-        let reachable_parents: Vec<&str> = commit
-            .parent_hashes
-            .iter()
-            .map(String::as_str)
-            .filter(|p| remaining_hashes.contains(p))
-            .collect();
+        let outbound_start_usize = all_segments.len();
+        reachable_parents.clear();
+        for p in &commit.parent_hashes {
+            if let Some(&p_idx) = hash_to_idx.get(p.as_str())
+                && !seen[p_idx as usize]
+            {
+                reachable_parents.push(p_idx);
+            }
+        }
         let is_merge = commit.is_merge_commit();
 
         if reachable_parents.is_empty() {
             lanes[node_lane] = None;
         } else if reachable_parents.len() == 1 {
             let p0 = reachable_parents[0];
-            if let Some(existing_parent_lane) = lanes.iter().position(|e| e.as_deref() == Some(p0))
-            {
+            if let Some(existing_parent_lane) = lanes.iter().position(|e| *e == Some(p0)) {
                 match existing_parent_lane.cmp(&node_lane) {
                     std::cmp::Ordering::Less => {
-                        outbound.push(GraphSegment {
-                            from_lane: node_lane,
-                            to_lane: existing_parent_lane,
+                        all_segments.push(GraphSegment {
+                            from_lane: node_lane_u16,
+                            to_lane: lane_u16(existing_parent_lane),
                             color_index: node_color,
                             is_dashed: false,
                         });
                         lanes[node_lane] = None;
                     }
                     std::cmp::Ordering::Equal => {
-                        outbound.push(GraphSegment {
-                            from_lane: node_lane,
-                            to_lane: node_lane,
+                        all_segments.push(GraphSegment {
+                            from_lane: node_lane_u16,
+                            to_lane: node_lane_u16,
                             color_index: node_color,
                             is_dashed: false,
                         });
                     }
                     std::cmp::Ordering::Greater => {
-                        lanes[node_lane] = Some(p0.to_string());
-                        outbound.push(GraphSegment {
-                            from_lane: node_lane,
-                            to_lane: node_lane,
+                        lanes[node_lane] = Some(p0);
+                        all_segments.push(GraphSegment {
+                            from_lane: node_lane_u16,
+                            to_lane: node_lane_u16,
                             color_index: node_color,
                             is_dashed: false,
                         });
                     }
                 }
             } else {
-                lanes[node_lane] = Some(p0.to_string());
-                outbound.push(GraphSegment {
-                    from_lane: node_lane,
-                    to_lane: node_lane,
+                lanes[node_lane] = Some(p0);
+                all_segments.push(GraphSegment {
+                    from_lane: node_lane_u16,
+                    to_lane: node_lane_u16,
                     color_index: node_color,
                     is_dashed: false,
                 });
             }
         } else {
             let p0 = reachable_parents[0];
-            lanes[node_lane] = Some(p0.to_string());
-            outbound.push(GraphSegment {
-                from_lane: node_lane,
-                to_lane: node_lane,
+            lanes[node_lane] = Some(p0);
+            all_segments.push(GraphSegment {
+                from_lane: node_lane_u16,
+                to_lane: node_lane_u16,
                 color_index: node_color,
                 is_dashed: false,
             });
 
             for &pi in &reachable_parents[1..] {
-                if let Some(existing_parent_lane) =
-                    lanes.iter().position(|e| e.as_deref() == Some(pi))
-                {
-                    outbound.push(GraphSegment {
-                        from_lane: node_lane,
-                        to_lane: existing_parent_lane,
-                        color_index: existing_parent_lane % GRAPH_PALETTE_SIZE,
+                if let Some(existing_parent_lane) = lanes.iter().position(|e| *e == Some(pi)) {
+                    all_segments.push(GraphSegment {
+                        from_lane: node_lane_u16,
+                        to_lane: lane_u16(existing_parent_lane),
+                        color_index: lane_color(existing_parent_lane),
                         is_dashed: false,
                     });
                 } else {
                     let branch_lane = if let Some(free_idx) = lanes.iter().position(Option::is_none)
                     {
-                        lanes[free_idx] = Some(pi.to_string());
+                        lanes[free_idx] = Some(pi);
                         free_idx
                     } else {
-                        lanes.push(Some(pi.to_string()));
+                        lanes.push(Some(pi));
                         lanes.len() - 1
                     };
-                    outbound.push(GraphSegment {
-                        from_lane: node_lane,
-                        to_lane: branch_lane,
-                        color_index: branch_lane % GRAPH_PALETTE_SIZE,
+                    all_segments.push(GraphSegment {
+                        from_lane: node_lane_u16,
+                        to_lane: lane_u16(branch_lane),
+                        color_index: lane_color(branch_lane),
                         is_dashed: false,
                     });
                 }
             }
         }
+        let outbound_len =
+            u16::try_from(all_segments.len() - outbound_start_usize).unwrap_or(u16::MAX);
 
         // Compact trailing None lanes
         while matches!(lanes.last(), Some(None)) {
             lanes.pop();
         }
 
-        let mut max_active_lane = node_lane;
-        for s in &inbound {
+        let mut max_active_lane = node_lane_u16;
+        for s in &all_segments[seg_start_usize..] {
             max_active_lane = max_active_lane.max(s.from_lane).max(s.to_lane);
         }
-        for s in &outbound {
-            max_active_lane = max_active_lane.max(s.from_lane).max(s.to_lane);
-        }
-        for t in &pass_through {
+        for t in &all_pass_through[pass_start_usize..] {
             max_active_lane = max_active_lane.max(t.lane);
         }
 
-        pass_through.sort_by_key(|t| t.lane);
-
         rows.push(GraphRow {
-            id: commit.hash.clone(),
-            row: current_row_idx,
-            commit: Some(commit.clone()),
+            commit_idx: commit_u32,
+            pass_through_start: pass_start,
+            segment_start: seg_start,
+            pass_through_len,
+            inbound_len,
+            outbound_len,
+            node_lane: node_lane_u16,
+            total_lanes: max_active_lane.saturating_add(1).max(1),
+            node_color_index: node_color,
             is_working_changes: false,
             is_merge_commit: is_merge,
-            node_lane,
-            node_color_index: node_color,
-            pass_through_tracks: pass_through,
-            inbound_segments: inbound,
-            outbound_segments: outbound,
-            total_lanes: (max_active_lane + 1).max(1),
         });
-        current_row_idx += 1;
     }
 
-    rows
+    GraphLayout {
+        commits,
+        rows: rows.into_boxed_slice(),
+        pass_through_tracks: all_pass_through.into_boxed_slice(),
+        segments: all_segments.into_boxed_slice(),
+    }
 }
 
 const LOG_FORMAT: &str = "--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ad%x1f%s%x1f%b%x1f";
@@ -440,12 +513,22 @@ pub fn search_commits_git(repo_root: &Path, query: &str, limit: usize) -> Vec<Gi
     parse_log_bytes(&out.stdout, &refs_by_hash)
 }
 
-/// Computes filtered `GraphRow`s for a search query, optionally falling back to git lookup.
+fn contains_ignore_ascii_case(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Computes filtered [`GraphLayout`] for a search query, optionally falling back to git lookup.
 pub fn calculate_graph_rows_with_search(
-    commits: &[GitCommit],
+    commits: Arc<[GitCommit]>,
     query: &str,
     repo_root: Option<&Path>,
-) -> Vec<GraphRow> {
+) -> GraphLayout {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return build_graph_layout(commits, true);
@@ -461,20 +544,14 @@ pub fn calculate_graph_rows_with_search(
                 .unwrap_or(trimmed)
         });
 
-    let clean_lower = clean_query.to_ascii_lowercase();
+    let needle = clean_query.as_bytes();
     let mut filtered: Vec<GitCommit> = commits
         .iter()
         .filter(|commit| {
-            commit.summary.to_ascii_lowercase().contains(&clean_lower)
-                || commit
-                    .author_name
-                    .to_ascii_lowercase()
-                    .contains(&clean_lower)
-                || commit
-                    .short_hash
-                    .to_ascii_lowercase()
-                    .contains(&clean_lower)
-                || commit.hash.to_ascii_lowercase().contains(&clean_lower)
+            contains_ignore_ascii_case(&commit.summary, needle)
+                || contains_ignore_ascii_case(&commit.author_name, needle)
+                || contains_ignore_ascii_case(&commit.short_hash, needle)
+                || contains_ignore_ascii_case(&commit.hash, needle)
         })
         .cloned()
         .collect();
@@ -504,7 +581,7 @@ pub fn calculate_graph_rows_with_search(
         }
     }
 
-    build_graph_layout(&filtered, false)
+    build_graph_layout(Arc::from(filtered), false)
 }
 
 /// Reads the list of files changed in a commit with additions and deletions stats.
@@ -652,55 +729,74 @@ fn parse_commit_record(
     record: &[u8],
     refs_by_hash: &HashMap<String, Vec<GitRef>>,
 ) -> Option<GitCommit> {
-    let fields: Vec<String> = record
-        .split(|&b| b == 0x1f)
-        .map(|slice| String::from_utf8_lossy(slice).into_owned())
-        .collect();
+    let mut parts = record.split(|&b| b == 0x1f);
 
     // Expected fields:
     // 0: hash, 1: shortHash, 2: parentHashes, 3: authorName, 4: authorEmail,
     // 5: timestamp, 6: formattedDate, 7: summary, 8: body, 9: shortstat
-    if fields.len() < 8 {
-        return None;
-    }
+    let hash_bytes = parts.next()?;
+    let short_hash_bytes = parts.next()?;
+    let parents_bytes = parts.next()?;
+    let author_name_bytes = parts.next()?;
+    let author_email_bytes = parts.next()?;
+    let timestamp_bytes = parts.next()?;
+    let formatted_date_bytes = parts.next()?;
+    let summary_bytes = parts.next()?;
+    let body_bytes = parts.next();
+    let shortstat_bytes = parts.next();
 
-    let hash = fields[0].trim().to_string();
+    let hash_cow = String::from_utf8_lossy(hash_bytes);
+    let hash = hash_cow.trim().to_owned();
     if hash.is_empty() {
         return None;
     }
 
-    let short_hash_raw = fields[1].trim();
+    let short_hash_cow = String::from_utf8_lossy(short_hash_bytes);
+    let short_hash_raw = short_hash_cow.trim();
     let short_hash = if short_hash_raw.is_empty() {
         hash.chars().take(7).collect()
     } else {
-        short_hash_raw.to_string()
+        short_hash_raw.to_owned()
     };
 
-    let parent_hashes: Vec<String> = fields[2]
+    let parent_hashes: Vec<String> = String::from_utf8_lossy(parents_bytes)
         .split_whitespace()
         .map(ToOwned::to_owned)
         .collect();
 
-    let author_name = fields[3].clone();
-    let author_email = fields[4].clone();
-    let timestamp = fields[5].trim().parse::<i64>().unwrap_or(0);
-    let formatted_date = fields[6].trim().to_string();
+    let author_name = String::from_utf8_lossy(author_name_bytes).into_owned();
+    let author_email = String::from_utf8_lossy(author_email_bytes).into_owned();
+    let timestamp = String::from_utf8_lossy(timestamp_bytes)
+        .trim()
+        .parse::<i64>()
+        .unwrap_or(0);
+    let formatted_date = String::from_utf8_lossy(formatted_date_bytes)
+        .trim()
+        .to_owned();
 
-    let summary_raw = fields[7].trim_end_matches(['\r', '\n']);
+    let summary_cow = String::from_utf8_lossy(summary_bytes);
+    let summary_raw = summary_cow.trim_end_matches(['\r', '\n']);
     let summary = if summary_raw.is_empty() {
         "(no commit message)".to_string()
     } else {
-        summary_raw.to_string()
+        summary_raw.to_owned()
     };
 
-    let body = fields
-        .get(8)
-        .map_or_default(|b| b.trim_matches(['\r', '\n']).to_string());
+    let body = body_bytes.map_or_else(String::new, |bytes| {
+        let cow = String::from_utf8_lossy(bytes);
+        let trimmed = cow.trim_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            trimmed.to_owned()
+        }
+    });
 
-    let (files_changed, additions, deletions) =
-        fields.get(9).map_or((0, 0, 0), |s| parse_shortstat(s));
+    let (files_changed, additions, deletions) = shortstat_bytes.map_or((0, 0, 0), |bytes| {
+        parse_shortstat(&String::from_utf8_lossy(bytes))
+    });
 
-    let refs = refs_by_hash.get(&hash).cloned().unwrap_or_default();
+    let refs = refs_by_hash.get(hash.as_str()).cloned().unwrap_or_default();
 
     Some(GitCommit {
         hash,
@@ -837,6 +933,13 @@ mod tests {
     }
 
     #[test]
+    fn graph_types_fit_compact_cache_budget() {
+        assert!(std::mem::size_of::<GraphSegment>() <= 8);
+        assert!(std::mem::size_of::<PassThroughTrack>() <= 4);
+        assert!(std::mem::size_of::<GraphRow>() <= 32);
+    }
+
+    #[test]
     fn parses_git_log_records_with_shortstat_and_body() {
         let raw = b"\x1eaaaaaaa1111111\x1faaaaaaa\x1fbbbbbbb1111111\x1fMax\x1fmax@test.dev\x1f1700000000\x1f14 Nov 2023, 22:13\x1ffeat: add history\x1fDetailed body\nline 2\x1f\n 6 files changed, 1597 insertions(+), 75 deletions(-)\n\x1ebbbbbbb1111111\x1fbbbbbbb\x1f\x1fMax\x1fmax@test.dev\x1f1699900000\x1f13 Nov 2023, 18:26\x1finitial commit\x1f\x1f\n 1 file changed, 10 insertions(+)\n";
         let mut refs = HashMap::new();
@@ -868,59 +971,72 @@ mod tests {
 
     #[test]
     fn graph_layout_places_working_changes_and_linear_commits() {
-        let commits = vec![
+        let commits: Arc<[GitCommit]> = Arc::from(vec![
             make_commit("c3", &["c2"], "third"),
             make_commit("c2", &["c1"], "second"),
             make_commit("c1", &[], "first"),
-        ];
-        let rows = build_graph_layout(&commits, true);
-        assert_eq!(rows.len(), 4);
+        ]);
+        let layout = build_graph_layout(commits, true);
+        assert_eq!(layout.len(), 4);
 
-        assert!(rows[0].is_working_changes);
-        assert_eq!(rows[0].node_lane, 0);
-        assert_eq!(rows[0].outbound_segments.len(), 1);
-        assert!(rows[0].outbound_segments[0].is_dashed);
+        assert!(layout.rows[0].is_working_changes);
+        assert_eq!(layout.rows[0].node_lane, 0);
+        assert_eq!(layout.outbound_segments(&layout.rows[0]).len(), 1);
+        assert!(layout.outbound_segments(&layout.rows[0])[0].is_dashed);
 
-        assert_eq!(rows[1].id, "c3");
-        assert_eq!(rows[1].node_lane, 0);
-        assert!(rows[1].inbound_segments[0].is_dashed);
-        assert!(!rows[1].outbound_segments[0].is_dashed);
+        assert_eq!(
+            layout
+                .commit_for_row(&layout.rows[1])
+                .map(|c| c.hash.as_str()),
+            Some("c3")
+        );
+        assert_eq!(layout.rows[1].node_lane, 0);
+        assert!(layout.inbound_segments(&layout.rows[1])[0].is_dashed);
+        assert!(!layout.outbound_segments(&layout.rows[1])[0].is_dashed);
 
-        assert_eq!(rows[3].id, "c1");
-        assert_eq!(rows[3].outbound_segments, []);
+        assert_eq!(
+            layout
+                .commit_for_row(&layout.rows[3])
+                .map(|c| c.hash.as_str()),
+            Some("c1")
+        );
+        assert_eq!(layout.outbound_segments(&layout.rows[3]), &[]);
     }
 
     #[test]
     fn graph_layout_handles_branch_and_merge() {
         // c4 (merge c3, c2) -> c3 -> c1; c2 -> c1
-        let commits = vec![
+        let commits: Arc<[GitCommit]> = Arc::from(vec![
             make_commit("c4", &["c3", "c2"], "merge"),
             make_commit("c3", &["c1"], "main"),
             make_commit("c2", &["c1"], "side"),
             make_commit("c1", &[], "root"),
-        ];
-        let rows = build_graph_layout(&commits, false);
-        assert_eq!(rows.len(), 4);
+        ]);
+        let layout = build_graph_layout(commits, false);
+        assert_eq!(layout.len(), 4);
 
         // Merge commit sits on lane 0 and spawns lane 1 for c2
-        assert!(rows[0].is_merge_commit);
-        assert_eq!(rows[0].node_lane, 0);
-        assert_eq!(rows[0].outbound_segments.len(), 2);
-        assert_eq!(rows[0].outbound_segments[1].to_lane, 1);
+        assert!(layout.rows[0].is_merge_commit);
+        assert_eq!(layout.rows[0].node_lane, 0);
+        let out0 = layout.outbound_segments(&layout.rows[0]);
+        assert_eq!(out0.len(), 2);
+        assert_eq!(out0[1].to_lane, 1);
 
         // c3 on lane 0 has pass-through track on lane 1
-        assert_eq!(rows[1].node_lane, 0);
-        assert_eq!(rows[1].pass_through_tracks.len(), 1);
-        assert_eq!(rows[1].pass_through_tracks[0].lane, 1);
+        assert_eq!(layout.rows[1].node_lane, 0);
+        let pt1 = layout.pass_through_tracks(&layout.rows[1]);
+        assert_eq!(pt1.len(), 1);
+        assert_eq!(pt1[0].lane, 1);
 
         // c2 on lane 1 curves back to lane 0 where c1 is expected
-        assert_eq!(rows[2].node_lane, 1);
-        assert_eq!(rows[2].outbound_segments.len(), 1);
-        assert_eq!(rows[2].outbound_segments[0].from_lane, 1);
-        assert_eq!(rows[2].outbound_segments[0].to_lane, 0);
+        assert_eq!(layout.rows[2].node_lane, 1);
+        let out2 = layout.outbound_segments(&layout.rows[2]);
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].from_lane, 1);
+        assert_eq!(out2[0].to_lane, 0);
 
         // c1 on lane 0
-        assert_eq!(rows[3].node_lane, 0);
+        assert_eq!(layout.rows[3].node_lane, 0);
     }
 
     #[test]
@@ -947,5 +1063,48 @@ mod tests {
         assert_eq!(files[0].deletions, 3);
         assert!(!files[0].is_binary);
         assert!(files[1].is_binary);
+    }
+
+    #[test]
+    fn search_matches_ascii_case_insensitively_and_handles_edge_cases() {
+        assert!(contains_ignore_ascii_case("Hello World", b""));
+        assert!(contains_ignore_ascii_case("Hello World", b"world"));
+        assert!(contains_ignore_ascii_case("Hello World", b"HELLO"));
+        assert!(!contains_ignore_ascii_case("Hi", b"longer-needle"));
+        assert!(contains_ignore_ascii_case("фикс: Refactor UI", b"refactor"));
+        assert!(contains_ignore_ascii_case(
+            "фикс: Refactor UI",
+            "фикс".as_bytes()
+        ));
+
+        let commits: Arc<[GitCommit]> = Arc::from(vec![
+            make_commit("abcdef1234567", &["1111111"], "Fix Graph Layout"),
+            make_commit("1111111222222", &[], "начальный коммит"),
+        ]);
+
+        let filtered = calculate_graph_rows_with_search(Arc::clone(&commits), "graph", None);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(
+            filtered
+                .commit_for_row(&filtered.rows[0])
+                .map(|c| c.hash.as_str()),
+            Some("abcdef1234567")
+        );
+
+        let by_hash = calculate_graph_rows_with_search(Arc::clone(&commits), "ABCDEF1", None);
+        assert_eq!(by_hash.len(), 1);
+
+        let by_utf8 = calculate_graph_rows_with_search(Arc::clone(&commits), "коммит", None);
+        assert_eq!(by_utf8.len(), 1);
+        assert_eq!(
+            by_utf8
+                .commit_for_row(&by_utf8.rows[0])
+                .map(|c| c.hash.as_str()),
+            Some("1111111222222")
+        );
+
+        let no_match =
+            calculate_graph_rows_with_search(commits, "nonexistent-very-long-query", None);
+        assert!(no_match.is_empty());
     }
 }

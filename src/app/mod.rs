@@ -37,8 +37,8 @@ use crate::files::{
 use crate::git::{ComparisonTarget, GitBranchMetadata, GitChangeStatus, GitChangedFile};
 use crate::global_search::GlobalSearchState;
 use crate::history::{
-    GitCommit, HISTORY_BATCH_SIZE, build_graph_layout, calculate_graph_rows_with_search,
-    now_unix_seconds, read_commit_files, read_commits,
+    GitCommit, GraphLayout, HISTORY_BATCH_SIZE, build_graph_layout,
+    calculate_graph_rows_with_search, now_unix_seconds, read_commit_files, read_commits,
 };
 use crate::history_view::{
     CommitContextMenuCallbacks, CommitContextMenuState, CommitDetailPopoverState, CommitDiffState,
@@ -1282,7 +1282,8 @@ impl Render for AeraApp {
                         this.history
                             .search_input
                             .update(cx, |input, cx| input.set_value("", cx));
-                        this.history.graph_rows = build_graph_layout(&this.history.commits, true);
+                        this.history.graph_layout =
+                            Arc::new(build_graph_layout(Arc::clone(&this.history.commits), true));
                         cx.notify();
                     } else if this.settings_ui.search_open
                         && this

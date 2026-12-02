@@ -6,14 +6,14 @@ impl AeraApp {
         let load_gen = self.history.load_generation;
 
         if clear_immediately {
-            self.history.commits.clear();
-            self.history.graph_rows.clear();
+            self.history.commits = Arc::from([]);
+            self.history.graph_layout = Arc::new(GraphLayout::default());
             self.history.has_more = true;
         }
 
         let Some(root) = self.repo_root.clone() else {
-            self.history.commits.clear();
-            self.history.graph_rows.clear();
+            self.history.commits = Arc::from([]);
+            self.history.graph_layout = Arc::new(GraphLayout::default());
             self.history.is_loading = false;
             self.history.is_loading_more = false;
             self.history.has_more = false;
@@ -27,12 +27,17 @@ impl AeraApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let (commits, graph_rows) = cx
+            let (commits, graph_layout) = cx
                 .background_executor()
                 .spawn(async move {
-                    let commits = read_commits(&root, HISTORY_BATCH_SIZE, 0);
-                    let rows = calculate_graph_rows_with_search(&commits, &query, Some(&root));
-                    (commits, rows)
+                    let commits: Arc<[GitCommit]> =
+                        Arc::from(read_commits(&root, HISTORY_BATCH_SIZE, 0));
+                    let layout = Arc::new(calculate_graph_rows_with_search(
+                        Arc::clone(&commits),
+                        &query,
+                        Some(&root),
+                    ));
+                    (commits, layout)
                 })
                 .await;
 
@@ -42,7 +47,7 @@ impl AeraApp {
                 }
                 app.history.has_more = commits.len() >= HISTORY_BATCH_SIZE;
                 app.history.commits = commits;
-                app.history.graph_rows = graph_rows;
+                app.history.graph_layout = graph_layout;
                 app.history.is_loading = false;
                 cx.notify();
             });
@@ -60,12 +65,38 @@ impl AeraApp {
 
         self.history.is_loading_more = true;
         let load_gen = self.history.load_generation;
-        let skip = self.history.commits.len();
+        let prev = Arc::clone(&self.history.commits);
+        let skip = prev.len();
+        let query_empty = self.history.search_input.read(cx).value().trim().is_empty();
 
         cx.spawn(async move |this, cx| {
-            let new_commits = cx
+            let (merged, has_more, layout) = cx
                 .background_executor()
-                .spawn(async move { read_commits(&root, HISTORY_BATCH_SIZE, skip) })
+                .spawn(async move {
+                    let new_commits = read_commits(&root, HISTORY_BATCH_SIZE, skip);
+                    let has_more = new_commits.len() >= HISTORY_BATCH_SIZE;
+
+                    let keep: Vec<bool> = {
+                        let mut seen: HashSet<&str> =
+                            HashSet::with_capacity(prev.len() + new_commits.len());
+                        seen.extend(prev.iter().map(|c| c.hash.as_str()));
+                        new_commits
+                            .iter()
+                            .map(|c| seen.insert(c.hash.as_str()))
+                            .collect()
+                    };
+                    let mut merged = Vec::with_capacity(prev.len() + new_commits.len());
+                    merged.extend(prev.iter().cloned());
+                    for (commit, should_keep) in new_commits.into_iter().zip(keep) {
+                        if should_keep {
+                            merged.push(commit);
+                        }
+                    }
+                    let merged: Arc<[GitCommit]> = Arc::from(merged);
+                    let layout = query_empty
+                        .then(|| Arc::new(build_graph_layout(Arc::clone(&merged), true)));
+                    (merged, has_more, layout)
+                })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
@@ -73,19 +104,14 @@ impl AeraApp {
                     return;
                 }
                 app.history.is_loading_more = false;
-                app.history.has_more = new_commits.len() >= HISTORY_BATCH_SIZE;
-
-                let mut existing: HashSet<String> =
-                    app.history.commits.iter().map(|c| c.hash.clone()).collect();
-                for commit in new_commits {
-                    if existing.insert(commit.hash.clone()) {
-                        app.history.commits.push(commit);
-                    }
-                }
+                app.history.has_more = has_more;
+                app.history.commits = merged;
 
                 let query = app.history.search_input.read(cx).value().to_string();
                 if query.trim().is_empty() {
-                    app.history.graph_rows = build_graph_layout(&app.history.commits, true);
+                    app.history.graph_layout = layout.unwrap_or_else(|| {
+                        Arc::new(build_graph_layout(Arc::clone(&app.history.commits), true))
+                    });
                 } else {
                     app.trigger_history_search(&query, cx);
                 }
@@ -98,12 +124,13 @@ impl AeraApp {
     pub(super) fn trigger_history_search(&mut self, query: &str, cx: &mut Context<Self>) {
         if query.trim().is_empty() {
             self.history.search_task = None;
-            self.history.graph_rows = build_graph_layout(&self.history.commits, true);
+            self.history.graph_layout =
+                Arc::new(build_graph_layout(Arc::clone(&self.history.commits), true));
             cx.notify();
             return;
         }
 
-        let commits = self.history.commits.clone();
+        let commits = Arc::clone(&self.history.commits);
         let root = self.repo_root.clone();
         let query_owned = query.to_string();
         let load_gen = self.history.load_generation;
@@ -112,17 +139,21 @@ impl AeraApp {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(250))
                 .await;
-            let rows = cx
+            let layout = cx
                 .background_executor()
                 .spawn(async move {
-                    calculate_graph_rows_with_search(&commits, &query_owned, root.as_deref())
+                    Arc::new(calculate_graph_rows_with_search(
+                        commits,
+                        &query_owned,
+                        root.as_deref(),
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.history.load_generation != load_gen {
                     return;
                 }
-                app.history.graph_rows = rows;
+                app.history.graph_layout = layout;
                 cx.notify();
             });
         }));
@@ -138,7 +169,8 @@ impl AeraApp {
             self.history
                 .search_input
                 .update(cx, |input, cx| input.set_value("", cx));
-            self.history.graph_rows = build_graph_layout(&self.history.commits, true);
+            self.history.graph_layout =
+                Arc::new(build_graph_layout(Arc::clone(&self.history.commits), true));
         }
         cx.notify();
     }
@@ -519,9 +551,9 @@ impl AeraApp {
             .search_open
             .then(|| self.render_history_search_bar(panel_id, cx));
         let query_empty = self.history.search_input.read(cx).value().trim().is_empty();
-        let rows = self.history.graph_rows.clone();
+        let layout = Arc::clone(&self.history.graph_layout);
 
-        let list_body = if self.history.is_loading && rows.is_empty() {
+        let list_body = if self.history.is_loading && layout.is_empty() {
             div()
                 .flex_1()
                 .w_full()
@@ -532,7 +564,7 @@ impl AeraApp {
                 .text_color(theme.gutter_foreground)
                 .child("Loading commits...")
                 .into_any_element()
-        } else if rows.is_empty() {
+        } else if layout.is_empty() {
             let msg = if self.repo_root.is_none() {
                 "Not a git repository"
             } else if !query_empty {
@@ -551,7 +583,7 @@ impl AeraApp {
                 .child(msg)
                 .into_any_element()
         } else {
-            let total_rows = rows.len();
+            let total_rows = layout.len();
             let app_entity = cx.entity().clone();
             let scroll_for_canvas = scroll_handle.clone();
             let selected_commit_hash = self.commit_diff.as_ref().map(|cd| cd.commit.hash.clone());
@@ -566,27 +598,34 @@ impl AeraApp {
             let app_commit = app_entity.clone();
             let app_details = app_entity.clone();
             let app_menu = app_entity.clone();
+            let commits_for_commit = Arc::clone(&layout.commits);
+            let commits_for_details = Arc::clone(&layout.commits);
+            let commits_for_menu = Arc::clone(&layout.commits);
+
             let callbacks = Rc::new(HistoryRowCallbacks {
                 on_select_working_changes: Box::new(move |_, cx| {
                     app_wc.update(cx, AeraApp::select_working_changes);
                 }),
-                on_select_commit: Box::new(move |commit, _, cx| {
-                    let commit_owned = commit.clone();
-                    app_commit.update(cx, |this, cx| {
-                        this.select_history_commit(&commit_owned, None, cx);
-                    });
+                on_select_commit: Box::new(move |commit_idx, _, cx| {
+                    if let Some(commit) = commits_for_commit.get(commit_idx as usize).cloned() {
+                        app_commit.update(cx, |this, cx| {
+                            this.select_history_commit(&commit, None, cx);
+                        });
+                    }
                 }),
-                on_show_details: Box::new(move |commit, anchor, _, cx| {
-                    let commit_owned = commit.clone();
-                    app_details.update(cx, |this, cx| {
-                        this.open_commit_detail_popover(&commit_owned, anchor, cx);
-                    });
+                on_show_details: Box::new(move |commit_idx, anchor, _, cx| {
+                    if let Some(commit) = commits_for_details.get(commit_idx as usize).cloned() {
+                        app_details.update(cx, |this, cx| {
+                            this.open_commit_detail_popover(&commit, anchor, cx);
+                        });
+                    }
                 }),
-                on_context_menu: Box::new(move |commit, pos, _, cx| {
-                    let commit_owned = commit.clone();
-                    app_menu.update(cx, |this, cx| {
-                        this.open_commit_context_menu(&commit_owned, pos, cx);
-                    });
+                on_context_menu: Box::new(move |commit_idx, pos, _, cx| {
+                    if let Some(commit) = commits_for_menu.get(commit_idx as usize).cloned() {
+                        app_menu.update(cx, |this, cx| {
+                            this.open_commit_context_menu(&commit, pos, cx);
+                        });
+                    }
                 }),
             });
 
@@ -622,17 +661,19 @@ impl AeraApp {
 
                             range
                                 .map(|row_idx| {
-                                    let row = rows[row_idx].clone();
-                                    let is_selected = if row.is_working_changes {
-                                        selected_commit_hash.is_none()
-                                    } else {
-                                        row.commit.as_ref().is_some_and(|c| {
-                                            selected_commit_hash.as_deref() == Some(c.hash.as_str())
-                                        })
-                                    };
+                                    let is_selected = layout.rows.get(row_idx).is_some_and(|row| {
+                                        if row.is_working_changes {
+                                            selected_commit_hash.is_none()
+                                        } else {
+                                            layout.commit_for_row(row).is_some_and(|c| {
+                                                selected_commit_hash.as_deref()
+                                                    == Some(c.hash.as_str())
+                                            })
+                                        }
+                                    });
                                     render_history_row(
                                         row_idx,
-                                        row,
+                                        &layout,
                                         is_selected,
                                         working_changes_count,
                                         graph_visible,
