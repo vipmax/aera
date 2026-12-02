@@ -882,15 +882,7 @@ impl DisplayMap {
                 if !in_range {
                     continue;
                 }
-                let code_offset = hunk.meta().iter().position(|meta| {
-                    if anchor.is_deleted {
-                        meta.kind == DiffLineKind::Deleted
-                            && meta.old_lineno() == Some(anchor.line_number)
-                    } else {
-                        meta.kind != DiffLineKind::Deleted
-                            && meta.new_lineno() == Some(anchor.line_number)
-                    }
-                });
+                let code_offset = hunk.find_line_offset(anchor.is_deleted, anchor.line_number);
                 if let Some(offset) = code_offset
                     && let Some(display_row) =
                         self.display_line_for_code_anchor(loc.excerpt_index, offset)

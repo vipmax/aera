@@ -1043,7 +1043,7 @@ pub(super) fn build_diff_multibuffer(
         if line_count == 0 {
             continue;
         }
-        let mut text = String::with_capacity(hunk.text().len() + line_count);
+        let mut text = String::with_capacity(hunk.estimated_text_bytes() + line_count);
         for (idx, l) in hunk.lines().enumerate() {
             if idx > 0 {
                 text.push('\n');

@@ -147,6 +147,11 @@ impl FlatLines {
         Arc::ptr_eq(&self.text, &other.text)
     }
 
+    #[inline]
+    pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.text, &other.text) && Arc::ptr_eq(&self.spans, &other.spans)
+    }
+
     #[allow(clippy::iter_without_into_iter)]
     pub fn iter(&self) -> FlatLineIter<'_> {
         FlatLineIter {
@@ -846,6 +851,36 @@ impl BaselineLines {
 
     pub fn to_vec(&self) -> Vec<String> {
         self.iter().map(str::to_string).collect()
+    }
+
+    /// Returns `true` when two baselines are backed by the exact same immutable line storage.
+    pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) => true,
+            (Self::Flat(a), Self::Flat(b)) => a.shares_storage_with(b),
+            (Self::Chunked(a), Self::Chunked(b)) => {
+                a.total_lines == b.total_lines
+                    && a.chunks.len() == b.chunks.len()
+                    && a.chunks
+                        .iter()
+                        .zip(&b.chunks)
+                        .all(|(ca, cb)| match (ca, cb) {
+                            (
+                                LineChunk::Flat {
+                                    flat: fa,
+                                    line_range: ra,
+                                },
+                                LineChunk::Flat {
+                                    flat: fb,
+                                    line_range: rb,
+                                },
+                            ) => fa.shares_storage_with(fb) && ra == rb,
+                            (LineChunk::Owned(va), LineChunk::Owned(vb)) => Arc::ptr_eq(va, vb),
+                            _ => false,
+                        })
+            }
+            _ => false,
+        }
     }
 }
 

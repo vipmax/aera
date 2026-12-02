@@ -3,6 +3,7 @@ pub mod coordinate;
 pub mod disk_state;
 pub mod edit;
 pub mod excerpt;
+mod sparse_hunk;
 
 pub use buffer::{
     BaselineLines, Buffer, BufferId, BufferLineIter, BufferPoint, BufferStorage, ChunkedLineIter,
@@ -1053,8 +1054,21 @@ impl MultiBuffer {
         if !self.promote_buffer_to_full_file(buffer_id) {
             return None;
         }
-        let (s, e, old_text, new_text, inserted_range, file_path, is_dirty) = {
+        let (
+            s,
+            e,
+            old_text,
+            new_text,
+            inserted_range,
+            file_path,
+            is_dirty,
+            matched_baseline_before,
+        ) = {
             let buf = self.buffers.get_mut(&buffer_id).map(Arc::make_mut)?;
+            let matched_baseline_before = buf.is_full_file
+                && buf.total_additions == 0
+                && buf.total_deletions == 0
+                && buf.lines_match_baseline();
             let a = buf.clamp_point(start);
             let b = buf.clamp_point(end);
             let (s, e) = if a <= b { (a, b) } else { (b, a) };
@@ -1073,6 +1087,7 @@ impl MultiBuffer {
                 inserted_range,
                 Arc::clone(&buf.file_path),
                 buf.is_dirty,
+                matched_baseline_before,
             )
         };
         if is_dirty {
@@ -1081,7 +1096,13 @@ impl MultiBuffer {
             self.dirty_buffers.remove(&buffer_id);
         }
 
-        self.update_excerpts_after_edit(buffer_id, s, e, inserted_range.end);
+        self.update_excerpts_after_edit(
+            buffer_id,
+            s,
+            e,
+            inserted_range.end,
+            matched_baseline_before,
+        );
         self.recompute_buffer_diff_counts(buffer_id);
         self.record_self_edit_arc(&file_path);
         self.version = self.version.wrapping_add(1);
@@ -1102,22 +1123,39 @@ impl MultiBuffer {
             if !self.promote_buffer_to_full_file(edit.buffer_id) {
                 continue;
             }
-            let (s, e, inserted, file_path, is_dirty) = {
+            let (s, e, inserted, file_path, is_dirty, matched_baseline_before) = {
                 let Some(buf) = self.buffers.get_mut(&edit.buffer_id).map(Arc::make_mut) else {
                     continue;
                 };
+                let matched_baseline_before = buf.is_full_file
+                    && buf.total_additions == 0
+                    && buf.total_deletions == 0
+                    && buf.lines_match_baseline();
                 let s = buf.clamp_point(edit.range.start);
                 let e = buf.clamp_point(edit.range.end);
                 let (s, e) = if s <= e { (s, e) } else { (e, s) };
                 let inserted = buf.replace(s, e, &edit.old_text);
-                (s, e, inserted, Arc::clone(&buf.file_path), buf.is_dirty)
+                (
+                    s,
+                    e,
+                    inserted,
+                    Arc::clone(&buf.file_path),
+                    buf.is_dirty,
+                    matched_baseline_before,
+                )
             };
             if is_dirty {
                 self.dirty_buffers.insert(edit.buffer_id);
             } else {
                 self.dirty_buffers.remove(&edit.buffer_id);
             }
-            self.update_excerpts_after_edit(edit.buffer_id, s, e, inserted.end);
+            self.update_excerpts_after_edit(
+                edit.buffer_id,
+                s,
+                e,
+                inserted.end,
+                matched_baseline_before,
+            );
             self.recompute_buffer_diff_counts(edit.buffer_id);
             self.record_self_edit_arc(&file_path);
         }
@@ -1135,22 +1173,39 @@ impl MultiBuffer {
                 .old_range
                 .clone()
                 .unwrap_or(edit.range.start..edit.range.start);
-            let (s, e, inserted, file_path, is_dirty) = {
+            let (s, e, inserted, file_path, is_dirty, matched_baseline_before) = {
                 let Some(buf) = self.buffers.get_mut(&edit.buffer_id).map(Arc::make_mut) else {
                     continue;
                 };
+                let matched_baseline_before = buf.is_full_file
+                    && buf.total_additions == 0
+                    && buf.total_deletions == 0
+                    && buf.lines_match_baseline();
                 let s = buf.clamp_point(target_range.start);
                 let e = buf.clamp_point(target_range.end);
                 let (s, e) = if s <= e { (s, e) } else { (e, s) };
                 let inserted = buf.replace(s, e, &edit.new_text);
-                (s, e, inserted, Arc::clone(&buf.file_path), buf.is_dirty)
+                (
+                    s,
+                    e,
+                    inserted,
+                    Arc::clone(&buf.file_path),
+                    buf.is_dirty,
+                    matched_baseline_before,
+                )
             };
             if is_dirty {
                 self.dirty_buffers.insert(edit.buffer_id);
             } else {
                 self.dirty_buffers.remove(&edit.buffer_id);
             }
-            self.update_excerpts_after_edit(edit.buffer_id, s, e, inserted.end);
+            self.update_excerpts_after_edit(
+                edit.buffer_id,
+                s,
+                e,
+                inserted.end,
+                matched_baseline_before,
+            );
             self.recompute_buffer_diff_counts(edit.buffer_id);
             self.record_self_edit_arc(&file_path);
         }
@@ -1164,6 +1219,7 @@ impl MultiBuffer {
         old_start: BufferPoint,
         old_end: BufferPoint,
         new_end: BufferPoint,
+        matched_baseline_before: bool,
     ) {
         let Some(buf_arc) = self.buffers.get(&buffer_id) else {
             return;
@@ -1210,51 +1266,82 @@ impl MultiBuffer {
                         && ex.buffer_range.end == buf_len;
 
                     if let Some(ref mut hunk_arc) = ex.hunk {
-                        let hunk_old_matches_slice = hunk_arc
-                            .lines()
-                            .filter(|l| l.kind != DiffLineKind::Added)
-                            .map(|l| l.text)
-                            .eq(buf_arc.lines_iter_range(ex.buffer_range.clone()));
-                        if covers_full_buffer
-                            && (hunk_old_matches_slice
-                                || (ex.file_status == FileDiffStatus::Unmodified
-                                    && buf_arc.lines_match_baseline()))
-                        {
-                            ex.hunk = None;
-                        } else if !hunk_old_matches_slice
-                            && line_delta == 0
-                            && hunk_arc.editable_line_count() == ex.buffer_range.len()
-                        {
-                            let new_hunk = refresh_stable_hunk_presentation(
-                                hunk_arc,
-                                buf_arc.lines_iter_range(ex.buffer_range.clone()),
-                                ex.buffer_range.start,
+                        if hunk_arc.is_sparse() {
+                            let outcome = Arc::make_mut(hunk_arc).apply_sparse_edit(
+                                buf_arc,
+                                old_start.row,
+                                old_end.row,
+                                new_end.row,
+                                ex.buffer_range.clone(),
                             );
-                            *hunk_arc = Arc::new(new_hunk);
+                            if covers_full_buffer
+                                && outcome
+                                    == Some(sparse_hunk::SparseEditOutcome::CollapsedToBaseline)
+                            {
+                                ex.hunk = None;
+                            }
                         } else {
-                            let old_start_lineno = hunk_arc.old_range.start.max(1);
-                            let new_start_lineno = ex.buffer_range.start + 1;
-                            let (new_hunk, _, _) = compute_hunk_from_line_iters(
-                                hunk_arc
-                                    .lines()
-                                    .filter(|l| l.kind != DiffLineKind::Added)
-                                    .map(|l| l.text),
-                                old_start_lineno,
-                                buf_arc.lines_iter_range(ex.buffer_range.clone()),
-                                new_start_lineno,
-                            );
-                            *hunk_arc = Arc::new(new_hunk);
+                            let hunk_old_matches_slice = hunk_arc
+                                .lines()
+                                .filter(|l| l.kind != DiffLineKind::Added)
+                                .map(|l| l.text)
+                                .eq(buf_arc.lines_iter_range(ex.buffer_range.clone()));
+                            if covers_full_buffer
+                                && (hunk_old_matches_slice
+                                    || (ex.file_status == FileDiffStatus::Unmodified
+                                        && buf_arc.lines_match_baseline()))
+                            {
+                                ex.hunk = None;
+                            } else if !hunk_old_matches_slice
+                                && line_delta == 0
+                                && hunk_arc.editable_line_count() == ex.buffer_range.len()
+                            {
+                                let new_hunk = refresh_stable_hunk_presentation(
+                                    hunk_arc,
+                                    buf_arc.lines_iter_range(ex.buffer_range.clone()),
+                                    ex.buffer_range.start,
+                                );
+                                *hunk_arc = Arc::new(new_hunk);
+                            } else {
+                                let old_start_lineno = hunk_arc.old_range.start.max(1);
+                                let new_start_lineno = ex.buffer_range.start + 1;
+                                let (new_hunk, _, _) = compute_hunk_from_line_iters(
+                                    hunk_arc
+                                        .lines()
+                                        .filter(|l| l.kind != DiffLineKind::Added)
+                                        .map(|l| l.text),
+                                    old_start_lineno,
+                                    buf_arc.lines_iter_range(ex.buffer_range.clone()),
+                                    new_start_lineno,
+                                );
+                                *hunk_arc = Arc::new(new_hunk);
+                            }
                         }
-                    } else if covers_full_buffer
-                        && !buf_arc.range_matches_baseline(ex.buffer_range.clone())
-                    {
-                        let (new_hunk, _, _) = compute_hunk_from_line_iters(
-                            buf_arc.baseline_iter(),
-                            1,
-                            buf_arc.lines_iter_range(ex.buffer_range.clone()),
-                            1,
-                        );
-                        ex.hunk = Some(Arc::new(new_hunk));
+                    } else if covers_full_buffer {
+                        if !matches!(buf_arc.baseline(), BaselineLines::None) {
+                            let new_hunk = if matched_baseline_before {
+                                DiffHunk::from_first_edit_sparse(
+                                    buf_arc,
+                                    old_start.row,
+                                    old_end.row,
+                                    new_end.row,
+                                    line_delta,
+                                )
+                            } else {
+                                DiffHunk::from_full_diff_sparse(buf_arc)
+                            };
+                            if let Some(new_hunk) = new_hunk {
+                                ex.hunk = Some(Arc::new(new_hunk));
+                            }
+                        } else if !buf_arc.range_matches_baseline(ex.buffer_range.clone()) {
+                            let (new_hunk, _, _) = compute_hunk_from_line_iters(
+                                buf_arc.baseline_iter(),
+                                1,
+                                buf_arc.lines_iter_range(ex.buffer_range.clone()),
+                                1,
+                            );
+                            ex.hunk = Some(Arc::new(new_hunk));
+                        }
                     }
                 }
             },
@@ -1272,13 +1359,9 @@ impl MultiBuffer {
             }
             if let Some(ref hunk) = ex.hunk {
                 has_hunks = true;
-                for hl in hunk.meta() {
-                    match hl.kind {
-                        DiffLineKind::Added => adds += 1,
-                        DiffLineKind::Deleted => dels += 1,
-                        _ => {}
-                    }
-                }
+                let (h_adds, h_dels) = hunk.diff_counts();
+                adds += h_adds;
+                dels += h_dels;
             }
         }
         if (has_hunks || is_full_file)
@@ -1689,49 +1772,39 @@ impl MultiBuffer {
 /// and restores matching `Deleted` + `Added` pairs back to `Unchanged`, then refreshes word diffs.
 #[allow(clippy::many_single_char_names)]
 fn refresh_stable_hunk_presentation<'a>(
-    hunk: &DiffHunk,
+    hunk: &'a DiffHunk,
     mut new_slice: impl Iterator<Item = &'a str>,
     buffer_start_row: usize,
 ) -> DiffHunk {
-    #[derive(Clone)]
-    struct StageMeta {
+    #[derive(Clone, Copy)]
+    struct StageItem<'s> {
         kind: DiffLineKind,
-        start: usize,
-        end: usize,
+        text: &'s str,
         old_lineno: Option<usize>,
         new_lineno: Option<usize>,
     }
 
-    let mut stage_text = String::with_capacity(hunk.text().len() + 64);
     let mut updated = Vec::with_capacity(hunk.line_count() + 2);
     let mut editable_idx = 0usize;
-
-    let push_str = |buf: &mut String, s: &str| -> (usize, usize) {
-        let start = buf.len();
-        buf.push_str(s);
-        let end = buf.len();
-        (start, end)
-    };
+    let mut total_bytes = 0usize;
 
     for hl in hunk.lines() {
         match hl.kind {
             DiffLineKind::Deleted | DiffLineKind::Header => {
-                let (start, end) = push_str(&mut stage_text, hl.text);
-                updated.push(StageMeta {
+                total_bytes += hl.text.len();
+                updated.push(StageItem {
                     kind: hl.kind,
-                    start,
-                    end,
+                    text: hl.text,
                     old_lineno: hl.old_lineno,
                     new_lineno: hl.new_lineno,
                 });
             }
             DiffLineKind::Added => {
                 let text = new_slice.next().unwrap_or("");
-                let (start, end) = push_str(&mut stage_text, text);
-                updated.push(StageMeta {
+                total_bytes += text.len();
+                updated.push(StageItem {
                     kind: DiffLineKind::Added,
-                    start,
-                    end,
+                    text,
                     old_lineno: None,
                     new_lineno: Some(buffer_start_row + editable_idx + 1),
                 });
@@ -1741,28 +1814,24 @@ fn refresh_stable_hunk_presentation<'a>(
                 let new_text = new_slice.next().unwrap_or("");
                 let new_lineno = buffer_start_row + editable_idx + 1;
                 if hl.text == new_text {
-                    let (start, end) = push_str(&mut stage_text, new_text);
-                    updated.push(StageMeta {
+                    total_bytes += new_text.len();
+                    updated.push(StageItem {
                         kind: DiffLineKind::Unchanged,
-                        start,
-                        end,
+                        text: new_text,
                         old_lineno: hl.old_lineno,
                         new_lineno: Some(new_lineno),
                     });
                 } else {
-                    let (d_start, d_end) = push_str(&mut stage_text, hl.text);
-                    updated.push(StageMeta {
+                    total_bytes += hl.text.len() + new_text.len();
+                    updated.push(StageItem {
                         kind: DiffLineKind::Deleted,
-                        start: d_start,
-                        end: d_end,
+                        text: hl.text,
                         old_lineno: hl.old_lineno,
                         new_lineno: None,
                     });
-                    let (a_start, a_end) = push_str(&mut stage_text, new_text);
-                    updated.push(StageMeta {
+                    updated.push(StageItem {
                         kind: DiffLineKind::Added,
-                        start: a_start,
-                        end: a_end,
+                        text: new_text,
                         old_lineno: None,
                         new_lineno: Some(new_lineno),
                     });
@@ -1772,8 +1841,15 @@ fn refresh_stable_hunk_presentation<'a>(
         }
     }
 
+    let push_str = |buf: &mut String, s: &str| -> (usize, usize) {
+        let start = buf.len();
+        buf.push_str(s);
+        let end = buf.len();
+        (start, end)
+    };
+
     // Re-collapse 1-to-1 Deleted + Added blocks whose text matches again (e.g. after undo).
-    let mut normalized_text = String::with_capacity(stage_text.len());
+    let mut normalized_text = String::with_capacity(total_bytes);
     let mut normalized_metas = Vec::with_capacity(updated.len());
     let mut i = 0usize;
     while i < updated.len() {
@@ -1795,9 +1871,7 @@ fn refresh_stable_hunk_presentation<'a>(
             if del_count == add_count && del_count > 0 {
                 let mut all_equal = true;
                 for k in 0..pair_count {
-                    let d = &updated[del_start + k];
-                    let a = &updated[add_start + k];
-                    if stage_text[d.start..d.end] != stage_text[a.start..a.end] {
+                    if updated[del_start + k].text != updated[add_start + k].text {
                         all_equal = false;
                         break;
                     }
@@ -1806,7 +1880,7 @@ fn refresh_stable_hunk_presentation<'a>(
                     for k in 0..pair_count {
                         let d = &updated[del_start + k];
                         let a = &updated[add_start + k];
-                        let (s, e) = push_str(&mut normalized_text, &stage_text[a.start..a.end]);
+                        let (s, e) = push_str(&mut normalized_text, a.text);
                         normalized_metas.push(DiffLineMeta::new(
                             DiffLineKind::Unchanged,
                             s..e,
@@ -1819,7 +1893,7 @@ fn refresh_stable_hunk_presentation<'a>(
                 }
             }
             for item in &updated[del_start..add_end] {
-                let (s, e) = push_str(&mut normalized_text, &stage_text[item.start..item.end]);
+                let (s, e) = push_str(&mut normalized_text, item.text);
                 normalized_metas.push(DiffLineMeta::new(
                     item.kind,
                     s..e,
@@ -1830,7 +1904,7 @@ fn refresh_stable_hunk_presentation<'a>(
             }
         } else {
             let item = &updated[i];
-            let (s, e) = push_str(&mut normalized_text, &stage_text[item.start..item.end]);
+            let (s, e) = push_str(&mut normalized_text, item.text);
             normalized_metas.push(DiffLineMeta::new(
                 item.kind,
                 s..e,

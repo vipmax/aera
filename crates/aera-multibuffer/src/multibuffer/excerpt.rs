@@ -1,4 +1,6 @@
+use super::Buffer;
 use super::buffer::BufferId;
+use super::sparse_hunk::{SparseEditOutcome, SparseHunk, SparseHunkLines};
 use std::iter::FusedIterator;
 use std::ops::Range;
 use std::sync::Arc;
@@ -74,7 +76,7 @@ pub struct DiffLine {
     pub word_diff_ranges: Option<Arc<[Range<usize>]>>,
 }
 
-/// Compact per-line metadata inside [`DiffHunk`], indexing into [`DiffHunk::text`].
+/// Compact per-line metadata inside flat [`DiffHunk`] storage or [`super::sparse_hunk::SparseHunk`] clusters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffLineMeta {
     pub kind: DiffLineKind,
@@ -155,16 +157,19 @@ pub struct DiffLineView<'a> {
 
 /// Iterator over [`DiffLineView`] items in a [`DiffHunk`].
 #[derive(Debug, Clone)]
-pub struct DiffHunkLines<'a> {
-    text: &'a str,
-    iter: std::slice::Iter<'a, DiffLineMeta>,
+pub enum DiffHunkLines<'a> {
+    Flat {
+        text: &'a str,
+        iter: std::slice::Iter<'a, DiffLineMeta>,
+    },
+    Sparse(SparseHunkLines<'a>),
 }
 
 impl<'a> DiffHunkLines<'a> {
     #[inline]
-    fn map_meta(&self, meta: &'a DiffLineMeta) -> DiffLineView<'a> {
+    fn map_flat_meta(text: &'a str, meta: &'a DiffLineMeta) -> DiffLineView<'a> {
         let range = meta.text_range();
-        let line_text = self.text.get(range).unwrap_or("");
+        let line_text = text.get(range).unwrap_or("");
         DiffLineView {
             kind: meta.kind,
             text: line_text,
@@ -180,41 +185,80 @@ impl<'a> Iterator for DiffHunkLines<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let meta = self.iter.next()?;
-        Some(self.map_meta(meta))
+        match self {
+            Self::Flat { text, iter } => {
+                let meta = iter.next()?;
+                Some(Self::map_flat_meta(text, meta))
+            }
+            Self::Sparse(it) => it.next(),
+        }
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.iter.size_hint()
+        match self {
+            Self::Flat { iter, .. } => iter.size_hint(),
+            Self::Sparse(it) => it.size_hint(),
+        }
     }
 }
 
 impl DoubleEndedIterator for DiffHunkLines<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        let meta = self.iter.next_back()?;
-        Some(self.map_meta(meta))
+        match self {
+            Self::Flat { text, iter } => {
+                let meta = iter.next_back()?;
+                Some(Self::map_flat_meta(text, meta))
+            }
+            Self::Sparse(it) => it.next_back(),
+        }
     }
 }
 
 impl ExactSizeIterator for DiffHunkLines<'_> {
     #[inline]
     fn len(&self) -> usize {
-        self.iter.len()
+        match self {
+            Self::Flat { iter, .. } => iter.len(),
+            Self::Sparse(it) => it.len(),
+        }
     }
 }
 
 impl FusedIterator for DiffHunkLines<'_> {}
 
-/// Diff hunk associated with an excerpt, backed by a single flat `Arc<str>` + compact line metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum DiffHunkStorage {
+    Flat {
+        text: Arc<str>,
+        lines: Vec<DiffLineMeta>,
+    },
+    Sparse(SparseHunk),
+}
+
+/// Diff hunk associated with an excerpt.
+///
+/// Internally uses either compact flat storage (`Arc<str>` + `Vec<DiffLineMeta>`) for
+/// read-only git diffs / standalone snippets, or sparse run-length storage backed by
+/// [`super::BaselineLines`] for full-file editable buffers.
+#[derive(Debug, Clone)]
 pub struct DiffHunk {
     pub old_range: Range<usize>,
     pub new_range: Range<usize>,
-    text: Arc<str>,
-    lines: Vec<DiffLineMeta>,
+    storage: DiffHunkStorage,
 }
+
+impl PartialEq for DiffHunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.old_range == other.old_range
+            && self.new_range == other.new_range
+            && self.line_count() == other.line_count()
+            && self.lines().eq(other.lines())
+    }
+}
+
+impl Eq for DiffHunk {}
 
 impl DiffHunk {
     /// Packs owned [`DiffLine`] items into a flat [`DiffHunk`].
@@ -237,8 +281,10 @@ impl DiffHunk {
         Self {
             old_range,
             new_range,
-            text: Arc::from(flat),
-            lines: metas,
+            storage: DiffHunkStorage::Flat {
+                text: Arc::from(flat),
+                lines: metas,
+            },
         }
     }
 
@@ -252,119 +298,282 @@ impl DiffHunk {
         Self {
             old_range,
             new_range,
-            text,
-            lines,
+            storage: DiffHunkStorage::Flat { text, lines },
         }
+    }
+
+    pub(crate) fn from_first_edit_sparse(
+        buf: &Buffer,
+        pre_old_start_row: usize,
+        pre_old_end_row: usize,
+        post_new_end_row: usize,
+        line_delta: isize,
+    ) -> Option<Self> {
+        let (sparse, old_range, new_range) = SparseHunk::from_first_edit(
+            buf,
+            pre_old_start_row,
+            pre_old_end_row,
+            post_new_end_row,
+            line_delta,
+        )?;
+        Some(Self {
+            old_range,
+            new_range,
+            storage: DiffHunkStorage::Sparse(sparse),
+        })
+    }
+
+    pub(crate) fn from_full_diff_sparse(buf: &Buffer) -> Option<Self> {
+        let (sparse, old_range, new_range) = SparseHunk::from_full_diff(buf);
+        if sparse.is_clean_unchanged() {
+            return None;
+        }
+        Some(Self {
+            old_range,
+            new_range,
+            storage: DiffHunkStorage::Sparse(sparse),
+        })
     }
 
     pub fn empty() -> Self {
         Self {
             old_range: 1..1,
             new_range: 1..1,
-            text: Arc::from(""),
-            lines: Vec::new(),
+            storage: DiffHunkStorage::Flat {
+                text: Arc::from(""),
+                lines: Vec::new(),
+            },
+        }
+    }
+
+    #[inline]
+    pub fn is_sparse(&self) -> bool {
+        matches!(self.storage, DiffHunkStorage::Sparse(_))
+    }
+
+    pub(crate) fn apply_sparse_edit(
+        &mut self,
+        buf: &Buffer,
+        pre_old_start_row: usize,
+        pre_old_end_row: usize,
+        post_new_end_row: usize,
+        new_ex_range: Range<usize>,
+    ) -> Option<SparseEditOutcome> {
+        match &mut self.storage {
+            DiffHunkStorage::Flat { .. } => None,
+            DiffHunkStorage::Sparse(sparse) => Some(sparse.apply_edit(
+                buf,
+                &self.old_range,
+                &mut self.new_range,
+                pre_old_start_row,
+                pre_old_end_row,
+                post_new_end_row,
+                new_ex_range,
+            )),
         }
     }
 
     #[inline]
     pub fn line_count(&self) -> usize {
-        self.lines.len()
+        match &self.storage {
+            DiffHunkStorage::Flat { lines, .. } => lines.len(),
+            DiffHunkStorage::Sparse(sparse) => sparse.line_count(),
+        }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.line_count() == 0
     }
 
     /// Count of non-deleted (editable) lines in this hunk.
     pub fn editable_line_count(&self) -> usize {
-        self.lines
-            .iter()
-            .filter(|l| l.kind != DiffLineKind::Deleted)
-            .count()
+        match &self.storage {
+            DiffHunkStorage::Flat { lines, .. } => lines
+                .iter()
+                .filter(|l| l.kind != DiffLineKind::Deleted)
+                .count(),
+            DiffHunkStorage::Sparse(sparse) => sparse.editable_line_count(),
+        }
     }
 
     /// Count of non-deleted lines strictly before index `idx`.
     pub fn editable_lines_before(&self, idx: usize) -> usize {
-        let end = idx.min(self.lines.len());
-        self.lines[..end]
-            .iter()
-            .filter(|l| l.kind != DiffLineKind::Deleted)
-            .count()
+        match &self.storage {
+            DiffHunkStorage::Flat { lines, .. } => {
+                let end = idx.min(lines.len());
+                lines[..end]
+                    .iter()
+                    .filter(|l| l.kind != DiffLineKind::Deleted)
+                    .count()
+            }
+            DiffHunkStorage::Sparse(sparse) => sparse.editable_lines_before(idx),
+        }
     }
 
     /// Finds the code offset of the `target_editable_offset`-th non-deleted line.
     pub fn nth_editable_code_offset(&self, target_editable_offset: usize) -> Option<usize> {
-        let mut seen = 0usize;
-        for (off, meta) in self.lines.iter().enumerate() {
-            if meta.kind != DiffLineKind::Deleted {
-                if seen == target_editable_offset {
-                    return Some(off);
+        match &self.storage {
+            DiffHunkStorage::Flat { lines, .. } => {
+                let mut seen = 0usize;
+                for (off, meta) in lines.iter().enumerate() {
+                    if meta.kind != DiffLineKind::Deleted {
+                        if seen == target_editable_offset {
+                            return Some(off);
+                        }
+                        seen += 1;
+                    }
                 }
-                seen += 1;
+                None
+            }
+            DiffHunkStorage::Sparse(sparse) => {
+                sparse.nth_editable_code_offset(target_editable_offset)
             }
         }
-        None
+    }
+
+    /// Returns `(additions, deletions)` counts for this hunk in `O(1)` when backed by sparse storage.
+    pub fn diff_counts(&self) -> (usize, usize) {
+        match &self.storage {
+            DiffHunkStorage::Flat { lines, .. } => {
+                let mut adds = 0usize;
+                let mut dels = 0usize;
+                for hl in lines {
+                    match hl.kind {
+                        DiffLineKind::Added => adds += 1,
+                        DiffLineKind::Deleted => dels += 1,
+                        _ => {}
+                    }
+                }
+                (adds, dels)
+            }
+            DiffHunkStorage::Sparse(sparse) => sparse.diff_counts(),
+        }
+    }
+
+    /// Finds the code offset of the line matching `lineno` (1-based) in either old (`is_deleted`)
+    /// or new (`!is_deleted`) coordinates.
+    pub fn find_line_offset(&self, is_deleted: bool, lineno: usize) -> Option<usize> {
+        match &self.storage {
+            DiffHunkStorage::Flat { lines, .. } => lines.iter().position(|meta| {
+                if is_deleted {
+                    meta.kind == DiffLineKind::Deleted && meta.old_lineno() == Some(lineno)
+                } else {
+                    meta.kind != DiffLineKind::Deleted && meta.new_lineno() == Some(lineno)
+                }
+            }),
+            DiffHunkStorage::Sparse(sparse) => sparse.find_line_offset(is_deleted, lineno),
+        }
+    }
+
+    /// Approximate total byte size of all line strings in this hunk (used for buffer capacity hints).
+    #[inline]
+    pub fn estimated_text_bytes(&self) -> usize {
+        match &self.storage {
+            DiffHunkStorage::Flat { text, .. } => text.len(),
+            DiffHunkStorage::Sparse(sparse) => sparse.estimated_text_bytes(),
+        }
     }
 
     #[inline]
     pub fn line(&self, idx: usize) -> Option<DiffLineView<'_>> {
-        let meta = self.lines.get(idx)?;
-        let line_text = self.text.get(meta.text_range()).unwrap_or("");
-        Some(DiffLineView {
-            kind: meta.kind,
-            text: line_text,
-            old_lineno: meta.old_lineno(),
-            new_lineno: meta.new_lineno(),
-            word_diff_ranges: meta.word_diff_ranges.as_deref().unwrap_or(&[]),
-        })
-    }
-
-    #[inline]
-    pub fn line_text(&self, idx: usize) -> Option<&str> {
-        let meta = self.lines.get(idx)?;
-        self.text.get(meta.text_range())
-    }
-
-    #[inline]
-    pub fn word_diff_arc(&self, idx: usize) -> Option<Arc<[Range<usize>]>> {
-        self.lines.get(idx)?.word_diff_ranges.clone()
-    }
-
-    #[inline]
-    pub fn lines(&self) -> DiffHunkLines<'_> {
-        DiffHunkLines {
-            text: &self.text,
-            iter: self.lines.iter(),
+        match &self.storage {
+            DiffHunkStorage::Flat { text, lines } => {
+                let meta = lines.get(idx)?;
+                let line_text = text.get(meta.text_range()).unwrap_or("");
+                Some(DiffLineView {
+                    kind: meta.kind,
+                    text: line_text,
+                    old_lineno: meta.old_lineno(),
+                    new_lineno: meta.new_lineno(),
+                    word_diff_ranges: meta.word_diff_ranges.as_deref().unwrap_or(&[]),
+                })
+            }
+            DiffHunkStorage::Sparse(sparse) => sparse.line(idx),
         }
     }
 
     #[inline]
-    pub fn meta(&self) -> &[DiffLineMeta] {
-        &self.lines
+    pub fn line_text(&self, idx: usize) -> Option<&str> {
+        match &self.storage {
+            DiffHunkStorage::Flat { text, lines } => {
+                let meta = lines.get(idx)?;
+                text.get(meta.text_range())
+            }
+            DiffHunkStorage::Sparse(sparse) => sparse.line_text(idx),
+        }
     }
 
     #[inline]
-    pub fn meta_mut(&mut self) -> &mut [DiffLineMeta] {
-        &mut self.lines
+    pub fn word_diff_arc(&self, idx: usize) -> Option<Arc<[Range<usize>]>> {
+        match &self.storage {
+            DiffHunkStorage::Flat { lines, .. } => lines.get(idx)?.word_diff_ranges.clone(),
+            DiffHunkStorage::Sparse(sparse) => sparse.word_diff_arc(idx),
+        }
     }
 
     #[inline]
-    pub fn text(&self) -> &str {
-        &self.text
+    pub fn lines(&self) -> DiffHunkLines<'_> {
+        match &self.storage {
+            DiffHunkStorage::Flat { text, lines } => DiffHunkLines::Flat {
+                text,
+                iter: lines.iter(),
+            },
+            DiffHunkStorage::Sparse(sparse) => DiffHunkLines::Sparse(sparse.lines()),
+        }
     }
 
-    #[inline]
-    pub fn text_and_meta_mut(&mut self) -> (&str, &mut [DiffLineMeta]) {
-        (&self.text, &mut self.lines)
+    fn materialize_flat(&self) -> (Arc<str>, Vec<DiffLineMeta>) {
+        match &self.storage {
+            DiffHunkStorage::Flat { text, lines } => (Arc::clone(text), lines.clone()),
+            DiffHunkStorage::Sparse(sparse) => {
+                let mut flat = String::with_capacity(sparse.estimated_text_bytes());
+                let mut metas = Vec::with_capacity(sparse.line_count());
+                for hl in sparse.lines() {
+                    let start = flat.len();
+                    flat.push_str(hl.text);
+                    let end = flat.len();
+                    metas.push(DiffLineMeta::new(
+                        hl.kind,
+                        start..end,
+                        hl.old_lineno,
+                        hl.new_lineno,
+                        if hl.word_diff_ranges.is_empty() {
+                            None
+                        } else {
+                            Some(Arc::from(hl.word_diff_ranges))
+                        },
+                    ));
+                }
+                (Arc::from(flat), metas)
+            }
+        }
+    }
+
+    fn ensure_flat_mut(&mut self) -> (&mut Arc<str>, &mut Vec<DiffLineMeta>) {
+        if matches!(self.storage, DiffHunkStorage::Sparse(_)) {
+            let (text, lines) = self.materialize_flat();
+            self.storage = DiffHunkStorage::Flat { text, lines };
+        }
+        match &mut self.storage {
+            DiffHunkStorage::Flat { text, lines } => (text, lines),
+            DiffHunkStorage::Sparse(_) => unreachable!(),
+        }
     }
 
     pub fn shift_new_lines(&mut self, delta: isize) {
         let hs = (self.new_range.start as isize + delta).max(1) as usize;
         let he = (self.new_range.end as isize + delta).max(hs as isize) as usize;
         self.new_range = hs..he;
-        for meta in &mut self.lines {
-            meta.shift_new_lineno(delta);
+        match &mut self.storage {
+            DiffHunkStorage::Flat { lines, .. } => {
+                for meta in lines {
+                    meta.shift_new_lineno(delta);
+                }
+            }
+            DiffHunkStorage::Sparse(sparse) => {
+                sparse.shift_new_lines(delta);
+            }
         }
     }
 
@@ -375,8 +584,39 @@ impl DiffHunk {
         new_start_lineno: usize,
         added_count: usize,
     ) {
-        let mut prefix_text = String::with_capacity(extra_bytes_hint + self.text.len());
-        let mut prefix_metas = Vec::with_capacity(added_count + self.lines.len());
+        if let DiffHunkStorage::Sparse(sparse) = &mut self.storage {
+            let collected: Vec<(&'a str, usize, usize)> = items.collect();
+            if sparse.try_prepend_unchanged(
+                collected.iter().copied(),
+                &mut self.old_range,
+                &mut self.new_range,
+                new_start_lineno,
+                added_count,
+            ) {
+                return;
+            }
+            self.ensure_flat_mut();
+            self.prepend_unchanged_lines_flat(
+                extra_bytes_hint,
+                collected.into_iter(),
+                new_start_lineno,
+                added_count,
+            );
+            return;
+        }
+        self.prepend_unchanged_lines_flat(extra_bytes_hint, items, new_start_lineno, added_count);
+    }
+
+    fn prepend_unchanged_lines_flat<'a>(
+        &mut self,
+        extra_bytes_hint: usize,
+        items: impl Iterator<Item = (&'a str, usize, usize)>,
+        new_start_lineno: usize,
+        added_count: usize,
+    ) {
+        let (flat_text_arc, lines) = self.ensure_flat_mut();
+        let mut prefix_text = String::with_capacity(extra_bytes_hint + flat_text_arc.len());
+        let mut prefix_metas = Vec::with_capacity(added_count + lines.len());
         for (line_text, old_lineno, new_lineno) in items {
             let start = prefix_text.len();
             prefix_text.push_str(line_text);
@@ -390,13 +630,13 @@ impl DiffHunk {
             ));
         }
         let byte_shift = prefix_text.len();
-        prefix_text.push_str(&self.text);
-        for mut meta in self.lines.drain(..) {
+        prefix_text.push_str(flat_text_arc);
+        for mut meta in lines.drain(..) {
             meta.shift_text_range(byte_shift);
             prefix_metas.push(meta);
         }
-        self.text = Arc::from(prefix_text);
-        self.lines = prefix_metas;
+        *flat_text_arc = Arc::from(prefix_text);
+        *lines = prefix_metas;
         self.new_range.start = new_start_lineno;
         self.old_range.start = self.old_range.start.saturating_sub(added_count).max(1);
     }
@@ -408,13 +648,44 @@ impl DiffHunk {
         new_end_lineno: usize,
         added_count: usize,
     ) {
-        let mut combined_text = String::with_capacity(self.text.len() + extra_bytes_hint);
-        combined_text.push_str(&self.text);
+        if let DiffHunkStorage::Sparse(sparse) = &mut self.storage {
+            let collected: Vec<(&'a str, usize, usize)> = items.collect();
+            if sparse.try_append_unchanged(
+                collected.iter().copied(),
+                &mut self.old_range,
+                &mut self.new_range,
+                new_end_lineno,
+                added_count,
+            ) {
+                return;
+            }
+            self.ensure_flat_mut();
+            self.append_unchanged_lines_flat(
+                extra_bytes_hint,
+                collected.into_iter(),
+                new_end_lineno,
+                added_count,
+            );
+            return;
+        }
+        self.append_unchanged_lines_flat(extra_bytes_hint, items, new_end_lineno, added_count);
+    }
+
+    fn append_unchanged_lines_flat<'a>(
+        &mut self,
+        extra_bytes_hint: usize,
+        items: impl Iterator<Item = (&'a str, usize, usize)>,
+        new_end_lineno: usize,
+        added_count: usize,
+    ) {
+        let (flat_text_arc, lines) = self.ensure_flat_mut();
+        let mut combined_text = String::with_capacity(flat_text_arc.len() + extra_bytes_hint);
+        combined_text.push_str(flat_text_arc);
         for (line_text, old_lineno, new_lineno) in items {
             let start = combined_text.len();
             combined_text.push_str(line_text);
             let end = combined_text.len();
-            self.lines.push(DiffLineMeta::new(
+            lines.push(DiffLineMeta::new(
                 DiffLineKind::Unchanged,
                 start..end,
                 Some(old_lineno),
@@ -422,7 +693,7 @@ impl DiffHunk {
                 None,
             ));
         }
-        self.text = Arc::from(combined_text);
+        *flat_text_arc = Arc::from(combined_text);
         self.new_range.end = new_end_lineno;
         self.old_range.end += added_count;
     }
@@ -432,13 +703,78 @@ impl DiffHunk {
         bridge: impl Iterator<Item = (&'a str, usize, usize)>,
         h2: &DiffHunk,
     ) -> DiffHunk {
-        let mut combined_text = String::with_capacity(h1.text.len() + h2.text.len() + 128);
-        let mut combined_metas = Vec::with_capacity(h1.lines.len() + h2.lines.len() + 4);
+        let old_range = h1.old_range.start..h2.old_range.end.max(h1.old_range.end);
+        let new_range = h1.new_range.start..h2.new_range.end.max(h1.new_range.end);
+        let bridge_items: Vec<(&'a str, usize, usize)> = bridge.collect();
 
-        combined_text.push_str(&h1.text);
-        combined_metas.extend(h1.lines.iter().cloned());
+        match (&h1.storage, &h2.storage) {
+            (DiffHunkStorage::Sparse(s1), DiffHunkStorage::Sparse(s2)) => {
+                if let Some(merged) = SparseHunk::merge_runs(
+                    s1,
+                    h1.old_range.end,
+                    h1.new_range.end,
+                    bridge_items.iter().copied(),
+                    s2,
+                ) {
+                    return DiffHunk {
+                        old_range,
+                        new_range,
+                        storage: DiffHunkStorage::Sparse(merged),
+                    };
+                }
+            }
+            (DiffHunkStorage::Sparse(s1), DiffHunkStorage::Flat { .. }) => {
+                if let Some(s2) = SparseHunk::from_flat_lines(
+                    s1.baseline(),
+                    h2.old_range.start.saturating_sub(1),
+                    h2.new_range.start.saturating_sub(1),
+                    h2.lines(),
+                ) && let Some(merged) = SparseHunk::merge_runs(
+                    s1,
+                    h1.old_range.end,
+                    h1.new_range.end,
+                    bridge_items.iter().copied(),
+                    &s2,
+                ) {
+                    return DiffHunk {
+                        old_range,
+                        new_range,
+                        storage: DiffHunkStorage::Sparse(merged),
+                    };
+                }
+            }
+            (DiffHunkStorage::Flat { .. }, DiffHunkStorage::Sparse(s2)) => {
+                if let Some(s1) = SparseHunk::from_flat_lines(
+                    s2.baseline(),
+                    h1.old_range.start.saturating_sub(1),
+                    h1.new_range.start.saturating_sub(1),
+                    h1.lines(),
+                ) && let Some(merged) = SparseHunk::merge_runs(
+                    &s1,
+                    h1.old_range.end,
+                    h1.new_range.end,
+                    bridge_items.iter().copied(),
+                    s2,
+                ) {
+                    return DiffHunk {
+                        old_range,
+                        new_range,
+                        storage: DiffHunkStorage::Sparse(merged),
+                    };
+                }
+            }
+            (DiffHunkStorage::Flat { .. }, DiffHunkStorage::Flat { .. }) => {}
+        }
 
-        for (line_text, old_lineno, new_lineno) in bridge {
+        let (t1, m1) = h1.materialize_flat();
+        let (t2, m2) = h2.materialize_flat();
+        let mut combined_text = String::with_capacity(t1.len() + t2.len() + 128);
+        let mut combined_metas = Vec::with_capacity(m1.len() + m2.len() + bridge_items.len() + 4);
+
+        combined_text.push_str(&t1);
+        combined_metas.extend(m1);
+
+        for (line_text, old_lineno, new_lineno) in bridge_items {
             let start = combined_text.len();
             combined_text.push_str(line_text);
             let end = combined_text.len();
@@ -452,17 +788,19 @@ impl DiffHunk {
         }
 
         let h2_shift = combined_text.len();
-        combined_text.push_str(&h2.text);
-        for mut meta in h2.lines.iter().cloned() {
+        combined_text.push_str(&t2);
+        for mut meta in m2 {
             meta.shift_text_range(h2_shift);
             combined_metas.push(meta);
         }
 
         DiffHunk {
-            old_range: h1.old_range.start..h2.old_range.end.max(h1.old_range.end),
-            new_range: h1.new_range.start..h2.new_range.end.max(h1.new_range.end),
-            text: Arc::from(combined_text),
-            lines: combined_metas,
+            old_range,
+            new_range,
+            storage: DiffHunkStorage::Flat {
+                text: Arc::from(combined_text),
+                lines: combined_metas,
+            },
         }
     }
 }
