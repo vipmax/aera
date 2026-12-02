@@ -133,7 +133,7 @@ fn compact_tool_row_click_toggles_expand_and_review_chip_emits_diffs(
             .expect("tool call present");
         let item_id = v.model.items[ix].id;
         assert!(
-            v.render_cache.tool_headers.borrow().contains_key(&item_id),
+            v.render_cache.tool_headers.borrow().contains_key(item_id),
             "tool header must be cached after draw"
         );
         let bounds = v.row_bounds(ix).expect("tool row bounds");

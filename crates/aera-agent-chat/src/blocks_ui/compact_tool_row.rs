@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
@@ -18,7 +17,7 @@ use super::{
     CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatView, THINK_PILL_ICON_SVG, ToolBadge,
     clamp_char_boundary,
 };
-use crate::chat_view::{CachedToolHeader, CachedToolHeaderKind};
+use crate::chat_view::{BoundedBlockCache, CachedToolHeader, CachedToolHeaderKind};
 
 const PILL_WIDTH: Pixels = px(68.);
 const PILL_HEIGHT: Pixels = px(19.);
@@ -66,7 +65,7 @@ pub(super) struct CompactToolRow {
     pub(super) idx: usize,
     pub(super) left_indent: Pixels,
     pub(super) row_height: Pixels,
-    pub(super) header_cache: Rc<RefCell<HashMap<u64, CachedToolHeader>>>,
+    pub(super) header_cache: Rc<RefCell<BoundedBlockCache<CachedToolHeader>>>,
     pub(super) badge_cache: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
     pub(super) pressed_row: Rc<Cell<Option<(u64, bool)>>>,
     pub(super) kind: CompactToolRowKind,
@@ -246,7 +245,7 @@ impl Element for CompactToolRow {
                         });
                     }
                     let headers = self.header_cache.borrow();
-                    if let Some(cached) = headers.get(&self.item_id) {
+                    if let Some(cached) = headers.get(self.item_id) {
                         let mut cur_x = rb.origin.x + px(4.);
                         if let Some(ref added) = cached.added_shaped {
                             let _ = added.paint(
@@ -421,7 +420,7 @@ impl CompactToolRow {
                 ..
             } => {
                 let raw_src = item.tool_title();
-                if let Some(entry) = headers.get(&self.item_id)
+                if let Some(entry) = headers.get(self.item_id)
                     && entry.kind == CachedToolHeaderKind::ToolGroup
                     && prefix_matches(entry, raw_src)
                     && entry.flag == is_active
@@ -439,8 +438,7 @@ impl CompactToolRow {
                     title_font.clone(),
                     text_color,
                 );
-                maybe_prune_headers(&mut headers, model_len);
-                headers.insert(
+                headers.insert_bounded(
                     self.item_id,
                     CachedToolHeader {
                         kind: CachedToolHeaderKind::ToolGroup,
@@ -461,6 +459,7 @@ impl CompactToolRow {
                         added_shaped: None,
                         deleted_shaped: None,
                     },
+                    model_len.saturating_add(64).max(64),
                 );
             }
             CompactToolRowKind::ToolCall {
@@ -478,7 +477,7 @@ impl CompactToolRow {
                 let raw_src = tool.title.as_ref();
                 let first_diff_path = tool.diffs.first().map_or("", |d| d.path.as_str());
                 let diff_count = tool.diffs.len();
-                if let Some(entry) = headers.get(&self.item_id)
+                if let Some(entry) = headers.get(self.item_id)
                     && entry.kind == CachedToolHeaderKind::ToolCall
                     && prefix_matches(entry, raw_src)
                     && entry.flag == has_diffs
@@ -530,8 +529,7 @@ impl CompactToolRow {
                         deleted_color,
                     )
                 });
-                maybe_prune_headers(&mut headers, model_len);
-                headers.insert(
+                headers.insert_bounded(
                     self.item_id,
                     CachedToolHeader {
                         kind: CachedToolHeaderKind::ToolCall,
@@ -552,6 +550,7 @@ impl CompactToolRow {
                         added_shaped,
                         deleted_shaped,
                     },
+                    model_len.saturating_add(64).max(64),
                 );
             }
             CompactToolRowKind::Thought {
@@ -567,7 +566,7 @@ impl CompactToolRow {
                 } else {
                     thought.title.as_ref()
                 };
-                if let Some(entry) = headers.get(&self.item_id)
+                if let Some(entry) = headers.get(self.item_id)
                     && entry.kind == CachedToolHeaderKind::Thought
                     && prefix_matches(entry, raw_src)
                     && entry.title_color == title_color
@@ -583,8 +582,7 @@ impl CompactToolRow {
                     title_font.clone(),
                     title_color,
                 );
-                maybe_prune_headers(&mut headers, model_len);
-                headers.insert(
+                headers.insert_bounded(
                     self.item_id,
                     CachedToolHeader {
                         kind: CachedToolHeaderKind::Thought,
@@ -605,6 +603,7 @@ impl CompactToolRow {
                         added_shaped: None,
                         deleted_shaped: None,
                     },
+                    model_len.saturating_add(64).max(64),
                 );
             }
         }
@@ -616,7 +615,7 @@ impl CompactToolRow {
         has_body: bool,
     ) -> Option<Bounds<Pixels>> {
         let headers = self.header_cache.borrow();
-        let cached = headers.get(&self.item_id)?;
+        let cached = headers.get(self.item_id)?;
         let content_w = match (&cached.added_shaped, &cached.deleted_shaped) {
             (Some(a), Some(d)) => a.width + px(6.) + d.width,
             (Some(a), None) => a.width,
@@ -736,7 +735,7 @@ impl CompactToolRow {
             return;
         }
         let mut headers = self.header_cache.borrow_mut();
-        let Some(cached) = headers.get_mut(&self.item_id) else {
+        let Some(cached) = headers.get_mut(self.item_id) else {
             return;
         };
         if cached.title_text.is_empty() {
@@ -845,12 +844,6 @@ fn prefix_matches(cached: &CachedToolHeader, raw: &str) -> bool {
         } else {
             raw.starts_with(cached.raw_prefix.as_ref())
         }
-}
-
-fn maybe_prune_headers(headers: &mut HashMap<u64, CachedToolHeader>, model_len: usize) {
-    if headers.len() >= model_len.saturating_add(64) {
-        headers.clear();
-    }
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {

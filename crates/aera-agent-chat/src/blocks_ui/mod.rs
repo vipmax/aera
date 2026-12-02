@@ -390,22 +390,21 @@ impl ChatView {
         bold_color: Hsla,
     ) -> CachedTextRender {
         let markdown = item.markdown();
-        let mut cache = self.render_cache.text.borrow_mut();
-        if let Some(entry) = cache.get(&item.id)
-            && entry.is_heading == is_heading
-            && entry.allow_incomplete_links == allow_incomplete_links
-            && entry.base_color == base_color
-            && entry.bold_color == bold_color
-            && entry.source == markdown
         {
-            return CachedTextRender {
-                plain: entry.plain.clone(),
-                highlights: Rc::clone(&entry.highlights),
-                links: Rc::clone(&entry.links),
-            };
-        }
-        if cache.len() > self.model.items.len() + 64 {
-            cache.clear();
+            let cache = self.render_cache.text.borrow();
+            if let Some(entry) = cache.get(item.id)
+                && entry.is_heading == is_heading
+                && entry.allow_incomplete_links == allow_incomplete_links
+                && entry.base_color == base_color
+                && entry.bold_color == bold_color
+                && entry.source == markdown
+            {
+                return CachedTextRender {
+                    plain: entry.plain.clone(),
+                    highlights: Rc::clone(&entry.highlights),
+                    links: Rc::clone(&entry.links),
+                };
+            }
         }
         let (plain_str, highlights, links) = parse_markdown_inline_with_links_streaming_themed(
             markdown,
@@ -419,7 +418,8 @@ impl ChatView {
         let plain: SharedString = plain_str.into();
         let highlights = self.render_cache.intern_highlights(highlights);
         let links = self.render_cache.intern_links(links);
-        cache.insert(
+        let limit = self.model.items.len().saturating_add(64).max(64);
+        self.render_cache.text.borrow_mut().insert_bounded(
             item.id,
             CachedTextBlock {
                 source: markdown.to_string(),
@@ -431,6 +431,7 @@ impl ChatView {
                 highlights: Rc::clone(&highlights),
                 links: Rc::clone(&links),
             },
+            limit,
         );
         CachedTextRender {
             plain,
@@ -447,19 +448,18 @@ impl ChatView {
                 highlights: Rc::clone(&self.render_cache.empty_highlights),
             };
         };
-        let mut cache = self.render_cache.code.borrow_mut();
-        if let Some(entry) = cache.get(&item.id)
-            && entry.code_lang == code_blk.lang.as_ref()
-            && entry.raw_text.as_ref() == code_blk.code.as_ref()
         {
-            return CachedCodeRender {
-                raw: entry.raw_text.clone(),
-                lang: entry.lang_upper.clone(),
-                highlights: Rc::clone(&entry.highlights),
-            };
-        }
-        if cache.len() > self.model.items.len() + 64 {
-            cache.clear();
+            let cache = self.render_cache.code.borrow();
+            if let Some(entry) = cache.get(item.id)
+                && entry.code_lang == code_blk.lang.as_ref()
+                && entry.raw_text.as_ref() == code_blk.code.as_ref()
+            {
+                return CachedCodeRender {
+                    raw: entry.raw_text.clone(),
+                    lang: entry.lang_upper.clone(),
+                    highlights: Rc::clone(&entry.highlights),
+                };
+            }
         }
         let raw: SharedString = code_blk.code.to_string().into();
         let lang: SharedString = code_blk.lang.to_uppercase().into();
@@ -468,7 +468,8 @@ impl ChatView {
             &code_blk.lang,
             &self.theme,
         ));
-        cache.insert(
+        let limit = self.model.items.len().saturating_add(64).max(64);
+        self.render_cache.code.borrow_mut().insert_bounded(
             item.id,
             CachedCodeBlock {
                 raw_text: raw.clone(),
@@ -476,6 +477,7 @@ impl ChatView {
                 lang_upper: lang.clone(),
                 highlights: Rc::clone(&highlights),
             },
+            limit,
         );
         CachedCodeRender {
             raw,
@@ -495,7 +497,7 @@ impl ChatView {
         let bold_color = self.theme.fg;
         {
             let cache = self.render_cache.table.borrow();
-            if let Some(entry) = cache.get(&item.id)
+            if let Some(entry) = cache.get(item.id)
                 && entry.allow_incomplete_links == allow_incomplete_links
                 && entry.header_color == header_color
                 && entry.body_color == body_color
@@ -538,14 +540,14 @@ impl ChatView {
             alignments: layout.alignments,
             header_cells: to_cached(layout.header_cells),
             body_rows: layout.body_rows.into_iter().map(to_cached).collect(),
-            plain_len: layout.plain_text.len(),
+            plain_text: layout.plain_text.into(),
         });
 
-        let mut cache = self.render_cache.table.borrow_mut();
-        if cache.len() > self.model.items.len() + 64 {
-            cache.clear();
-        }
-        cache.insert(item.id, cached.clone());
+        let limit = self.model.items.len().saturating_add(64).max(64);
+        self.render_cache
+            .table
+            .borrow_mut()
+            .insert_bounded(item.id, cached.clone(), limit);
         Some(cached)
     }
 
@@ -914,7 +916,7 @@ impl ChatView {
         let t = &self.theme;
         let drafts = self.inline_drafts_for_item(item.id);
         let search_results = self.active_search_results();
-        let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, table.plain_len));
+        let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, table.plain_text.len()));
 
         let header_bg = t.surface;
         let zebra_bg = t.bg.blend(t.fg.alpha(0.025));

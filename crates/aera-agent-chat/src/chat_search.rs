@@ -1,6 +1,7 @@
-use crate::markdown::parse_markdown_inline_with_links;
+use crate::chat_view::ChatRenderCache;
+use crate::markdown::parse_markdown_inline_plain;
 use crate::model::{BlockKind, ChatBlockItem};
-use crate::selection::plain_text_for_item;
+use crate::selection::table_plain_text;
 use aera_ui::TextInput;
 use gpui::Entity;
 use std::cell::Cell;
@@ -62,10 +63,21 @@ pub(crate) fn find_case_insensitive_in_text(
     });
 }
 
+#[cfg(test)]
 pub(crate) fn recompute_matches(
     items: &[ChatBlockItem],
     query: &str,
     anchor_item_idx: Option<usize>,
+) -> Option<ChatSearchResults> {
+    recompute_matches_with_cache(items, query, anchor_item_idx, false, None)
+}
+
+pub(crate) fn recompute_matches_with_cache(
+    items: &[ChatBlockItem],
+    query: &str,
+    anchor_item_idx: Option<usize>,
+    is_streaming: bool,
+    render_cache: Option<&ChatRenderCache>,
 ) -> Option<ChatSearchResults> {
     if query.is_empty() {
         return None;
@@ -77,16 +89,101 @@ pub(crate) fn recompute_matches(
         query_lower.chars().collect()
     };
 
+    let text_cache = render_cache.map(|c| c.text.borrow());
+    let table_cache = render_cache.map(|c| c.table.borrow());
+
     let mut found = Vec::new();
     for (idx, item) in items.iter().enumerate() {
+        let allow_incomplete_links = is_streaming && idx + 1 == items.len();
         match item.kind() {
             BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
-                let (plain, _, _) =
-                    parse_markdown_inline_with_links(item.markdown(), gpui::black(), gpui::black());
-                find_case_insensitive_in_text(&plain, &query_lower, &query_chars, idx, &mut found);
+                let is_heading = item.kind() == BlockKind::Heading;
+                let markdown = item.markdown();
+                if let Some(entry) = text_cache.as_ref().and_then(|c| c.peek(item.id))
+                    && entry.is_heading == is_heading
+                    && entry.allow_incomplete_links == allow_incomplete_links
+                    && entry.source == markdown
+                {
+                    find_case_insensitive_in_text(
+                        entry.plain.as_ref(),
+                        &query_lower,
+                        &query_chars,
+                        idx,
+                        &mut found,
+                    );
+                } else {
+                    let plain = parse_markdown_inline_plain(markdown, allow_incomplete_links);
+                    find_case_insensitive_in_text(
+                        plain.as_ref(),
+                        &query_lower,
+                        &query_chars,
+                        idx,
+                        &mut found,
+                    );
+                }
             }
-            BlockKind::Quote | BlockKind::Table => {
-                if let Some(plain) = plain_text_for_item(item) {
+            BlockKind::Quote => {
+                if let Some(focused) = crate::quote::extract_focused_quote(item.raw_text()) {
+                    find_case_insensitive_in_text(
+                        &focused.context_text,
+                        &query_lower,
+                        &query_chars,
+                        idx,
+                        &mut found,
+                    );
+                } else {
+                    let markdown = item.markdown();
+                    if let Some(entry) = text_cache.as_ref().and_then(|c| c.peek(item.id))
+                        && !entry.is_heading
+                        && !entry.allow_incomplete_links
+                        && entry.source == markdown
+                    {
+                        find_case_insensitive_in_text(
+                            entry.plain.as_ref(),
+                            &query_lower,
+                            &query_chars,
+                            idx,
+                            &mut found,
+                        );
+                    } else {
+                        let plain = parse_markdown_inline_plain(markdown, false);
+                        find_case_insensitive_in_text(
+                            plain.as_ref(),
+                            &query_lower,
+                            &query_chars,
+                            idx,
+                            &mut found,
+                        );
+                    }
+                }
+            }
+            BlockKind::Table => {
+                let markdown = item.markdown();
+                if let Some(entry) = table_cache.as_ref().and_then(|c| c.peek(item.id))
+                    && entry.allow_incomplete_links == allow_incomplete_links
+                    && entry.source == markdown
+                {
+                    find_case_insensitive_in_text(
+                        entry.plain_text.as_ref(),
+                        &query_lower,
+                        &query_chars,
+                        idx,
+                        &mut found,
+                    );
+                } else if let Some(entry) = text_cache.as_ref().and_then(|c| c.peek(item.id))
+                    && !entry.is_heading
+                    && entry.allow_incomplete_links == allow_incomplete_links
+                    && entry.source == markdown
+                {
+                    find_case_insensitive_in_text(
+                        entry.plain.as_ref(),
+                        &query_lower,
+                        &query_chars,
+                        idx,
+                        &mut found,
+                    );
+                } else {
+                    let plain = table_plain_text(markdown, allow_incomplete_links);
                     find_case_insensitive_in_text(
                         &plain,
                         &query_lower,
@@ -195,6 +292,123 @@ mod tests {
         assert_eq!(res.matches[2].item_idx, 2);
         assert_eq!(res.matches[2].start_col, "Cmd\tScope\n".len());
         assert_eq!(res.matches[2].end_col, "Cmd\tScope\n".len() + "cargo".len());
+    }
+
+    #[test]
+    fn test_recompute_matches_with_cache_reuses_entries_and_matches_uncached() {
+        use crate::chat_view::{
+            BoundedBlockCache, CachedTableBlock, CachedTextBlock, ChatRenderCache,
+            tool_multibuffer_theme,
+        };
+        use crate::markdown::parse_markdown_inline_plain;
+        use crate::theme::ChatTheme;
+        use std::cell::{Cell, RefCell};
+        use std::collections::{BTreeMap, HashMap};
+        use std::rc::Rc;
+
+        let p_item = make_text_block(
+            1,
+            crate::model::TextKind::Paragraph,
+            "Look at **target** [here](https://example.com)",
+        );
+        let h_item = make_text_block(2, crate::model::TextKind::Heading, "## Heading target");
+        let t_item = make_text_block(
+            3,
+            crate::model::TextKind::Table,
+            "| Col | Val |\n|---|---|\n| target | ok |",
+        );
+        let q_item = ChatBlockItem::text(
+            4,
+            1,
+            AuthorRole::User,
+            crate::model::TextKind::Quote,
+            "> Quoted **target** line",
+            None,
+        )
+        .with_group_id(1);
+        let c_item = make_code_block(5, "let target = 1;");
+        let stream_item = make_text_block(
+            6,
+            crate::model::TextKind::Paragraph,
+            "Tail **target** [pending",
+        );
+        let items = vec![p_item, h_item, t_item, q_item, c_item, stream_item];
+
+        let render_cache = ChatRenderCache {
+            tool_multibuffers: RefCell::new(BTreeMap::new()),
+            tool_multibuffer_subs: RefCell::new(BTreeMap::new()),
+            tool_mb_theme: Arc::new(tool_multibuffer_theme(&ChatTheme::vesper())),
+            text: RefCell::new(BoundedBlockCache::new()),
+            code: RefCell::new(BoundedBlockCache::new()),
+            table: RefCell::new(BoundedBlockCache::new()),
+            table_scrolls: RefCell::new(HashMap::new()),
+            tool_headers: Rc::new(RefCell::new(BoundedBlockCache::new())),
+            badge_labels: Rc::new(RefCell::new(Vec::new())),
+            edited_files: RefCell::new(BoundedBlockCache::new()),
+            pressed_tool_row: Rc::new(Cell::new(None)),
+            empty_highlights: Rc::from([]),
+            empty_links: Rc::from([]),
+        };
+
+        render_cache.text.borrow_mut().insert_bounded(
+            1,
+            CachedTextBlock {
+                source: items[0].markdown().to_string(),
+                is_heading: false,
+                allow_incomplete_links: false,
+                base_color: gpui::black(),
+                bold_color: gpui::black(),
+                plain: parse_markdown_inline_plain(items[0].markdown(), false)
+                    .into_owned()
+                    .into(),
+                highlights: Rc::clone(&render_cache.empty_highlights),
+                links: Rc::clone(&render_cache.empty_links),
+            },
+            32,
+        );
+        render_cache.table.borrow_mut().insert_bounded(
+            3,
+            Rc::new(CachedTableBlock {
+                source: items[2].markdown().to_string(),
+                allow_incomplete_links: false,
+                header_color: gpui::black(),
+                body_color: gpui::black(),
+                bold_color: gpui::black(),
+                alignments: Vec::new(),
+                header_cells: Vec::new(),
+                body_rows: Vec::new(),
+                plain_text: table_plain_text(items[2].markdown(), false).into(),
+            }),
+            32,
+        );
+
+        let uncached = recompute_matches_with_cache(&items, "target", Some(0), true, None)
+            .expect("uncached matches");
+        let cached =
+            recompute_matches_with_cache(&items, "target", Some(0), true, Some(&render_cache))
+                .expect("cached matches");
+        assert_eq!(cached.matches.as_ref(), uncached.matches.as_ref());
+        assert_eq!(cached.matches.len(), 6);
+
+        // Verify stale `allow_incomplete_links` in cache on streaming tail falls back properly.
+        render_cache.text.borrow_mut().insert_bounded(
+            6,
+            CachedTextBlock {
+                source: items[5].markdown().to_string(),
+                is_heading: false,
+                allow_incomplete_links: false,
+                base_color: gpui::black(),
+                bold_color: gpui::black(),
+                plain: "STALE_WITHOUT_NEEDLE".into(),
+                highlights: Rc::clone(&render_cache.empty_highlights),
+                links: Rc::clone(&render_cache.empty_links),
+            },
+            32,
+        );
+        let after_stale =
+            recompute_matches_with_cache(&items, "target", Some(0), true, Some(&render_cache))
+                .expect("should ignore stale allow_incomplete_links entry");
+        assert_eq!(after_stale.matches.as_ref(), uncached.matches.as_ref());
     }
 
     #[gpui::test]

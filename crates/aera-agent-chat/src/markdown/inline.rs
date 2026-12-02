@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, UnderlineStyle, px};
 
+#[cfg(test)]
 use crate::theme::ChatTheme;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,17 +14,7 @@ pub struct MarkdownLink {
 
 pub type HighlightRuns = Vec<(Range<usize>, HighlightStyle)>;
 
-/// Parses inline markdown (`# ` headings, `**bold**`, `` `code` ``, `[label](url)`) into plain
-/// display text, non-overlapping highlight spans, and link ranges so layout offsets match 1:1.
-pub fn parse_markdown_inline(
-    src: &str,
-    base_color: Hsla,
-    bold_color: Hsla,
-) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
-    let (plain, highlights, _) = parse_markdown_inline_with_links(src, base_color, bold_color);
-    (plain, highlights)
-}
-
+#[cfg(test)]
 pub fn parse_markdown_inline_with_links(
     src: &str,
     base_color: Hsla,
@@ -31,6 +23,44 @@ pub fn parse_markdown_inline_with_links(
     parse_markdown_inline_with_links_streaming(src, base_color, bold_color, false)
 }
 
+pub fn parse_markdown_inline_plain(src: &str, allow_incomplete_links: bool) -> Cow<'_, str> {
+    let trimmed = strip_heading_prefix(src.trim_end());
+    if !trimmed
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'*' | b'`' | b'['))
+    {
+        return Cow::Borrowed(trimmed);
+    }
+    let mut plain = String::with_capacity(trimmed.len());
+    parse_inline_span(
+        trimmed,
+        InlineParseCtx {
+            bold_color: gpui::black(),
+            link_color: gpui::black(),
+            code_color: gpui::black(),
+            code_bg: None,
+            bold: false,
+            italic: false,
+            allow_incomplete_links,
+        },
+        &mut plain,
+        None,
+        None,
+    );
+    Cow::Owned(plain)
+}
+
+fn strip_heading_prefix(trimmed: &str) -> &str {
+    for prefix in ["### ", "## ", "# "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    trimmed
+}
+
+#[cfg(test)]
 pub fn parse_markdown_inline_with_links_streaming(
     src: &str,
     base_color: Hsla,
@@ -58,13 +88,7 @@ pub fn parse_markdown_inline_with_links_streaming_themed(
     code_bg: Option<Hsla>,
     allow_incomplete_links: bool,
 ) -> (String, HighlightRuns, Vec<MarkdownLink>) {
-    let mut trimmed = src.trim_end();
-    for prefix in ["### ", "## ", "# "] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            trimmed = rest;
-            break;
-        }
-    }
+    let trimmed = strip_heading_prefix(src.trim_end());
 
     parse_inline_fragment_themed(
         trimmed,
@@ -102,8 +126,8 @@ pub fn parse_inline_fragment_themed(
             allow_incomplete_links,
         },
         &mut plain,
-        &mut highlights,
-        &mut links,
+        Some(&mut highlights),
+        Some(&mut links),
     );
 
     if highlights.is_empty() && !plain.is_empty() {
@@ -273,8 +297,8 @@ fn parse_inline_span(
     src: &str,
     ctx: InlineParseCtx,
     plain: &mut String,
-    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
-    links: &mut Vec<MarkdownLink>,
+    mut highlights: Option<&mut HighlightRuns>,
+    mut links: Option<&mut Vec<MarkdownLink>>,
 ) {
     let bytes = src.as_bytes();
     let mut i = 0;
@@ -290,23 +314,27 @@ fn parse_inline_span(
             plain.push_str(label);
             let end = plain.len();
             if start < end {
-                let link_color = ctx.link_color;
-                highlights.push((
-                    start..end,
-                    HighlightStyle {
-                        color: Some(link_color),
-                        font_weight,
-                        font_style,
-                        underline: Some(UnderlineStyle {
-                            thickness: px(1.),
+                if let Some(hl) = highlights.as_deref_mut() {
+                    let link_color = ctx.link_color;
+                    hl.push((
+                        start..end,
+                        HighlightStyle {
                             color: Some(link_color),
-                            wavy: false,
-                        }),
-                        ..Default::default()
-                    },
-                ));
-                if let Some(url) = url {
-                    links.push(MarkdownLink {
+                            font_weight,
+                            font_style,
+                            underline: Some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(link_color),
+                                wavy: false,
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                if let Some(url) = url
+                    && let Some(lnks) = links.as_deref_mut()
+                {
+                    lnks.push(MarkdownLink {
                         range: start..end,
                         url: url.to_string(),
                     });
@@ -321,7 +349,7 @@ fn parse_inline_span(
         {
             let inner = &src[i + 2..i + 2 + end_rel];
             let start = plain.len();
-            let prev_hl_len = highlights.len();
+            let prev_hl_len = highlights.as_ref().map_or(0, |hl| hl.len());
             parse_inline_span(
                 inner,
                 InlineParseCtx {
@@ -330,22 +358,24 @@ fn parse_inline_span(
                     ..ctx
                 },
                 plain,
-                highlights,
-                links,
+                highlights.as_deref_mut(),
+                links.as_deref_mut(),
             );
             let end = plain.len();
-            fill_span_gaps(
-                start,
-                end,
-                prev_hl_len,
-                HighlightStyle {
-                    color: Some(ctx.bold_color),
-                    font_weight: Some(FontWeight::BOLD),
-                    font_style,
-                    ..Default::default()
-                },
-                highlights,
-            );
+            if let Some(hl) = highlights.as_deref_mut() {
+                fill_span_gaps(
+                    start,
+                    end,
+                    prev_hl_len,
+                    HighlightStyle {
+                        color: Some(ctx.bold_color),
+                        font_weight: Some(FontWeight::BOLD),
+                        font_style,
+                        ..Default::default()
+                    },
+                    hl,
+                );
+            }
             i += 2 + end_rel + 2;
             continue;
         }
@@ -358,7 +388,7 @@ fn parse_inline_span(
         {
             let inner = &src[i + 1..i + 1 + end_rel];
             let start = plain.len();
-            let prev_hl_len = highlights.len();
+            let prev_hl_len = highlights.as_ref().map_or(0, |hl| hl.len());
             parse_inline_span(
                 inner,
                 InlineParseCtx {
@@ -367,22 +397,24 @@ fn parse_inline_span(
                     ..ctx
                 },
                 plain,
-                highlights,
-                links,
+                highlights.as_deref_mut(),
+                links.as_deref_mut(),
             );
             let end = plain.len();
-            fill_span_gaps(
-                start,
-                end,
-                prev_hl_len,
-                HighlightStyle {
-                    color: ctx.bold.then_some(ctx.bold_color),
-                    font_weight,
-                    font_style: Some(FontStyle::Italic),
-                    ..Default::default()
-                },
-                highlights,
-            );
+            if let Some(hl) = highlights.as_deref_mut() {
+                fill_span_gaps(
+                    start,
+                    end,
+                    prev_hl_len,
+                    HighlightStyle {
+                        color: ctx.bold.then_some(ctx.bold_color),
+                        font_weight,
+                        font_style: Some(FontStyle::Italic),
+                        ..Default::default()
+                    },
+                    hl,
+                );
+            }
             i += 1 + end_rel + 1;
             continue;
         }
@@ -393,8 +425,10 @@ fn parse_inline_span(
             let start = plain.len();
             plain.push_str(inner);
             let end = plain.len();
-            if start < end {
-                highlights.push((
+            if start < end
+                && let Some(hl) = highlights.as_deref_mut()
+            {
+                hl.push((
                     start..end,
                     HighlightStyle {
                         color: Some(ctx.code_color),
@@ -504,6 +538,33 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(&plain[links[0].range.clone()], "src/git.rs");
         assert_eq!(links[0].url, "file:///tmp/git.rs");
+    }
+
+    #[test]
+    fn plain_text_parser_matches_full_parser_and_borrows_plain_strings() {
+        let simple = "### Plain heading without formatting   ";
+        let cow = parse_markdown_inline_plain(simple, false);
+        assert!(matches!(
+            cow,
+            Cow::Borrowed("Plain heading without formatting")
+        ));
+        assert_eq!(
+            cow.as_ref(),
+            parse_markdown_inline_with_links(simple, gpui::black(), gpui::black()).0
+        );
+
+        let rich = "- **`agent_panel.rs`**: **[src/git.rs](file:///tmp/git.rs):** *hi `x`*";
+        assert_eq!(
+            parse_markdown_inline_plain(rich, false).as_ref(),
+            parse_markdown_inline_with_links(rich, gpui::black(), gpui::black()).0
+        );
+
+        let partial = "- [acp_mock.rs](file:///workspace/src/acp_mock.rs";
+        assert_eq!(
+            parse_markdown_inline_plain(partial, true).as_ref(),
+            parse_markdown_inline_with_links_streaming(partial, gpui::black(), gpui::black(), true)
+                .0
+        );
     }
 
     #[test]

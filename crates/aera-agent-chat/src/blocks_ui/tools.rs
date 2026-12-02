@@ -249,7 +249,7 @@ impl ChatView {
 
         let cache_hit = {
             let cache = self.render_cache.edited_files.borrow();
-            cache.get(&item_id).is_some_and(|entry| {
+            cache.get(item_id).is_some_and(|entry| {
                 entry.file_count == summary.files.len()
                     && entry.total_additions == total_additions
                     && entry.total_deletions == total_deletions
@@ -283,11 +283,11 @@ impl ChatView {
                     .then(|| SharedString::from(format!("-{total_deletions}"))),
                 rows,
             };
-            let mut cache = self.render_cache.edited_files.borrow_mut();
-            if cache.len() >= self.model.items.len().saturating_add(64) {
-                cache.clear();
-            }
-            cache.insert(item_id, built);
+            let limit = self.model.items.len().saturating_add(64).max(64);
+            self.render_cache
+                .edited_files
+                .borrow_mut()
+                .insert_bounded(item_id, built, limit);
         }
 
         let card_bg = t.bg.blend(t.accent.alpha(0.06));
@@ -318,7 +318,7 @@ impl ChatView {
         };
 
         let cache = self.render_cache.edited_files.borrow();
-        let Some(cached) = cache.get(&item_id) else {
+        let Some(cached) = cache.get(item_id) else {
             return div().into_any_element();
         };
 

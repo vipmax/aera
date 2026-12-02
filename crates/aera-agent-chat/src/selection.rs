@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use crate::chat_search::ChatSearchResults;
-use crate::markdown::{MarkdownLink, build_table_layout, parse_markdown_inline};
+use crate::markdown::{MarkdownLink, build_table_layout, parse_markdown_inline_plain};
 use crate::model::{BlockKind, ChatBlockItem};
 use crate::theme::ChatTheme;
 
@@ -302,41 +302,38 @@ impl Element for SelectableText {
     }
 }
 
+pub(crate) fn table_plain_text(markdown: &str, allow_incomplete_links: bool) -> String {
+    let defaults = ChatTheme::vesper();
+    if let Some(layout) = build_table_layout(
+        markdown,
+        gpui::black(),
+        gpui::black(),
+        gpui::black(),
+        defaults.info,
+        defaults.success,
+        None,
+        allow_incomplete_links,
+    ) {
+        layout.plain_text
+    } else {
+        parse_markdown_inline_plain(markdown, allow_incomplete_links).into_owned()
+    }
+}
+
 pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
     match item.kind() {
         BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
-            let (plain, _) = parse_markdown_inline(item.markdown(), gpui::black(), gpui::black());
-            Some(plain)
+            Some(parse_markdown_inline_plain(item.markdown(), false).into_owned())
         }
         BlockKind::Quote => {
             if let Some(focused) = crate::quote::extract_focused_quote(item.raw_text()) {
                 Some(focused.context_text)
             } else {
-                let (plain, _) =
-                    parse_markdown_inline(item.markdown(), gpui::black(), gpui::black());
-                Some(plain)
+                Some(parse_markdown_inline_plain(item.markdown(), false).into_owned())
             }
         }
         BlockKind::Code => Some(item.raw_text().to_string()),
-        BlockKind::Table => {
-            let defaults = ChatTheme::vesper();
-            if let Some(layout) = build_table_layout(
-                item.markdown(),
-                gpui::black(),
-                gpui::black(),
-                gpui::black(),
-                defaults.info,
-                defaults.success,
-                None,
-                false,
-            ) {
-                Some(layout.plain_text)
-            } else {
-                let (plain, _) =
-                    parse_markdown_inline(item.markdown(), gpui::black(), gpui::black());
-                Some(plain)
-            }
-        }
+        BlockKind::Table => Some(table_plain_text(item.markdown(), false)),
         _ => None,
     }
 }

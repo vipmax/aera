@@ -480,12 +480,21 @@ pub(super) fn parse_unified_diff(text: &str, fallback_path: &str) -> Option<Vec<
     Some(vec![ToolDiff::new(path, old_text, new_lines.join("\n"))])
 }
 
-pub(super) fn extract_text_from_block(block: &ContentBlock) -> String {
+pub(super) fn push_text_from_block(block: &ContentBlock, dst: &mut String) {
     match block {
-        ContentBlock::Text(t) => t.text.clone(),
-        ContentBlock::ResourceLink(r) => format!("[{}]({})", r.name, r.uri),
-        _ => String::new(),
+        ContentBlock::Text(t) => dst.push_str(&t.text),
+        ContentBlock::ResourceLink(r) => {
+            use std::fmt::Write as _;
+            let _ = write!(dst, "[{}]({})", r.name, r.uri);
+        }
+        _ => {}
     }
+}
+
+pub(super) fn extract_text_from_block(block: &ContentBlock) -> String {
+    let mut out = String::new();
+    push_text_from_block(block, &mut out);
+    out
 }
 
 pub(super) fn tool_kind_group_label(kind: ToolKind) -> &'static str {

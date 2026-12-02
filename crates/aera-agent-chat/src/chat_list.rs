@@ -54,7 +54,7 @@ struct StateInner {
     items: Vec<RowHeight>,
     unmeasured_count: usize,
     prefix_heights: Vec<Pixels>,
-    heights_dirty: bool,
+    dirty_from: Option<usize>,
     default_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
     scroll_anchor: Option<ListOffset>,
@@ -97,7 +97,7 @@ impl ChatListState {
                 items: Vec::with_capacity(item_count),
                 unmeasured_count: 0,
                 prefix_heights: Vec::with_capacity(item_count + 1),
-                heights_dirty: true,
+                dirty_from: Some(0),
                 default_height: px(0.),
                 last_bounds: None,
                 scroll_anchor: None,
@@ -118,12 +118,16 @@ impl ChatListState {
         {
             let mut s = self.0.borrow_mut();
             s.default_height = height;
-            for item in &mut s.items {
+            let mut first_dirty: Option<usize> = None;
+            for (ix, item) in s.items.iter_mut().enumerate() {
                 if !item.measured && item.height == px(0.) {
                     item.height = height;
+                    first_dirty.get_or_insert(ix);
                 }
             }
-            s.heights_dirty = true;
+            if let Some(ix) = first_dirty {
+                s.mark_heights_dirty_from(ix);
+            }
         }
         self
     }
@@ -240,7 +244,7 @@ impl ChatListState {
             measured: false,
         };
         s.items.splice(start..end, std::iter::repeat_n(row, count));
-        s.heights_dirty = true;
+        s.mark_heights_dirty_from(start);
 
         if let Some(a) = s.scroll_anchor.as_mut() {
             if (start..end).contains(&a.item_ix) {
@@ -351,12 +355,17 @@ impl ChatListState {
 
 impl StateInner {
     #[inline]
+    fn mark_heights_dirty_from(&mut self, ix: usize) {
+        self.dirty_from = Some(self.dirty_from.map_or(ix, |prev| prev.min(ix)));
+    }
+
+    #[inline]
     fn set_measured_height(&mut self, ix: usize, height: Pixels) {
         if !self.items[ix].measured {
             self.unmeasured_count -= 1;
         }
         if self.items[ix].height != height {
-            self.heights_dirty = true;
+            self.mark_heights_dirty_from(ix);
         }
         self.items[ix] = RowHeight {
             height,
@@ -365,16 +374,27 @@ impl StateInner {
     }
 
     fn height_before(&mut self, ix: usize) -> Pixels {
-        if self.heights_dirty {
-            self.prefix_heights.clear();
-            self.prefix_heights.reserve(self.items.len() + 1);
-            let mut acc = px(0.);
-            self.prefix_heights.push(acc);
-            for item in &self.items {
-                acc += item.height;
+        if let Some(dirty) = self.dirty_from.take() {
+            let start = dirty.min(self.items.len());
+            if start == 0 || self.prefix_heights.len() <= start {
+                self.prefix_heights.clear();
+                self.prefix_heights.reserve(self.items.len() + 1);
+                let mut acc = px(0.);
                 self.prefix_heights.push(acc);
+                for item in &self.items {
+                    acc += item.height;
+                    self.prefix_heights.push(acc);
+                }
+            } else {
+                self.prefix_heights.truncate(start + 1);
+                let extra = self.items.len().saturating_sub(start);
+                self.prefix_heights.reserve(extra);
+                let mut acc = self.prefix_heights[start];
+                for item in &self.items[start..] {
+                    acc += item.height;
+                    self.prefix_heights.push(acc);
+                }
             }
-            self.heights_dirty = false;
         }
         self.prefix_heights
             .get(ix.min(self.items.len()))
@@ -791,26 +811,57 @@ mod tests {
         {
             let mut s = state.0.borrow_mut();
             assert_eq!(s.height_before(3), px(120.));
-            assert!(!s.heights_dirty);
+            assert_eq!(s.dirty_from, None);
             assert_eq!(s.unmeasured_count, 3);
 
             // Measuring to the same height leaves prefix_heights valid.
             s.set_measured_height(1, px(40.));
-            assert!(!s.heights_dirty);
+            assert_eq!(s.dirty_from, None);
             assert!(s.items[1].measured);
             assert_eq!(s.unmeasured_count, 2);
 
-            // Changing a row height invalidates prefix_heights.
+            // Changing a row height invalidates prefix_heights only from that index.
             s.set_measured_height(1, px(75.));
-            assert!(s.heights_dirty);
+            assert_eq!(s.dirty_from, Some(1));
             assert_eq!(s.height_before(3), px(155.));
-            assert!(!s.heights_dirty);
+            assert_eq!(s.dirty_from, None);
             assert_eq!(s.unmeasured_count, 2);
 
             // Re-measuring with unchanged height keeps prefix_heights clean.
             s.set_measured_height(1, px(75.));
-            assert!(!s.heights_dirty);
+            assert_eq!(s.dirty_from, None);
             assert_eq!(s.unmeasured_count, 2);
+        }
+    }
+
+    #[test]
+    fn height_before_only_recomputes_from_dirty_index() {
+        let state =
+            ChatListState::new(5, ListAlignment::Top, px(100.)).with_uniform_item_height(px(20.));
+        {
+            let mut s = state.0.borrow_mut();
+            assert_eq!(s.height_before(5), px(100.));
+            assert_eq!(
+                s.prefix_heights,
+                vec![px(0.), px(20.), px(40.), px(60.), px(80.), px(100.)]
+            );
+
+            // Sentinel values on prefix_heights[..=3] verify height_before does not clear
+            // and recompute the already-valid prefix before dirty_from.
+            s.prefix_heights[1] = px(21.);
+            s.set_measured_height(3, px(50.));
+            assert_eq!(s.dirty_from, Some(3));
+            assert_eq!(s.height_before(5), px(130.));
+            assert_eq!(s.prefix_heights[1], px(21.));
+            assert_eq!(s.prefix_heights[3..], [px(60.), px(110.), px(130.)]);
+        }
+
+        // Tail splice preserves prior prefix heights and shifts totals accurately.
+        state.splice(4..5, 2);
+        {
+            let mut s = state.0.borrow_mut();
+            assert_eq!(s.dirty_from, Some(4));
+            assert_eq!(s.height_before(6), px(150.));
         }
     }
 

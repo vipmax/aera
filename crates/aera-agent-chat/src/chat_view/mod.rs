@@ -32,7 +32,9 @@ use crate::acp_client::{
 use crate::acp_mock;
 use crate::blocks_ui::AuraState;
 use crate::chat_list::{ChatListState, chat_list};
-use crate::chat_search::{ChatSearchMatch, ChatSearchResults, ChatSearchState, recompute_matches};
+use crate::chat_search::{
+    ChatSearchMatch, ChatSearchResults, ChatSearchState, recompute_matches_with_cache,
+};
 use crate::chat_selection::SelectionMode;
 use crate::image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested};
 use crate::inline_image::{
@@ -254,7 +256,93 @@ pub(crate) struct CachedTableBlock {
     pub(crate) alignments: Vec<crate::markdown::TableAlign>,
     pub(crate) header_cells: Vec<CachedTableCell>,
     pub(crate) body_rows: Vec<Vec<CachedTableCell>>,
-    pub(crate) plain_len: usize,
+    pub(crate) plain_text: SharedString,
+}
+
+struct CachedSlot<V> {
+    last_used: Cell<u64>,
+    value: V,
+}
+
+pub(crate) struct BoundedBlockCache<V> {
+    entries: HashMap<u64, CachedSlot<V>>,
+    clock: Cell<u64>,
+}
+
+impl<V> BoundedBlockCache<V> {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: Cell::new(0),
+        }
+    }
+
+    fn touch(&self) -> u64 {
+        let next = self.clock.get().wrapping_add(1);
+        self.clock.set(next);
+        next
+    }
+
+    pub(crate) fn get(&self, id: u64) -> Option<&V> {
+        let slot = self.entries.get(&id)?;
+        slot.last_used.set(self.touch());
+        Some(&slot.value)
+    }
+
+    pub(crate) fn peek(&self, id: u64) -> Option<&V> {
+        self.entries.get(&id).map(|slot| &slot.value)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut V> {
+        let tick = self.touch();
+        let slot = self.entries.get_mut(&id)?;
+        slot.last_used.set(tick);
+        Some(&mut slot.value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, id: u64) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.clock.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn insert_bounded(&mut self, id: u64, value: V, limit: usize) {
+        let limit = limit.max(1);
+        if !self.entries.contains_key(&id) && self.entries.len() >= limit {
+            let target = limit.saturating_sub(32).max(limit / 2).min(limit - 1);
+            let drop_count = self.entries.len().saturating_sub(target);
+            if drop_count > 0 {
+                let mut ages: Vec<(u64, u64)> = self
+                    .entries
+                    .iter()
+                    .map(|(&k, slot)| (slot.last_used.get(), k))
+                    .collect();
+                if drop_count < ages.len() {
+                    ages.select_nth_unstable_by_key(drop_count - 1, |&(age, _)| age);
+                }
+                for &(_, k) in &ages[..drop_count.min(ages.len())] {
+                    self.entries.remove(&k);
+                }
+            }
+        }
+        let tick = self.touch();
+        self.entries.insert(
+            id,
+            CachedSlot {
+                last_used: Cell::new(tick),
+                value,
+            },
+        );
+    }
 }
 
 #[derive(Debug, Default)]
@@ -414,13 +502,13 @@ pub(crate) struct ChatRenderCache {
         RefCell<BTreeMap<u64, (usize, Entity<aera_multibuffer::MultiBufferView>)>>,
     pub(crate) tool_multibuffer_subs: RefCell<BTreeMap<u64, Vec<Subscription>>>,
     pub(crate) tool_mb_theme: Arc<aera_multibuffer::MultiBufferTheme>,
-    pub(crate) text: RefCell<HashMap<u64, CachedTextBlock>>,
-    pub(crate) code: RefCell<HashMap<u64, CachedCodeBlock>>,
-    pub(crate) table: RefCell<HashMap<u64, Rc<CachedTableBlock>>>,
+    pub(crate) text: RefCell<BoundedBlockCache<CachedTextBlock>>,
+    pub(crate) code: RefCell<BoundedBlockCache<CachedCodeBlock>>,
+    pub(crate) table: RefCell<BoundedBlockCache<Rc<CachedTableBlock>>>,
     pub(crate) table_scrolls: RefCell<HashMap<u64, TableScrollEntry>>,
-    pub(crate) tool_headers: Rc<RefCell<HashMap<u64, CachedToolHeader>>>,
+    pub(crate) tool_headers: Rc<RefCell<BoundedBlockCache<CachedToolHeader>>>,
     pub(crate) badge_labels: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
-    pub(crate) edited_files: RefCell<HashMap<u64, CachedEditedFilesCard>>,
+    pub(crate) edited_files: RefCell<BoundedBlockCache<CachedEditedFilesCard>>,
     pub(crate) pressed_tool_row: Rc<Cell<Option<(u64, bool)>>>,
     pub(crate) empty_highlights: SharedHighlights,
     pub(crate) empty_links: SharedLinks,
@@ -984,13 +1072,13 @@ impl ChatView {
                 tool_multibuffers: RefCell::new(BTreeMap::new()),
                 tool_multibuffer_subs: RefCell::new(BTreeMap::new()),
                 tool_mb_theme,
-                text: RefCell::new(HashMap::new()),
-                code: RefCell::new(HashMap::new()),
-                table: RefCell::new(HashMap::new()),
+                text: RefCell::new(BoundedBlockCache::new()),
+                code: RefCell::new(BoundedBlockCache::new()),
+                table: RefCell::new(BoundedBlockCache::new()),
                 table_scrolls: RefCell::new(HashMap::new()),
-                tool_headers: Rc::new(RefCell::new(HashMap::new())),
+                tool_headers: Rc::new(RefCell::new(BoundedBlockCache::new())),
                 badge_labels: Rc::new(RefCell::new(Vec::new())),
-                edited_files: RefCell::new(HashMap::new()),
+                edited_files: RefCell::new(BoundedBlockCache::new()),
                 pressed_tool_row: Rc::new(Cell::new(None)),
                 empty_highlights: Rc::from([]),
                 empty_links: Rc::from([]),
@@ -1286,5 +1374,38 @@ impl Render for ChatView {
             .when_some(self.overlays.image_viewer.as_ref(), |d, viewer| {
                 d.child(viewer.clone())
             })
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::BoundedBlockCache;
+
+    #[test]
+    fn bounded_block_cache_evicts_coldest_entries_and_preserves_hot_keys() {
+        let mut cache = BoundedBlockCache::new();
+        for id in 1..=4u64 {
+            cache.insert_bounded(id, format!("v{id}"), 4);
+        }
+        assert_eq!(cache.len(), 4);
+
+        // Touch keys 1 and 2 so 3 and 4 become the coldest entries.
+        assert_eq!(cache.get(1).map(String::as_str), Some("v1"));
+        assert_eq!(cache.get_mut(2).map(|s| s.as_str()), Some("v2"));
+
+        // Inserting key 5 with limit 4 evicts down to target=2 coldest (keys 3 and 4), plus key 5.
+        cache.insert_bounded(5, "v5".to_string(), 4);
+        assert!(cache.len() <= 4);
+        assert!(cache.contains_key(1), "hot key 1 should remain cached");
+        assert!(cache.contains_key(2), "hot key 2 should remain cached");
+        assert!(cache.contains_key(5), "newly inserted key 5 must exist");
+        assert!(!cache.contains_key(3), "coldest key 3 should be evicted");
+        assert!(!cache.contains_key(4), "cold key 4 should be evicted");
+
+        // Updating an existing key at capacity must not evict unrelated entries.
+        let before = cache.len();
+        cache.insert_bounded(2, "v2_updated".to_string(), before);
+        assert_eq!(cache.len(), before);
+        assert_eq!(cache.peek(2).map(String::as_str), Some("v2_updated"));
     }
 }

@@ -4,10 +4,11 @@ use super::{
     PlanEntryStatus, PlanLine, PromptPart, SessionNotification, SessionUpdate, TextKind, ToolBadge,
     ToolCallBlock, ToolCallStatus, ToolDiff, ToolStatus, apply_snapshot_diff,
     apply_tool_update_fields, encode_base64, extract_full_path, extract_text_from_block,
-    extract_tool_diffs, format_tool_detail, paths_match_loose, resolve_tool_title,
-    split_markdown_blocks, split_user_markdown_blocks, strip_injected_system_instructions,
+    extract_tool_diffs, format_tool_detail, paths_match_loose, push_text_from_block,
+    resolve_tool_title, split_user_markdown_blocks, strip_injected_system_instructions,
     tool_kind_group_label,
 };
+use crate::markdown::{ParsedBlock, ParsedBlockKind, split_markdown_blocks_tracked};
 
 impl ChatSessionModel {
     pub fn active_streaming_turn_id(&self) -> Option<i32> {
@@ -297,6 +298,13 @@ impl ChatSessionModel {
         self.active_group_counts.clear();
     }
 
+    pub(super) fn reset_active_message_state(&mut self) {
+        self.active_msg_key = None;
+        self.active_msg_start_idx = None;
+        self.active_msg_len = 0;
+        self.active_markdown_buf.clear();
+    }
+
     pub(super) fn finish_active_thought(&mut self, ops: &mut Vec<ListOp>) {
         let Some(thought_id) = self.active_thought_id.take() else {
             self.active_thought_msg_key = None;
@@ -399,10 +407,7 @@ impl ChatSessionModel {
     }
 
     pub(super) fn reset_turn_streaming_state(&mut self) {
-        self.active_msg_key = None;
-        self.active_msg_start_idx = None;
-        self.active_msg_len = 0;
-        self.active_markdown_buf.clear();
+        self.reset_active_message_state();
         self.active_thought_id = None;
         self.active_thought_msg_key = None;
         self.active_thought_buf.clear();
@@ -652,10 +657,7 @@ impl ChatSessionModel {
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 self.begin_turn(AuthorRole::Agent);
-                self.active_msg_key = None;
-                self.active_msg_start_idx = None;
-                self.active_msg_len = 0;
-                self.active_markdown_buf.clear();
+                self.reset_active_message_state();
 
                 let next_msg_key = chunk.message_id.as_ref().map(|id| id.0.to_string());
                 if let (Some(prev), Some(next)) = (
@@ -669,8 +671,7 @@ impl ChatSessionModel {
                     self.active_thought_msg_key = next_msg_key;
                 }
 
-                let text = extract_text_from_block(&chunk.content);
-                self.active_thought_buf.push_str(&text);
+                push_text_from_block(&chunk.content, &mut self.active_thought_buf);
                 if self.active_thought_id.is_none() && self.active_thought_buf.trim().is_empty() {
                     return ops;
                 }
@@ -723,74 +724,114 @@ impl ChatSessionModel {
                 self.begin_turn(AuthorRole::Agent);
                 self.clear_active_tool_group();
                 if let ContentBlock::Image(img) = &chunk.content {
-                    self.active_msg_key = None;
-                    self.active_msg_start_idx = None;
-                    self.active_msg_len = 0;
-                    self.active_markdown_buf.clear();
+                    self.reset_active_message_state();
                     let item = self.make_image_block(AuthorRole::Agent, &img.data, &img.mime_type);
                     self.push_block(item, &mut ops);
                     return ops;
                 }
-                let text = extract_text_from_block(&chunk.content);
                 let msg_key = chunk.message_id.as_ref().map_or_else(
                     || format!("turn-{}", self.current_turn_id),
                     |id| id.0.to_string(),
                 );
 
                 if self.active_msg_key.as_deref() != Some(msg_key.as_str()) {
+                    self.reset_active_message_state();
                     self.active_msg_key = Some(msg_key);
-                    self.active_msg_start_idx = None;
-                    self.active_msg_len = 0;
-                    self.active_markdown_buf.clear();
                 }
 
-                self.active_markdown_buf.push_str(&text);
-                let parsed = split_markdown_blocks(&self.active_markdown_buf);
-                if parsed.is_empty() {
+                push_text_from_block(&chunk.content, &mut self.active_markdown_buf);
+                let tracked = split_markdown_blocks_tracked(&self.active_markdown_buf);
+                if tracked.is_empty() {
                     return ops;
                 }
 
                 let mut start_idx = self.active_msg_start_idx;
-                let parsed_len = parsed.len();
+                let prev_len = self.active_msg_len;
+                let mut parsed_len = tracked.len();
                 let overlap = if start_idx.is_some() {
-                    self.active_msg_len.min(parsed_len)
+                    prev_len.min(parsed_len)
+                } else {
+                    0
+                };
+                let tail_is_turn_end =
+                    start_idx.is_some_and(|base_idx| base_idx + prev_len == self.items.len());
+                // Freeze blocks older than the 2-block sliding tail once finalized so
+                // streaming stays O(1) per chunk without losing table/HR transitions.
+                let freeze_advance = parsed_len.saturating_sub(2);
+                let drain_bytes = if freeze_advance > 0 {
+                    tracked[freeze_advance].start_byte
                 } else {
                     0
                 };
 
-                for (offset, block) in parsed.into_iter().enumerate() {
-                    let mut item = self.make_text_block(AuthorRole::Agent, block);
+                for (offset, tracked_block) in tracked.into_iter().enumerate() {
+                    let block = tracked_block.block;
                     if offset < overlap
                         && let Some(base_idx) = start_idx
                     {
                         let idx = base_idx + offset;
-                        if let Some(existing) = self.items.get(idx) {
-                            item.id = existing.id;
-                            item.is_first_in_turn = existing.is_first_in_turn;
-                            item.is_last_in_turn =
-                                offset + 1 == parsed_len && idx + 1 == self.items.len();
-                        }
-                        if idx < self.items.len() {
-                            self.items[idx] = item;
-                            ops.push(ListOp::Remeasure(idx..idx + 1));
+                        let new_is_last = tail_is_turn_end && offset + 1 == parsed_len;
+                        if let Some(existing) = self.items.get_mut(idx) {
+                            if item_matches_parsed_block(existing, &block) {
+                                if existing.is_last_in_turn != new_is_last {
+                                    existing.is_last_in_turn = new_is_last;
+                                    ops.push(ListOp::Remeasure(idx..idx + 1));
+                                }
+                            } else {
+                                let id = existing.id;
+                                let is_first = existing.is_first_in_turn;
+                                let mut item = make_text_block_with_id(
+                                    id,
+                                    self.current_turn_id,
+                                    AuthorRole::Agent,
+                                    block,
+                                );
+                                item.is_first_in_turn = is_first;
+                                item.is_last_in_turn = new_is_last;
+                                *existing = item;
+                                ops.push(ListOp::Remeasure(idx..idx + 1));
+                            }
                         }
                     } else {
+                        let item = self.make_text_block(AuthorRole::Agent, block);
                         let pushed_idx = self.push_block(item, &mut ops);
                         if start_idx.is_none() {
                             start_idx = Some(pushed_idx);
                         }
                     }
                 }
+
+                if prev_len > parsed_len
+                    && let Some(base_idx) = start_idx
+                {
+                    let rem_start = (base_idx + parsed_len).min(self.items.len());
+                    let rem_end = (base_idx + prev_len).min(self.items.len());
+                    if rem_start < rem_end {
+                        self.items.drain(rem_start..rem_end);
+                        self.recompute_turn_boundaries_around(
+                            rem_start.saturating_sub(1)..=rem_start,
+                        );
+                        self.rebuild_tool_and_group_indices();
+                        ops.push(ListOp::Splice {
+                            range: rem_start..rem_end,
+                            count: 0,
+                        });
+                    }
+                }
+
+                if freeze_advance > 0 && drain_bytes > 0 {
+                    self.active_markdown_buf.drain(..drain_bytes);
+                    start_idx = start_idx.map(|s| s + freeze_advance);
+                    parsed_len -= freeze_advance;
+                }
+
                 self.active_msg_start_idx = start_idx;
                 self.active_msg_len = parsed_len;
             }
             SessionUpdate::ToolCall(tc) => {
                 self.finish_active_thought(&mut ops);
                 self.begin_turn(AuthorRole::Agent);
-                self.active_msg_key = None;
-                self.active_msg_start_idx = None;
-                self.active_msg_len = 0;
-                self.active_markdown_buf.clear();
+                self.reset_active_message_state();
 
                 let tool_id = tc.tool_call_id.0.to_string();
                 let badge = ToolBadge::from_tool_kind(tc.kind);
@@ -905,10 +946,7 @@ impl ChatSessionModel {
                 self.finish_active_thought(&mut ops);
                 self.begin_turn(AuthorRole::Agent);
                 self.clear_active_tool_group();
-                self.active_msg_key = None;
-                self.active_msg_start_idx = None;
-                self.active_msg_len = 0;
-                self.active_markdown_buf.clear();
+                self.reset_active_message_state();
 
                 let all_done = !plan.entries.is_empty()
                     && plan
@@ -966,6 +1004,130 @@ impl ChatSessionModel {
             _ => {}
         }
         ops
+    }
+}
+
+fn make_text_block_with_id(
+    id: u64,
+    turn_id: i32,
+    role: AuthorRole,
+    block: ParsedBlock,
+) -> ChatBlockItem {
+    match block.kind {
+        ParsedBlockKind::Code => {
+            ChatBlockItem::code(id, turn_id, role, block.code_lang, block.raw_text)
+        }
+        ParsedBlockKind::Heading => ChatBlockItem::text(
+            id,
+            turn_id,
+            role,
+            TextKind::Heading,
+            block.markdown,
+            Some(&block.raw_text),
+        ),
+        ParsedBlockKind::Paragraph => ChatBlockItem::text(
+            id,
+            turn_id,
+            role,
+            TextKind::Paragraph,
+            block.markdown,
+            Some(&block.raw_text),
+        ),
+        ParsedBlockKind::ListItem => ChatBlockItem::text(
+            id,
+            turn_id,
+            role,
+            TextKind::ListItem,
+            block.markdown,
+            Some(&block.raw_text),
+        ),
+        ParsedBlockKind::Quote => ChatBlockItem::text(
+            id,
+            turn_id,
+            role,
+            TextKind::Quote,
+            block.markdown,
+            Some(&block.raw_text),
+        ),
+        ParsedBlockKind::Table => ChatBlockItem::text(
+            id,
+            turn_id,
+            role,
+            TextKind::Table,
+            block.markdown,
+            Some(&block.raw_text),
+        ),
+        ParsedBlockKind::ThematicBreak => ChatBlockItem::thematic_break(id, turn_id, role),
+    }
+}
+
+fn item_matches_parsed_block(existing: &ChatBlockItem, block: &ParsedBlock) -> bool {
+    match (&existing.payload, &block.kind) {
+        (BlockPayload::Code(code), ParsedBlockKind::Code) => {
+            code.lang.as_ref() == block.code_lang && code.code.as_ref() == block.raw_text
+        }
+        (
+            BlockPayload::Text {
+                kind,
+                markdown,
+                raw_override,
+            },
+            ParsedBlockKind::Heading,
+        ) => {
+            *kind == TextKind::Heading
+                && markdown.as_ref() == block.markdown
+                && raw_override.as_deref().unwrap_or(markdown) == block.raw_text
+        }
+        (
+            BlockPayload::Text {
+                kind,
+                markdown,
+                raw_override,
+            },
+            ParsedBlockKind::Paragraph,
+        ) => {
+            *kind == TextKind::Paragraph
+                && markdown.as_ref() == block.markdown
+                && raw_override.as_deref().unwrap_or(markdown) == block.raw_text
+        }
+        (
+            BlockPayload::Text {
+                kind,
+                markdown,
+                raw_override,
+            },
+            ParsedBlockKind::ListItem,
+        ) => {
+            *kind == TextKind::ListItem
+                && markdown.as_ref() == block.markdown
+                && raw_override.as_deref().unwrap_or(markdown) == block.raw_text
+        }
+        (
+            BlockPayload::Text {
+                kind,
+                markdown,
+                raw_override,
+            },
+            ParsedBlockKind::Quote,
+        ) => {
+            *kind == TextKind::Quote
+                && markdown.as_ref() == block.markdown
+                && raw_override.as_deref().unwrap_or(markdown) == block.raw_text
+        }
+        (
+            BlockPayload::Text {
+                kind,
+                markdown,
+                raw_override,
+            },
+            ParsedBlockKind::Table,
+        ) => {
+            *kind == TextKind::Table
+                && markdown.as_ref() == block.markdown
+                && raw_override.as_deref().unwrap_or(markdown) == block.raw_text
+        }
+        (BlockPayload::ThematicBreak, ParsedBlockKind::ThematicBreak) => true,
+        _ => false,
     }
 }
 

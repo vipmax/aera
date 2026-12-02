@@ -828,3 +828,118 @@ fn user_multiline_quote_reply_preserves_newlines_on_send_and_acp_replay() {
     );
     assert_eq!(replayed_user[2].raw_text(), plain_multiline);
 }
+
+#[test]
+fn incremental_streaming_skips_remeasure_for_finalized_blocks_and_matches_full_parse() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let full_markdown = concat!(
+        "### Overview\n\n",
+        "First paragraph stays immutable once later blocks arrive.\n\n",
+        "```rust\nfn demo() {\n\n    println!(\"ok\");\n}\n```\n\n",
+        "- Item one\n  continued line\n- Item two\n\n",
+        "| ColA | ColB |\n| :--- | ---: |\n| x | 1 |\n| y | 2 |\n\n",
+        "> Quoted remark\n\n",
+        "Final paragraph still streaming"
+    );
+
+    let sid = SessionId::new("s-incr");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("stream test");
+
+    // Stream in small 7-byte chunks across UTF-8 char boundaries.
+    let mut byte_pos = 0usize;
+    let mut remeasured_indices = Vec::new();
+    while byte_pos < full_markdown.len() {
+        let mut next_pos = (byte_pos + 7).min(full_markdown.len());
+        while next_pos < full_markdown.len() && !full_markdown.is_char_boundary(next_pos) {
+            next_pos += 1;
+        }
+        let chunk = &full_markdown[byte_pos..next_pos];
+        let ops = model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(chunk),
+            ))),
+        ));
+        // Only record remeasures after the final paragraph started (when >= 6 agent blocks exist).
+        let agent_count = model
+            .items
+            .iter()
+            .filter(|b| b.author == AuthorRole::Agent)
+            .count();
+        if agent_count >= 7 {
+            for op in &ops {
+                if let ListOp::Remeasure(r) = op {
+                    remeasured_indices.extend(r.clone());
+                }
+            }
+        }
+        byte_pos = next_pos;
+    }
+
+    // Once the final paragraph was reached, finalized block 0 (at index 1) must NOT be remeasured.
+    assert!(
+        !remeasured_indices.contains(&1),
+        "finalized heading at idx 1 should not be remeasured while streaming tail: {remeasured_indices:?}"
+    );
+    assert!(
+        !remeasured_indices.contains(&2),
+        "finalized paragraph at idx 2 should not be remeasured while streaming tail: {remeasured_indices:?}"
+    );
+
+    model.finish_acp_turn("end_turn");
+
+    let streamed_agent: Vec<_> = model
+        .items
+        .iter()
+        .filter(|b| b.author == AuthorRole::Agent)
+        .map(|b| (b.kind(), b.markdown().to_string(), b.raw_text().to_string()))
+        .collect();
+
+    let mut oneshot = ChatSessionModel::default();
+    oneshot.begin_user_and_agent_turn("stream test");
+    let _ = oneshot.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            full_markdown,
+        )))),
+    ));
+    let _ = oneshot.finish_acp_turn("end_turn");
+
+    let oneshot_agent: Vec<_> = oneshot
+        .items
+        .iter()
+        .filter(|b| b.author == AuthorRole::Agent)
+        .map(|b| (b.kind(), b.markdown().to_string(), b.raw_text().to_string()))
+        .collect();
+
+    assert_eq!(streamed_agent, oneshot_agent);
+}
+
+#[test]
+fn streaming_thematic_break_rollback_merges_cleanly_without_stale_blocks() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let sid = SessionId::new("s-hr-merge");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("merge test");
+
+    for chunk in ["Intro\n\nfoo\n---", "x"] {
+        let _ = model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(chunk),
+            ))),
+        ));
+    }
+    let _ = model.finish_acp_turn("end_turn");
+
+    let agent_texts: Vec<&str> = model
+        .items
+        .iter()
+        .filter(|b| b.author == AuthorRole::Agent)
+        .map(ChatBlockItem::raw_text)
+        .collect();
+    assert_eq!(agent_texts, vec!["Intro", "foo ---x"]);
+}

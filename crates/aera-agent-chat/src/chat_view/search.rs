@@ -145,7 +145,13 @@ impl ChatView {
         } else {
             None
         };
-        self.search.results = recompute_matches(&self.model.items, query, anchor_item_idx);
+        self.search.results = recompute_matches_with_cache(
+            &self.model.items,
+            query,
+            anchor_item_idx,
+            self.model.is_streaming,
+            Some(&self.render_cache),
+        );
         if jump_to_nearest && let Some(ref results) = self.search.results {
             let vp = self.list_state.viewport_bounds();
             if vp.size.height > px(1.) {

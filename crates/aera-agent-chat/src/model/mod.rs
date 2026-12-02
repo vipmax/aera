@@ -895,8 +895,8 @@ mod tool_extract;
 
 use tool_extract::{
     apply_snapshot_diff, apply_tool_update_fields, extract_full_path, extract_text_from_block,
-    extract_tool_diffs, format_tool_detail, pluralize_group_category, resolve_tool_title,
-    short_file_label, tool_kind_group_label,
+    extract_tool_diffs, format_tool_detail, pluralize_group_category, push_text_from_block,
+    resolve_tool_title, short_file_label, tool_kind_group_label,
 };
 
 impl ChatSessionModel {

@@ -47,6 +47,52 @@ pub struct ParsedBlock {
     pub code_lang: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrackedParsedBlock {
+    pub(crate) block: ParsedBlock,
+    pub(crate) start_byte: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LineSlice<'a> {
+    text: &'a str,
+    start_byte: usize,
+}
+
+fn split_lines_with_offsets(input: &str) -> Vec<LineSlice<'_>> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for chunk in input.split_inclusive('\n') {
+        let len = chunk.len();
+        let text = chunk
+            .strip_suffix("\r\n")
+            .or_else(|| chunk.strip_suffix('\n'))
+            .unwrap_or(chunk);
+        out.push(LineSlice {
+            text,
+            start_byte: start,
+        });
+        start += len;
+    }
+    out
+}
+
+fn join_line_slices(slices: &[LineSlice<'_>], sep: &str) -> String {
+    let total_len: usize = slices.iter().map(|s| s.text.len()).sum::<usize>()
+        + sep.len() * slices.len().saturating_sub(1);
+    let mut out = String::with_capacity(total_len);
+    for (ix, s) in slices.iter().enumerate() {
+        if ix > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(s.text);
+    }
+    out
+}
+
 /// Splits a user-authored prompt into quote blocks (`> ...`) and verbatim text
 /// paragraphs, preserving explicit newlines and indentation inside user prose.
 pub fn split_user_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
@@ -125,95 +171,111 @@ pub fn split_user_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
     blocks
 }
 
-pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
+pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlock> {
     let mut blocks = Vec::new();
-    let lines: Vec<&str> = input.lines().collect();
+    let lines = split_lines_with_offsets(input);
     let mut i = 0;
 
     while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
+        let line_slice = lines[i];
+        let trimmed = line_slice.text.trim();
 
         if trimmed.is_empty() {
             i += 1;
             continue;
         }
 
+        let block_start = line_slice.start_byte;
+
         if let Some(after_fence) = trimmed.strip_prefix("```") {
             let lang = after_fence.trim().to_string();
             i += 1;
-            let mut code_lines = Vec::new();
+            let code_start = i;
+            let mut code_end = i;
             while i < lines.len() {
-                if lines[i].trim().starts_with("```") {
+                if lines[i].text.trim().starts_with("```") {
+                    code_end = i;
                     i += 1;
                     break;
                 }
-                code_lines.push(lines[i]);
                 i += 1;
+                code_end = i;
             }
-            let code = code_lines.join("\n");
-            blocks.push(ParsedBlock {
-                kind: ParsedBlockKind::Code,
-                markdown: code.clone(),
-                raw_text: code,
-                code_lang: if lang.is_empty() {
-                    "text".to_string()
-                } else {
-                    lang
+            let code = join_line_slices(&lines[code_start..code_end], "\n");
+            blocks.push(TrackedParsedBlock {
+                block: ParsedBlock {
+                    kind: ParsedBlockKind::Code,
+                    markdown: code.clone(),
+                    raw_text: code,
+                    code_lang: if lang.is_empty() {
+                        "text".to_string()
+                    } else {
+                        lang
+                    },
                 },
+                start_byte: block_start,
             });
             continue;
         }
 
         if let Some(heading_text) = strip_heading(trimmed) {
-            blocks.push(ParsedBlock {
-                kind: ParsedBlockKind::Heading,
-                markdown: format!("### {heading_text}"),
-                raw_text: heading_text.to_string(),
-                code_lang: String::new(),
+            blocks.push(TrackedParsedBlock {
+                block: ParsedBlock {
+                    kind: ParsedBlockKind::Heading,
+                    markdown: format!("### {heading_text}"),
+                    raw_text: heading_text.to_string(),
+                    code_lang: String::new(),
+                },
+                start_byte: block_start,
             });
             i += 1;
             continue;
         }
 
         if let Some(first_quote) = strip_quote_prefix(trimmed) {
-            let mut quote_lines = vec![first_quote];
+            let mut raw_joined = String::from(first_quote);
             i += 1;
             while i < lines.len() {
-                let next_trim = lines[i].trim();
+                let next_trim = lines[i].text.trim();
                 if let Some(q) = strip_quote_prefix(next_trim) {
-                    quote_lines.push(q);
+                    raw_joined.push('\n');
+                    raw_joined.push_str(q);
                     i += 1;
                 } else {
                     break;
                 }
             }
-            let raw_joined = quote_lines.join("\n");
-            blocks.push(ParsedBlock {
-                kind: ParsedBlockKind::Quote,
-                markdown: raw_joined.clone(),
-                raw_text: raw_joined,
-                code_lang: String::new(),
+            blocks.push(TrackedParsedBlock {
+                block: ParsedBlock {
+                    kind: ParsedBlockKind::Quote,
+                    markdown: raw_joined.clone(),
+                    raw_text: raw_joined,
+                    code_lang: String::new(),
+                },
+                start_byte: block_start,
             });
             continue;
         }
 
         if is_thematic_break(trimmed) {
-            blocks.push(ParsedBlock {
-                kind: ParsedBlockKind::ThematicBreak,
-                markdown: String::new(),
-                raw_text: String::new(),
-                code_lang: String::new(),
+            blocks.push(TrackedParsedBlock {
+                block: ParsedBlock {
+                    kind: ParsedBlockKind::ThematicBreak,
+                    markdown: String::new(),
+                    raw_text: String::new(),
+                    code_lang: String::new(),
+                },
+                start_byte: block_start,
             });
             i += 1;
             continue;
         }
 
         if let Some((bullet, item_first)) = strip_list_prefix(trimmed) {
-            let mut raw_parts = vec![item_first.to_string()];
+            let mut raw_joined = String::from(item_first);
             i += 1;
             while i < lines.len() {
-                let next = lines[i];
+                let next = lines[i].text;
                 let next_trim = next.trim();
                 if next_trim.is_empty()
                     || next_trim.starts_with("```")
@@ -221,32 +283,35 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
                     || strip_quote_prefix(next_trim).is_some()
                     || is_thematic_break(next_trim)
                     || strip_list_prefix(next_trim).is_some()
-                    || is_table_start(&lines, i)
+                    || is_table_start_slices(&lines, i)
                 {
                     break;
                 }
                 if next.starts_with("  ") || next.starts_with('\t') {
-                    raw_parts.push(next_trim.to_string());
+                    raw_joined.push(' ');
+                    raw_joined.push_str(next_trim);
                     i += 1;
                 } else {
                     break;
                 }
             }
-            let raw_joined = raw_parts.join(" ");
-            blocks.push(ParsedBlock {
-                kind: ParsedBlockKind::ListItem,
-                markdown: format!("- {raw_joined}"),
-                raw_text: format!("{bullet} {raw_joined}"),
-                code_lang: bullet,
+            blocks.push(TrackedParsedBlock {
+                block: ParsedBlock {
+                    kind: ParsedBlockKind::ListItem,
+                    markdown: format!("- {raw_joined}"),
+                    raw_text: format!("{bullet} {raw_joined}"),
+                    code_lang: bullet,
+                },
+                start_byte: block_start,
             });
             continue;
         }
 
-        if is_table_start(&lines, i) {
+        if is_table_start_slices(&lines, i) {
             let table_start = i;
             i += 2;
             while i < lines.len() {
-                let row_trim = lines[i].trim();
+                let row_trim = lines[i].text.trim();
                 if row_trim.is_empty()
                     || row_trim.starts_with("```")
                     || strip_heading(row_trim).is_some()
@@ -258,55 +323,71 @@ pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
                 }
                 i += 1;
             }
-            let raw_md = lines[table_start..i].join("\n");
+            let raw_md = join_line_slices(&lines[table_start..i], "\n");
             let raw_text =
                 parse_table_block(&raw_md).map_or_else(|| raw_md.clone(), |t| t.to_raw_tsv());
-            blocks.push(ParsedBlock {
-                kind: ParsedBlockKind::Table,
-                markdown: raw_md,
-                raw_text,
-                code_lang: String::new(),
+            blocks.push(TrackedParsedBlock {
+                block: ParsedBlock {
+                    kind: ParsedBlockKind::Table,
+                    markdown: raw_md,
+                    raw_text,
+                    code_lang: String::new(),
+                },
+                start_byte: block_start,
             });
             continue;
         }
 
-        let mut para_lines = vec![trimmed];
+        let mut raw_joined = String::from(trimmed);
         i += 1;
         while i < lines.len() {
-            let next_trim = lines[i].trim();
+            let next_trim = lines[i].text.trim();
             if next_trim.is_empty()
                 || next_trim.starts_with("```")
                 || strip_heading(next_trim).is_some()
                 || strip_quote_prefix(next_trim).is_some()
                 || is_thematic_break(next_trim)
                 || strip_list_prefix(next_trim).is_some()
-                || is_table_start(&lines, i)
+                || is_table_start_slices(&lines, i)
             {
                 break;
             }
-            para_lines.push(next_trim);
+            raw_joined.push(' ');
+            raw_joined.push_str(next_trim);
             i += 1;
         }
-        let raw_joined = para_lines.join(" ");
-        blocks.push(ParsedBlock {
-            kind: ParsedBlockKind::Paragraph,
-            markdown: raw_joined.clone(),
-            raw_text: raw_joined,
-            code_lang: String::new(),
+        blocks.push(TrackedParsedBlock {
+            block: ParsedBlock {
+                kind: ParsedBlockKind::Paragraph,
+                markdown: raw_joined.clone(),
+                raw_text: raw_joined,
+                code_lang: String::new(),
+            },
+            start_byte: block_start,
         });
     }
 
     if blocks.is_empty() && !input.trim().is_empty() {
         let t = input.trim().to_string();
-        blocks.push(ParsedBlock {
-            kind: ParsedBlockKind::Paragraph,
-            markdown: t.clone(),
-            raw_text: t,
-            code_lang: String::new(),
+        blocks.push(TrackedParsedBlock {
+            block: ParsedBlock {
+                kind: ParsedBlockKind::Paragraph,
+                markdown: t.clone(),
+                raw_text: t,
+                code_lang: String::new(),
+            },
+            start_byte: input.len() - input.trim_start().len(),
         });
     }
 
     blocks
+}
+
+pub fn split_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
+    split_markdown_blocks_tracked(input)
+        .into_iter()
+        .map(|tracked| tracked.block)
+        .collect()
 }
 
 fn is_thematic_break(trimmed: &str) -> bool {
@@ -465,12 +546,12 @@ pub fn parse_table_delimiter_row(line: &str) -> Option<Vec<TableAlign>> {
     Some(alignments)
 }
 
-fn is_table_start(lines: &[&str], idx: usize) -> bool {
+fn is_table_start_slices(lines: &[LineSlice<'_>], idx: usize) -> bool {
     if idx + 1 >= lines.len() {
         return false;
     }
-    let hdr_trim = lines[idx].trim();
-    let delim_trim = lines[idx + 1].trim();
+    let hdr_trim = lines[idx].text.trim();
+    let delim_trim = lines[idx + 1].text.trim();
     if !hdr_trim.contains('|') || !delim_trim.contains('|') {
         return false;
     }
@@ -685,5 +766,18 @@ mod tests {
                 ParsedBlockKind::Paragraph,
             ]
         );
+    }
+
+    #[test]
+    fn tracked_block_start_bytes_allow_suffix_reparsing_crlf_and_mixed_blocks() {
+        let md = "### Title\r\n\r\nFirst para\r\n\r\n```rs\nfn a() {}\n\nfn b() {}\n```\n- item\n> quote\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nTail";
+        let tracked = split_markdown_blocks_tracked(md);
+        assert!(tracked.len() >= 6);
+        for (ix, tb) in tracked.iter().enumerate() {
+            let suffix = split_markdown_blocks(&md[tb.start_byte..]);
+            let expected: Vec<ParsedBlock> =
+                tracked[ix..].iter().map(|t| t.block.clone()).collect();
+            assert_eq!(suffix, expected, "suffix mismatch at block {ix}");
+        }
     }
 }
