@@ -1157,3 +1157,159 @@ fn push_block_before_edited_files_keeps_tool_index_valid() {
         .expect("t-2 item");
     assert_eq!(t2.status, ToolStatus::Completed);
 }
+
+#[test]
+fn whitespace_agent_message_chunks_do_not_split_tool_group_or_thought() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, TextContent, ToolCall, ToolCallStatus, ToolKind,
+    };
+
+    let sid = SessionId::new("s-ws-group");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("check grouping");
+
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentThoughtChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new("**Inspecting**")))
+                .message_id("th-1"),
+        ),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("t1", "rg foo src/")
+                .kind(ToolKind::Search)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+
+    // Whitespace-only or empty AgentMessageChunks must NOT break the active ToolGroup.
+    for (ws, msg_id) in [
+        ("\n", None),
+        ("   \t\n", Some("m-ws")),
+        ("", Some("m-empty")),
+    ] {
+        let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(ws)));
+        if let Some(id) = msg_id {
+            chunk = chunk.message_id(id);
+        }
+        let ops = model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(chunk),
+        ));
+        assert!(
+            ops.is_empty(),
+            "whitespace chunk {ws:?} should emit no list ops"
+        );
+    }
+
+    let group_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("single tool group");
+    let gid = model.items[group_idx].group_id;
+    assert!(model.is_tool_group_active(gid));
+
+    // Next ToolCall joins the exact same group.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("t2", "read src/lib.rs")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+    let group_count = model
+        .items
+        .iter()
+        .filter(|b| b.kind() == BlockKind::ToolGroup)
+        .count();
+    assert_eq!(group_count, 1);
+    assert_eq!(
+        model.items[group_idx].tool_title(),
+        "worked (1 think, 1 search, 1 read)"
+    );
+    assert!(model.is_tool_group_active(gid));
+
+    // Thought still active if preceded by whitespace-only AgentMessageChunk before any ToolCall.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentThoughtChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new("**Next**"))).message_id("th-2"),
+        ),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "\n",
+        )))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentThoughtChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new("\nStill thinking")))
+                .message_id("th-2"),
+        ),
+    ));
+    assert_eq!(
+        model.items[group_idx].tool_title(),
+        "worked (2 thinks, 1 search, 1 read)"
+    );
+
+    // Non-whitespace AgentMessageChunk closes the active group and renders normally.
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new("Done."))).message_id("m-real"),
+        ),
+    ));
+    assert!(!model.is_tool_group_active(gid));
+    assert_eq!(model.items.last().expect("final text").raw_text(), "Done.");
+}
+
+#[test]
+fn streaming_message_preserves_whitespace_chunks_inside_active_message() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let sid = SessionId::new("s-ws-active");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("paragraphs");
+
+    for part in [
+        "First",
+        "\n\n",
+        "Second",
+        "\n\n```rust\nfn f() {",
+        "\n",
+        "}\n```",
+    ] {
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(part),
+            ))),
+        ));
+    }
+    model.finish_acp_turn("end_turn");
+
+    let agent_items: Vec<(BlockKind, &str)> = model
+        .items
+        .iter()
+        .filter(|b| b.author == AuthorRole::Agent)
+        .map(|b| (b.kind(), b.raw_text()))
+        .collect();
+    assert_eq!(
+        agent_items,
+        vec![
+            (BlockKind::Text, "First"),
+            (BlockKind::Text, "Second"),
+            (
+                BlockKind::Code,
+                "fn f() {
+}"
+            ),
+        ]
+    );
+}

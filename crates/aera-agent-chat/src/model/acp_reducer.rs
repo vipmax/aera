@@ -26,6 +26,21 @@ impl ChatSessionModel {
         self.is_streaming && self.active_group_id == Some(group_id)
     }
 
+    fn matches_active_msg_key(&self, message_id: Option<&str>) -> bool {
+        let Some(active) = self.active_msg_key.as_deref() else {
+            return false;
+        };
+        match message_id {
+            Some(id) => active == id,
+            None => {
+                active
+                    .strip_prefix("turn-")
+                    .and_then(|rest| rest.parse::<i32>().ok())
+                    == Some(self.current_turn_id)
+            }
+        }
+    }
+
     pub fn turn_has_tool_calls(&self, turn_id: i32) -> bool {
         let range = self.turn_slice_range(turn_id);
         self.items[range].iter().any(|b| match &b.payload {
@@ -823,22 +838,34 @@ impl ChatSessionModel {
                 }
             }
             SessionUpdate::AgentMessageChunk(chunk) => {
-                self.finish_active_thought(&mut ops);
-                self.begin_turn(AuthorRole::Agent);
-                self.clear_active_tool_group();
                 if let ContentBlock::Image(img) = &chunk.content {
+                    self.finish_active_thought(&mut ops);
+                    self.begin_turn(AuthorRole::Agent);
+                    self.clear_active_tool_group();
                     self.reset_active_message_state();
                     let item = self.make_image_block(AuthorRole::Agent, &img.data, &img.mime_type);
                     self.push_block(item, &mut ops);
                     return ops;
                 }
-                let msg_key = chunk.message_id.as_ref().map_or_else(
-                    || format!("turn-{}", self.current_turn_id),
-                    |id| id.0.to_string(),
-                );
+                if !content_block_has_text(&chunk.content) {
+                    return ops;
+                }
+                let msg_id: Option<&str> = chunk.message_id.as_ref().map(|id| id.0.as_ref());
+                let continuing_active_msg = self.current_turn_role == Some(AuthorRole::Agent)
+                    && self.active_msg_start_idx.is_some()
+                    && self.matches_active_msg_key(msg_id);
+                if !continuing_active_msg && !content_block_has_non_whitespace(&chunk.content) {
+                    return ops;
+                }
 
-                if self.active_msg_key.as_deref() != Some(msg_key.as_str()) {
+                self.finish_active_thought(&mut ops);
+                self.begin_turn(AuthorRole::Agent);
+                self.clear_active_tool_group();
+
+                if !self.matches_active_msg_key(msg_id) {
                     self.reset_active_message_state();
+                    let msg_key = msg_id
+                        .map_or_else(|| format!("turn-{}", self.current_turn_id), str::to_string);
                     self.active_msg_key = Some(msg_key);
                 }
 
@@ -1335,5 +1362,21 @@ fn detect_open_code_fence_tail(tail: &str) -> (bool, bool) {
         (false, false)
     } else {
         (true, body.ends_with('\n'))
+    }
+}
+
+fn content_block_has_text(block: &ContentBlock) -> bool {
+    match block {
+        ContentBlock::Text(t) => !t.text.is_empty(),
+        ContentBlock::ResourceLink(_) => true,
+        _ => false,
+    }
+}
+
+fn content_block_has_non_whitespace(block: &ContentBlock) -> bool {
+    match block {
+        ContentBlock::Text(t) => !t.text.trim_start().is_empty(),
+        ContentBlock::ResourceLink(_) => true,
+        _ => false,
     }
 }
