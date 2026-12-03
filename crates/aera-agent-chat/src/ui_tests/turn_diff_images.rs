@@ -2090,3 +2090,142 @@ fn test_inline_image_zoom_pill_auto_hides_after_one_second(cx: &mut TestAppConte
         });
     });
 }
+
+#[gpui::test]
+fn test_avatar_popover_constant_size_and_escape_handling(cx: &mut TestAppContext) {
+    use crate::avatar_settings::{AvatarPopoverTab, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+    let (view, cx) = cx.add_window_view(ChatView::new);
+
+    // 1. Focus the composer input first, populate agent profiles, and open the avatar popover.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let input_fh = v.input_state.read(cx).focus_handle(cx);
+            window.focus(&input_fh, cx);
+            v.avatars.available_profiles = vec![
+                ("codex".to_string(), "Codex".to_string()),
+                ("claude".to_string(), "Claude".to_string()),
+            ];
+            v.avatars.agent_id = "codex".to_string();
+            v.open_avatar_popover_in_window(
+                AvatarPopoverTab::UserAvatar,
+                gpui::point(px(60.), px(60.)),
+                window,
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    let user_bounds = cx
+        .debug_bounds("avatar-settings-popover")
+        .expect("avatar popover bounds on UserAvatar");
+    let user_crop_bounds = cx
+        .debug_bounds("avatar-crop-box")
+        .expect("crop box bounds on UserAvatar");
+    let user_choose_bounds = cx
+        .debug_bounds("choose-image-btn")
+        .expect("choose image bounds on UserAvatar");
+    cx.update(|window, cx| {
+        let v = view.read(cx);
+        let pop = v.avatars.popover.as_ref().expect("popover open");
+        assert!(pop.focus_handle.is_focused(window));
+    });
+
+    // 2. Switching to AgentAvatar keeps exact same popover size and crop/button Y positions,
+    //    with the Agent Profile row placed below Choose Image.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let pop = v.avatars.popover.as_mut().expect("popover");
+            pop.active_tab = AvatarPopoverTab::AgentAvatar;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let agent_bounds = cx
+        .debug_bounds("avatar-settings-popover")
+        .expect("avatar popover bounds on AgentAvatar");
+    let agent_crop_bounds = cx
+        .debug_bounds("avatar-crop-box")
+        .expect("crop box bounds on AgentAvatar");
+    let agent_choose_bounds = cx
+        .debug_bounds("choose-image-btn")
+        .expect("choose image bounds on AgentAvatar");
+    let profile_bounds = cx
+        .debug_bounds("avatar-profile-dropdown")
+        .expect("profile dropdown bounds on AgentAvatar");
+    assert_eq!(agent_bounds.size, user_bounds.size);
+    assert_eq!(agent_crop_bounds, user_crop_bounds);
+    assert_eq!(agent_choose_bounds.origin.y, user_choose_bounds.origin.y);
+    assert!(
+        profile_bounds.top() >= agent_choose_bounds.bottom(),
+        "Agent Profile row must sit below Choose Image: profile={profile_bounds:?}, choose={agent_choose_bounds:?}"
+    );
+    assert!(
+        profile_bounds.bottom() <= agent_bounds.bottom(),
+        "Agent Profile row must stay inside popover: profile={profile_bounds:?}, popover={agent_bounds:?}"
+    );
+
+    // 3. Switching to ChatSizes at MIN and MAX avatar sizes keeps exact same size.
+    for test_size in [MIN_AVATAR_SIZE, MAX_AVATAR_SIZE] {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let pop = v.avatars.popover.as_mut().expect("popover");
+                pop.active_tab = AvatarPopoverTab::ChatSizes;
+                pop.avatar_size = test_size;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        let sizes_bounds = cx
+            .debug_bounds("avatar-settings-popover")
+            .expect("avatar popover bounds on ChatSizes");
+        assert_eq!(sizes_bounds.size, user_bounds.size);
+    }
+
+    // 4. First Escape closes open profile dropdown menu without closing the popover.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.model.is_streaming = true;
+            let pop = v.avatars.popover.as_mut().expect("popover");
+            pop.active_tab = AvatarPopoverTab::AgentAvatar;
+            pop.show_profile_menu = true;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    let menu_bounds = cx
+        .debug_bounds("avatar-profile-menu")
+        .expect("profile menu bounds");
+    assert!(
+        menu_bounds.bottom() <= profile_bounds.top(),
+        "profile menu should open upward above bottom profile row: menu={menu_bounds:?}, profile={profile_bounds:?}"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("avatar-profile-menu").is_none());
+    assert!(cx.debug_bounds("avatar-settings-popover").is_some());
+    view.read_with(cx, |v, _| {
+        let pop = v.avatars.popover.as_ref().expect("popover still open");
+        assert!(!pop.show_profile_menu);
+        assert!(v.model.is_streaming);
+    });
+
+    // 5. Second Escape closes the popover and restores previous focus without cancelling streaming.
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("avatar-settings-popover").is_none());
+    cx.update(|window, cx| {
+        let v = view.read(cx);
+        assert!(v.avatars.popover.is_none());
+        assert!(v.model.is_streaming);
+        assert!(v.input_state.read(cx).focus_handle(cx).is_focused(window));
+    });
+}

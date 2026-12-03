@@ -175,10 +175,10 @@ impl ChatView {
             .bg(self.theme.surface)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     let anchor = gpui::Point::new(ev.position.x - px(24.), ev.position.y + px(18.));
-                    this.open_avatar_popover(tab, anchor, cx);
+                    this.open_avatar_popover_in_window(tab, anchor, window, cx);
                 }),
             )
             .child(img(img_src).w(px(av)).h(px(av)).rounded_full());

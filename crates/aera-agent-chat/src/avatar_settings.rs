@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, Image, ImageFormat, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
-    StatefulInteractiveElement, Styled, anchored, canvas, deferred, div, img, prelude::*, px,
+    AnyElement, Bounds, Context, CursorStyle, FocusHandle, Image, ImageFormat, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
+    StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, img, prelude::*,
+    px,
 };
 use image::imageops::FilterType;
 
@@ -16,6 +17,7 @@ pub const DEFAULT_AVATAR_SIZE: f32 = 46.0;
 pub const MIN_AVATAR_SIZE: f32 = 24.0;
 pub const MAX_AVATAR_SIZE: f32 = 64.0;
 
+const AVATAR_POPOVER_BODY_HEIGHT: f32 = 286.0;
 const CROP_BOX_PX: f32 = 180.0;
 const CROP_CIRCLE_PX: f32 = 160.0;
 const OUTPUT_AVATAR_PX: u32 = 256;
@@ -109,6 +111,8 @@ pub struct AvatarPopoverState {
     pub dragging_size: bool,
     pub zoom_track_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub size_track_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub focus_handle: FocusHandle,
+    pub previous_focus: Option<FocusHandle>,
 }
 
 pub fn default_avatars_dir() -> Option<PathBuf> {
@@ -208,12 +212,37 @@ impl ChatView {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.open_avatar_popover_inner(tab, anchor, None, cx);
+    }
+
+    pub(crate) fn open_avatar_popover_in_window(
+        &mut self,
+        tab: AvatarPopoverTab,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_avatar_popover_inner(tab, anchor, Some(window), cx);
+    }
+
+    fn open_avatar_popover_inner(
+        &mut self,
+        tab: AvatarPopoverTab,
+        anchor: Point<Pixels>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.overlays.config_menu = None;
         self.overlays.selection_menu = None;
         let user_draft =
             AvatarEditDraft::from_bytes(self.avatars.user_avatar_bytes.as_ref().clone());
         let agent_draft =
             AvatarEditDraft::from_bytes(self.avatars.agent_avatar_bytes.as_ref().clone());
+        let focus_handle = cx.focus_handle();
+        let previous_focus = window.as_deref().and_then(|win| win.focused(cx));
+        if let Some(win) = window {
+            win.focus(&focus_handle, cx);
+        }
         self.avatars.popover = Some(AvatarPopoverState {
             anchor,
             active_tab: tab,
@@ -227,13 +256,47 @@ impl ChatView {
             dragging_size: false,
             zoom_track_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             size_track_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            focus_handle,
+            previous_focus,
         });
         cx.notify();
     }
 
     pub fn close_avatar_popover(&mut self, cx: &mut Context<Self>) {
-        self.avatars.popover = None;
+        self.close_avatar_popover_with_window(None, cx);
+    }
+
+    pub(crate) fn close_avatar_popover_with_window(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pop) = self.avatars.popover.take() else {
+            return;
+        };
+        if let (Some(win), Some(prev)) = (window, pop.previous_focus)
+            && (pop.focus_handle.is_focused(win) || win.focused(cx).is_none())
+        {
+            win.focus(&prev, cx);
+        }
         cx.notify();
+    }
+
+    pub(crate) fn handle_avatar_popover_escape(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pop) = &mut self.avatars.popover else {
+            return false;
+        };
+        if pop.show_profile_menu {
+            pop.show_profile_menu = false;
+            cx.notify();
+        } else {
+            self.close_avatar_popover_with_window(window, cx);
+        }
+        true
     }
 
     pub(crate) fn sync_composer_top_padding(&self, cx: &mut Context<Self>) {
@@ -302,7 +365,7 @@ impl ChatView {
         .detach();
     }
 
-    fn save_avatar_popover(&mut self, cx: &mut Context<Self>) {
+    fn save_avatar_popover(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some(pop) = self.avatars.popover.take() else {
             return;
         };
@@ -371,6 +434,12 @@ impl ChatView {
             }
         }
 
+        if let (Some(win), Some(prev)) = (window, pop.previous_focus)
+            && (pop.focus_handle.is_focused(win) || win.focused(cx).is_none())
+        {
+            win.focus(&prev, cx);
+        }
+
         cx.notify();
     }
 
@@ -425,8 +494,6 @@ impl ChatView {
             .p(px(3.))
             .rounded(px(8.))
             .bg(theme.control)
-            .border_1()
-            .border_color(theme.border)
             .flex()
             .items_center()
             .gap(px(2.))
@@ -463,8 +530,8 @@ impl ChatView {
                 .inset_0()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.close_avatar_popover(cx);
+                    cx.listener(|this, _, window, cx| {
+                        this.close_avatar_popover_with_window(Some(window), cx);
                     }),
                 )
                 .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
@@ -532,12 +599,12 @@ impl ChatView {
                         .child(
                             div()
                                 .id("avatar-settings-popover")
+                                .debug_selector(|| "avatar-settings-popover".to_string())
+                                .track_focus(&pop.focus_handle)
                                 .w(px(300.))
                                 .p(px(12.))
                                 .rounded(px(12.))
                                 .bg(theme.surface)
-                                .border_1()
-                                .border_color(theme.border)
                                 .shadow_lg()
                                 .flex()
                                 .flex_col()
@@ -556,13 +623,18 @@ impl ChatView {
                                 )
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(tabs_row)
-                                .child(body)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(AVATAR_POPOVER_BODY_HEIGHT))
+                                        .flex()
+                                        .flex_col()
+                                        .child(body),
+                                )
                                 .child(
                                     div()
                                         .w_full()
                                         .pt(px(8.))
-                                        .border_t_1()
-                                        .border_color(theme.border)
                                         .flex()
                                         .items_center()
                                         .justify_between()
@@ -573,14 +645,15 @@ impl ChatView {
                                                 .py(px(6.))
                                                 .rounded(px(7.))
                                                 .bg(theme.control)
-                                                .border_1()
-                                                .border_color(theme.border)
                                                 .hover(|s| s.bg(theme.hover))
                                                 .cursor(CursorStyle::PointingHand)
                                                 .text_size(px(12.))
                                                 .text_color(theme.fg)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.close_avatar_popover(cx);
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.close_avatar_popover_with_window(
+                                                        Some(window),
+                                                        cx,
+                                                    );
                                                 }))
                                                 .child("Cancel"),
                                         )
@@ -596,8 +669,8 @@ impl ChatView {
                                                 .text_size(px(12.))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme.accent_fg)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.save_avatar_popover(cx);
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_avatar_popover(Some(window), cx);
                                                 }))
                                                 .child("Save Settings"),
                                         ),
@@ -634,164 +707,150 @@ impl ChatView {
                 |(_, label)| label.clone(),
             );
 
+        let profile_row = (!is_user && !self.avatars.available_profiles.is_empty()).then(|| {
+            div()
+                .relative()
+                .w_full()
+                .h(px(26.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.muted)
+                        .child("Agent Profile:"),
+                )
+                .child(
+                    div()
+                        .id("avatar-profile-dropdown")
+                        .debug_selector(|| "avatar-profile-dropdown".to_string())
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(theme.control)
+                        .hover(|s| s.bg(theme.hover))
+                        .cursor(CursorStyle::PointingHand)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(p) = &mut this.avatars.popover {
+                                p.show_profile_menu = !p.show_profile_menu;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.fg)
+                                .truncate()
+                                .child(selected_label),
+                        )
+                        .child(div().text_size(px(10.)).text_color(theme.muted).child("▾")),
+                )
+                .when(pop.show_profile_menu, |d| {
+                    let items: Vec<_> = self
+                        .avatars
+                        .available_profiles
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, (pid, plabel))| {
+                            let pid_click = pid.clone();
+                            let is_sel = pid == &pop.selected_agent_id;
+                            div()
+                                .id(("avatar-prof-item", ix))
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(5.))
+                                .bg(if is_sel {
+                                    theme.hover
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(|s| s.bg(theme.hover))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(11.5))
+                                .text_color(if is_sel { theme.accent } else { theme.fg })
+                                .truncate()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let path =
+                                        this.avatars.saved_agent_paths.get(&pid_click).cloned();
+                                    if let Some(p) = &mut this.avatars.popover {
+                                        p.selected_agent_id.clone_from(&pid_click);
+                                        p.show_profile_menu = false;
+                                        let bytes = path
+                                            .as_deref()
+                                            .and_then(load_avatar_image_from_path)
+                                            .map_or_else(
+                                                || Self::default_agent_avatar_bytes().to_vec(),
+                                                |(b, _)| b,
+                                            );
+                                        p.agent_draft = AvatarEditDraft::from_bytes(bytes);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(plabel.clone())
+                        })
+                        .collect();
+                    d.child(
+                        deferred(
+                            div()
+                                .id("avatar-profile-menu")
+                                .debug_selector(|| "avatar-profile-menu".to_string())
+                                .occlude()
+                                .absolute()
+                                .bottom(px(28.))
+                                .right_0()
+                                .w(px(200.))
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .p(px(4.))
+                                .rounded(px(8.))
+                                .bg(theme.bg)
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .children(items),
+                        )
+                        .with_priority(1),
+                    )
+                })
+        });
+
         div()
             .w_full()
+            .h_full()
+            .pt(px(3.))
             .flex()
             .flex_col()
             .items_center()
+            .justify_start()
             .gap(px(10.))
-            .when(
-                !is_user && !self.avatars.available_profiles.is_empty(),
-                |d| {
-                    d.child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.muted)
-                                    .child("Agent Profile:"),
-                            )
-                            .child(
-                                div()
-                                    .id("avatar-profile-dropdown")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded(px(6.))
-                                    .bg(theme.control)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .hover(|s| s.bg(theme.hover))
-                                    .cursor(CursorStyle::PointingHand)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(4.))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(p) = &mut this.avatars.popover {
-                                            p.show_profile_menu = !p.show_profile_menu;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(theme.fg)
-                                            .truncate()
-                                            .child(selected_label),
-                                    )
-                                    .child(
-                                        div().text_size(px(10.)).text_color(theme.muted).child("▾"),
-                                    ),
-                            )
-                            .when(pop.show_profile_menu, |d| {
-                                let items: Vec<_> = self
-                                    .avatars
-                                    .available_profiles
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(ix, (pid, plabel))| {
-                                        let pid_click = pid.clone();
-                                        let is_sel = pid == &pop.selected_agent_id;
-                                        div()
-                                            .id(("avatar-prof-item", ix))
-                                            .w_full()
-                                            .px(px(8.))
-                                            .py(px(5.))
-                                            .rounded(px(5.))
-                                            .bg(if is_sel {
-                                                theme.hover
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .hover(|s| s.bg(theme.hover))
-                                            .cursor(CursorStyle::PointingHand)
-                                            .text_size(px(11.5))
-                                            .text_color(if is_sel {
-                                                theme.accent
-                                            } else {
-                                                theme.fg
-                                            })
-                                            .truncate()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let path = this
-                                                    .avatars
-                                                    .saved_agent_paths
-                                                    .get(&pid_click)
-                                                    .cloned();
-                                                if let Some(p) = &mut this.avatars.popover {
-                                                    p.selected_agent_id.clone_from(&pid_click);
-                                                    p.show_profile_menu = false;
-                                                    let bytes = path
-                                                        .as_deref()
-                                                        .and_then(load_avatar_image_from_path)
-                                                        .map_or_else(
-                                                            || {
-                                                                Self::default_agent_avatar_bytes()
-                                                                    .to_vec()
-                                                            },
-                                                            |(b, _)| b,
-                                                        );
-                                                    p.agent_draft =
-                                                        AvatarEditDraft::from_bytes(bytes);
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(plabel.clone())
-                                    })
-                                    .collect();
-                                d.child(
-                                    deferred(
-                                        div()
-                                            .id("avatar-profile-menu")
-                                            .occlude()
-                                            .absolute()
-                                            .top(px(28.))
-                                            .right_0()
-                                            .w(px(200.))
-                                            .max_h(px(220.))
-                                            .overflow_y_scroll()
-                                            .p(px(4.))
-                                            .rounded(px(8.))
-                                            .bg(theme.bg)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .shadow_lg()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .children(items),
-                                    )
-                                    .with_priority(1),
-                                )
-                            }),
-                    )
-                },
-            )
             .child(
                 div()
                     .id("avatar-crop-box")
+                    .debug_selector(|| "avatar-crop-box".to_string())
                     .relative()
                     .w(px(CROP_BOX_PX))
                     .h(px(CROP_BOX_PX))
+                    .flex_shrink_0()
                     .rounded(px(12.))
                     .overflow_hidden()
                     .bg(theme.control)
-                    .border_1()
-                    .border_color(theme.border)
                     .cursor(CursorStyle::OpenHand)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -829,6 +888,7 @@ impl ChatView {
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -964,6 +1024,7 @@ impl ChatView {
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -971,12 +1032,11 @@ impl ChatView {
                     .child(
                         div()
                             .id("choose-image-btn")
+                            .debug_selector(|| "choose-image-btn".to_string())
                             .px(px(9.))
                             .py(px(5.))
                             .rounded(px(6.))
                             .bg(theme.control)
-                            .border_1()
-                            .border_color(theme.border)
                             .hover(|s| s.bg(theme.hover))
                             .cursor(CursorStyle::PointingHand)
                             .text_size(px(11.5))
@@ -993,8 +1053,6 @@ impl ChatView {
                             .py(px(5.))
                             .rounded(px(6.))
                             .bg(theme.control)
-                            .border_1()
-                            .border_color(theme.border)
                             .hover(|s| s.bg(theme.hover))
                             .cursor(CursorStyle::PointingHand)
                             .text_size(px(11.5))
@@ -1043,6 +1101,7 @@ impl ChatView {
                             .child("Reset"),
                     ),
             )
+            .when_some(profile_row, gpui::ParentElement::child)
             .into_any_element()
     }
 
@@ -1063,17 +1122,18 @@ impl ChatView {
 
         div()
             .w_full()
+            .h_full()
             .flex()
             .flex_col()
             .gap(px(10.))
             .child(
                 div()
                     .w_full()
+                    .flex_1()
+                    .min_h_0()
                     .p(px(10.))
                     .rounded(px(8.))
                     .bg(theme.bg)
-                    .border_1()
-                    .border_color(theme.border)
                     .flex()
                     .flex_col()
                     .gap(px(10.))
@@ -1086,61 +1146,74 @@ impl ChatView {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_h_0()
                             .flex()
-                            .items_center()
+                            .flex_col()
+                            .justify_center()
                             .gap(px(10.))
                             .child(
                                 div()
-                                    .w(px(size))
-                                    .h(px(size))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
                                     .child(
-                                        img(pop.user_draft.preview_image.clone())
+                                        div()
                                             .w(px(size))
                                             .h(px(size))
-                                            .rounded_full(),
+                                            .rounded_full()
+                                            .overflow_hidden()
+                                            .flex_shrink_0()
+                                            .child(
+                                                img(pop.user_draft.preview_image.clone())
+                                                    .w(px(size))
+                                                    .h(px(size))
+                                                    .rounded_full(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(theme.fg)
+                                            .child("User message appearance"),
                                     ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .text_color(theme.fg)
-                                    .child("User message appearance"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .w(px(size))
-                                    .h(px(size))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
                                     .child(
-                                        img(pop.agent_draft.preview_image.clone())
+                                        div()
                                             .w(px(size))
                                             .h(px(size))
-                                            .rounded_full(),
+                                            .rounded_full()
+                                            .overflow_hidden()
+                                            .flex_shrink_0()
+                                            .child(
+                                                img(pop.agent_draft.preview_image.clone())
+                                                    .w(px(size))
+                                                    .h(px(size))
+                                                    .rounded_full(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(theme.text)
+                                            .truncate()
+                                            .child(format!(
+                                                "{} response",
+                                                self.avatars.agent_label
+                                            )),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme.text)
-                                    .truncate()
-                                    .child(format!("{} response", self.avatars.agent_label)),
                             ),
                     ),
             )
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -1223,7 +1296,7 @@ impl ChatView {
                     ),
             )
             .child(
-                div().w_full().flex().justify_end().child(
+                div().w_full().flex_shrink_0().flex().justify_end().child(
                     div()
                         .id("reset-size-btn")
                         .px(px(6.))

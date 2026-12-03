@@ -276,6 +276,11 @@ impl ChatView {
             self.close_config_menu(cx);
             return;
         }
+        if self.avatars.popover.is_some() {
+            self.overlays.last_escape_at = None;
+            self.handle_avatar_popover_escape(Some(window), cx);
+            return;
+        }
         if self.selection_state.selection.is_some() || self.selection_state.is_selecting {
             self.overlays.last_escape_at = None;
             self.selection_state.selection = None;

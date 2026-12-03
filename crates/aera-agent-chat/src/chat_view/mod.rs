@@ -1269,9 +1269,13 @@ impl Render for ChatView {
         div()
             .id("chat-view-root")
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" && this.overlays.image_viewer.is_some() {
-                    this.close_image_viewer(Some(window), cx);
-                    cx.stop_propagation();
+                if ev.keystroke.key == "escape" {
+                    if this.overlays.image_viewer.is_some() {
+                        this.close_image_viewer(Some(window), cx);
+                        cx.stop_propagation();
+                    } else if this.handle_avatar_popover_escape(Some(window), cx) {
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_drop(
