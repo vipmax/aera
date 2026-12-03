@@ -22,6 +22,10 @@ mod watcher;
 mod widgets;
 mod workspace;
 
+#[cfg(any(target_os = "macos", test))]
+use std::ffi::OsStr;
+#[cfg(any(target_os = "macos", test))]
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
@@ -37,6 +41,30 @@ const WINDOW_SIZE: (f32, f32) = (1160.0, 760.0);
 const WINDOW_MIN_SIZE: (f32, f32) = (720.0, 420.0);
 const TRAFFIC_LIGHT_POSITION: (f32, f32) = (14.0, 14.0);
 
+#[cfg(any(target_os = "macos", test))]
+fn has_macos_bundle_icon(exe_path: Option<&Path>) -> bool {
+    let Some(exe) = exe_path else {
+        return false;
+    };
+    let Some(macos_dir) = exe.parent() else {
+        return false;
+    };
+    if macos_dir.file_name() != Some(OsStr::new("MacOS")) {
+        return false;
+    }
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    if contents_dir.file_name() != Some(OsStr::new("Contents")) {
+        return false;
+    }
+    let Some(bundle_dir) = contents_dir.parent() else {
+        return false;
+    };
+    bundle_dir.extension() == Some(OsStr::new("app"))
+        && contents_dir.join("Resources/AppIcon.icns").is_file()
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn set_macos_dock_icon() {
@@ -45,6 +73,12 @@ fn set_macos_dock_icon() {
     use objc2_foundation::NSData;
 
     const ICON_BYTES: &[u8] = include_bytes!("../assets/app_icon_1024.png");
+
+    // When launched from an `.app` bundle that ships `AppIcon.icns`, let macOS
+    // keep rendering the native bundle icon instead of wrapping a runtime `NSImage`.
+    if has_macos_bundle_icon(std::env::current_exe().ok().as_deref()) {
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -199,4 +233,34 @@ fn main() {
         .expect("failed to open the aera window");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::has_macos_bundle_icon;
+
+    #[test]
+    fn has_macos_bundle_icon_detects_app_bundle_and_ignores_bare_binary() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("aera-bundle-icon-test-{nanos}"));
+        let exe = root.join("Aera.app/Contents/MacOS/aera");
+        let icon = root.join("Aera.app/Contents/Resources/AppIcon.icns");
+        fs::create_dir_all(exe.parent().expect("macos dir")).expect("mkdir macos");
+        assert!(!has_macos_bundle_icon(Some(&exe)));
+
+        fs::create_dir_all(icon.parent().expect("resources dir")).expect("mkdir resources");
+        fs::write(&icon, b"icns").expect("write icon");
+        assert!(has_macos_bundle_icon(Some(&exe)));
+
+        let bare = root.join("target/release/aera");
+        assert!(!has_macos_bundle_icon(Some(&bare)));
+        assert!(!has_macos_bundle_icon(None));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

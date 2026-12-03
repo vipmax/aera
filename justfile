@@ -6,7 +6,63 @@ default:
 
 # Run aera with release optimizations and debug symbols for tracing.
 dev:
-    RUST_BACKTRACE=1 cargo run --profile profiling
+    #!/usr/bin/env zsh
+    set -euo pipefail
+
+    cargo build --profile profiling
+
+    target_dir="${CARGO_TARGET_DIR:-target}"
+    bin="$target_dir/profiling/aera"
+    app_dir="$target_dir/profiling/Aera.app"
+    contents_dir="$app_dir/Contents"
+    macos_dir="$contents_dir/MacOS"
+    resources_dir="$contents_dir/Resources"
+
+    mkdir -p "$macos_dir" "$resources_dir"
+    ln -f "$bin" "$macos_dir/aera" 2>/dev/null || cp -f "$bin" "$macos_dir/aera"
+    ln -f "assets/AppIcon.icns" "$resources_dir/AppIcon.icns" 2>/dev/null || cp -f "assets/AppIcon.icns" "$resources_dir/AppIcon.icns"
+    printf 'APPL????' > "$contents_dir/PkgInfo"
+
+    version="$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+    version="${version:-0.0.0}"
+
+    cat > "$contents_dir/Info.plist" <<EOF
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>CFBundleDevelopmentRegion</key>
+        <string>en</string>
+        <key>CFBundleDisplayName</key>
+        <string>Aera</string>
+        <key>CFBundleExecutable</key>
+        <string>aera</string>
+        <key>CFBundleIconFile</key>
+        <string>AppIcon</string>
+        <key>CFBundleIdentifier</key>
+        <string>dev.aera.app</string>
+        <key>CFBundleInfoDictionaryVersion</key>
+        <string>6.0</string>
+        <key>CFBundleName</key>
+        <string>Aera</string>
+        <key>CFBundlePackageType</key>
+        <string>APPL</string>
+        <key>CFBundleShortVersionString</key>
+        <string>${version}</string>
+        <key>CFBundleVersion</key>
+        <string>${version}</string>
+        <key>LSMinimumSystemVersion</key>
+        <string>13.0</string>
+        <key>NSHighResolutionCapable</key>
+        <true/>
+        <key>NSSupportsAutomaticGraphicsSwitching</key>
+        <true/>
+    </dict>
+    </plist>
+    EOF
+
+    plutil -lint "$contents_dir/Info.plist" >/dev/null
+    RUST_BACKTRACE=1 exec "$macos_dir/aera"
 
 # Build the release binary (or another Cargo profile/target, e.g. `just build dist aarch64-apple-darwin`).
 build profile="release" target="":
