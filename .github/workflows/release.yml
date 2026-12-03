@@ -21,7 +21,7 @@ env:
 jobs:
   release:
     name: Build & Publish macOS Release
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@v4
 
