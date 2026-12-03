@@ -23,12 +23,13 @@ package profile="dist" sign="-" target="":
     #!/usr/bin/env zsh
     set -euo pipefail
 
+    target_dir="${CARGO_TARGET_DIR:-target}"
     target_flag=()
-    bin="target/{{profile}}/aera"
+    bin="$target_dir/{{profile}}/aera"
     arch="$(uname -m)"
     if [[ -n "{{target}}" ]]; then
         target_flag=(--target "{{target}}")
-        bin="target/{{target}}/{{profile}}/aera"
+        bin="$target_dir/{{target}}/{{profile}}/aera"
         case "{{target}}" in
             aarch64-apple-darwin) arch="arm64" ;;
             x86_64-apple-darwin) arch="x86_64" ;;
