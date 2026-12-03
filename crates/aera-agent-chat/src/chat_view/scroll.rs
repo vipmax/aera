@@ -45,6 +45,7 @@ impl ChatView {
     }
 
     pub fn sync_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
+        self.prune_mermaid_cache_after_list_prepaint(cx);
         if self.scroll.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
             let prev_top = self.list_state.logical_scroll_top();
             let inline_quote_active = self.scroll.pending_reveal_inline_quote.is_some()
@@ -275,6 +276,8 @@ impl ChatView {
                     self.render_cache.code.borrow_mut().clear();
                     self.render_cache.table.borrow_mut().clear();
                     self.render_cache.table_scrolls.borrow_mut().clear();
+                    self.render_cache.mermaid_states.borrow_mut().clear();
+                    self.render_cache.pending_mermaid_retain.set(true);
                     self.render_cache.tool_headers.borrow_mut().clear();
                     self.render_cache.edited_files.borrow_mut().clear();
                     self.list_state.reset(count + 1);
@@ -461,6 +464,9 @@ impl ChatView {
         self.render_cache.tool_multibuffers.borrow_mut().clear();
         self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
         self.render_cache.table_scrolls.borrow_mut().clear();
+        self.render_cache.mermaid.borrow_mut().clear(cx);
+        self.render_cache.mermaid_states.borrow_mut().clear();
+        self.render_cache.pending_mermaid_retain.set(false);
         let op = self.model.reset_demo();
         self.apply_ops(vec![op]);
         self.remeasure_composer_row();

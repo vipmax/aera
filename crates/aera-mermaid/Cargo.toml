@@ -1,0 +1,37 @@
+[package]
+name = "aera-mermaid"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Mermaid diagram rendering, SVG post-processing, and GPUI raster caching for Aera"
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+async-channel = { workspace = true }
+gpui = { workspace = true }
+merman = { workspace = true, features = [
+    "diagram-class",
+    "diagram-er",
+    "diagram-flowchart",
+    "diagram-gantt",
+    "diagram-git-graph",
+    "diagram-journey",
+    "diagram-mindmap",
+    "diagram-pie",
+    "diagram-quadrant-chart",
+    "diagram-sequence",
+    "diagram-state",
+    "diagram-timeline",
+    "diagram-xychart",
+    "layout-cytoscape",
+    "svg",
+] }
+quick-xml = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

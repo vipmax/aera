@@ -25,8 +25,10 @@ const CLOSE_BTN_CENTER_RIGHT: f32 = 18.0;
 const CLOSE_BTN_HIT_LEFT: f32 = 30.0;
 const CLOSE_BTN_HIT_RIGHT: f32 = 8.0;
 const PREVIEW_BTN_CENTER_RIGHT_WITH_CLOSE: f32 = 44.0;
-const PREVIEW_BTN_HIT_LEFT_WITH_CLOSE: f32 = 55.0;
-const PREVIEW_BTN_HIT_RIGHT_WITH_CLOSE: f32 = 33.0;
+const PREVIEW_BTN_HIT_HALF: f32 = 11.0;
+const STATS_RIGHT_MARGIN: f32 = 12.0;
+const STATS_GAP_BEFORE_CLOSE: f32 = 6.0;
+const PREVIEW_CENTER_LEFT_OF_STATS: f32 = 16.0;
 
 const DECAY_RATE: f32 = 32.0;
 const GESTURE_ACTIVE_TIMEOUT: Duration = Duration::from_millis(150);
@@ -42,15 +44,58 @@ enum HeaderAction {
     Preview,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct HeaderRightLayout {
+    pub(super) close_center_right: Option<f32>,
+    pub(super) preview_center_right: Option<f32>,
+    pub(super) stats_right_offset: f32,
+    pub(super) total_reserved: f32,
+}
+
 fn can_preview_excerpt(file_path: &str, file_status: FileDiffStatus) -> bool {
     is_markdown_file(file_path) && file_status != FileDiffStatus::Deleted
 }
 
-fn header_button_reserved(can_close: bool, can_preview: bool) -> f32 {
-    match (can_close, can_preview) {
-        (false, false) => 0.0,
-        (true, false) | (false, true) => CLOSE_BTN_HIT_LEFT,
-        (true, true) => PREVIEW_BTN_HIT_LEFT_WITH_CLOSE + 1.0,
+pub(super) fn header_right_layout(
+    can_close: bool,
+    can_preview: bool,
+    stats_w: f32,
+) -> HeaderRightLayout {
+    let safe_stats_w = if stats_w.is_finite() && stats_w > 0.0 {
+        stats_w
+    } else {
+        0.0
+    };
+    let close_center_right = can_close.then_some(CLOSE_BTN_CENTER_RIGHT);
+    let stats_right_offset = if can_close {
+        CLOSE_BTN_HIT_LEFT + STATS_GAP_BEFORE_CLOSE
+    } else {
+        STATS_RIGHT_MARGIN
+    };
+
+    let preview_center_right = can_preview.then_some(if safe_stats_w > 0.0 {
+        stats_right_offset + safe_stats_w + PREVIEW_CENTER_LEFT_OF_STATS
+    } else if can_close {
+        PREVIEW_BTN_CENTER_RIGHT_WITH_CLOSE
+    } else {
+        CLOSE_BTN_CENTER_RIGHT
+    });
+
+    let total_reserved = if let Some(preview_center) = preview_center_right {
+        preview_center + PREVIEW_BTN_HIT_HALF + 11.0
+    } else if safe_stats_w > 0.0 {
+        stats_right_offset + safe_stats_w + 10.0
+    } else if can_close {
+        CLOSE_BTN_HIT_LEFT + 10.0
+    } else {
+        10.0
+    };
+
+    HeaderRightLayout {
+        close_center_right,
+        preview_center_right,
+        stats_right_offset,
+        total_reserved,
     }
 }
 
@@ -58,15 +103,23 @@ fn hit_test_header_action_x(
     rel_right: f32,
     can_close: bool,
     can_preview: bool,
+    stats_w: f32,
 ) -> Option<HeaderAction> {
-    if can_close && (CLOSE_BTN_HIT_RIGHT..=CLOSE_BTN_HIT_LEFT).contains(&rel_right) {
+    if !rel_right.is_finite() {
+        return None;
+    }
+    let has_stats = stats_w.is_finite() && stats_w > 0.0;
+    let layout = header_right_layout(can_close, can_preview, stats_w);
+    if layout.close_center_right.is_some()
+        && (CLOSE_BTN_HIT_RIGHT..=CLOSE_BTN_HIT_LEFT).contains(&rel_right)
+    {
         return Some(HeaderAction::Close);
     }
-    if can_preview {
-        let (right, left) = if can_close {
+    if let Some(center_right) = layout.preview_center_right {
+        let (right, left) = if has_stats || can_close {
             (
-                PREVIEW_BTN_HIT_RIGHT_WITH_CLOSE,
-                PREVIEW_BTN_HIT_LEFT_WITH_CLOSE,
+                center_right - PREVIEW_BTN_HIT_HALF,
+                center_right + PREVIEW_BTN_HIT_HALF,
             )
         } else {
             (CLOSE_BTN_HIT_RIGHT, CLOSE_BTN_HIT_LEFT)

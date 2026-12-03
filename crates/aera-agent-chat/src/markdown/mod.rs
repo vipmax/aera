@@ -45,6 +45,7 @@ pub struct ParsedBlock {
     pub markdown: String,
     pub raw_text: String,
     pub code_lang: String,
+    pub fence_closed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +106,7 @@ pub fn split_user_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
             markdown: input.to_string(),
             raw_text: input.to_string(),
             code_lang: String::new(),
+            fence_closed: true,
         }];
     }
 
@@ -140,6 +142,7 @@ pub fn split_user_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
                 markdown: raw_joined.clone(),
                 raw_text: raw_joined,
                 code_lang: String::new(),
+                fence_closed: true,
             });
             continue;
         }
@@ -164,6 +167,7 @@ pub fn split_user_markdown_blocks(input: &str) -> Vec<ParsedBlock> {
                 markdown: raw_joined.clone(),
                 raw_text: raw_joined,
                 code_lang: String::new(),
+                fence_closed: true,
             });
         }
     }
@@ -192,10 +196,12 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
             i += 1;
             let code_start = i;
             let mut code_end = i;
+            let mut fence_closed = false;
             while i < lines.len() {
                 if lines[i].text.trim().starts_with("```") {
                     code_end = i;
                     i += 1;
+                    fence_closed = true;
                     break;
                 }
                 i += 1;
@@ -212,6 +218,7 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
                     } else {
                         lang
                     },
+                    fence_closed,
                 },
                 start_byte: block_start,
             });
@@ -225,6 +232,7 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
                     markdown: format!("### {heading_text}"),
                     raw_text: heading_text.to_string(),
                     code_lang: String::new(),
+                    fence_closed: true,
                 },
                 start_byte: block_start,
             });
@@ -251,6 +259,7 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
                     markdown: raw_joined.clone(),
                     raw_text: raw_joined,
                     code_lang: String::new(),
+                    fence_closed: true,
                 },
                 start_byte: block_start,
             });
@@ -264,6 +273,7 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
                     markdown: String::new(),
                     raw_text: String::new(),
                     code_lang: String::new(),
+                    fence_closed: true,
                 },
                 start_byte: block_start,
             });
@@ -301,6 +311,7 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
                     markdown: format!("- {raw_joined}"),
                     raw_text: format!("{bullet} {raw_joined}"),
                     code_lang: bullet,
+                    fence_closed: true,
                 },
                 start_byte: block_start,
             });
@@ -332,6 +343,7 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
                     markdown: raw_md,
                     raw_text,
                     code_lang: String::new(),
+                    fence_closed: true,
                 },
                 start_byte: block_start,
             });
@@ -362,6 +374,7 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
                 markdown: raw_joined.clone(),
                 raw_text: raw_joined,
                 code_lang: String::new(),
+                fence_closed: true,
             },
             start_byte: block_start,
         });
@@ -375,6 +388,7 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
                 markdown: t.clone(),
                 raw_text: t,
                 code_lang: String::new(),
+                fence_closed: true,
             },
             start_byte: input.len() - input.trim_start().len(),
         });
@@ -652,6 +666,23 @@ mod tests {
         assert_eq!(blocks[3].kind, ParsedBlockKind::ListItem);
         assert_eq!(blocks[4].kind, ParsedBlockKind::Code);
         assert_eq!(blocks[4].code_lang, "rust");
+        assert!(blocks[4].fence_closed);
+    }
+
+    #[test]
+    fn tracks_open_and_closed_mermaid_fences_with_scale_info() {
+        let streaming = "```mermaid 150\ngraph TD\n  A --> B";
+        let open_blocks = split_markdown_blocks(streaming);
+        assert_eq!(open_blocks.len(), 1);
+        assert_eq!(open_blocks[0].kind, ParsedBlockKind::Code);
+        assert_eq!(open_blocks[0].code_lang, "mermaid 150");
+        assert!(!open_blocks[0].fence_closed);
+
+        let closed = format!("{streaming}\n```");
+        let closed_blocks = split_markdown_blocks(&closed);
+        assert_eq!(closed_blocks.len(), 1);
+        assert_eq!(closed_blocks[0].code_lang, "mermaid 150");
+        assert!(closed_blocks[0].fence_closed);
     }
 
     #[test]

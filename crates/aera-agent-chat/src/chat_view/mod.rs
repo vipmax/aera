@@ -534,6 +534,11 @@ pub(crate) struct ChatRenderCache {
     pub(crate) code: RefCell<BoundedBlockCache<CachedCodeBlock>>,
     pub(crate) table: RefCell<BoundedBlockCache<Rc<CachedTableBlock>>>,
     pub(crate) table_scrolls: RefCell<HashMap<u64, TableScrollEntry>>,
+    pub(crate) mermaid: RefCell<aera_mermaid::MermaidCache>,
+    pub(crate) mermaid_states: RefCell<HashMap<u64, crate::blocks_ui::MermaidBlockViewState>>,
+    pub(crate) mermaid_theme: Arc<aera_mermaid::MermaidTheme>,
+    pub(crate) mermaid_theme_fingerprint: u64,
+    pub(crate) pending_mermaid_retain: Cell<bool>,
     pub(crate) tool_headers: Rc<RefCell<BoundedBlockCache<CachedToolHeader>>>,
     pub(crate) badge_labels: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
     pub(crate) edited_files: RefCell<BoundedBlockCache<CachedEditedFilesCard>>,
@@ -933,6 +938,9 @@ impl ChatView {
 
     pub fn with_theme(mut self, theme: ChatTheme) -> Self {
         self.render_cache.tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
+        let mermaid_theme = crate::blocks_ui::mermaid_theme_from_chat(&theme);
+        self.render_cache.mermaid_theme_fingerprint = mermaid_theme.fingerprint();
+        self.render_cache.mermaid_theme = Arc::new(mermaid_theme);
         self.theme = theme;
         self
     }
@@ -946,6 +954,10 @@ impl ChatView {
         if let Some(viewer) = &self.overlays.image_viewer {
             viewer.update(cx, |v, cx| v.set_theme(theme.clone(), cx));
         }
+        let mermaid_theme = crate::blocks_ui::mermaid_theme_from_chat(&theme);
+        self.render_cache.mermaid_theme_fingerprint = mermaid_theme.fingerprint();
+        self.render_cache.mermaid_theme = Arc::new(mermaid_theme);
+        self.render_cache.pending_mermaid_retain.set(true);
         self.render_cache.text.borrow_mut().clear();
         self.render_cache.code.borrow_mut().clear();
         self.render_cache.table.borrow_mut().clear();
@@ -1033,9 +1045,15 @@ impl ChatView {
         });
         let (search, sub_search) = Self::init_search(cx);
 
+        cx.on_release(|this: &mut Self, cx| {
+            this.render_cache.mermaid.borrow_mut().clear(cx);
+        })
+        .detach();
         let png_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
         let theme = ChatTheme::global(cx);
         let tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
+        let mermaid_theme = crate::blocks_ui::mermaid_theme_from_chat(&theme);
+        let mermaid_theme_fingerprint = mermaid_theme.fingerprint();
 
         Self {
             model: init.model,
@@ -1113,6 +1131,11 @@ impl ChatView {
                 code: RefCell::new(BoundedBlockCache::new()),
                 table: RefCell::new(BoundedBlockCache::new()),
                 table_scrolls: RefCell::new(HashMap::new()),
+                mermaid: RefCell::new(aera_mermaid::MermaidCache::new()),
+                mermaid_states: RefCell::new(HashMap::new()),
+                mermaid_theme: Arc::new(mermaid_theme),
+                mermaid_theme_fingerprint,
+                pending_mermaid_retain: Cell::new(false),
                 tool_headers: Rc::new(RefCell::new(BoundedBlockCache::new())),
                 badge_labels: Rc::new(RefCell::new(Vec::new())),
                 edited_files: RefCell::new(BoundedBlockCache::new()),
@@ -1208,6 +1231,7 @@ impl Render for ChatView {
         let is_streaming = self.model.is_streaming;
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
+        self.sync_mermaid_state_on_render();
         if self.overlays.selection_menu.is_some()
             && (!self.focus_handle.is_focused(window) || !self.has_non_empty_selection())
         {

@@ -1,20 +1,22 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aera_mermaid::{MermaidCache, MermaidTheme};
 use aera_syntax::{LexerState, SyntaxHighlighter, TokenType, normalize_code_language};
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ClipboardItem, Context, Corners, CursorStyle, Element,
     ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
     GlobalElementId, HighlightStyle, Hsla, ImageSource, InspectorElementId, InteractiveElement,
     IntoElement, KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, ObjectFit,
-    ParentElement, Render, RenderImage, Resource, RetainAllImageCache, ScrollHandle, SharedString,
-    SharedUri, StatefulInteractiveElement, StrikethroughStyle, Style, Styled, StyledText, Task,
-    UnderlineStyle, Window, actions, div, font, point, prelude::FluentBuilder as _, px, size,
+    ParentElement, Render, RenderImage, Resource, RetainAllImageCache, ScrollEvent, ScrollHandle,
+    SharedString, SharedUri, StatefulInteractiveElement, StrikethroughStyle, Style, Styled,
+    StyledText, Task, UnderlineStyle, Window, actions, div, font, point,
+    prelude::FluentBuilder as _, px, size, svg,
 };
 
 use crate::parser::{
@@ -32,6 +34,8 @@ use aera_ui::MONOSPACE_FONT as CODE_FONT;
 
 const KEY_CONTEXT: &str = "MarkdownPreview";
 const SEARCH_KEY_CONTEXT: &str = "MarkdownPreviewSearch";
+const COPY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="7.5" height="8" rx="1.2"/><path d="M10.5 5.5V3.7a1.2 1.2 0 0 0-1.2-1.2H4.2A1.2 1.2 0 0 0 3 3.7v6.6a1.2 1.2 0 0 0 1.2 1.2h1.3"/></svg>"#;
+const CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5L6.5 11.5L12.5 4.5"/></svg>"#;
 
 actions!(
     markdown_preview,
@@ -103,10 +107,16 @@ pub struct MarkdownPreviewView {
     display_path: String,
     workspace_root: Option<PathBuf>,
     source: String,
-    document: ParsedDocument,
+    document: Arc<ParsedDocument>,
     plain_blocks: Vec<(usize, String)>,
     theme: Arc<MarkdownPreviewTheme>,
+    mermaid_theme: Arc<MermaidTheme>,
+    mermaid_theme_fingerprint: u64,
+    mermaid_cache: MermaidCache,
+    mermaid_states: HashMap<usize, mermaid::MermaidBlockState>,
+    pending_mermaid_retain: bool,
     scroll_handle: ScrollHandle,
+    outer_scroll_filter: mermaid::HorizontalScrollFilter,
     image_cache: Entity<RetainAllImageCache>,
     text_blocks: TextBlockRegistry,
     heading_bounds: HeadingBoundsRegistry,
@@ -150,8 +160,14 @@ impl MarkdownPreviewView {
         theme: Arc<MarkdownPreviewTheme>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let document = parse_markdown(&content);
+        let document = Arc::new(parse_markdown(&content));
         let plain_blocks = collect_plain_blocks(&document);
+        let mermaid_theme = mermaid::mermaid_theme_from_preview(&theme);
+        let mermaid_theme_fingerprint = mermaid_theme.fingerprint();
+        cx.on_release(|this, cx| {
+            this.mermaid_cache.clear(cx);
+        })
+        .detach();
         Self {
             focus_handle: cx.focus_handle(),
             search_focus_handle: cx.focus_handle(),
@@ -162,7 +178,13 @@ impl MarkdownPreviewView {
             document,
             plain_blocks,
             theme,
+            mermaid_theme: Arc::new(mermaid_theme),
+            mermaid_theme_fingerprint,
+            mermaid_cache: MermaidCache::new(),
+            mermaid_states: HashMap::new(),
+            pending_mermaid_retain: false,
             scroll_handle: ScrollHandle::new(),
+            outer_scroll_filter: mermaid::HorizontalScrollFilter::default(),
             image_cache: RetainAllImageCache::new(cx),
             text_blocks: Rc::new(RefCell::new(Vec::new())),
             heading_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -218,9 +240,20 @@ impl MarkdownPreviewView {
             return;
         }
         self.source = content;
-        self.document = parse_markdown(&self.source);
+        self.document = Arc::new(parse_markdown(&self.source));
         self.plain_blocks = collect_plain_blocks(&self.document);
         self.code_cache.borrow_mut().clear();
+        let mut active_keys = HashSet::new();
+        mermaid::collect_active_mermaid_keys(
+            &self.document.blocks,
+            &self.document.footnotes,
+            self.mermaid_theme_fingerprint,
+            &mut active_keys,
+        );
+        self.mermaid_cache.retain(&active_keys, cx);
+        self.mermaid_states.clear();
+        self.pending_mermaid_retain = false;
+        self.outer_scroll_filter = mermaid::HorizontalScrollFilter::default();
         self.selection = None;
         self.is_selecting = false;
         self.recompute_search(false);
@@ -231,6 +264,13 @@ impl MarkdownPreviewView {
         if self.theme != theme {
             self.theme = theme;
             self.code_cache.borrow_mut().clear();
+            let next_mermaid_theme = mermaid::mermaid_theme_from_preview(&self.theme);
+            let next_fp = next_mermaid_theme.fingerprint();
+            if next_fp != self.mermaid_theme_fingerprint {
+                self.mermaid_theme = Arc::new(next_mermaid_theme);
+                self.mermaid_theme_fingerprint = next_fp;
+                self.pending_mermaid_retain = true;
+            }
             cx.notify();
         }
     }
@@ -911,7 +951,12 @@ impl MarkdownPreviewView {
         .into_any_element()
     }
 
-    fn render_block(&self, block: &MdBlock, cursor: &mut usize, cx: &Context<Self>) -> AnyElement {
+    fn render_block(
+        &mut self,
+        block: &MdBlock,
+        cursor: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = &self.theme;
         match block {
             MdBlock::Heading {
@@ -968,10 +1013,16 @@ impl MarkdownPreviewView {
             MdBlock::BlockQuote { alert, blocks, .. } => {
                 self.render_blockquote(*alert, blocks, cursor, cx)
             }
-            MdBlock::CodeBlock { language, code, .. } => {
+            MdBlock::CodeBlock {
+                language,
+                info,
+                code,
+                fence_closed,
+                ..
+            } => {
                 let block_id = *cursor;
                 *cursor += 1;
-                self.render_code_block(block_id, language, code, cx)
+                self.render_code_block(block_id, language, info, code, *fence_closed, cx)
             }
             MdBlock::Table {
                 alignments,
@@ -1100,16 +1151,16 @@ impl MarkdownPreviewView {
     }
 
     fn render_list(
-        &self,
+        &mut self,
         ordered: bool,
         start: u64,
         items: &[MdListItem],
         cursor: &mut usize,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = &self.theme;
         let mut list_col = div().w_full().flex().flex_col().gap(px(6.0));
         for (idx, item) in items.iter().enumerate() {
+            let theme = &self.theme;
             let marker: AnyElement = if let Some(checked) = item.checked {
                 div()
                     .w(px(15.0))
@@ -1165,11 +1216,11 @@ impl MarkdownPreviewView {
     }
 
     fn render_blockquote(
-        &self,
+        &mut self,
         alert: Option<MdAlertKind>,
         blocks: &[MdBlock],
         cursor: &mut usize,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
         let alert_color = alert.map(|kind| match kind {
@@ -1275,11 +1326,69 @@ impl MarkdownPreviewView {
     }
 
     fn render_code_block(
+        &mut self,
+        block_id: usize,
+        language: &str,
+        info: &str,
+        code: &str,
+        fence_closed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(scale_pct) = mermaid::is_mermaid_block(info, code) {
+            return self.render_mermaid_block(
+                block_id,
+                language,
+                code,
+                scale_pct,
+                fence_closed,
+                cx,
+            );
+        }
+        self.render_plain_code_block(block_id, language, code, None, cx)
+    }
+
+    pub(super) fn render_copy_button(
+        &self,
+        block_id: usize,
+        code: SharedString,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let is_copied = self.copied_code_block == Some(block_id);
+        let hover_bg = theme.surface_elevated;
+        let (icon_bytes, text_color, hover_fg) = if is_copied {
+            (CHECK_SVG, theme.accent, theme.accent)
+        } else {
+            (COPY_SVG, theme.fg_muted, theme.fg)
+        };
+
+        div()
+            .id(("md-copy-code", block_id))
+            .debug_selector(move || format!("md-copy-code-{block_id}"))
+            .p(px(4.0))
+            .rounded(px(4.0))
+            .cursor(CursorStyle::PointingHand)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(text_color)
+            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.copy_code_block(block_id, code.to_string(), cx);
+            }))
+            .child(svg().data(icon_bytes).size(px(13.0)).flex_shrink_0())
+            .into_any_element()
+    }
+
+    pub(super) fn render_code_body(
         &self,
         block_id: usize,
         language: &str,
         code: &str,
-        cx: &Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
         let cached = self.cached_code_block(block_id, language, code);
@@ -1290,8 +1399,44 @@ impl MarkdownPreviewView {
             .selection
             .and_then(|sel| sel.range_for_block(block_id, code.len()));
         let search_ranges = self.search_ranges_for_block(block_id);
-        let is_copied = self.copied_code_block == Some(block_id);
-        let code_for_copy = plain.clone();
+
+        div()
+            .id(("md-code-scroll", block_id))
+            .w_full()
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .px(px(12.0))
+            .py(px(10.0))
+            .font(font(CODE_FONT))
+            .text_size(px(theme.code_font_size))
+            .line_height(px(theme.code_font_size * 1.5))
+            .child(SelectableRichText::new(
+                styled,
+                block_id,
+                plain,
+                Vec::new(),
+                sel_range,
+                theme.selection_bg,
+                search_ranges,
+                theme.search_match_bg,
+                theme.search_match_active_bg,
+                self.text_blocks.clone(),
+            ))
+            .into_any_element()
+    }
+
+    pub(super) fn render_plain_code_block(
+        &self,
+        block_id: usize,
+        language: &str,
+        code: &str,
+        status_badge: Option<&'static str>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let cached = self.cached_code_block(block_id, language, code);
+        let code_for_copy = cached.plain;
+        let lang_label = cached.lang_label;
 
         div()
             .w_full()
@@ -1311,58 +1456,32 @@ impl MarkdownPreviewView {
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
-                            .font(font(CODE_FONT))
-                            .text_color(theme.fg_dim)
-                            .child(cached.lang_label),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font(font(CODE_FONT))
+                                    .text_color(theme.fg_dim)
+                                    .child(lang_label),
+                            )
+                            .when_some(status_badge, |el, badge| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.surface)
+                                        .text_xs()
+                                        .text_color(theme.fg_muted)
+                                        .child(badge),
+                                )
+                            }),
                     )
-                    .child(
-                        div()
-                            .id(("md-copy-code", block_id))
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .cursor(CursorStyle::PointingHand)
-                            .hover(|s| s.bg(theme.surface_elevated))
-                            .text_xs()
-                            .text_color(if is_copied {
-                                theme.accent
-                            } else {
-                                theme.fg_muted
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.copy_code_block(block_id, code_for_copy.to_string(), cx);
-                            }))
-                            .child(if is_copied { "Copied" } else { "Copy" }),
-                    ),
+                    .child(self.render_copy_button(block_id, code_for_copy, cx)),
             )
-            .child(
-                div()
-                    .id(("md-code-scroll", block_id))
-                    .w_full()
-                    .overflow_x_scroll()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .font(font(CODE_FONT))
-                    .text_size(px(theme.code_font_size))
-                    .line_height(px(theme.code_font_size * 1.5))
-                    .child(SelectableRichText::new(
-                        styled,
-                        block_id,
-                        plain,
-                        Vec::new(),
-                        sel_range,
-                        theme.selection_bg,
-                        search_ranges,
-                        theme.search_match_bg,
-                        theme.search_match_active_bg,
-                        self.text_blocks.clone(),
-                    )),
-            )
+            .child(self.render_code_body(block_id, language, code))
             .into_any_element()
     }
 
@@ -1458,6 +1577,7 @@ impl MarkdownPreviewView {
             .id(("md-table-scroll", table_id))
             .w_full()
             .overflow_x_scroll()
+            .restrict_scroll_to_axis()
             .rounded(px(8.0))
             .child(table_div)
             .into_any_element()
@@ -1683,12 +1803,15 @@ impl MarkdownPreviewView {
 
 impl Render for MarkdownPreviewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = &self.theme;
+        let doc = Arc::clone(&self.document);
+        let max_width = self.theme.max_width;
+        let fg_dim = self.theme.fg_dim;
+        let border_subtle = self.theme.border_subtle;
         let mut cursor = 0usize;
 
         let mut doc_column = div()
             .w_full()
-            .max_w(px(theme.max_width))
+            .max_w(px(max_width))
             .mx_auto()
             .px(px(28.0))
             .py(px(22.0))
@@ -1696,31 +1819,33 @@ impl Render for MarkdownPreviewView {
             .flex_col()
             .gap(px(14.0));
 
-        if self.document.blocks.is_empty() {
+        if doc.blocks.is_empty() {
             doc_column = doc_column.child(
                 div()
                     .py(px(32.0))
                     .text_sm()
-                    .text_color(theme.fg_dim)
+                    .text_color(fg_dim)
                     .child("Empty Markdown document"),
             );
         } else {
-            for block in &self.document.blocks {
+            for block in &doc.blocks {
                 doc_column = doc_column.child(self.render_block(block, &mut cursor, cx));
             }
-            if !self.document.footnotes.is_empty() {
+            if !doc.footnotes.is_empty() {
                 doc_column = doc_column.child(
                     div()
                         .w_full()
                         .pt(px(10.0))
-                        .child(div().w_full().h(px(1.0)).bg(theme.border_subtle)),
+                        .child(div().w_full().h(px(1.0)).bg(border_subtle)),
                 );
-                for fn_block in &self.document.footnotes {
+                for fn_block in &doc.footnotes {
                     doc_column = doc_column.child(self.render_block(fn_block, &mut cursor, cx));
                 }
             }
         }
+        self.prune_mermaid_cache_after_theme_change(cx);
 
+        let theme = &self.theme;
         let entity_move = cx.entity().clone();
         let entity_up = cx.entity().clone();
         let frame_setup = FrameSetupElement::new(
@@ -1771,6 +1896,7 @@ impl Render for MarkdownPreviewView {
                             .id("markdown-preview-scroll")
                             .size_full()
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .track_scroll(&self.scroll_handle)
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                             .cursor(if self.hovered_url.is_some() {
@@ -1779,7 +1905,20 @@ impl Render for MarkdownPreviewView {
                                 CursorStyle::IBeam
                             })
                             .child(frame_setup)
-                            .child(doc_column),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_h_full()
+                                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                                        if this
+                                            .outer_scroll_filter
+                                            .should_stop_propagation(ev, window.line_height())
+                                        {
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .child(doc_column),
+                            ),
                     )
                     .child(aera_ui::OverlayScrollbar::scroll(
                         "markdown-preview-scrollbar",
@@ -1813,6 +1952,7 @@ const IMAGE_LOADING_DELAY: Duration = Duration::from_millis(200);
 
 mod image_element;
 mod links;
+mod mermaid;
 #[cfg(test)]
 mod tests;
 

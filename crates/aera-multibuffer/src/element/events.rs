@@ -5,7 +5,10 @@ use gpui::{
     Pixels, ScrollDelta, ScrollEvent, TouchPhase, Window, point, px, size,
 };
 
-use super::helpers::{hit_test_code_position, hit_test_header_action_button, sticky_header_state};
+use super::helpers::{
+    header_stats_width, hit_test_code_position, hit_test_header_action_button, sticky_header_state,
+    sticky_stats_width,
+};
 use super::{
     CODE_LEFT_PADDING, DECAY_RATE, DisplayPoint, FileDiffStatus, GESTURE_ACTIVE_TIMEOUT,
     GUTTER_WIDTH, HEADER_HEIGHT, HeaderAction, MIN_THUMB_HEIGHT, MultiBufferElement,
@@ -70,7 +73,12 @@ impl MultiBufferElement {
                 let excerpt = &click_dm.multi_buffer.excerpts[target_excerpt];
                 let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
                 let can_preview = can_preview_excerpt(&excerpt.file_path, excerpt.file_status);
-                let action = hit_test_header_action_x(rel_right, can_close, can_preview);
+                let stats_w = sticky_stats_width(
+                    &click_cache.borrow(),
+                    target_excerpt,
+                    click_dm.multi_buffer.version,
+                );
+                let action = hit_test_header_action_x(rel_right, can_close, can_preview, stats_w);
                 let file_path = excerpt.file_path.clone();
                 view_click.update(cx, |this, cx| match action {
                     Some(HeaderAction::Close) => this.request_close_file(file_path.to_string(), cx),
@@ -96,7 +104,13 @@ impl MultiBufferElement {
                     let excerpt = &click_dm.multi_buffer.excerpts[target_excerpt];
                     let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
                     let can_preview = can_preview_excerpt(&excerpt.file_path, excerpt.file_status);
-                    let action = hit_test_header_action_x(rel_right, can_close, can_preview);
+                    let stats_w = header_stats_width(
+                        &click_cache.borrow(),
+                        line_idx,
+                        click_dm.multi_buffer.version,
+                    );
+                    let action =
+                        hit_test_header_action_x(rel_right, can_close, can_preview, stats_w);
                     let file_path = excerpt.file_path.clone();
                     view_click.update(cx, |this, cx| match action {
                         Some(HeaderAction::Close) => {
@@ -363,6 +377,7 @@ impl MultiBufferElement {
         let line_height = self.theme.line_height;
         let view_header_hover = self.view.clone();
         let hover_dm = self.display_map.clone();
+        let hover_cache = self.cache.clone();
         let slot_bounds_for_hover: Vec<Bounds<Pixels>> =
             prepaint_state.slots.iter().map(|s| s.bounds).collect();
 
@@ -388,16 +403,20 @@ impl MultiBufferElement {
                 && !in_scrollbar
                 && !in_slot
             {
-                let (hc, hp) = match hit_test_header_action_button(
-                    event.position,
-                    bounds,
-                    current_scroll,
-                    line_height,
-                    &hover_dm,
-                ) {
-                    Some((HeaderAction::Close, file)) => (Some(file), None),
-                    Some((HeaderAction::Preview, file)) => (None, Some(file)),
-                    None => (None, None),
+                let (hc, hp) = {
+                    let cache_ref = hover_cache.borrow();
+                    match hit_test_header_action_button(
+                        event.position,
+                        bounds,
+                        current_scroll,
+                        line_height,
+                        &hover_dm,
+                        &cache_ref,
+                    ) {
+                        Some((HeaderAction::Close, file)) => (Some(file), None),
+                        Some((HeaderAction::Preview, file)) => (None, Some(file)),
+                        None => (None, None),
+                    }
                 };
                 if hc.is_some() || hp.is_some() {
                     (hc, hp, None)

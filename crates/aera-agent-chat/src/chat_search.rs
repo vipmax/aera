@@ -405,6 +405,13 @@ mod tests {
             code: RefCell::new(BoundedBlockCache::new()),
             table: RefCell::new(BoundedBlockCache::new()),
             table_scrolls: RefCell::new(HashMap::new()),
+            mermaid: RefCell::new(aera_mermaid::MermaidCache::new()),
+            mermaid_states: RefCell::new(HashMap::new()),
+            mermaid_theme: Arc::new(crate::blocks_ui::mermaid_theme_from_chat(
+                &ChatTheme::vesper(),
+            )),
+            mermaid_theme_fingerprint: 0,
+            pending_mermaid_retain: Cell::new(false),
             tool_headers: Rc::new(RefCell::new(BoundedBlockCache::new())),
             badge_labels: Rc::new(RefCell::new(Vec::new())),
             edited_files: RefCell::new(BoundedBlockCache::new()),

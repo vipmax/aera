@@ -305,37 +305,39 @@ fn plain_blocks_stay_aligned_with_rendered_text_blocks_across_images_and_blocks(
 ) {
     cx.update(init);
     let md = "\
----\n\
-title: test\n\
----\n\
-\n\
-# Main Title\n\
-\n\
-Intro paragraph with `inline` code.\n\
-\n\
-![first image](https://example.com/one.png)\n\
-\n\
----\n\
-\n\
-## Features\n\
-\n\
-* **Alpha**: First item\n\
-  * Nested item\n\
-* **Beta**: Second item\n\
-\n\
-> Quoted paragraph\n\
-\n\
-![second image](https://example.com/two.png)\n\
-\n\
-| Col A | Col B |\n\
-| --- | --- |\n\
-| Cell 1 | Cell 2 |\n\
-\n\
-```rust\nlet n = 1;\n```\n\
-\n\
-Footnote ref[^1].\n\
-\n\
-[^1]: Footnote body text.\n\
+---
+title: test
+---
+
+# Main Title
+
+Intro paragraph with `inline` code.
+
+![first image](https://example.com/one.png)
+
+---
+
+## Features
+
+* **Alpha**: First item
+  * Nested item
+* **Beta**: Second item
+
+> Quoted paragraph
+
+![second image](https://example.com/two.png)
+
+| Col A | Col B |
+| --- | --- |
+| Cell 1 | Cell 2 |
+
+```rust
+let n = 1;
+```
+
+Footnote ref[^1].
+
+[^1]: Footnote body text.
 ";
     let (view, cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
@@ -372,17 +374,17 @@ Footnote ref[^1].\n\
 fn double_click_triple_click_and_drag_selection_after_images(cx: &mut TestAppContext) {
     cx.update(init);
     let md = "\
-# aera\n\
-\n\
-Intro paragraph.\n\
-\n\
-![aera workspace](https://example.com/workspace.png)\n\
-\n\
-## Features\n\
-\n\
-* **Project Files**: Powered by `aera-multibuffer`.\n\
-* **Git History Graph**: Topological commit graph.\n\
-* **Integrated Terminal**: Built-in PTY terminal.\n\
+# aera
+
+Intro paragraph.
+
+![aera workspace](https://example.com/workspace.png)
+
+## Features
+
+* **Project Files**: Powered by `aera-multibuffer`.
+* **Git History Graph**: Topological commit graph.
+* **Integrated Terminal**: Built-in PTY terminal.
 ";
     let (view, cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
@@ -595,4 +597,697 @@ fn caches_code_block_highlights_across_redraws_and_invalidates_on_theme_or_conte
         let entry = cache.get(&0).expect("repopulated after content change");
         assert_eq!(entry.lang_label.as_ref(), "python");
     });
+}
+
+#[gpui::test]
+fn mermaid_diagram_renders_toggles_zooms_and_prunes_cache(cx: &mut TestAppContext) {
+    cx.update(init);
+    let md = "# Flow\n\n```mermaid 120\nflowchart LR\n  A[Start] --> B[Finish]\n```\n";
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/MERMAID.md"),
+            "MERMAID.md".to_string(),
+            None,
+            md.to_string(),
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let bounds = cx
+        .debug_bounds("md-mermaid-1")
+        .expect("mermaid diagram bounds");
+    assert!(f32::from(bounds.size.width) > 40.0);
+    assert!(f32::from(bounds.size.height) > 20.0);
+
+    let key = view.read_with(cx, |v, _| {
+        let key = aera_mermaid::MermaidDiagramKey::new(
+            "flowchart LR\n  A[Start] --> B[Finish]",
+            120,
+            v.mermaid_theme_fingerprint,
+        );
+        let entry = v
+            .mermaid_cache
+            .get(&key)
+            .expect("cached mermaid diagram entry");
+        assert!(matches!(
+            entry.status(),
+            aera_mermaid::MermaidRenderStatus::Ready { .. }
+        ));
+        key
+    });
+
+    // Trackpad pinch zooms smoothly off 1.0 and debounces crisp rerasterization.
+    cx.simulate_event(gpui::PinchEvent {
+        position: bounds.center(),
+        delta: 0.02,
+        modifiers: gpui::Modifiers::default(),
+        phase: gpui::TouchPhase::Moved,
+    });
+    cx.simulate_event(gpui::PinchEvent {
+        position: bounds.center(),
+        delta: 0.25,
+        modifiers: gpui::Modifiers::default(),
+        phase: gpui::TouchPhase::Moved,
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        let state = v.mermaid_states.get(&1).expect("state");
+        assert!(!state.showing_code);
+        assert!(
+            state.zoom > 1.25,
+            "expected trackpad pinch to zoom > 1.25, got {}",
+            state.zoom
+        );
+        let entry = v.mermaid_cache.get(&key).expect("rerasterized entry");
+        assert!(matches!(
+            entry.status(),
+            aera_mermaid::MermaidRenderStatus::Ready {
+                rasterized_scale,
+                ..
+            } if (rasterized_scale - state.zoom).abs() < 0.02
+        ));
+    });
+
+    // Toggle to Code mode -> shows syntax-highlighted source instead of diagram viewport.
+    view.update(cx, |v, cx| {
+        v.mermaid_states.entry(1).or_default().showing_code = true;
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("md-mermaid-1").is_none());
+    view.read_with(cx, |v, _| {
+        assert!(v.code_cache.borrow().contains_key(&1));
+    });
+
+    // Unclosed mermaid fence must NOT spawn merman rendering.
+    view.update(cx, |v, cx| {
+        v.set_content("```mermaid\nflowchart TD\n  A --> B".to_string(), cx);
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.mermaid_cache.is_empty());
+        assert!(v.code_cache.borrow().contains_key(&0));
+    });
+}
+
+#[gpui::test]
+fn mermaid_wide_diagram_scrolls_horizontally_and_narrow_centers(cx: &mut TestAppContext) {
+    cx.update(init);
+    let md = "\
+```mermaid
+flowchart LR
+  A[Start] --> B[End]
+```
+
+```mermaid
+flowchart LR
+  N1[Ingestion Gateway] --> N2[Tokenizer] --> N3[Parser] --> N4[Planner] --> N5[Scheduler] --> N6[Executor] --> N7[Cache] --> N8[Renderer] --> N9[Compositor] --> N10[Display]
+```
+";
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/MERMAID_SCROLL.md"),
+            "MERMAID_SCROLL.md".to_string(),
+            None,
+            md.to_string(),
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    // Block 0 is narrow, block 1 is wide.
+    let (narrow_max_x, wide_max_x, wide_off_x) = view.read_with(cx, |v, _| {
+        let narrow = &v
+            .mermaid_states
+            .get(&0)
+            .expect("narrow state")
+            .scroll_handle;
+        let wide = &v.mermaid_states.get(&1).expect("wide state").scroll_handle;
+        (
+            f32::from(narrow.max_offset().x),
+            f32::from(wide.max_offset().x),
+            f32::from(wide.offset().x),
+        )
+    });
+    assert!(
+        narrow_max_x <= 0.5,
+        "narrow diagram must fit cleanly (max_offset.x={narrow_max_x})"
+    );
+    assert!(
+        wide_max_x > 50.0,
+        "wide diagram must overflow horizontally (max_offset.x={wide_max_x})"
+    );
+    assert!(
+        wide_off_x.abs() < 1.0,
+        "wide diagram must start at left edge (offset.x={wide_off_x})"
+    );
+
+    let narrow_vp = cx.debug_bounds("md-mermaid-0").expect("narrow vp");
+    let narrow_img = cx.debug_bounds("md-mermaid-img-0").expect("narrow img");
+    let left_gap = f32::from(narrow_img.left() - narrow_vp.left());
+    let right_gap = f32::from(narrow_vp.right() - narrow_img.right());
+    assert!(
+        left_gap >= 0.0 && right_gap >= 0.0 && (left_gap - right_gap).abs() < 4.0,
+        "narrow diagram must center horizontally (left_gap={left_gap}, right_gap={right_gap})"
+    );
+
+    let wide_vp = cx.debug_bounds("md-mermaid-1").expect("wide vp");
+    let wide_img = cx.debug_bounds("md-mermaid-img-1").expect("wide img");
+    assert!(
+        wide_img.left() >= wide_vp.left(),
+        "wide diagram left edge must not clip negative: vp={wide_vp:?}, img={wide_img:?}"
+    );
+    assert!(
+        wide_img.right() > wide_vp.right(),
+        "wide diagram must extend past right viewport edge: vp={wide_vp:?}, img={wide_img:?}"
+    );
+
+    // Horizontal wheel event scrolls the wide diagram.
+    cx.simulate_event(gpui::ScrollEvent {
+        position: wide_vp.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(-80.0), px(0.0))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let wide_off_after = view.read_with(cx, |v, _| {
+        f32::from(
+            v.mermaid_states
+                .get(&1)
+                .expect("wide state")
+                .scroll_handle
+                .offset()
+                .x,
+        )
+    });
+    assert!(
+        wide_off_after < -40.0,
+        "horizontal wheel event must scroll wide diagram, got {wide_off_after}"
+    );
+}
+
+#[gpui::test]
+fn mermaid_cursor_anchored_zoom_tracks_mouse_x_and_y(cx: &mut TestAppContext) {
+    use std::fmt::Write as _;
+
+    cx.update(init);
+    let mut pad = String::new();
+    for i in 0..35 {
+        let _ = writeln!(pad, "Context line {i} for vertical scroll headroom.\n");
+    }
+    let diagram = "flowchart LR\n  A[Alpha] --> B[Beta] --> C[Gamma] --> D[Delta]\n  B --> E[Epsilon]\n  C --> F[Zeta]\n  E --> G[Eta]";
+    let md = format!("{pad}\n```mermaid\n{diagram}\n```\n\n{pad}");
+
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/MERMAID_ANCHOR.md"),
+            "MERMAID_ANCHOR.md".to_string(),
+            None,
+            md,
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let block_id = view.read_with(cx, |v, _| {
+        *v.mermaid_states.keys().next().expect("mermaid block id")
+    });
+    // Scroll outer markdown view down enough that the diagram sits comfortably in viewport.
+    view.update(cx, |v, cx| {
+        let vp_top = f32::from(v.scroll_handle.bounds().top());
+        let target_top = f32::from(
+            v.mermaid_states
+                .get(&block_id)
+                .expect("state")
+                .scroll_handle
+                .bounds()
+                .top(),
+        );
+        let shift = (target_top - vp_top - 80.0).max(0.0);
+        v.scroll_handle.set_offset(point(px(0.0), px(-shift)));
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let img_sel: &'static str = Box::leak(format!("md-mermaid-img-{block_id}").into_boxed_str());
+    let vp_sel: &'static str = Box::leak(format!("md-mermaid-{block_id}").into_boxed_str());
+
+    let (max_x_init, off_x_init) = view.read_with(cx, |v, _| {
+        let h = &v
+            .mermaid_states
+            .get(&block_id)
+            .expect("state")
+            .scroll_handle;
+        (f32::from(h.max_offset().x), f32::from(h.offset().x))
+    });
+    assert!(max_x_init <= 0.5, "diagram must fit initially");
+    assert!(off_x_init.abs() < 0.5);
+
+    // 1. Pinch zoom IN on the right-bottom side of the centered diagram.
+    let img_b0 = cx.debug_bounds(img_sel).expect("img bounds 0");
+    let right_anchor = point(img_b0.right() - px(14.0), img_b0.bottom() - px(12.0));
+    for _ in 0..4 {
+        cx.simulate_event(gpui::PinchEvent {
+            position: right_anchor,
+            delta: 0.30,
+            modifiers: gpui::Modifiers::default(),
+            phase: gpui::TouchPhase::Moved,
+        });
+    }
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let (max_x_right, off_x_right) = view.read_with(cx, |v, _| {
+        let h = &v
+            .mermaid_states
+            .get(&block_id)
+            .expect("state")
+            .scroll_handle;
+        (f32::from(h.max_offset().x), f32::from(h.offset().x))
+    });
+    assert!(max_x_right > 40.0);
+    assert!(
+        off_x_right < -25.0,
+        "zooming right side of centered diagram must scroll rightward, got {off_x_right}"
+    );
+
+    // 2. While overflowing, zoom in and back out from an interior point; BOTH X and Y under
+    // cursor must stay pinned.
+    let img_b1 = cx.debug_bounds(img_sel).expect("img bounds 1");
+    let vp_b1 = cx.debug_bounds(vp_sel).expect("vp bounds 1");
+    let interior_anchor = point(
+        vp_b1.left() + vp_b1.size.width * 0.65,
+        img_b1.top() + img_b1.size.height * 0.75,
+    );
+    let norm_x = f32::from(interior_anchor.x - img_b1.left()) / f32::from(img_b1.size.width);
+    let norm_y = f32::from(interior_anchor.y - img_b1.top()) / f32::from(img_b1.size.height);
+
+    cx.simulate_event(gpui::PinchEvent {
+        position: interior_anchor,
+        delta: 0.25,
+        modifiers: gpui::Modifiers::default(),
+        phase: gpui::TouchPhase::Moved,
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let img_b2 = cx.debug_bounds(img_sel).expect("img bounds 2");
+    let tracked_x = img_b2.left() + img_b2.size.width * norm_x;
+    let tracked_y = img_b2.top() + img_b2.size.height * norm_y;
+    assert!(
+        (f32::from(tracked_x) - f32::from(interior_anchor.x)).abs() < 2.5,
+        "cursor X point drifted on zoom in: expected {:?}, got {tracked_x:?}",
+        interior_anchor.x
+    );
+    assert!(
+        (f32::from(tracked_y) - f32::from(interior_anchor.y)).abs() < 2.5,
+        "cursor Y point drifted on zoom in: expected {:?}, got {tracked_y:?}",
+        interior_anchor.y
+    );
+
+    cx.simulate_event(gpui::PinchEvent {
+        position: interior_anchor,
+        delta: -0.20,
+        modifiers: gpui::Modifiers::default(),
+        phase: gpui::TouchPhase::Moved,
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let img_b3 = cx.debug_bounds(img_sel).expect("img bounds 3");
+    let tracked_x_out = img_b3.left() + img_b3.size.width * norm_x;
+    let tracked_y_out = img_b3.top() + img_b3.size.height * norm_y;
+    assert!(
+        (f32::from(tracked_x_out) - f32::from(interior_anchor.x)).abs() < 2.5,
+        "cursor X point drifted on zoom out: expected {:?}, got {tracked_x_out:?}",
+        interior_anchor.x
+    );
+    assert!(
+        (f32::from(tracked_y_out) - f32::from(interior_anchor.y)).abs() < 2.5,
+        "cursor Y point drifted on zoom out: expected {:?}, got {tracked_y_out:?}",
+        interior_anchor.y
+    );
+}
+
+#[test]
+fn horizontal_scroll_filter_locks_axis_and_handles_jitter_and_ended() {
+    use super::mermaid::HorizontalScrollFilter;
+
+    let make_precise = |dx: f32, dy: f32, phase| gpui::ScrollEvent {
+        position: point(px(10.0), px(10.0)),
+        delta: gpui::ScrollDelta::Pixels(point(px(dx), px(dy))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: phase,
+        source: gpui::ScrollSource::Pointer,
+    };
+
+    let mut filter = HorizontalScrollFilter::default();
+    let lh = px(20.0);
+
+    // 1. Horizontal gesture locks horizontal and swallows vertical jitter + Ended tail.
+    assert!(
+        !filter.should_stop_propagation(&make_precise(0.0, 0.0, gpui::TouchPhase::Started), lh)
+    );
+    assert!(
+        filter.should_stop_propagation(&make_precise(-60.0, -4.0, gpui::TouchPhase::Moved), lh)
+    );
+    assert!(filter.should_stop_propagation(&make_precise(0.0, -2.0, gpui::TouchPhase::Moved), lh));
+    assert!(filter.should_stop_propagation(&make_precise(0.0, 0.0, gpui::TouchPhase::Moved), lh));
+    assert!(filter.should_stop_propagation(&make_precise(0.0, -1.0, gpui::TouchPhase::Ended), lh));
+
+    // 2. Vertical gesture locks vertical and never flips to horizontal on horizontal jitter.
+    assert!(
+        !filter.should_stop_propagation(&make_precise(0.0, 0.0, gpui::TouchPhase::Started), lh)
+    );
+    assert!(
+        !filter.should_stop_propagation(&make_precise(1.0, -60.0, gpui::TouchPhase::Moved), lh)
+    );
+    assert!(!filter.should_stop_propagation(&make_precise(-2.0, 0.0, gpui::TouchPhase::Moved), lh));
+    assert!(!filter.should_stop_propagation(&make_precise(0.0, -4.0, gpui::TouchPhase::Ended), lh));
+
+    // 3. Non-precise mouse wheel uses dominant axis.
+    let horiz_lines = gpui::ScrollEvent {
+        position: point(px(10.0), px(10.0)),
+        delta: gpui::ScrollDelta::Lines(point(-3.0, -0.2)),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    };
+    assert!(filter.should_stop_propagation(&horiz_lines, lh));
+
+    let vert_lines = gpui::ScrollEvent {
+        position: point(px(10.0), px(10.0)),
+        delta: gpui::ScrollDelta::Lines(point(0.2, -3.0)),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    };
+    assert!(!filter.should_stop_propagation(&vert_lines, lh));
+}
+
+#[gpui::test]
+fn mermaid_horizontal_scroll_does_not_scroll_preview_vertically(cx: &mut TestAppContext) {
+    use std::fmt::Write as _;
+
+    cx.update(init);
+    let mut pad = String::new();
+    for i in 0..35 {
+        let _ = writeln!(pad, "Context line {i} for vertical scroll headroom.\n");
+    }
+    let md = format!(
+        "{pad}\n```mermaid\nflowchart LR\n  N1[Ingestion Gateway] --> N2[Tokenizer] --> N3[Parser] --> N4[Planner] --> N5[Scheduler] --> N6[Executor] --> N7[Cache] --> N8[Renderer] --> N9[Compositor] --> N10[Display]\n```\n\n```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n\n{pad}"
+    );
+
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/MERMAID_ISOLATED_SCROLL.md"),
+            "MERMAID_ISOLATED_SCROLL.md".to_string(),
+            None,
+            md,
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let mut block_ids: Vec<usize> =
+        view.read_with(cx, |v, _| v.mermaid_states.keys().copied().collect());
+    block_ids.sort_unstable();
+    assert_eq!(block_ids.len(), 2, "expected 2 mermaid blocks");
+    let wide_id = block_ids[0];
+    let narrow_id = block_ids[1];
+
+    // Position the wide diagram comfortably inside the viewport with vertical headroom above & below.
+    view.update(cx, |v, cx| {
+        let vp_top = f32::from(v.scroll_handle.bounds().top());
+        let wide_top = f32::from(
+            v.mermaid_states
+                .get(&wide_id)
+                .expect("wide state")
+                .scroll_handle
+                .bounds()
+                .top(),
+        );
+        let shift = (wide_top - vp_top - 80.0).max(0.0);
+        v.scroll_handle.set_offset(point(px(0.0), px(-shift)));
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let (wide_handle, narrow_handle, y_before, max_y) = view.read_with(cx, |v, _| {
+        let wide = v
+            .mermaid_states
+            .get(&wide_id)
+            .expect("wide")
+            .scroll_handle
+            .clone();
+        let narrow = v
+            .mermaid_states
+            .get(&narrow_id)
+            .expect("narrow")
+            .scroll_handle
+            .clone();
+        (
+            wide,
+            narrow,
+            f32::from(v.scroll_handle.offset().y),
+            f32::from(v.scroll_handle.max_offset().y),
+        )
+    });
+    assert!(max_y > 200.0, "expected vertical overflow, got {max_y}");
+    assert!(
+        y_before < -40.0 && (max_y + y_before) > 40.0,
+        "expected vertical scroll headroom: y_before={y_before}, max_y={max_y}"
+    );
+    assert!(
+        f32::from(wide_handle.max_offset().x) > 50.0,
+        "wide diagram must overflow horizontally"
+    );
+    assert!(
+        f32::from(narrow_handle.max_offset().x) <= 0.5,
+        "narrow diagram must fit without horizontal overflow"
+    );
+
+    let wide_sel: &'static str = Box::leak(format!("md-mermaid-{wide_id}").into_boxed_str());
+    let wide_pos = cx.debug_bounds(wide_sel).expect("wide bounds").center();
+
+    let sim_pixels = |cx: &mut gpui::VisualTestContext, pos, dx: f32, dy: f32, phase| {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: pos,
+            delta: gpui::ScrollDelta::Pixels(point(px(dx), px(dy))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: phase,
+            source: gpui::ScrollSource::Pointer,
+        });
+    };
+
+    // 1. Pure horizontal wheel scroll over wide mermaid must NOT scroll preview vertically.
+    sim_pixels(cx, wide_pos, -80.0, 0.0, gpui::TouchPhase::Moved);
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let y_after_pure_x = view.read_with(cx, |v, _| f32::from(v.scroll_handle.offset().y));
+    assert!(
+        f32::from(wide_handle.offset().x) < -40.0,
+        "wide diagram must scroll horizontally, got {:?}",
+        wide_handle.offset()
+    );
+    assert!(
+        (y_after_pure_x - y_before).abs() <= 0.01,
+        "pure horizontal scroll inside mermaid must not scroll preview vertically: before={y_before}, after={y_after_pure_x}"
+    );
+
+    // 2. Diagonal horizontal swipe with mid-swipe vertical jitter + Ended tail must NOT scroll preview vertically.
+    sim_pixels(cx, wide_pos, 0.0, 0.0, gpui::TouchPhase::Started);
+    sim_pixels(cx, wide_pos, -80.0, -6.0, gpui::TouchPhase::Moved);
+    sim_pixels(cx, wide_pos, 0.0, -2.0, gpui::TouchPhase::Moved);
+    sim_pixels(cx, wide_pos, -4.0, -1.0, gpui::TouchPhase::Ended);
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let y_after_diag = view.read_with(cx, |v, _| f32::from(v.scroll_handle.offset().y));
+    assert!(
+        (y_after_diag - y_before).abs() <= 0.01,
+        "diagonal horizontal swipe inside mermaid must not scroll preview vertically: before={y_before}, after={y_after_diag}"
+    );
+
+    // 3. Overscrolling past the horizontal edge with diagonal dy still must NOT leak to preview.
+    sim_pixels(cx, wide_pos, 0.0, 0.0, gpui::TouchPhase::Started);
+    sim_pixels(cx, wide_pos, -2000.0, -12.0, gpui::TouchPhase::Moved);
+    sim_pixels(cx, wide_pos, -200.0, -4.0, gpui::TouchPhase::Moved);
+    sim_pixels(cx, wide_pos, 0.0, -1.0, gpui::TouchPhase::Ended);
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let y_after_overscroll = view.read_with(cx, |v, _| f32::from(v.scroll_handle.offset().y));
+    let wide_x_at_edge = f32::from(wide_handle.offset().x);
+    assert!(
+        (wide_x_at_edge + f32::from(wide_handle.max_offset().x)).abs() <= 1.0,
+        "wide diagram should clamp at horizontal edge"
+    );
+    assert!(
+        (y_after_overscroll - y_before).abs() <= 0.01,
+        "horizontal overscroll inside mermaid must not scroll preview vertically: before={y_before}, after={y_after_overscroll}"
+    );
+
+    // 4. Non-precise horizontal wheel (Lines) also must NOT scroll preview vertically.
+    cx.simulate_event(gpui::ScrollEvent {
+        position: wide_pos,
+        delta: gpui::ScrollDelta::Lines(point(2.0, -0.2)),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let y_after_lines = view.read_with(cx, |v, _| f32::from(v.scroll_handle.offset().y));
+    assert!(
+        (y_after_lines - y_before).abs() <= 0.01,
+        "non-precise horizontal wheel inside mermaid must not scroll preview vertically: before={y_before}, after={y_after_lines}"
+    );
+    let wide_x_after_lines = f32::from(wide_handle.offset().x);
+
+    // 5. Vertical scroll directly over the wide mermaid diagram still scrolls the preview vertically
+    // without disturbing the diagram's horizontal scroll position.
+    sim_pixels(cx, wide_pos, 0.0, 0.0, gpui::TouchPhase::Started);
+    sim_pixels(cx, wide_pos, 1.0, -80.0, gpui::TouchPhase::Moved);
+    sim_pixels(cx, wide_pos, 0.0, 0.0, gpui::TouchPhase::Ended);
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let y_after_vert = view.read_with(cx, |v, _| f32::from(v.scroll_handle.offset().y));
+    assert!(
+        (y_after_vert - y_before).abs() > 40.0,
+        "vertical scroll over mermaid must still scroll preview: before={y_before}, after={y_after_vert}"
+    );
+    assert!(
+        (f32::from(wide_handle.offset().x) - wide_x_after_lines).abs() <= 0.01,
+        "vertical scroll over mermaid must preserve horizontal offset"
+    );
+
+    // 6. Diagonal horizontal swipe + Ended over the narrow (non-overflowing) mermaid diagram
+    // also must NOT scroll the preview vertically.
+    let narrow_sel: &'static str = Box::leak(format!("md-mermaid-{narrow_id}").into_boxed_str());
+    let narrow_pos = cx.debug_bounds(narrow_sel).expect("narrow bounds").center();
+    sim_pixels(cx, narrow_pos, 0.0, 0.0, gpui::TouchPhase::Started);
+    sim_pixels(cx, narrow_pos, -80.0, -6.0, gpui::TouchPhase::Moved);
+    sim_pixels(cx, narrow_pos, 0.0, -2.0, gpui::TouchPhase::Moved);
+    sim_pixels(cx, narrow_pos, -4.0, -1.0, gpui::TouchPhase::Ended);
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let y_after_narrow = view.read_with(cx, |v, _| f32::from(v.scroll_handle.offset().y));
+    assert!(
+        (y_after_narrow - y_after_vert).abs() <= 0.01,
+        "horizontal swipe over narrow mermaid must not scroll preview vertically: before={y_after_vert}, after={y_after_narrow}"
+    );
+}
+
+#[gpui::test]
+fn mermaid_copy_icon_button_copies_source_without_layout_shift(cx: &mut TestAppContext) {
+    cx.update(init);
+    let diagram = "flowchart LR\n  A[Alpha] --> B[Beta]";
+    let md = format!("```mermaid\n{diagram}\n```\n");
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/MERMAID_COPY_ICON.md"),
+            "MERMAID_COPY_ICON.md".to_string(),
+            None,
+            md,
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let block_id = view.read_with(cx, |v, _| {
+        *v.mermaid_states.keys().next().expect("mermaid block id")
+    });
+    let copy_sel: &'static str = Box::leak(format!("md-copy-code-{block_id}").into_boxed_str());
+    let bounds_before = cx.debug_bounds(copy_sel).expect("copy icon bounds");
+    assert!(
+        (f32::from(bounds_before.size.width) - f32::from(bounds_before.size.height)).abs() < 1.0,
+        "copy button should be a compact square icon button, got {:?}",
+        bounds_before.size
+    );
+
+    cx.simulate_click(bounds_before.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let clip = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("clipboard text after clicking copy icon");
+    assert_eq!(clip, diagram);
+
+    let bounds_after = cx
+        .debug_bounds(copy_sel)
+        .expect("copy icon bounds after click");
+    assert!(
+        (f32::from(bounds_after.size.width) - f32::from(bounds_before.size.width)).abs() < 0.1,
+        "copy icon button width must not shift when copied: before={:?}, after={:?}",
+        bounds_before.size,
+        bounds_after.size
+    );
 }

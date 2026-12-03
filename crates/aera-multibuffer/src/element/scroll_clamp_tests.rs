@@ -1,7 +1,7 @@
 use super::{
     CachedCode, CachedLine, FileDiffStatus, HeaderAction, ShapeCache, can_preview_excerpt,
-    clamp_finite_f32, clamp_finite_f64, header_button_reserved,
-    helpers::initial_lexer_state_for_row, hit_test_header_action_x,
+    clamp_finite_f32, clamp_finite_f64, header_right_layout, helpers::initial_lexer_state_for_row,
+    hit_test_header_action_x,
 };
 use crate::display::{DisplayMap, InlineQuoteBlock};
 use crate::multibuffer::{Buffer, Excerpt, MultiBuffer};
@@ -126,33 +126,59 @@ fn header_action_hit_testing_handles_markdown_and_regular_files() {
         FileDiffStatus::Unmodified
     ));
 
-    assert_eq!(header_button_reserved(true, true), 56.0);
-    assert_eq!(header_button_reserved(true, false), 30.0);
-    assert_eq!(header_button_reserved(false, true), 30.0);
-    assert_eq!(header_button_reserved(false, false), 0.0);
+    assert_eq!(header_right_layout(true, true, 0.0).total_reserved, 66.0);
+    assert_eq!(header_right_layout(true, false, 0.0).total_reserved, 40.0);
+    assert_eq!(header_right_layout(false, true, 0.0).total_reserved, 40.0);
+    assert_eq!(header_right_layout(false, false, 0.0).total_reserved, 10.0);
 
-    // Unmodified markdown has Close on right [8..30], Preview to its left [33..55]
+    // Unmodified markdown without stats has Close on right [8..30], Preview to its left [33..55]
     assert_eq!(
-        hit_test_header_action_x(18.0, true, true),
+        hit_test_header_action_x(18.0, true, true, 0.0),
         Some(HeaderAction::Close)
     );
     assert_eq!(
-        hit_test_header_action_x(44.0, true, true),
+        hit_test_header_action_x(44.0, true, true, 0.0),
         Some(HeaderAction::Preview)
     );
-    assert_eq!(hit_test_header_action_x(64.0, true, true), None);
+    assert_eq!(hit_test_header_action_x(64.0, true, true, 0.0), None);
 
-    // Modified markdown (no Close button) places Preview at right [8..30]
+    // Modified markdown without stats (no Close button) places Preview at right [8..30]
     assert_eq!(
-        hit_test_header_action_x(18.0, false, true),
+        hit_test_header_action_x(18.0, false, true, 0.0),
         Some(HeaderAction::Preview)
     );
-    assert_eq!(hit_test_header_action_x(44.0, false, true), None);
+    assert_eq!(hit_test_header_action_x(44.0, false, true, 0.0), None);
+
+    // Markdown with diff stats (e.g. "+253" width = 34px) places Preview to the LEFT of stats.
+    // No Close button: stats occupy [12..46], Preview center at 62 [51..73].
+    let stats_layout = header_right_layout(false, true, 34.0);
+    assert_eq!(stats_layout.stats_right_offset, 12.0);
+    assert_eq!(stats_layout.preview_center_right, Some(62.0));
+    assert_eq!(stats_layout.total_reserved, 84.0);
+    assert_eq!(hit_test_header_action_x(18.0, false, true, 34.0), None);
+    assert_eq!(hit_test_header_action_x(46.0, false, true, 34.0), None);
+    assert_eq!(
+        hit_test_header_action_x(62.0, false, true, 34.0),
+        Some(HeaderAction::Preview)
+    );
+    assert_eq!(hit_test_header_action_x(80.0, false, true, 34.0), None);
+
+    // With Close button + stats (width = 34px): Close [8..30], stats [36..70], Preview center 86 [75..97].
+    assert_eq!(
+        hit_test_header_action_x(18.0, true, true, 34.0),
+        Some(HeaderAction::Close)
+    );
+    assert_eq!(hit_test_header_action_x(44.0, true, true, 34.0), None);
+    assert_eq!(
+        hit_test_header_action_x(86.0, true, true, 34.0),
+        Some(HeaderAction::Preview)
+    );
+    assert_eq!(hit_test_header_action_x(102.0, true, true, 34.0), None);
 
     // Non-markdown file only exposes Close if unmodified
-    assert_eq!(hit_test_header_action_x(44.0, true, false), None);
+    assert_eq!(hit_test_header_action_x(44.0, true, false, 0.0), None);
     assert_eq!(
-        hit_test_header_action_x(18.0, true, false),
+        hit_test_header_action_x(18.0, true, false, 0.0),
         Some(HeaderAction::Close)
     );
 }

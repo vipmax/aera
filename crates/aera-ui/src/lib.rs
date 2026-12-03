@@ -399,6 +399,25 @@ impl OverlayScrollbarState {
         (false, false)
     }
 
+    fn step_with_visibility(
+        &mut self,
+        max_f: f32,
+        raw_cur: f32,
+        always_visible: bool,
+        now: Instant,
+    ) -> (bool, bool) {
+        let (step_paint, needs_timer) = self.step(max_f, raw_cur, now);
+        if always_visible {
+            let paint = max_f.is_finite() && max_f > 0.5;
+            self.hide_at = None;
+            self.hide_task = None;
+            self.pending_hide_timer = false;
+            (paint, false)
+        } else {
+            (step_paint, needs_timer)
+        }
+    }
+
     fn set_hovered(&mut self, hovered: bool, now: Instant) -> bool {
         if self.is_hovered == hovered {
             return false;
@@ -521,6 +540,7 @@ pub struct OverlayScrollbar {
     inset_edge: f32,
     inset_along: f32,
     min_thumb: f32,
+    always_visible: bool,
 }
 
 impl std::fmt::Debug for OverlayScrollbar {
@@ -545,6 +565,7 @@ impl OverlayScrollbar {
             inset_edge: 8.0,
             inset_along: 0.0,
             min_thumb: 28.0,
+            always_visible: false,
         }
     }
 
@@ -658,6 +679,12 @@ impl OverlayScrollbar {
         self
     }
 
+    /// Keeps the thumb visible whenever content overflows instead of auto-hiding.
+    pub fn always_visible(mut self, always: bool) -> Self {
+        self.always_visible = always;
+        self
+    }
+
     #[inline]
     fn is_interactive(&self) -> bool {
         match self.source.as_ref() {
@@ -746,6 +773,7 @@ impl Element for OverlayScrollbar {
         let axis = self.axis;
         let inset_along = self.inset_along;
         let min_thumb = self.min_thumb;
+        let always_visible = self.always_visible;
         let current_view = window.current_view();
 
         let (runtime_rc, should_paint, is_hovered, is_dragging) = window
@@ -761,8 +789,12 @@ impl Element for OverlayScrollbar {
                         inner.inset_along = inset_along;
                         inner.min_thumb = min_thumb;
                         inner.bounds = bounds;
-                        let (should_paint, needs_timer) =
-                            inner.auto_hide.step(max_f, raw_cur, Instant::now());
+                        let (should_paint, needs_timer) = inner.auto_hide.step_with_visibility(
+                            max_f,
+                            raw_cur,
+                            always_visible,
+                            Instant::now(),
+                        );
                         if needs_timer {
                             inner.auto_hide.hide_task = Some(window.spawn(cx, async move |cx| {
                                 cx.background_executor().timer(SCROLLBAR_HIDE_DELAY).await;
@@ -1055,6 +1087,34 @@ mod tests {
         );
         assert_eq!(
             state.step(0.0, 0.0, t0 + Duration::from_millis(930)),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn overlay_scrollbar_always_visible_paints_only_when_overflowing() {
+        let mut state = OverlayScrollbarState::default();
+        let t0 = Instant::now();
+
+        // Overflowing at offset 0 paints immediately without spawning a hide timer.
+        assert_eq!(
+            state.step_with_visibility(500.0, 0.0, true, t0),
+            (true, false)
+        );
+
+        // Scrolling keeps it painted without scheduling a timer.
+        assert_eq!(
+            state.step_with_visibility(500.0, 120.0, true, t0 + Duration::from_millis(50)),
+            (true, false)
+        );
+
+        // No overflow or non-finite max hides even when always_visible is true.
+        assert_eq!(
+            state.step_with_visibility(0.2, 0.0, true, t0),
+            (false, false)
+        );
+        assert_eq!(
+            state.step_with_visibility(f32::NAN, 0.0, true, t0),
             (false, false)
         );
     }

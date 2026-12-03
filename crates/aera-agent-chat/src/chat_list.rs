@@ -50,6 +50,13 @@ impl std::fmt::Debug for ChatListState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingItemAnchor {
+    item_ix: usize,
+    offset_in_item: Pixels,
+    viewport_y: Pixels,
+}
+
 struct StateInner {
     items: Vec<RowHeight>,
     unmeasured_count: usize,
@@ -60,6 +67,7 @@ struct StateInner {
     scroll_anchor: Option<ListOffset>,
     pending_anchor_clamp: bool,
     pending_reveal: Option<usize>,
+    pending_item_anchor: Option<PendingItemAnchor>,
     alignment: ListAlignment,
     overdraw: Pixels,
     ongoing_scroll: OngoingScroll,
@@ -103,6 +111,7 @@ impl ChatListState {
                 scroll_anchor: None,
                 pending_anchor_clamp: false,
                 pending_reveal: None,
+                pending_item_anchor: None,
                 alignment,
                 overdraw,
                 ongoing_scroll: OngoingScroll::default(),
@@ -146,6 +155,7 @@ impl ChatListState {
             s.scroll_anchor = None;
             s.pending_anchor_clamp = false;
             s.pending_reveal = None;
+            s.pending_item_anchor = None;
         }
     }
 
@@ -181,6 +191,7 @@ impl ChatListState {
             s.scroll_anchor = None;
             s.pending_anchor_clamp = false;
             s.pending_reveal = None;
+            s.pending_item_anchor = None;
             return true;
         }
         if s.alignment == ListAlignment::Bottom
@@ -202,10 +213,35 @@ impl ChatListState {
             s.scroll_anchor = None;
             s.pending_anchor_clamp = false;
             s.pending_reveal = None;
+            s.pending_item_anchor = None;
             s.ongoing_scroll = OngoingScroll::default();
             s.items.len()
         };
         self.splice(0..old_count, element_count);
+    }
+
+    pub(crate) fn set_pending_item_anchor(
+        &self,
+        item_ix: usize,
+        offset_in_item: Pixels,
+        viewport_y: Pixels,
+    ) {
+        let mut s = self.0.borrow_mut();
+        if item_ix < s.items.len() {
+            s.pending_item_anchor = Some(PendingItemAnchor {
+                item_ix,
+                offset_in_item,
+                viewport_y,
+            });
+        }
+    }
+
+    pub(crate) fn pending_item_anchor(&self, item_ix: usize) -> Option<(Pixels, Pixels)> {
+        self.0
+            .borrow()
+            .pending_item_anchor
+            .filter(|anchor| anchor.item_ix == item_ix)
+            .map(|anchor| (anchor.offset_in_item, anchor.viewport_y))
     }
 
     pub fn remeasure_items(&self, range: Range<usize>) {
@@ -235,6 +271,7 @@ impl ChatListState {
 
     pub fn splice(&self, old_range: Range<usize>, count: usize) {
         let mut s = self.0.borrow_mut();
+        s.pending_item_anchor = None;
         let start = old_range.start.min(s.items.len());
         let end = old_range.end.min(s.items.len());
         let removed_unmeasured = s.items[start..end].iter().filter(|r| !r.measured).count();
@@ -283,6 +320,7 @@ impl ChatListState {
         }
         let mut s = self.0.borrow_mut();
         s.pending_reveal = None;
+        s.pending_item_anchor = None;
         if s.last_bounds.is_some() {
             let cur_y = if s.scroll_anchor.is_none() && s.alignment == ListAlignment::Bottom {
                 s.max_scroll_offset()
@@ -331,6 +369,7 @@ impl ChatListState {
         let mut s = self.0.borrow_mut();
         if s.last_bounds.is_some() {
             s.pending_reveal = None;
+            s.pending_item_anchor = None;
             s.scroll_to_y(-pt.y);
         }
     }
@@ -434,6 +473,7 @@ impl StateInner {
 
     fn set_anchor(&mut self, pos: Option<ListOffset>) {
         self.pending_reveal = None;
+        self.pending_item_anchor = None;
         self.pending_anchor_clamp = false;
         self.scroll_anchor = pos;
     }
@@ -462,6 +502,7 @@ impl StateInner {
         }
         self.scroll_anchor = Some(top);
         self.pending_anchor_clamp = false;
+        self.pending_item_anchor = None;
         if set_pending {
             self.pending_reveal = Some(ix);
         }
@@ -495,6 +536,7 @@ impl StateInner {
             return;
         }
         self.pending_reveal = None;
+        self.pending_item_anchor = None;
         let cur_y = self.height_before(scroll_top.item_ix) + scroll_top.offset_in_item;
         self.scroll_to_y(cur_y - delta.y);
 
@@ -671,6 +713,22 @@ impl Element for ChatList {
         }
         s.last_bounds = Some(bounds);
         self.state.1.set(bounds);
+
+        if let Some(anchor) = s.pending_item_anchor.take()
+            && anchor.item_ix < s.items.len()
+            && bounds.size.height > px(1.)
+        {
+            s.measure_height(
+                anchor.item_ix,
+                bounds.size.width,
+                &mut self.render_item,
+                window,
+                cx,
+            );
+            let target_y =
+                s.height_before(anchor.item_ix) + anchor.offset_in_item - anchor.viewport_y;
+            s.scroll_to_y(target_y);
+        }
 
         let reveal_ix = s.pending_reveal.take();
         if let Some(ix) = reveal_ix

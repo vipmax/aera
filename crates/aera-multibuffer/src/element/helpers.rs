@@ -1,11 +1,10 @@
 use super::{
-    App, Bounds, CLOSE_BTN_CENTER_RIGHT, CLOSE_BTN_HIT_LEFT, CODE_FONT, CODE_LEFT_PADDING,
-    CachedLine, DiffLineKind, DisplayMap, DisplayPoint, ExpandDirection, FileDiffStatus,
-    GUTTER_WIDTH, HEADER_HEIGHT, HeaderAction, HeaderStats, HeaderTitle, MultiBufferTheme,
-    PREVIEW_BTN_CENTER_RIGHT_WITH_CLOSE, PaintFileIconFn, PathBuilder, Pixels, Point,
-    ResolvedDisplayLine, ShapeCache, ShapedLine, SharedString, SyntaxHighlighter, TextAlign,
+    App, Bounds, CLOSE_BTN_HIT_LEFT, CODE_FONT, CODE_LEFT_PADDING, CachedLine, DiffLineKind,
+    DisplayMap, DisplayPoint, ExpandDirection, FileDiffStatus, GUTTER_WIDTH, HEADER_HEIGHT,
+    HeaderAction, HeaderStats, HeaderTitle, MultiBufferTheme, PaintFileIconFn, PathBuilder, Pixels,
+    Point, ResolvedDisplayLine, ShapeCache, ShapedLine, SharedString, SyntaxHighlighter, TextAlign,
     TextRun, TokenType, Window, can_preview_excerpt, clamp_char_boundary, fill, font,
-    header_button_reserved, hit_test_header_action_x, paint_chevron, point, prev_char_boundary, px,
+    header_right_layout, hit_test_header_action_x, paint_chevron, point, prev_char_boundary, px,
     size,
 };
 
@@ -203,11 +202,9 @@ pub(super) fn paint_header_contents(
 
     let title_x = origin_x + title_offset_x;
     let name_width = title.shaped.x_for_index(title.name_len);
-    let action_reserved = px(header_button_reserved(can_close, can_preview));
-    let right_reserved = match stats {
-        Some(s) => px(6.0) + s.shaped.width + px(10.0) + action_reserved,
-        None => px(10.0) + action_reserved,
-    };
+    let stats_w = stats.map_or(0.0, |s| f32::from(s.shaped.width));
+    let layout = header_right_layout(can_close, can_preview, stats_w);
+    let right_reserved = px(layout.total_reserved);
     let max_title_w = (width - title_offset_x - right_reserved).max(px(0.0));
 
     let mut faded_title_color = title.color;
@@ -353,10 +350,9 @@ pub(super) fn paint_header_contents(
     }
 
     if let Some(stats_entry) = stats {
-        let min_stats_x = title_x + name_width + px(8.0);
-        let right_x = (origin_x + width - px(10.0) - action_reserved - stats_entry.shaped.width)
-            .max(min_stats_x);
-        if right_x < origin_x + width - action_reserved {
+        let min_stats_x = title_x + name_width + px(if can_preview { 34.0 } else { 8.0 });
+        let right_x = origin_x + width - px(layout.stats_right_offset) - stats_entry.shaped.width;
+        if right_x >= min_stats_x {
             if text_alpha >= 0.999 {
                 let _ = stats_entry.shaped.paint(
                     point(right_x, origin_y),
@@ -386,12 +382,9 @@ pub(super) fn paint_header_contents(
         }
     }
 
-    if can_preview && width > title_offset_x + action_reserved {
-        let center_right = if can_close {
-            PREVIEW_BTN_CENTER_RIGHT_WITH_CLOSE
-        } else {
-            CLOSE_BTN_CENTER_RIGHT
-        };
+    if let Some(center_right) = layout.preview_center_right
+        && width > title_offset_x + px(center_right + 12.0)
+    {
         let center = point(origin_x + width - px(center_right), origin_y + line_h * 0.5);
         if is_preview_hovered {
             let mut hover_bg: gpui::Hsla = theme.fg_muted.into();
@@ -413,11 +406,10 @@ pub(super) fn paint_header_contents(
         paint_preview_icon(center, icon_color, window);
     }
 
-    if can_close && width > title_offset_x + px(CLOSE_BTN_HIT_LEFT) {
-        let center = point(
-            origin_x + width - px(CLOSE_BTN_CENTER_RIGHT),
-            origin_y + line_h * 0.5,
-        );
+    if let Some(center_right) = layout.close_center_right
+        && width > title_offset_x + px(CLOSE_BTN_HIT_LEFT)
+    {
+        let center = point(origin_x + width - px(center_right), origin_y + line_h * 0.5);
         if is_close_hovered {
             let mut hover_bg: gpui::Hsla = theme.fg_muted.into();
             hover_bg.a = 0.16 * text_alpha;
@@ -512,19 +504,39 @@ pub(super) fn sticky_header_state(
         return None;
     }
 
-    let mut sticky_offset_y: f32 = 0.0;
-    for next_loc in &display_map.excerpt_locations[(first_loc_idx + 1)..] {
-        if next_loc.has_header {
-            let next_header_top =
-                (display_map.y_for_line(next_loc.display_range.start, line_height, HEADER_HEIGHT)
-                    - current_scroll) as f32;
-            if next_header_top < HEADER_HEIGHT {
-                sticky_offset_y = next_header_top - HEADER_HEIGHT;
-            }
-            break;
+    let mut sticky_offset_y = 0.0_f32;
+    if let Some(next_loc) = display_map.excerpt_locations.get(header_loc_idx + 1)
+        && next_loc.has_header
+    {
+        let next_header_top =
+            display_map.y_for_line(next_loc.display_range.start, line_height, HEADER_HEIGHT)
+                - current_scroll;
+        if next_header_top < f64::from(HEADER_HEIGHT) {
+            sticky_offset_y = next_header_top as f32 - HEADER_HEIGHT;
         }
     }
     Some((header_loc.excerpt_index, sticky_offset_y))
+}
+
+#[inline]
+pub(super) fn sticky_stats_width(cache: &ShapeCache, excerpt_idx: usize, version: u64) -> f32 {
+    cache
+        .sticky_cache
+        .as_ref()
+        .filter(|s| s.version == version && s.excerpt_idx == excerpt_idx)
+        .and_then(|s| s.stats.as_ref())
+        .map_or(0.0, |st| f32::from(st.shaped.width))
+}
+
+#[inline]
+pub(super) fn header_stats_width(cache: &ShapeCache, line_idx: usize, version: u64) -> f32 {
+    match cache.get(line_idx, version) {
+        Some(CachedLine::Header(header)) => header
+            .stats
+            .as_ref()
+            .map_or(0.0, |st| f32::from(st.shaped.width)),
+        _ => 0.0,
+    }
 }
 
 pub(super) fn hit_test_header_action_button(
@@ -533,9 +545,11 @@ pub(super) fn hit_test_header_action_button(
     current_scroll: f64,
     line_height: f32,
     display_map: &DisplayMap,
+    cache: &ShapeCache,
 ) -> Option<(HeaderAction, SharedString)> {
     let rel_right = f32::from((bounds.origin.x + bounds.size.width) - pos.x);
     let rel_y = f32::from(pos.y - bounds.origin.y);
+    let version = display_map.multi_buffer.version;
     if let Some((target_excerpt, sticky_offset_y)) =
         sticky_header_state(display_map, current_scroll, line_height)
         && rel_y >= sticky_offset_y
@@ -544,7 +558,8 @@ pub(super) fn hit_test_header_action_button(
         let excerpt = &display_map.multi_buffer.excerpts[target_excerpt];
         let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
         let can_preview = can_preview_excerpt(&excerpt.file_path, excerpt.file_status);
-        return hit_test_header_action_x(rel_right, can_close, can_preview)
+        let stats_w = sticky_stats_width(cache, target_excerpt, version);
+        return hit_test_header_action_x(rel_right, can_close, can_preview, stats_w)
             .map(|act| (act, SharedString::from(excerpt.file_path.to_string())));
     }
 
@@ -562,7 +577,8 @@ pub(super) fn hit_test_header_action_button(
             let excerpt = &display_map.multi_buffer.excerpts[loc.excerpt_index];
             let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
             let can_preview = can_preview_excerpt(&excerpt.file_path, excerpt.file_status);
-            return hit_test_header_action_x(rel_right, can_close, can_preview)
+            let stats_w = header_stats_width(cache, line_idx, version);
+            return hit_test_header_action_x(rel_right, can_close, can_preview, stats_w)
                 .map(|act| (act, SharedString::from(excerpt.file_path.to_string())));
         }
     }

@@ -148,7 +148,9 @@ pub enum MdBlock {
     },
     CodeBlock {
         language: String,
+        info: String,
         code: String,
+        fence_closed: bool,
         source_range: Range<usize>,
     },
     Table {
@@ -315,7 +317,9 @@ enum Container {
     },
     CodeBlock {
         language: String,
+        info: String,
         code: String,
+        is_fenced: bool,
         start: usize,
     },
     Table {
@@ -356,6 +360,43 @@ const PARSE_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_GFM)
     .union(Options::ENABLE_SUPERSCRIPT)
     .union(Options::ENABLE_SUBSCRIPT);
+
+fn strip_container_prefixes(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            line = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn is_fenced_code_block_closed(raw: &str) -> bool {
+    let first_line = raw.lines().next().unwrap_or("").trim_start();
+    let Some(fence_ch) = first_line
+        .bytes()
+        .next()
+        .filter(|&b| b == b'`' || b == b'~')
+    else {
+        return false;
+    };
+    let open_len = first_line.bytes().take_while(|&b| b == fence_ch).count();
+    if open_len < 3 {
+        return false;
+    }
+    let Some(nl_pos) = raw.find('\n') else {
+        return false;
+    };
+    let tail = &raw[nl_pos + 1..];
+    let trimmed_end = tail.trim_end_matches(['\r', '\n']);
+    let last_line = match trimmed_end.rsplit_once('\n') {
+        Some((_, last)) => last,
+        None => trimmed_end,
+    };
+    let candidate = strip_container_prefixes(last_line).trim_end();
+    candidate.len() >= open_len && candidate.bytes().all(|b| b == fence_ch)
+}
 
 fn heading_level_num(level: HeadingLevel) -> u8 {
     match level {
@@ -470,16 +511,18 @@ fn allocate_slug(
     slug
 }
 
-struct ParseState {
+struct ParseState<'a> {
+    src: &'a str,
     stack: Vec<Container>,
     footnotes: Vec<MdBlock>,
     slug_counts: HashMap<String, usize>,
     heading_slugs: HashSet<String>,
 }
 
-impl ParseState {
-    fn new() -> Self {
+impl<'a> ParseState<'a> {
+    fn new(src: &'a str) -> Self {
         Self {
+            src,
             stack: vec![Container::Document { blocks: Vec::new() }],
             footnotes: Vec::new(),
             slug_counts: HashMap::new(),
@@ -602,15 +645,23 @@ impl ParseState {
             }
             Tag::CodeBlock(kind) => {
                 self.flush_list_item_inline(range.start);
-                let language = match kind {
-                    CodeBlockKind::Indented => String::new(),
-                    CodeBlockKind::Fenced(info) => {
-                        info.split_whitespace().next().unwrap_or("").to_string()
+                let (language, info, is_fenced) = match kind {
+                    CodeBlockKind::Indented => (String::new(), String::new(), false),
+                    CodeBlockKind::Fenced(raw_info) => {
+                        let info_trimmed = raw_info.trim();
+                        let lang = info_trimmed
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        (lang, info_trimmed.to_string(), true)
                     }
                 };
                 self.stack.push(Container::CodeBlock {
                     language,
+                    info,
                     code: String::new(),
+                    is_fenced,
                     start: range.start,
                 });
             }
@@ -794,16 +845,27 @@ impl ParseState {
             TagEnd::CodeBlock => {
                 if let Some(Container::CodeBlock {
                     language,
+                    info,
                     mut code,
+                    is_fenced,
                     start,
                 }) = self.stack.pop()
                 {
                     while code.ends_with('\n') || code.ends_with('\r') {
                         code.pop();
                     }
+                    let fence_closed = if is_fenced {
+                        self.src
+                            .get(start..range.end)
+                            .is_some_and(is_fenced_code_block_closed)
+                    } else {
+                        true
+                    };
                     self.push_block(MdBlock::CodeBlock {
                         language,
+                        info,
                         code,
+                        fence_closed,
                         source_range: start..range.end,
                     });
                 }
@@ -1001,7 +1063,7 @@ impl ParseState {
 
 /// Parses CommonMark/GFM source into blocks ready for GPUI preview rendering.
 pub fn parse_markdown(src: &str) -> ParsedDocument {
-    let mut state = ParseState::new();
+    let mut state = ParseState::new(src);
     for (event, range) in Parser::new_ext(src, PARSE_OPTIONS).into_offset_iter() {
         state.handle_event(event, range);
     }
@@ -1085,11 +1147,61 @@ mod tests {
             }
         ));
         match &doc.blocks[1] {
-            MdBlock::CodeBlock { language, code, .. } => {
+            MdBlock::CodeBlock {
+                language,
+                info,
+                code,
+                fence_closed,
+                ..
+            } => {
                 assert_eq!(language, "rust");
+                assert_eq!(info, "rust");
                 assert_eq!(code, "fn main() {}");
+                assert!(*fence_closed);
             }
             other => panic!("expected code block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_mermaid_fence_info_and_closed_state() {
+        let closed = parse_markdown("```mermaid 150\ngraph TD\n  A-->B\n```\n");
+        match &closed.blocks[0] {
+            MdBlock::CodeBlock {
+                language,
+                info,
+                fence_closed,
+                ..
+            } => {
+                assert_eq!(language, "mermaid");
+                assert_eq!(info, "mermaid 150");
+                assert!(*fence_closed);
+            }
+            other => panic!("expected code block, got {other:?}"),
+        }
+
+        let unclosed = parse_markdown("```mermaid\ngraph TD\n  A-->B");
+        match &unclosed.blocks[0] {
+            MdBlock::CodeBlock {
+                language,
+                info,
+                fence_closed,
+                ..
+            } => {
+                assert_eq!(language, "mermaid");
+                assert_eq!(info, "mermaid");
+                assert!(!*fence_closed);
+            }
+            other => panic!("expected code block, got {other:?}"),
+        }
+
+        let quoted = parse_markdown("> ```mermaid\n> graph TD\n>   A-->B\n> ```\n");
+        match &quoted.blocks[0] {
+            MdBlock::BlockQuote { blocks, .. } => match &blocks[0] {
+                MdBlock::CodeBlock { fence_closed, .. } => assert!(*fence_closed),
+                other => panic!("expected code block, got {other:?}"),
+            },
+            other => panic!("expected blockquote, got {other:?}"),
         }
     }
 

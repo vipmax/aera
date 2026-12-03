@@ -1203,6 +1203,7 @@ fn make_text_block_with_id(
     match block.kind {
         ParsedBlockKind::Code => {
             ChatBlockItem::code(id, turn_id, role, block.code_lang, block.raw_text)
+                .with_fence_closed(block.fence_closed)
         }
         ParsedBlockKind::Heading => ChatBlockItem::text(
             id,
@@ -1251,7 +1252,9 @@ fn make_text_block_with_id(
 fn item_matches_parsed_block(existing: &ChatBlockItem, block: &ParsedBlock) -> bool {
     match (&existing.payload, &block.kind) {
         (BlockPayload::Code(code), ParsedBlockKind::Code) => {
-            code.lang.as_ref() == block.code_lang && code.code == block.raw_text
+            code.lang.as_ref() == block.code_lang
+                && code.code == block.raw_text
+                && code.fence_closed == block.fence_closed
         }
         (
             BlockPayload::Text {

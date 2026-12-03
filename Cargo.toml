@@ -23,9 +23,13 @@ flate2 = "1"
 sha2 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+anyhow = "1"
+quick-xml = "0.41"
+merman = { version = "=0.9.3", default-features = false }
 aera-agent-chat = { path = "crates/aera-agent-chat" }
 aera-file-icons = { path = "crates/aera-file-icons" }
 aera-markdown-preview = { path = "crates/aera-markdown-preview" }
+aera-mermaid = { path = "crates/aera-mermaid" }
 aera-multibuffer = { path = "crates/aera-multibuffer" }
 aera-syntax = { path = "crates/aera-syntax" }
 aera-terminal = { path = "crates/aera-terminal" }
@@ -80,6 +84,7 @@ sha2 = { workspace = true }
 aera-agent-chat = { workspace = true }
 aera-file-icons = { workspace = true }
 aera-markdown-preview = { workspace = true }
+aera-mermaid = { workspace = true }
 aera-multibuffer = { workspace = true }
 aera-syntax = { workspace = true }
 aera-terminal = { workspace = true }
@@ -87,7 +92,7 @@ aera-text = { workspace = true }
 aera-ui = { workspace = true }
 notify = "8"
 async-channel = { workspace = true }
-anyhow = "1"
+anyhow = { workspace = true }
 futures = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true }

@@ -205,6 +205,9 @@ impl ChatView {
                         self.render_cache.tool_multibuffers.borrow_mut().clear();
                         self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
                         self.render_cache.table_scrolls.borrow_mut().clear();
+                        self.render_cache.mermaid.borrow_mut().clear(cx);
+                        self.render_cache.mermaid_states.borrow_mut().clear();
+                        self.render_cache.pending_mermaid_retain.set(false);
                         self.render_cache.pressed_tool_row.set(None);
                         self.overlays.inline_image_zooms.clear();
                         self.overlays.zoom_pill.clear();
@@ -472,6 +475,8 @@ impl ChatView {
         self.render_cache.tool_multibuffers.borrow_mut().clear();
         self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
         self.render_cache.table_scrolls.borrow_mut().clear();
+        self.render_cache.mermaid_states.borrow_mut().clear();
+        self.render_cache.pending_mermaid_retain.set(false);
         self.render_cache.tool_headers.borrow_mut().clear();
         self.render_cache.edited_files.borrow_mut().clear();
         self.render_cache.pressed_tool_row.set(None);

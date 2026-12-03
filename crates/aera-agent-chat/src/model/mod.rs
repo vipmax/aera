@@ -200,11 +200,17 @@ impl ToolDiff {
     }
 }
 
+const fn default_fence_closed() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeBlock {
     pub code: String,
     #[serde(default, skip_serializing_if = "str::is_empty")]
     pub lang: Box<str>,
+    #[serde(default = "default_fence_closed")]
+    pub fence_closed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +352,7 @@ impl ChatBlockItem {
             BlockPayload::Code(Box::new(CodeBlock {
                 code: code.into().into_string(),
                 lang: lang.into(),
+                fence_closed: true,
             })),
         )
     }
@@ -429,6 +436,14 @@ impl ChatBlockItem {
     #[must_use]
     pub const fn with_expanded(mut self, expanded: bool) -> Self {
         self.expanded = expanded;
+        self
+    }
+
+    #[must_use]
+    pub fn with_fence_closed(mut self, closed: bool) -> Self {
+        if let BlockPayload::Code(code) = &mut self.payload {
+            code.fence_closed = closed;
+        }
         self
     }
 
@@ -1095,6 +1110,7 @@ impl ChatSessionModel {
         match block.kind {
             ParsedBlockKind::Code => {
                 ChatBlockItem::code(id, turn_id, role, block.code_lang, block.raw_text)
+                    .with_fence_closed(block.fence_closed)
             }
             ParsedBlockKind::Heading => ChatBlockItem::text(
                 id,

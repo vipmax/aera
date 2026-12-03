@@ -138,10 +138,12 @@ struct CachedCodeRender {
 
 mod compact_tool_row;
 mod composer;
+mod mermaid;
 #[cfg(test)]
 mod tests;
 mod tools;
 
+pub(crate) use mermaid::{MermaidBlockViewState, mermaid_theme_from_chat};
 pub use tools::build_review_display_map;
 
 impl ChatView {
@@ -860,6 +862,27 @@ impl ChatView {
         resolved_sel: Option<ResolvedSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let code_blk = item.as_code();
+        let streaming_mermaid_badge = code_blk.and_then(|cb| {
+            if cb.fence_closed {
+                None
+            } else {
+                aera_mermaid::parse_mermaid_info(&cb.lang).map(|_| {
+                    if self.model.is_streaming {
+                        "Streaming…"
+                    } else {
+                        "Incomplete"
+                    }
+                })
+            }
+        });
+        if let Some(cb) = code_blk
+            && cb.fence_closed
+            && let Some(scale_pct) = mermaid::is_mermaid_code_block(cb)
+        {
+            return self.render_mermaid_block(idx, item, cb, scale_pct, resolved_sel, cx);
+        }
+
         let t = &self.theme;
         let accent = t.accent;
         let hover_bg = t.hover;
@@ -900,7 +923,25 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().text_color(t.dim).child(lang))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().text_xs().text_color(t.dim).child(lang))
+                            .when_some(streaming_mermaid_badge, |el, badge| {
+                                el.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(t.control)
+                                        .text_xs()
+                                        .text_color(t.muted)
+                                        .child(badge),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .id(("copy-code", item.id))
