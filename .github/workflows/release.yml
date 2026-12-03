@@ -69,7 +69,7 @@ jobs:
       - name: Generate SHA256 checksums
         working-directory: dist
         run: |
-          shasum -a 256 Aera-*.dmg > SHA256SUMS.txt
+          shasum -a 256 Aera-*.dmg Aera-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -80,8 +80,8 @@ jobs:
           generate_release_notes: true
           body: |
             ### macOS Installation
-            - **Apple Silicon (M1–M4)**: `Aera-${{ steps.meta.outputs.version }}-macos-arm64.dmg`
-            - **Intel (`x86_64`)**: `Aera-${{ steps.meta.outputs.version }}-macos-x86_64.dmg`
+            - **Apple Silicon (M1–M4)**: `Aera-${{ steps.meta.outputs.version }}-macos-arm64.dmg` (or `Aera-${{ steps.meta.outputs.version }}-macos-arm64.tar.gz`)
+            - **Intel (`x86_64`)**: `Aera-${{ steps.meta.outputs.version }}-macos-x86_64.dmg` (or `Aera-${{ steps.meta.outputs.version }}-macos-x86_64.tar.gz`)
 
             > **Note (Ad-hoc signed build):** This release is not notarized with an Apple Developer ID yet. If macOS Gatekeeper blocks the first launch, drag `Aera.app` to `/Applications` and run:
             > ```sh
@@ -89,4 +89,5 @@ jobs:
             > ```
           files: |
             dist/Aera-*.dmg
+            dist/Aera-*.tar.gz
             dist/SHA256SUMS.txt

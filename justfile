@@ -74,7 +74,7 @@ build profile="release" target="":
     fi
     cargo build --profile "{{profile}}" "${target_flag[@]}"
 
-# Build and package Aera.app and a .dmg installer into dist/.
+# Build and package Aera.app, a .dmg installer, and a .tar.gz archive into dist/.
 package profile="dist" sign="-" target="":
     #!/usr/bin/env zsh
     set -euo pipefail
@@ -165,6 +165,10 @@ package profile="dist" sign="-" target="":
         codesign --force --deep --options runtime --timestamp --sign "{{sign}}" "$app_dir"
     fi
 
+    tar_path="dist/Aera-${version}-macos-${arch}.tar.gz"
+    rm -f "$tar_path"
+    COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "$tar_path" -C dist Aera.app
+
     dmg_path="dist/Aera-${version}-macos-${arch}.dmg"
     dmg_stage="tmp/dmg-stage-${arch}"
     rm -rf "$dmg_stage" "$dmg_path"
@@ -175,6 +179,7 @@ package profile="dist" sign="-" target="":
     rm -rf "$dmg_stage"
 
     printf 'App: %s\n' "$app_dir"
+    printf 'TAR: %s\n' "$tar_path"
     printf 'DMG: %s\n' "$dmg_path"
 
 # Attach Instruments (xctrace) to a running aera process and record a trace.
