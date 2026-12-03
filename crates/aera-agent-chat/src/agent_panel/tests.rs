@@ -1007,7 +1007,7 @@ fn inline_image_clone_shares_arc_bytes_and_has_sendable_content_matches_parts(
     let img = InlineImage {
         id: 7,
         bytes: Arc::clone(&raw),
-        mime_type: "image/png".to_string(),
+        mime_type: "image/png".into(),
         width: 2,
         height: 2,
         gpui_image: Arc::new(gpui::Image::from_bytes(

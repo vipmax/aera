@@ -23,8 +23,9 @@ impl ChatView {
         }
     }
 
-    pub(super) fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         let was_open = self.search.open;
+        self.overlays.selection_menu = None;
         self.search.open = true;
         let mut query_replaced = false;
         if let Some(sel) = self.selection_state.selection {
@@ -317,6 +318,7 @@ impl ChatView {
             .bg(t.surface)
             .shadow_md()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .capture_action(cx.listener(|this, _: &ClearSelection, window, cx| {
                 this.close_find(window, cx);
                 cx.stop_propagation();

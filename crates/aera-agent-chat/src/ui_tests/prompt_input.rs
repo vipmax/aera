@@ -1,0 +1,1602 @@
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use aera_ui::{SubmitPrompt, TextInput};
+use gpui::{
+    AppContext as _, ClipboardEntry, ClipboardItem, EntityInputHandler as _, ExternalPaths,
+    FileDropEvent, Focusable as _, Image, ImageFormat, Modifiers, MouseButton, PinchEvent, Render,
+    ScrollDelta, ScrollEvent, ScrollSource, Styled as _, TestAppContext, TouchPhase,
+    VisualTestContext, div, point, prelude::ParentElement as _, px, size,
+};
+
+use crate::chat_view::{ChatView, bind_chat_keys};
+use crate::inline_image::{
+    INLINE_IMAGE_MARKER, INLINE_IMAGE_MAX_DIM, clear_recorded_image_bounds,
+    take_recorded_image_bounds,
+};
+use crate::text_input::{self, PromptInput, PromptPart};
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_test_jpeg(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(width, height, image::Rgb([180, 90, 40]));
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)
+        .expect("encode test jpeg");
+    out
+}
+
+fn make_test_png(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba([45, 130, 210, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode test png");
+    png_bytes
+}
+
+fn setup_focused_chat_input(
+    cx: &mut TestAppContext,
+) -> (
+    gpui::Entity<ChatView>,
+    gpui::Entity<PromptInput>,
+    &mut VisualTestContext,
+) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+    let (view, cx) = cx.add_window_view(ChatView::new);
+    let input = cx.update(|window, cx| {
+        let input = view.read(cx).input_state.clone();
+        window.focus(&input.focus_handle(cx), cx);
+        window.draw(cx).clear(cx);
+        input
+    });
+    (view, input, cx)
+}
+
+#[gpui::test]
+fn test_prompt_input_keyboard_editing_word_ops_and_unicode_emoji(cx: &mut TestAppContext) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("hello привет 😀 world", cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // End -> cursor at end, Alt+Left skips "world", then Alt+Left skips emoji 😀.
+    cx.simulate_keystrokes("end");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.core.cursor_offset(), inp.value().len());
+    });
+
+    cx.simulate_keystrokes("alt-left");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(&inp.value()[inp.core.cursor_offset()..], "world");
+    });
+
+    cx.simulate_keystrokes("alt-left");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(&inp.value()[inp.core.cursor_offset()..], "😀 world");
+    });
+
+    // Alt+Shift+Right selects emoji.
+    cx.simulate_keystrokes("alt-shift-right");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(&inp.value()[inp.core.selected_range.clone()], "😀");
+    });
+
+    // Collapse left, move to end of "привет", Alt+Backspace deletes "привет".
+    cx.simulate_keystrokes("left left");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(&inp.value()[..inp.core.cursor_offset()], "hello привет");
+    });
+
+    cx.simulate_keystrokes("alt-backspace");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), "hello  😀 world");
+    });
+
+    // Home, Alt+Delete deletes "hello", Cmd+A + Backspace clears buffer cleanly.
+    cx.simulate_keystrokes("home alt-delete");
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).value(), "  😀 world");
+    });
+
+    cx.simulate_keystrokes("cmd-a backspace");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), "");
+        assert_eq!(inp.core.selected_range, 0..0);
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_newline_submit_and_empty_guard(cx: &mut TestAppContext) {
+    let (view, input, cx) = setup_focused_chat_input(cx);
+    let initial_len = cx.update(|_, cx| view.read(cx).model.items.len());
+
+    // Whitespace-only input must not be considered sendable and Enter must not submit.
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("   \t  ", cx);
+        });
+        assert!(!input.read(cx).has_sendable_content());
+    });
+    cx.simulate_keystrokes("shift-enter");
+    cx.update(|_, cx| {
+        assert!(!input.read(cx).has_sendable_content());
+        assert_eq!(input.read(cx).value(), "   \t  \n");
+    });
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).model.items.len(),
+            initial_len,
+            "whitespace-only input must not submit a chat turn"
+        );
+    });
+
+    // Clear, type real multiline message using Shift+Enter & Alt+Enter, then submit via Enter.
+    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("f i r s t shift-enter s e c o n d alt-enter t h i r d");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), "first\nsecond\nthird");
+        assert!(inp.has_sendable_content());
+    });
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), "", "input must clear after submit");
+        assert!(inp.images().is_empty());
+        assert!(
+            view.read(cx).model.items.len() > initial_len,
+            "submitting non-empty prompt must append chat item"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_clipboard_copy_cut_paste_crlf_and_marker_sanitization(
+    cx: &mut TestAppContext,
+) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let png_bytes = make_test_png(120, 90);
+
+    // Paste CRLF + lone CR + stray U+FFFC text while an image is attached.
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::Png, window, cx);
+            inp.core.move_to(0);
+        });
+        cx.write_to_clipboard(ClipboardItem::new_string(format!(
+            "one\r\ntwo{INLINE_IMAGE_MARKER}three\rfour"
+        )));
+    });
+
+    cx.simulate_keystrokes("cmd-v");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.images().len(), 1, "real image must remain intact");
+        assert_eq!(
+            inp.value(),
+            format!("one\ntwothree\nfour{INLINE_IMAGE_MARKER}"),
+            "pasted CRLF/CR must normalize to LF and stray U+FFFC must be stripped"
+        );
+        let parts = inp.parts();
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(&parts[0], PromptPart::Text(t) if t == "one\ntwothree\nfour"));
+        assert!(matches!(&parts[1], PromptPart::Image(_)));
+    });
+
+    // Direct insert_text_at_cursor must also strip stray U+FFFC in text.
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| {
+            inp.insert_text_at_cursor(&format!("!{INLINE_IMAGE_MARKER}?"), cx);
+            assert_eq!(
+                inp.value(),
+                format!("one\ntwothree\nfour!?{INLINE_IMAGE_MARKER}")
+            );
+            assert_eq!(inp.value().matches(INLINE_IMAGE_MARKER).count(), 1);
+        });
+    });
+
+    // Select all ("one...four!?" + image) -> Cmd+C copies clean text without U+FFFC.
+    cx.simulate_keystrokes("cmd-a cmd-c");
+    cx.update(|_, cx| {
+        let clip = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(clip.as_deref(), Some("one\ntwothree\nfour!?"));
+    });
+
+    // Cmd+X cuts both text and the attached image, and Cmd+Z restores both.
+    cx.simulate_keystrokes("cmd-x");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), "");
+        assert!(inp.images().is_empty());
+        assert!(!inp.has_sendable_content());
+    });
+
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            inp.value(),
+            format!("one\ntwothree\nfour!?{INLINE_IMAGE_MARKER}")
+        );
+        assert_eq!(inp.images().len(), 1);
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_clipboard_image_paste_and_parts_roundtrip(cx: &mut TestAppContext) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let png_bytes = make_test_png(160, 120);
+
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(Image::from_bytes(
+                ImageFormat::Png,
+                png_bytes.clone(),
+            ))],
+        });
+    });
+
+    cx.simulate_keystrokes("cmd-v");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.images().len(), 1);
+        assert_eq!(inp.value(), format!("{INLINE_IMAGE_MARKER}"));
+        assert!(inp.has_sendable_content());
+        let parts = inp.parts();
+        assert_eq!(parts.len(), 1);
+        assert!(matches!(&parts[0], PromptPart::Image(_)));
+    });
+
+    // Roundtrip mixed text + images via set_parts, including stripping orphan markers from Text.
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| {
+            let img = inp.images()[0].clone();
+            inp.set_parts(
+                vec![
+                    PromptPart::Text(format!("top{INLINE_IMAGE_MARKER}text")),
+                    PromptPart::Image(img.clone()),
+                    PromptPart::Text("bottom text".to_string()),
+                    PromptPart::Image(img),
+                ],
+                cx,
+            );
+            let parts = inp.parts();
+            assert_eq!(parts.len(), 4);
+            assert!(matches!(&parts[0], PromptPart::Text(t) if t == "toptext"));
+            assert!(matches!(&parts[1], PromptPart::Image(_)));
+            assert!(matches!(&parts[2], PromptPart::Text(t) if t == "bottom text"));
+            assert!(matches!(&parts[3], PromptPart::Image(_)));
+        });
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_ime_composition_selection_bounds_and_commit(cx: &mut TestAppContext) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+
+    // 1. IME composition on an empty input: selection (4..4) must land at end of "にほんご".
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.replace_and_mark_text_in_range(None, "にほんご", Some(4..4), window, cx);
+            assert_eq!(inp.value(), "にほんご");
+            assert_eq!(inp.marked_text_range(window, cx), Some(0..4));
+            let sel = inp
+                .selected_text_range(false, window, cx)
+                .expect("selected range");
+            assert_eq!(sel.range, 4..4);
+            assert!(!sel.reversed);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // Verify bounds_for_range & character_index_for_point roundtrip inside marked text.
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            let b = inp
+                .bounds_for_range(2..2, gpui::Bounds::default(), window, cx)
+                .expect("IME bounds_for_range must resolve");
+            assert!(b.size.height > px(0.));
+            let pt = gpui::point(b.left() + px(1.), b.top() + b.size.height * 0.5);
+            let utf16_idx = inp
+                .character_index_for_point(pt, window, cx)
+                .expect("character index");
+            assert_eq!(utf16_idx, 2);
+
+            // Commit composition.
+            inp.replace_text_in_range(None, "日本語", window, cx);
+            assert_eq!(inp.value(), "日本語");
+            assert_eq!(inp.marked_text_range(window, cx), None);
+        });
+    });
+
+    // 2. Replace a longer selected ASCII range with a shorter IME string without OOB panic.
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("hello very_long_selected_word", cx);
+            let start = "hello ".len();
+            let end = inp.value().len();
+            inp.core.selected_range = start..end;
+            inp.core.selection_reversed = true;
+
+            inp.replace_and_mark_text_in_range(None, "あ", Some(1..1), window, cx);
+            assert_eq!(inp.value(), "hello あ");
+            assert_eq!(inp.core.selected_range, "hello あ".len().."hello あ".len());
+            assert!(!inp.core.selection_reversed);
+
+            // Replace marked "あ" with 4-byte emoji (2 UTF-16 code units).
+            inp.replace_and_mark_text_in_range(None, "😀", Some(2..2), window, cx);
+            assert_eq!(inp.value(), "hello 😀");
+            assert_eq!(inp.core.selected_range, "hello 😀".len().."hello 😀".len());
+            assert!(inp.value().is_char_boundary(inp.core.selected_range.start));
+
+            let mut actual = None;
+            let got = inp.text_for_range(6..8, &mut actual, window, cx);
+            assert_eq!(got.as_deref(), Some("😀"));
+            assert_eq!(actual, Some(6..8));
+
+            // Inverted range must not panic.
+            let mut actual_inv = None;
+            let got_inv = inp.text_for_range(
+                std::ops::Range { start: 8, end: 6 },
+                &mut actual_inv,
+                window,
+                cx,
+            );
+            assert_eq!(got_inv.as_deref(), Some("😀"));
+        });
+    });
+
+    // Moving caret via Left cancels stale marked_range.
+    cx.simulate_keystrokes("left");
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            assert_eq!(inp.marked_text_range(window, cx), None);
+        });
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_undo_redo_with_images_and_typing_bursts(cx: &mut TestAppContext) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let png_bytes = make_test_png(100, 80);
+
+    // Coalesced word typing + whitespace break + image insert.
+    cx.simulate_keystrokes("a b c space");
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+        });
+    });
+    cx.simulate_keystrokes("d e");
+
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), format!("abc {INLINE_IMAGE_MARKER}de"));
+        assert_eq!(inp.images().len(), 1);
+    });
+
+    // Undo "de" (coalesced burst) -> "abc \u{FFFC}".
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), format!("abc {INLINE_IMAGE_MARKER}"));
+        assert_eq!(inp.images().len(), 1);
+    });
+
+    // Undo image insertion -> "abc ".
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), "abc ");
+        assert!(inp.images().is_empty());
+    });
+
+    // Undo space -> "abc", undo "abc" -> "".
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).value(), "abc");
+    });
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).value(), "");
+    });
+
+    // Redo back to image present.
+    cx.simulate_keystrokes("cmd-shift-z cmd-shift-z cmd-shift-z");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), format!("abc {INLINE_IMAGE_MARKER}"));
+        assert_eq!(inp.images().len(), 1);
+    });
+
+    // Delete image via Backspace, then undo restores it.
+    cx.simulate_keystrokes("backspace");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), "abc ");
+        assert!(inp.images().is_empty());
+    });
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), format!("abc {INLINE_IMAGE_MARKER}"));
+        assert_eq!(inp.images().len(), 1);
+    });
+
+    // New edit clears redo stack.
+    cx.simulate_keystrokes("cmd-z x cmd-shift-z");
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).value(), "abc x");
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_remove_image_preserves_subsequent_cursor_and_selection(
+    cx: &mut TestAppContext,
+) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let png_bytes = make_test_png(180, 120);
+
+    let first_bounds = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            inp.insert_text_at_cursor("alpha beta", cx);
+            // Select "beta" after the image marker.
+            let beta_start = inp.value().find("beta").expect("beta");
+            inp.core.selected_range = beta_start..(beta_start + "beta".len());
+        });
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        take_recorded_image_bounds()[0]
+    });
+
+    // Click the '×' remove button on the image.
+    let rm_pt = gpui::point(first_bounds.right() - px(10.), first_bounds.top() + px(10.));
+    cx.simulate_click(rm_pt, Modifiers::default());
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert!(inp.images().is_empty());
+        assert_eq!(inp.value(), "alpha beta");
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            "beta",
+            "removing preceding image must shift subsequent selected_range left by marker length"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_vertical_arrows_cross_inline_images(cx: &mut TestAppContext) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let png_bytes = make_test_png(300, 200);
+
+    // Case 1: text -> image -> text ("top line\n\u{FFFC}\nbottom line").
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("top line\n", cx);
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::Png, window, cx);
+            inp.insert_text_at_cursor("\nbottom line", cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // Cursor is at end of "bottom line". Step Up across blank line + image gap.
+    cx.simulate_keystrokes("up");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        let img_end = inp.value().find(INLINE_IMAGE_MARKER).expect("marker") + 3;
+        assert_eq!(inp.core.cursor_offset(), img_end);
+    });
+
+    cx.simulate_keystrokes("up");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        let img_start = inp.value().find(INLINE_IMAGE_MARKER).expect("marker");
+        assert!(
+            inp.core.cursor_offset() <= img_start,
+            "pressing Up below an inline image must cross above it (cursor={}, img_start={img_start})",
+            inp.core.cursor_offset()
+        );
+    });
+
+    cx.simulate_keystrokes("up");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert!(
+            inp.core.cursor_offset() <= "top line".len(),
+            "second Up must reach 'top line' (cursor={})",
+            inp.core.cursor_offset()
+        );
+    });
+
+    // Step Down back across the image onto the post-image segment and into "bottom line".
+    cx.simulate_keystrokes("down down down");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        let bottom_start = inp.value().find("bottom line").expect("bottom");
+        assert!(
+            inp.core.cursor_offset() >= bottom_start,
+            "Down arrows must cross image back into 'bottom line' (cursor={})",
+            inp.core.cursor_offset()
+        );
+    });
+
+    // Case 2: leading image ("\u{FFFC}bottom"): Up from "bottom" reaches offset 0 before image.
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("", cx);
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            inp.insert_text_at_cursor("bottom", cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    cx.simulate_keystrokes("up");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(
+            input.read(cx).core.cursor_offset(),
+            0,
+            "Up from segment below leading image must reach offset 0"
+        );
+    });
+    cx.simulate_keystrokes("down");
+    cx.update(|_, cx| {
+        assert!(
+            input.read(cx).core.cursor_offset() >= 3,
+            "Down from before leading image must cross into post-image text"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_sync_from_peer_and_revisions(cx: &mut TestAppContext) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let png_bytes = make_test_png(96, 96);
+
+    cx.update(|window, cx| {
+        let peer = cx.new(|cx| PromptInput::new("Peer", cx));
+        peer.update(cx, |p, cx| {
+            p.set_value("hello ", cx);
+            p.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+        });
+
+        let (peer_text, peer_imgs) = {
+            let p = peer.read(cx);
+            (p.value().to_string(), p.images().to_vec())
+        };
+
+        input.update(cx, |inp, cx| {
+            let rev0 = inp.content_revision();
+            let lrev0 = inp.layout_revision();
+
+            assert!(inp.sync_from_peer(&peer_text, &peer_imgs, cx));
+            assert!(inp.content_revision() > rev0);
+            assert!(inp.layout_revision() > lrev0);
+            assert_eq!(inp.value(), peer_text.as_str());
+            assert_eq!(inp.images().len(), 1);
+
+            // Second identical sync_from_peer must be a zero-bump no-op.
+            let rev1 = inp.content_revision();
+            let lrev1 = inp.layout_revision();
+            assert!(!inp.sync_from_peer(&peer_text, &peer_imgs, cx));
+            assert_eq!(inp.content_revision(), rev1);
+            assert_eq!(inp.layout_revision(), lrev1);
+        });
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_mouse_drag_after_image_and_shift_click(cx: &mut TestAppContext) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let png_bytes = make_test_png(120, 90);
+
+    let (alpha_pt, gamma_pt) = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            inp.insert_text_at_cursor("alpha beta gamma", cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        let inp = input.read(cx);
+        let seg = inp
+            .segment_layouts
+            .iter()
+            .find(|s| !s.range.is_empty())
+            .expect("non-empty segment after image");
+        let line = seg.lines.first().expect("line");
+        let lh = inp.effective_line_height();
+        let a_local = "al".len();
+        let g_local = "alpha beta gam".len();
+        let pa = line.position_for_index(a_local, lh).unwrap_or_default();
+        let pg = line.position_for_index(g_local, lh).unwrap_or_default();
+        (
+            gpui::point(
+                seg.bounds.left() + pa.x + px(2.),
+                seg.bounds.top() + lh * 0.5,
+            ),
+            gpui::point(
+                seg.bounds.left() + pg.x + px(2.),
+                seg.bounds.top() + lh * 0.5,
+            ),
+        )
+    });
+
+    cx.simulate_mouse_down(alpha_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(alpha_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_down(
+        gamma_pt,
+        MouseButton::Left,
+        Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+    );
+    cx.simulate_mouse_up(gamma_pt, MouseButton::Left, Modifiers::default());
+
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        let sel = &inp.value()[inp.core.selected_range.clone()];
+        assert!(
+            sel.contains("ha beta ga"),
+            "shift-click after image must select range in post-image segment, got {sel:?}"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_shaping_cache_skips_reshaping_on_blink_nav_and_selection(
+    cx: &mut TestAppContext,
+) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value(
+                "alpha beta gamma\nsecond wrapped line for cache hit test",
+                cx,
+            );
+        });
+        // Warm both layout & prepaint caches cleanly.
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let settled_shapes = cx.update(|_, cx| input.read(cx).shape_count());
+    assert!(
+        settled_shapes >= 1,
+        "initial render must shape non-empty text at least once"
+    );
+
+    // Caret blink toggle + repeated idle draws must perform ZERO additional shaping.
+    cx.update(|window, cx| {
+        for _ in 0..4 {
+            input.update(cx, |inp, cx| {
+                inp.core.cursor_visible = !inp.core.cursor_visible;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        }
+    });
+    cx.update(|_, cx| {
+        assert_eq!(
+            input.read(cx).shape_count(),
+            settled_shapes,
+            "caret blink frames must reuse cached WrappedLine slice with 0 shaping passes"
+        );
+    });
+
+    // Cursor navigation and selection changes must perform ZERO additional shaping.
+    cx.simulate_keystrokes("home right alt-right shift-right cmd-a");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(
+            input.read(cx).shape_count(),
+            settled_shapes,
+            "arrow movement and selection must incur 0 shaping passes"
+        );
+    });
+
+    // Typing a character bumps content_revision and cleanly invalidates cache.
+    cx.simulate_keystrokes("right !");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(
+            input.read(cx).shape_count() > settled_shapes,
+            "text mutation must invalidate shaping cache and re-shape"
+        );
+    });
+}
+
+#[test]
+fn test_inline_image_and_prompt_cache_budgets() {
+    use crate::inline_image::InlineImage;
+    use std::mem::size_of;
+
+    assert!(size_of::<InlineImage>() <= 64);
+    assert!(size_of::<PromptPart>() <= 64);
+    assert!(size_of::<PromptInput>() <= 512);
+}
+
+#[gpui::test]
+fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &mut TestAppContext) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp_dir =
+        std::env::temp_dir().join(format!("aera_prompt_test_{}_{}", std::process::id(), uniq));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let _guard = TempDirGuard(temp_dir.clone());
+
+    let txt_path = temp_dir.join("notes.txt");
+    let png_path = temp_dir.join("shot.png");
+    let jpg_path = temp_dir.join("photo.jpg");
+    let missing_png = temp_dir.join("missing.png");
+    std::fs::write(&txt_path, b"plain text").expect("write txt");
+    std::fs::write(&png_path, make_test_png(120, 80)).expect("write png");
+    std::fs::write(&jpg_path, make_test_jpeg(160, 90)).expect("write jpg");
+
+    // 1. Pasting non-image ExternalPaths falls through to ClipboardEntry::String fallback.
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![
+                ClipboardEntry::ExternalPaths(ExternalPaths(smallvec::smallvec![txt_path.clone()])),
+                ClipboardEntry::String(gpui::ClipboardString::new("fallback text".to_string())),
+            ],
+        });
+    });
+    cx.simulate_keystrokes("cmd-v");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), "fallback text");
+        assert!(inp.images().is_empty());
+    });
+
+    // 2. Pasting ExternalPaths with valid png + missing path + unsupported txt attaches valid png only.
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                smallvec::smallvec![txt_path.clone(), missing_png.clone(), png_path.clone()],
+            ))],
+        });
+    });
+    cx.simulate_keystrokes("cmd-v");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.images().len(), 1);
+        assert_eq!(inp.images()[0].mime_type, "image/png");
+        assert_eq!(inp.value(), format!("fallback text{INLINE_IMAGE_MARKER}"));
+    });
+
+    // 3. Empty/non-image insert_image_paths is a no-op, and drag-and-drop attaches valid JPEG.
+    let drop_center = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.insert_image_paths(&ExternalPaths(smallvec::smallvec![txt_path]), window, cx);
+            inp.insert_image_paths(&ExternalPaths(smallvec::smallvec![missing_png]), window, cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let seg = &input.read(cx).segment_layouts[0];
+        seg.bounds.center()
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_move(drop_center, None, Modifiers::default());
+    cx.simulate_event(FileDropEvent::Entered {
+        position: drop_center,
+        paths: ExternalPaths(smallvec::smallvec![jpg_path]),
+    });
+    cx.simulate_event(FileDropEvent::Submit {
+        position: drop_center,
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.images().len(), 2);
+        assert_eq!(inp.images()[1].mime_type, "image/jpeg");
+    });
+
+    // 4. Pasting oversized (> 1568px) clipboard PNG triggers background async downscale.
+    let big_png = make_test_png(2000, 1000);
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(Image::from_bytes(
+                ImageFormat::Png,
+                big_png,
+            ))],
+        });
+    });
+    cx.simulate_keystrokes("cmd-v");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.images().len(), 3);
+        let last = inp.images().last().expect("resized image");
+        assert!(last.width <= INLINE_IMAGE_MAX_DIM);
+        assert_eq!((last.width, last.height), (INLINE_IMAGE_MAX_DIM, 784));
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_zoom_scroll_pinch_reset_width_clamp_and_prune(cx: &mut TestAppContext) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let png_bytes = make_test_png(400, 300);
+
+    let img_bounds = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+        });
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        take_recorded_image_bounds()[0]
+    });
+
+    let img_id = cx.update(|_, cx| input.read(cx).images()[0].id);
+
+    // Unknown ID & negligible zoom factor must be clean no-ops.
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| {
+            let zrev = inp.zoom_revision();
+            inp.zoom_image_by(999_999, 1.25, 0.08, cx);
+            assert_eq!(inp.zoom_revision(), zrev);
+            inp.zoom_image_by(img_id, 1.0001, 0.0, cx);
+            assert_eq!(inp.zoom_revision(), zrev);
+        });
+    });
+
+    // Ctrl+Scroll over image zooms in and flashes the zoom pill.
+    cx.simulate_event(ScrollEvent {
+        position: img_bounds.center(),
+        delta: ScrollDelta::Lines(point(0.0, 2.0)),
+        modifiers: Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert!(inp.image_zoom(img_id) > 1.01);
+        assert!(inp.image_zoom_pill_visible(img_id));
+    });
+
+    // Pinch gesture over image zooms further.
+    let zoom_before_pinch = cx.update(|_, cx| input.read(cx).image_zoom(img_id));
+    cx.simulate_event(PinchEvent {
+        position: img_bounds.center(),
+        delta: 0.15,
+        modifiers: Modifiers::default(),
+        phase: TouchPhase::Moved,
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(input.read(cx).image_zoom(img_id) > zoom_before_pinch);
+    });
+
+    // Advance clock past ZoomPillTimer delay (1s) so auto-hide timer runs cleanly.
+    cx.background_executor
+        .advance_clock(Duration::from_millis(1200));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(!input.read(cx).image_zoom_pill_visible(img_id));
+    });
+
+    // Narrow window below zoomed image width exercises disp_w > avail_w clamping in render.
+    cx.simulate_resize(size(px(260.), px(500.)));
+    cx.update(|window, cx| {
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let b = take_recorded_image_bounds()[0];
+        assert!(b.size.width <= px(260.));
+    });
+
+    // Restore wide window so zoom > 1.0 is permitted, then exercise zoom pill '+', '-', and 'reset' buttons.
+    cx.simulate_resize(size(px(900.), px(700.)));
+    let img_bounds_wide = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| inp.reset_image_zoom(img_id, cx));
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        take_recorded_image_bounds()[0]
+    });
+    // Hover zoom pill '+' -> zoom in, then '-' -> zoom out, then 'reset' -> 100%.
+    cx.simulate_click(
+        point(
+            img_bounds_wide.right() - px(17.),
+            img_bounds_wide.bottom() - px(17.),
+        ),
+        Modifiers::default(),
+    );
+    let zoomed_in_bounds = cx.update(|window, cx| {
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        assert!(input.read(cx).image_zoom(img_id) > 1.15);
+        take_recorded_image_bounds()[0]
+    });
+    cx.simulate_click(
+        point(
+            zoomed_in_bounds.right() - px(72.),
+            zoomed_in_bounds.bottom() - px(17.),
+        ),
+        Modifiers::default(),
+    );
+    let zoomed_out_bounds = cx.update(|window, cx| {
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        assert!((input.read(cx).image_zoom(img_id) - 1.0).abs() < 0.01);
+        take_recorded_image_bounds()[0]
+    });
+    cx.simulate_click(
+        point(
+            zoomed_out_bounds.right() - px(17.),
+            zoomed_out_bounds.bottom() - px(17.),
+        ),
+        Modifiers::default(),
+    );
+    let bounds_before_reset = cx.update(|window, cx| {
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        assert!(input.read(cx).image_zoom(img_id) > 1.15);
+        take_recorded_image_bounds()[0]
+    });
+    cx.simulate_click(
+        point(
+            bounds_before_reset.right() - px(44.),
+            bounds_before_reset.bottom() - px(17.),
+        ),
+        Modifiers::default(),
+    );
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!((input.read(cx).image_zoom(img_id) - 1.0).abs() < 0.01);
+    });
+    // Reset zoom & snap back near 1.0 clears zoom entry cleanly, and backspace prunes zooms + pill.
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| {
+            inp.reset_image_zoom(img_id, cx);
+            assert!((inp.image_zoom(img_id) - 1.0).abs() < 0.001);
+            // Calling reset again when already at 1.0 is a clean no-op.
+            let zrev = inp.zoom_revision();
+            inp.reset_image_zoom(img_id, cx);
+            assert_eq!(inp.zoom_revision(), zrev);
+
+            // Slight zoom then gesture step toward 1.0 hits remove_zoom_entry snap path.
+            inp.zoom_image_by(img_id, 1.05, 0.0, cx);
+            assert!(inp.image_zoom(img_id) > 1.04);
+            inp.zoom_image_by(img_id, 1.0 / 1.05, 0.035, cx);
+            assert_eq!(inp.image_zoom(img_id), 1.0);
+
+            // Leave active zoom + pill and delete via Backspace to verify zoom & pill pruning.
+            inp.zoom_image_by(img_id, 1.25, 0.08, cx);
+            assert!(inp.image_zoom_pill_visible(img_id));
+        });
+    });
+
+    cx.simulate_keystrokes("backspace");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert!(inp.images().is_empty());
+        assert_eq!(inp.image_zoom(img_id), 1.0);
+        assert!(!inp.image_zoom_pill_visible(img_id));
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_mid_ime_image_only_clipboard_soft_wrap_and_actions(cx: &mut TestAppContext) {
+    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let png_bytes = make_test_png(100, 80);
+
+    // 1. Mid-text IME composition (pre + marked + post -> SegmentRuns::Three) & unmark_text.
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            assert_eq!(
+                inp.selected_text_range(false, window, cx).map(|s| s.range),
+                Some(0..0)
+            );
+            // Actions before first render with empty content cover early returns.
+            inp.set_top_padding(Some(8.0), cx);
+            inp.set_placeholder("Ask anything...", cx);
+            assert!(format!("{inp:?}").contains("PromptInput"));
+
+            inp.set_value("prefix middle suffix", cx);
+            let mid_start = "prefix ".len();
+            let mid_end = "prefix middle".len();
+            inp.replace_and_mark_text_in_range(
+                Some(mid_start..mid_end),
+                "MID",
+                Some(0..3),
+                window,
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        input.update(cx, |inp, cx| {
+            // Also test (has_pre=false, has_post=true) -> SegmentRuns::Two.
+            inp.unmark_text(window, cx);
+            assert_eq!(inp.marked_text_range(window, cx), None);
+            inp.replace_and_mark_text_in_range(Some(0..6), "PRE", Some(0..3), window, cx);
+        });
+        window.draw(cx).clear(cx);
+        input.update(cx, |inp, cx| {
+            inp.unmark_text(window, cx);
+        });
+    });
+
+    // 2. Empty-edge & selection-collapse keyboard actions on PromptInput.
+    cx.simulate_keystrokes("home backspace alt-backspace");
+    cx.simulate_keystrokes("shift-right shift-left");
+    cx.simulate_keystrokes("end delete alt-delete");
+    cx.simulate_keystrokes("alt-left alt-shift-right");
+    cx.update(|_, cx| {
+        assert!(!input.read(cx).core.selected_range.is_empty());
+    });
+    // Non-empty selection collapsed via right / alt-left / alt-right + select_to_prev_word.
+    cx.simulate_keystrokes("right alt-shift-left alt-left cmd-a alt-right");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.core.cursor_offset(), inp.value().len());
+    });
+    // Forward Delete inside word + empty undo/redo/paste/copy/cut.
+    cx.simulate_keystrokes("home delete");
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).value(), "RE MID suffix");
+    });
+
+    // 3. set_parts single-image zero-alloc path, marker-only text stripping, and image-only Copy/Cut.
+    cx.update(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("preserve-clipboard".to_string()));
+        input.update(cx, |inp, cx| {
+            inp.insert_text_at_cursor(&format!("{INLINE_IMAGE_MARKER}"), cx);
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::Png, window, cx);
+            let img = inp.images()[0].clone();
+
+            inp.set_parts(vec![PromptPart::Image(img.clone())], cx);
+            assert_eq!(inp.value(), format!("{INLINE_IMAGE_MARKER}"));
+            assert_eq!(inp.images().len(), 1);
+            assert!(inp.has_sendable_content());
+
+            // Copy & cut when ONLY image is selected must not clobber clipboard with "".
+            inp.select_all_text(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("cmd-c");
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("preserve-clipboard")
+        );
+    });
+    cx.simulate_keystrokes("cmd-x");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert!(inp.images().is_empty());
+        assert_eq!(inp.value(), "");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("preserve-clipboard")
+        );
+    });
+
+    // set_parts with empty vec & orphan marker text-only + image leaves clean state.
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            let img = inp.images()[0].clone();
+            inp.set_parts(
+                vec![
+                    PromptPart::Image(img),
+                    PromptPart::Text(format!("{INLINE_IMAGE_MARKER}")),
+                ],
+                cx,
+            );
+            assert_eq!(inp.value(), format!("{INLINE_IMAGE_MARKER}"));
+            inp.set_parts(
+                vec![PromptPart::Text(format!("ok{INLINE_IMAGE_MARKER}now"))],
+                cx,
+            );
+            assert_eq!(inp.value(), "oknow");
+            assert!(inp.has_sendable_content());
+            // Multi-part with only markers produces clean empty buffer and preserves undo snapshot.
+            inp.set_parts(
+                vec![
+                    PromptPart::Text(format!("{INLINE_IMAGE_MARKER}")),
+                    PromptPart::Text(format!("{INLINE_IMAGE_MARKER}")),
+                ],
+                cx,
+            );
+            assert_eq!(inp.value(), "");
+            assert!(!inp.has_sendable_content());
+            inp.set_value(format!("{INLINE_IMAGE_MARKER}   "), cx);
+            assert!(!inp.has_sendable_content());
+            inp.set_value(format!("{INLINE_IMAGE_MARKER}hi"), cx);
+            assert!(inp.has_sendable_content());
+            inp.set_parts(Vec::new(), cx);
+            assert_eq!(inp.value(), "");
+            assert!(!inp.has_sendable_content());
+        });
+    });
+
+    // 4. Single long paragraph soft-wrapping across 3+ visual lines exercises SelectionQuads::Many.
+    cx.simulate_resize(size(px(320.), px(500.)));
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value(
+                "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma",
+                cx,
+            );
+            inp.select_all_text(cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        let seg = &inp.segment_layouts[0];
+        let wrapped_height = seg.lines[0].size(inp.effective_line_height()).height;
+        assert!(
+            wrapped_height >= inp.effective_line_height() * 3.0,
+            "paragraph must soft-wrap across >=3 visual lines, got height {wrapped_height:?}"
+        );
+    });
+    cx.simulate_keystrokes("up down");
+}
+
+#[gpui::test]
+fn test_plain_text_input_full_lifecycle(cx: &mut TestAppContext) {
+    struct PlainInputHost {
+        input: gpui::Entity<TextInput>,
+        submitted: usize,
+    }
+
+    impl Render for PlainInputHost {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            div().size_full().p(px(12.)).child(self.input.clone())
+        }
+    }
+
+    cx.update(aera_ui::init);
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| TextInput::new("Search files...", cx).with_compact(true));
+        let sub = cx.subscribe(
+            &input,
+            |this: &mut PlainInputHost, _, _: &SubmitPrompt, _| {
+                this.submitted += 1;
+            },
+        );
+        sub.detach();
+        window.focus(&input.focus_handle(cx), cx);
+        PlainInputHost {
+            input,
+            submitted: 0,
+        }
+    });
+
+    let input = cx.update(|window, cx| {
+        let input = host.read(cx).input.clone();
+        input.update(cx, |inp, cx| {
+            inp.set_top_padding(Some(4.0), cx);
+            inp.set_placeholder("Find text...", cx);
+            assert!(format!("{inp:?}").contains("TextInput"));
+        });
+        window.draw(cx).clear(cx);
+        input
+    });
+
+    // Type text, navigate words & chars, select, undo/redo, copy/cut/paste CRLF, IME, mouse, submit.
+    cx.simulate_keystrokes("h e l l o space w o r l d");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), "hello world");
+        assert!(inp.shape_count() >= 1);
+    });
+
+    // Blink + nav incur zero extra shaping passes on TextInput.
+    let shapes_settled = cx.update(|_, cx| input.read(cx).shape_count());
+    cx.background_executor
+        .advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("left right alt-left alt-right shift-left shift-right alt-shift-left alt-shift-right home end");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(input.read(cx).shape_count(), shapes_settled);
+    });
+
+    // Up/Down on multiline text, Delete / Alt+Backspace / Alt+Delete / Undo / Redo.
+    cx.simulate_keystrokes("cmd-a backspace a b shift-enter c d up down");
+    cx.simulate_keystrokes("home delete alt-delete end alt-backspace cmd-z");
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).value(), "\ncd");
+    });
+    cx.simulate_keystrokes("cmd-shift-z");
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).value(), "\n");
+    });
+
+    // Copy, Cut, Paste CRLF normalization.
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("alpha beta", cx);
+            inp.insert_text_at_cursor("", cx);
+            inp.insert_text_at_cursor(" gamma", cx);
+            inp.select_all_text(cx);
+        });
+    });
+    cx.simulate_keystrokes("cmd-c cmd-x");
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).value(), "");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("alpha beta gamma")
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string("one\r\ntwo".to_string()));
+    });
+    cx.simulate_keystrokes("cmd-v");
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).value(), "one\ntwo");
+    });
+
+    // IME EntityInputHandler + bounds_for_range + character_index_for_point + mouse drag.
+    let click_pts = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.replace_and_mark_text_in_range(None, "にほん", Some(3..3), window, cx);
+            assert!(inp.marked_text_range(window, cx).is_some());
+            let mut actual = None;
+            assert_eq!(
+                inp.text_for_range(4..7, &mut actual, window, cx).as_deref(),
+                Some("two")
+            );
+            assert!(inp.selected_text_range(false, window, cx).is_some());
+        });
+        window.draw(cx).clear(cx);
+        input.update(cx, |inp, cx| {
+            let b = inp
+                .bounds_for_range(0..1, gpui::Bounds::default(), window, cx)
+                .expect("plain bounds_for_range");
+            let idx = inp.character_index_for_point(b.center(), window, cx);
+            assert!(idx.is_some());
+            inp.unmark_text(window, cx);
+            assert_eq!(inp.marked_text_range(window, cx), None);
+        });
+        let seg = input
+            .read(cx)
+            .segment_layout()
+            .expect("segment_layout")
+            .clone();
+        (
+            point(seg.bounds.left() + px(2.), seg.bounds.top() + px(6.)),
+            point(seg.bounds.left() + px(24.), seg.bounds.top() + px(6.)),
+        )
+    });
+
+    cx.simulate_mouse_down(click_pts.0, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(click_pts.1, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(click_pts.1, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        assert!(!input.read(cx).selected_range().is_empty());
+    });
+
+    // Soft-wrapped 3+ line paragraph with SelectAll exercises SelectionQuads::Many on PlainTextElement.
+    cx.simulate_resize(size(px(280.), px(400.)));
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value(
+                "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi",
+                cx,
+            );
+            inp.select_all_text(cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // Enter emits SubmitPrompt.
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, cx| {
+        assert_eq!(host.read(cx).submitted, 1);
+    });
+}
+
+#[gpui::test]
+fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) {
+    let (view, input, cx) = setup_focused_chat_input(cx);
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp_dir = std::env::temp_dir().join(format!(
+        "aera_prompt_ctx_test_{}_{}",
+        std::process::id(),
+        uniq
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let _guard = TempDirGuard(temp_dir.clone());
+    let png_path = temp_dir.join("shot.png");
+    std::fs::write(&png_path, make_test_png(60, 40)).expect("write png");
+
+    let right_click = |cx: &mut VisualTestContext, pt: gpui::Point<gpui::Pixels>| {
+        cx.simulate_mouse_move(pt, None, Modifiers::default());
+        cx.simulate_mouse_down(pt, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(pt, MouseButton::Right, Modifiers::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+    };
+
+    let click_menu_row = |cx: &mut VisualTestContext, row_id: &'static str| {
+        let b = cx
+            .debug_bounds(row_id)
+            .unwrap_or_else(|| panic!("missing menu row bounds for {row_id}"));
+        cx.simulate_mouse_move(b.center(), None, Modifiers::default());
+        cx.simulate_click(b.center(), Modifiers::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+    };
+
+    // 1. Empty input + empty clipboard: menu opens on right-click, disabled items are no-ops, Escape closes.
+    let empty_pt = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let seg = &input.read(cx).segment_layouts[0];
+        point(seg.bounds.left() + px(8.), seg.bounds.top() + px(6.))
+    });
+    right_click(cx, empty_pt);
+    assert!(cx.debug_bounds("prompt-context-menu").is_some());
+    cx.update(|_, cx| {
+        assert!(input.read(cx).context_menu_anchor().is_some());
+    });
+    for disabled_id in [
+        "prompt-ctx-cut",
+        "prompt-ctx-copy",
+        "prompt-ctx-paste",
+        "prompt-ctx-paste-plain",
+        "prompt-ctx-select-all",
+    ] {
+        click_menu_row(cx, disabled_id);
+        cx.update(|_, cx| {
+            assert!(
+                input.read(cx).context_menu_anchor().is_some(),
+                "clicking disabled {disabled_id} must keep menu open"
+            );
+            assert_eq!(input.read(cx).value(), "");
+        });
+    }
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(input.read(cx).context_menu_anchor().is_none());
+    });
+    assert!(cx.debug_bounds("prompt-context-menu").is_none());
+
+    // 2. Right-clicking inside selection preserves it -> Copy -> right-click again -> Cut.
+    let (inside_beta_pt, after_gamma_pt, start_pt) = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("alpha beta gamma", cx);
+            let start = "alpha ".len();
+            let end = "alpha beta".len();
+            inp.core.selected_range = start..end;
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        let seg = &inp.segment_layouts[0];
+        let line = &seg.lines[0];
+        let lh = inp.effective_line_height();
+        let beta_x = line
+            .position_for_index("alpha be".len(), lh)
+            .unwrap_or_default()
+            .x;
+        let end_x = line
+            .position_for_index(inp.value().len(), lh)
+            .unwrap_or_default()
+            .x;
+        (
+            point(seg.bounds.left() + beta_x, seg.bounds.top() + lh * 0.5),
+            point(
+                seg.bounds.left() + end_x + px(8.),
+                seg.bounds.top() + lh * 0.5,
+            ),
+            point(seg.bounds.left() + px(4.), seg.bounds.top() + lh * 0.5),
+        )
+    });
+
+    right_click(cx, inside_beta_pt);
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.core.selected_range, "alpha ".len().."alpha beta".len());
+        assert!(inp.context_menu_anchor().is_some());
+    });
+    click_menu_row(cx, "prompt-ctx-copy");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert!(inp.context_menu_anchor().is_none());
+        assert_eq!(inp.value(), "alpha beta gamma");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("beta")
+        );
+    });
+
+    right_click(cx, inside_beta_pt);
+    click_menu_row(cx, "prompt-ctx-cut");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert!(inp.context_menu_anchor().is_none());
+        assert_eq!(inp.value(), "alpha  gamma");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("beta")
+        );
+    });
+
+    // 3. Right-click outside selection moves caret; second right-click repositions anchor;
+    //    outside click dismisses via on_mouse_down_out; Select All + Paste replaces text.
+    cx.update(|_, cx| {
+        input.update(cx, |inp, _cx| {
+            inp.core.selected_range = 0.."alpha".len();
+        });
+    });
+    right_click(cx, after_gamma_pt);
+    let first_anchor = cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert!(inp.core.selected_range.is_empty());
+        assert_eq!(inp.core.cursor_offset(), "alpha  gamma".len());
+        inp.context_menu_anchor().expect("menu open")
+    });
+    right_click(cx, start_pt);
+    cx.update(|_, cx| {
+        let next_anchor = input.read(cx).context_menu_anchor().expect("repositioned");
+        assert_ne!(next_anchor, first_anchor);
+    });
+    // Left-click outside menu (top-left of window) dismisses menu cleanly.
+    cx.simulate_mouse_move(point(px(12.), px(12.)), None, Modifiers::default());
+    cx.simulate_click(point(px(12.), px(12.)), Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(input.read(cx).context_menu_anchor().is_none());
+    });
+
+    right_click(cx, start_pt);
+    click_menu_row(cx, "prompt-ctx-select-all");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert!(inp.context_menu_anchor().is_none());
+        assert_eq!(inp.core.selected_range, 0..inp.value().len());
+    });
+
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("one\r\ntwo".to_string()));
+    });
+    right_click(cx, start_pt);
+    click_menu_row(cx, "prompt-ctx-paste");
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).value(), "one\ntwo");
+        assert!(input.read(cx).context_menu_anchor().is_none());
+    });
+
+    // 4. ExternalPaths([shot.png]): "Paste as Plain Text" & Cmd+Shift+V paste path text,
+    //    whereas "Paste" attaches the inline image.
+    let expected_path = png_path.to_string_lossy().into_owned();
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| inp.set_value("", cx));
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                smallvec::smallvec![png_path.clone()],
+            ))],
+        });
+    });
+    right_click(cx, empty_pt);
+    click_menu_row(cx, "prompt-ctx-paste-plain");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), expected_path);
+        assert!(inp.images().is_empty());
+        assert!(inp.context_menu_anchor().is_none());
+    });
+
+    cx.simulate_keystrokes("cmd-a backspace cmd-shift-v");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), expected_path);
+        assert!(inp.images().is_empty());
+    });
+
+    cx.simulate_keystrokes("cmd-a backspace");
+    right_click(cx, empty_pt);
+    click_menu_row(cx, "prompt-ctx-paste");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert_eq!(inp.images().len(), 1);
+        assert_eq!(inp.value(), format!("{INLINE_IMAGE_MARKER}"));
+    });
+
+    // 5. Image-only selection: Copy is disabled (clipboard untouched, menu stays open), Cut removes image.
+    cx.update(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("keep-clip".to_string()));
+        input.update(cx, PromptInput::select_all_text);
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+    right_click(cx, empty_pt);
+    click_menu_row(cx, "prompt-ctx-copy");
+    cx.update(|_, cx| {
+        assert!(
+            input.read(cx).context_menu_anchor().is_some(),
+            "Copy must be disabled when only an inline image is selected"
+        );
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("keep-clip")
+        );
+    });
+    click_menu_row(cx, "prompt-ctx-cut");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert!(inp.context_menu_anchor().is_none());
+        assert!(inp.images().is_empty());
+        assert_eq!(inp.value(), "");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("keep-clip")
+        );
+    });
+
+    // 6. Blur dismisses open context menu cleanly.
+    right_click(cx, empty_pt);
+    cx.update(|window, cx| {
+        assert!(input.read(cx).context_menu_anchor().is_some());
+        let view_focus = view.read(cx).focus_handle.clone();
+        window.focus(&view_focus, cx);
+        window.draw(cx).clear(cx);
+        assert!(input.read(cx).context_menu_anchor().is_none());
+    });
+}

@@ -209,6 +209,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.overlays.config_menu = None;
+        self.overlays.selection_menu = None;
         let user_draft =
             AvatarEditDraft::from_bytes(self.avatars.user_avatar_bytes.as_ref().clone());
         let agent_draft =

@@ -338,6 +338,9 @@ impl ChatView {
                     d.on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            if this.is_point_in_selection(ev.position) {
+                                return;
+                            }
                             cx.stop_propagation();
                             window.focus(&this.focus_handle, cx);
                             this.open_checkpoint_menu(user_turn_id, ev.position, cx);

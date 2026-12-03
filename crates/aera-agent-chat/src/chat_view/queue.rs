@@ -168,7 +168,7 @@ impl ChatView {
                     PromptPart::Text(text) => ContentBlock::Text(TextContent::new(text)),
                     PromptPart::Image(img) => ContentBlock::Image(ImageContent::new(
                         crate::model::encode_base64(&img.bytes),
-                        img.mime_type,
+                        img.mime_type.to_string(),
                     )),
                 })
                 .collect();
@@ -673,6 +673,7 @@ impl ChatView {
             })
             .child(options_el)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
     }
 
     pub(crate) fn render_queued_prompts(&self, cx: &mut Context<Self>) -> impl IntoElement {

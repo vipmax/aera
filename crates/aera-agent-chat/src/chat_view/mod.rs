@@ -512,6 +512,7 @@ pub(crate) struct ChatUiOverlays {
     pub(crate) fading_aura_seq: usize,
     pub(crate) config_menu: Option<ConfigMenuState>,
     pub(crate) checkpoint_menu: Option<CheckpointMenuState>,
+    pub(crate) selection_menu: Option<Point<Pixels>>,
     pub(crate) saved_config_options: BTreeMap<String, String>,
 }
 
@@ -1101,6 +1102,7 @@ impl ChatView {
                 fading_aura_seq: 0,
                 config_menu: None,
                 checkpoint_menu: None,
+                selection_menu: None,
                 saved_config_options: BTreeMap::new(),
             },
             render_cache: ChatRenderCache {
@@ -1206,6 +1208,11 @@ impl Render for ChatView {
         let is_streaming = self.model.is_streaming;
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
+        if self.overlays.selection_menu.is_some()
+            && (!self.focus_handle.is_focused(window) || !self.has_non_empty_selection())
+        {
+            self.overlays.selection_menu = None;
+        }
         let resolved_sel = self.selection_state.selection.and_then(|sel| {
             let (resolved, hint) = sel.resolve_with_hint(
                 &self.model.items,
@@ -1297,8 +1304,21 @@ impl Render for ChatView {
                     .on_action(cx.listener(Self::find))
                     .on_action(cx.listener(Self::find_next))
                     .on_action(cx.listener(Self::find_prev))
+                    .when(self.overlays.selection_menu.is_some(), |d| {
+                        d.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                            if ev.keystroke.key == "escape" {
+                                this.overlays.last_escape_at = None;
+                                this.close_selection_menu(cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                    })
                     .on_key_down(cx.listener(Self::on_chat_key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(Self::on_chat_right_mouse_down),
+                    )
                     .when(
                         !self.selection_state.is_selecting
                             && self.selection_state.hovered_link.is_some(),
@@ -1413,6 +1433,9 @@ impl Render for ChatView {
                     })
                     .when_some(self.overlays.checkpoint_menu.as_ref(), |d, menu| {
                         d.child(self.render_checkpoint_popover(menu, cx))
+                    })
+                    .when_some(self.overlays.selection_menu, |d, anchor| {
+                        d.child(self.render_selection_menu(anchor, cx))
                     })
                     .when_some(self.avatars.popover.as_ref(), |d, pop| {
                         d.child(self.render_avatar_popover(pop, cx))

@@ -5,6 +5,7 @@ pub mod element;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -19,12 +20,14 @@ use gpui::{
 use self::element::{
     PrepaintTextSegment, TextSegmentLayout, TextSegmentLayoutCache, cursor_screen_pos_in_segments,
     index_for_segment_mouse_position, paint_text_segment, prepaint_text_segment,
-    request_text_segment_layout,
+    request_text_segment_layout_with_cache,
 };
 
 const MAX_UNDO_HISTORY: usize = 200;
 const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(600);
 const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+const MAX_PACKED_OFFSET: usize = (u32::MAX >> 1) as usize;
+const REVERSED_FLAG_BIT: u32 = 1 << 31;
 
 /// Palette used by [`TextInput`] and shared text-segment painters.
 ///
@@ -132,13 +135,59 @@ pub fn bind_keys(cx: &mut App) {
     bind_keys_for_context(cx, "TextInput");
 }
 
-/// Snapshot stored in [`TextEditCore`] undo/redo stacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompactSelection {
+    start: u32,
+    end_and_reversed: u32,
+}
+
+impl CompactSelection {
+    #[inline]
+    fn new(range: &Range<usize>, reversed: bool) -> Self {
+        let start = range.start.min(MAX_PACKED_OFFSET) as u32;
+        let end = range.end.min(MAX_PACKED_OFFSET) as u32;
+        let end_and_reversed = if reversed {
+            end | REVERSED_FLAG_BIT
+        } else {
+            end
+        };
+        Self {
+            start,
+            end_and_reversed,
+        }
+    }
+
+    #[inline]
+    const fn selected_range(self) -> Range<usize> {
+        (self.start as usize)..((self.end_and_reversed & !REVERSED_FLAG_BIT) as usize)
+    }
+
+    #[inline]
+    const fn selection_reversed(self) -> bool {
+        (self.end_and_reversed & REVERSED_FLAG_BIT) != 0
+    }
+}
+
+/// Snapshot stored in [`TextEditCore`] undo/redo stacks (packed into 8 bytes for selection state).
 #[derive(Clone, Debug)]
 pub struct TextUndoSnapshot<E = ()> {
     pub content: SharedString,
     pub extra: E,
-    pub selected_range: Range<usize>,
-    pub selection_reversed: bool,
+    selection: CompactSelection,
+}
+
+impl<E> TextUndoSnapshot<E> {
+    /// Returns the snapshotted byte selection range.
+    #[inline]
+    pub const fn selected_range(&self) -> Range<usize> {
+        self.selection.selected_range()
+    }
+
+    /// Returns whether the snapshotted selection was anchored backward.
+    #[inline]
+    pub const fn selection_reversed(&self) -> bool {
+        self.selection.selection_reversed()
+    }
 }
 
 /// Granularity of an active pointer drag selection in [`TextEditCore`].
@@ -150,17 +199,22 @@ pub enum TextSelectionMode {
     /// Word-level selection (double click + drag).
     Word {
         /// Byte offset of the initial word start.
-        base_start: usize,
+        base_start: u32,
         /// Byte offset of the initial word end.
-        base_end: usize,
+        base_end: u32,
     },
     /// Line/paragraph-level selection (triple click + drag).
     Line {
         /// Byte offset of the initial line/paragraph start.
-        base_start: usize,
+        base_start: u32,
         /// Byte offset of the initial line/paragraph end.
-        base_end: usize,
+        base_end: u32,
     },
+}
+
+#[inline]
+fn clamp_u32_offset(offset: usize) -> u32 {
+    offset.min(u32::MAX as usize) as u32
 }
 
 #[inline]
@@ -178,49 +232,119 @@ fn word_bounds_on_line(s: &str, offset: usize) -> Range<usize> {
     (line.start + rel.start)..(line.start + rel.end)
 }
 
+/// Converts a UTF-16 code-unit offset inside `s` to a UTF-8 byte offset (`O(1)` for ASCII).
+#[inline]
+pub fn offset_from_utf16_str(s: &str, utf16_offset: usize) -> usize {
+    if s.is_ascii() {
+        return utf16_offset.min(s.len());
+    }
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for ch in s.chars() {
+        if utf16_count >= utf16_offset {
+            break;
+        }
+        utf16_count += ch.len_utf16();
+        utf8_offset += ch.len_utf8();
+    }
+    utf8_offset
+}
+
+/// Normalizes CRLF (`\r\n`) and lone CR (`\r`) line endings to `\n` without allocating
+/// when the input contains no `\r`.
+pub fn normalize_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\r') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push('\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\r' {
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Core UTF-8 text buffer, selection, undo/redo, boundary math, and caret blink state.
 ///
+/// Hot fields (`content`, `selected_range`, `marked_range`, `content_revision`, `selection_mode`,
+/// and flags) are grouped ahead of cold undo/redo history and activity timestamps for cache
+/// locality during rendering and caret blinks. Generic over `E` so rich inputs (such as
+/// `PromptInput`) can snapshot inline attachments alongside text edits while plain [`TextInput`]
+/// uses `()`.
+#[derive(Debug)]
+struct UndoHistory<E> {
+    undo_stack: VecDeque<TextUndoSnapshot<E>>,
+    redo_stack: Vec<TextUndoSnapshot<E>>,
+    last_undo_at: Instant,
+}
+
+impl<E> UndoHistory<E> {
+    fn new() -> Self {
+        Self {
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
+            last_undo_at: Instant::now(),
+        }
+    }
+}
+
+/// Core UTF-8 text buffer, selection, undo/redo, boundary math, and caret blink state.
+///
+/// Packs hot rendering/input state cleanly into two 64-byte cache lines (`128` bytes total) by
+/// boxing cold undo/redo history out-of-line in `history` (allocating `0` bytes until first edit).
 /// Generic over `E` so rich inputs (such as `PromptInput`) can snapshot inline attachments
 /// alongside text edits while plain [`TextInput`] uses `()`.
 #[derive(Debug)]
 pub struct TextEditCore<E = ()> {
+    // Hot rendering & input state
     pub content: SharedString,
-    pub placeholder: SharedString,
     pub selected_range: Range<usize>,
-    pub selection_reversed: bool,
     pub marked_range: Option<Range<usize>>,
-    pub is_selecting: bool,
-    pub selection_mode: TextSelectionMode,
-    pub cursor_visible: bool,
-    pub last_activity_at: Instant,
-    activity_epoch: u64,
     content_revision: u64,
-    undo_stack: Vec<TextUndoSnapshot<E>>,
-    redo_stack: Vec<TextUndoSnapshot<E>>,
-    last_undo_at: Instant,
+    placeholder_revision: u32,
+    activity_epoch: u32,
+    pub selection_mode: TextSelectionMode,
+    pub selection_reversed: bool,
+    pub is_selecting: bool,
+    pub cursor_visible: bool,
     last_edit_was_typing_burst: bool,
+
+    // Warm placeholder & cold boxed undo history
+    pub placeholder: SharedString,
+    history: Option<Box<UndoHistory<E>>>,
 }
 
 impl<E: Clone> TextEditCore<E> {
     /// Creates an empty buffer with the given `placeholder`.
     pub fn new(placeholder: impl Into<SharedString>) -> Self {
-        let now = Instant::now();
         Self {
-            content: "".into(),
-            placeholder: placeholder.into(),
+            content: SharedString::default(),
             selected_range: 0..0,
-            selection_reversed: false,
             marked_range: None,
-            is_selecting: false,
-            selection_mode: TextSelectionMode::Char,
-            cursor_visible: true,
-            last_activity_at: now,
-            activity_epoch: 0,
             content_revision: 0,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            last_undo_at: now,
+            placeholder_revision: 0,
+            activity_epoch: 0,
+            selection_mode: TextSelectionMode::Char,
+            selection_reversed: false,
+            is_selecting: false,
+            cursor_visible: true,
             last_edit_was_typing_burst: false,
+            placeholder: placeholder.into(),
+            history: None,
         }
     }
 
@@ -231,6 +355,18 @@ impl<E: Clone> TextEditCore<E> {
         self.content_revision
     }
 
+    /// Monotonically increasing revision bumped whenever placeholder text changes.
+    #[inline]
+    pub const fn placeholder_revision(&self) -> u64 {
+        self.placeholder_revision as u64
+    }
+
+    /// Number of recorded undo snapshots currently buffered.
+    #[inline]
+    pub fn undo_len(&self) -> usize {
+        self.history.as_ref().map_or(0, |h| h.undo_stack.len())
+    }
+
     /// Explicitly marks the buffer content as changed (for callers that mutate `content` directly).
     #[inline]
     pub fn bump_content_revision(&mut self) {
@@ -238,21 +374,23 @@ impl<E: Clone> TextEditCore<E> {
     }
 
     /// Returns a snapshot of the current text, `extra` state, and selection.
+    #[inline]
     pub fn snapshot(&self, extra: E) -> TextUndoSnapshot<E> {
         TextUndoSnapshot {
             content: self.content.clone(),
             extra,
-            selected_range: self.selected_range.clone(),
-            selection_reversed: self.selection_reversed,
+            selection: CompactSelection::new(&self.selected_range, self.selection_reversed),
         }
     }
 
     /// Restores `snap`, resetting IME marks and cursor blink, and returns the saved `extra`.
     pub fn restore_snapshot(&mut self, snap: TextUndoSnapshot<E>) -> E {
         let len = snap.content.len();
+        let saved_range = snap.selected_range();
+        let saved_reversed = snap.selection_reversed();
         self.content = snap.content;
-        self.selected_range = snap.selected_range.start.min(len)..snap.selected_range.end.min(len);
-        self.selection_reversed = snap.selection_reversed;
+        self.selected_range = saved_range.start.min(len)..saved_range.end.min(len);
+        self.selection_reversed = saved_reversed;
         self.marked_range = None;
         self.last_edit_was_typing_burst = false;
         self.bump_content_revision();
@@ -269,51 +407,63 @@ impl<E: Clone> TextEditCore<E> {
     }
 
     /// Records an undo snapshot, calling `make_extra` only when the edit is not coalesced into
-    /// an active typing burst.
+    /// an active typing burst. Evicts oldest history in `O(1)` when exceeding [`MAX_UNDO_HISTORY`].
     pub fn push_undo_with(&mut self, typing_burst: bool, make_extra: impl FnOnce() -> E) {
-        self.redo_stack.clear();
+        let history = self
+            .history
+            .get_or_insert_with(|| Box::new(UndoHistory::new()));
+        history.redo_stack.clear();
         let coalesce = typing_burst
             && self.last_edit_was_typing_burst
-            && !self.undo_stack.is_empty()
-            && self.last_undo_at.elapsed() < UNDO_COALESCE_WINDOW;
+            && !history.undo_stack.is_empty()
+            && history.last_undo_at.elapsed() < UNDO_COALESCE_WINDOW;
+        history.last_undo_at = Instant::now();
         if !coalesce {
-            if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-                self.undo_stack.remove(0);
+            let snap = TextUndoSnapshot {
+                content: self.content.clone(),
+                extra: make_extra(),
+                selection: CompactSelection::new(&self.selected_range, self.selection_reversed),
+            };
+            if history.undo_stack.len() >= MAX_UNDO_HISTORY {
+                history.undo_stack.pop_front();
             }
-            let snap = self.snapshot(make_extra());
-            self.undo_stack.push(snap);
+            history.undo_stack.push_back(snap);
         }
-        self.last_undo_at = Instant::now();
         self.last_edit_was_typing_burst = typing_burst;
     }
 
     /// Pops the most recent undo snapshot, pushes `current_extra` onto redo, and returns restored `E`.
     pub fn undo(&mut self, current_extra: E) -> Option<E> {
-        let prev = self.undo_stack.pop()?;
+        let prev = self.history.as_mut()?.undo_stack.pop_back()?;
         let current = self.snapshot(current_extra);
-        self.redo_stack.push(current);
+        if let Some(history) = self.history.as_mut() {
+            history.redo_stack.push(current);
+        }
         Some(self.restore_snapshot(prev))
     }
 
     /// Pops the most recent redo snapshot, pushes `current_extra` onto undo, and returns restored `E`.
     pub fn redo(&mut self, current_extra: E) -> Option<E> {
-        let next = self.redo_stack.pop()?;
+        let next = self.history.as_mut()?.redo_stack.pop()?;
         let current = self.snapshot(current_extra);
-        self.undo_stack.push(current);
+        if let Some(history) = self.history.as_mut() {
+            history.undo_stack.push_back(current);
+        }
         Some(self.restore_snapshot(next))
     }
 
     /// Resets the caret blink phase to visible right now.
     pub fn reset_cursor_blink(&mut self) {
         self.cursor_visible = true;
-        self.last_activity_at = Instant::now();
         self.activity_epoch = self.activity_epoch.wrapping_add(1);
     }
 
     /// Clears undo/redo stacks (used after programmatic `set_value` / `set_parts`).
     pub fn clear_history(&mut self) {
-        self.undo_stack.clear();
-        self.redo_stack.clear();
+        if let Some(history) = self.history.as_mut() {
+            history.undo_stack.clear();
+            history.redo_stack.clear();
+        }
         self.last_edit_was_typing_burst = false;
     }
 
@@ -324,6 +474,7 @@ impl<E: Clone> TextEditCore<E> {
             false
         } else {
             self.placeholder = next;
+            self.placeholder_revision = self.placeholder_revision.wrapping_add(1);
             true
         }
     }
@@ -342,6 +493,14 @@ impl<E: Clone> TextEditCore<E> {
     }
 
     fn splice_content(&mut self, range: &Range<usize>, new_text: &str) {
+        if range.start == range.end && new_text.is_empty() {
+            return;
+        }
+        if range.start == 0 && range.end == self.content.len() && new_text.is_empty() {
+            self.content = SharedString::default();
+            self.bump_content_revision();
+            return;
+        }
         let prefix = &self.content[0..range.start];
         let suffix = &self.content[range.end..];
         let mut next = String::with_capacity(prefix.len() + new_text.len() + suffix.len());
@@ -369,7 +528,11 @@ impl<E: Clone> TextEditCore<E> {
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
     ) {
-        let new_selected = new_selected_range_utf16.map(|r| self.range_from_utf16(&r));
+        let new_selected = new_selected_range_utf16.map(|r| {
+            let a = offset_from_utf16_str(new_text, r.start);
+            let b = offset_from_utf16_str(new_text, r.end);
+            a.min(b)..a.max(b)
+        });
         self.splice_content(&range, new_text);
         if new_text.is_empty() {
             self.marked_range = None;
@@ -378,12 +541,15 @@ impl<E: Clone> TextEditCore<E> {
         }
         self.selected_range = new_selected.map_or_else(
             || range.start + new_text.len()..range.start + new_text.len(),
-            |r| r.start + range.start..r.end + range.end,
+            |r| (range.start + r.start)..(range.start + r.end),
         );
+        self.selection_reversed = false;
+        self.selection_mode = TextSelectionMode::Char;
         self.reset_cursor_blink();
     }
 
     /// Active caret byte offset in `content`.
+    #[inline]
     pub fn cursor_offset(&self) -> usize {
         if self.selection_reversed {
             self.selected_range.start
@@ -398,6 +564,7 @@ impl<E: Clone> TextEditCore<E> {
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
         self.selection_mode = TextSelectionMode::Char;
+        self.marked_range = None;
         self.reset_cursor_blink();
     }
 
@@ -413,6 +580,7 @@ impl<E: Clone> TextEditCore<E> {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.marked_range = None;
         self.reset_cursor_blink();
     }
 
@@ -431,9 +599,10 @@ impl<E: Clone> TextEditCore<E> {
                 self.selected_range = word.clone();
                 self.selection_reversed = false;
                 self.selection_mode = TextSelectionMode::Word {
-                    base_start: word.start,
-                    base_end: word.end,
+                    base_start: clamp_u32_offset(word.start),
+                    base_end: clamp_u32_offset(word.end),
                 };
+                self.marked_range = None;
                 self.reset_cursor_blink();
             }
             n if n >= 3 => {
@@ -441,9 +610,10 @@ impl<E: Clone> TextEditCore<E> {
                 self.selected_range = line.clone();
                 self.selection_reversed = false;
                 self.selection_mode = TextSelectionMode::Line {
-                    base_start: line.start,
-                    base_end: line.end,
+                    base_start: clamp_u32_offset(line.start),
+                    base_end: clamp_u32_offset(line.end),
                 };
+                self.marked_range = None;
                 self.reset_cursor_blink();
             }
             _ => {
@@ -462,8 +632,10 @@ impl<E: Clone> TextEditCore<E> {
                 base_end,
             } => {
                 let len = self.content.len();
-                let base_start = aera_text::clamp_char_boundary(&self.content, base_start.min(len));
-                let base_end = aera_text::clamp_char_boundary(&self.content, base_end.min(len));
+                let base_start =
+                    aera_text::clamp_char_boundary(&self.content, (base_start as usize).min(len));
+                let base_end =
+                    aera_text::clamp_char_boundary(&self.content, (base_end as usize).min(len));
                 let word = word_bounds_on_line(&self.content, idx);
                 if idx < base_start {
                     self.selected_range = word.start.min(base_end)..base_end;
@@ -482,8 +654,10 @@ impl<E: Clone> TextEditCore<E> {
                 base_end,
             } => {
                 let len = self.content.len();
-                let base_start = aera_text::clamp_char_boundary(&self.content, base_start.min(len));
-                let base_end = aera_text::clamp_char_boundary(&self.content, base_end.min(len));
+                let base_start =
+                    aera_text::clamp_char_boundary(&self.content, (base_start as usize).min(len));
+                let base_end =
+                    aera_text::clamp_char_boundary(&self.content, (base_end as usize).min(len));
                 let line = line_bounds_at(&self.content, idx);
                 if idx < base_start {
                     self.selected_range = line.start.min(base_end)..base_end;
@@ -510,22 +684,26 @@ impl<E: Clone> TextEditCore<E> {
     pub fn select_all(&mut self) {
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
+        self.selection_mode = TextSelectionMode::Char;
+        self.marked_range = None;
         self.reset_cursor_blink();
     }
 
     /// Previous UTF-8 char boundary before `offset`.
+    #[inline]
     pub fn prev_boundary(&self, offset: usize) -> usize {
         aera_text::prev_char_boundary(&self.content, offset)
     }
 
     /// Next UTF-8 char boundary after `offset`.
+    #[inline]
     pub fn next_boundary(&self, offset: usize) -> usize {
         aera_text::next_char_boundary(&self.content, offset)
     }
 
     /// Previous word/punctuation run boundary before `offset`, stopping at `stop_char` if provided.
     pub fn prev_word_boundary(&self, offset: usize, stop_char: Option<char>) -> usize {
-        let mut pos = offset.min(self.content.len());
+        let mut pos = aera_text::clamp_char_boundary(&self.content, offset);
         if pos == 0 {
             return 0;
         }
@@ -569,14 +747,15 @@ impl<E: Clone> TextEditCore<E> {
     /// Next word/punctuation run boundary after `offset`, stopping at `stop_char` if provided.
     pub fn next_word_boundary(&self, offset: usize, stop_char: Option<char>) -> usize {
         let len = self.content.len();
-        let mut pos = offset.min(len);
+        let start = aera_text::clamp_char_boundary(&self.content, offset);
+        let mut pos = start;
         if pos >= len {
             return len;
         }
-        let mut chars = self.content[pos..].char_indices().peekable();
+        let mut chars = self.content[start..].char_indices().peekable();
         while let Some(&(rel_idx, ch)) = chars.peek() {
             if ch.is_whitespace() {
-                pos = offset + rel_idx + ch.len_utf8();
+                pos = start + rel_idx + ch.len_utf8();
                 chars.next();
             } else {
                 break;
@@ -585,7 +764,7 @@ impl<E: Clone> TextEditCore<E> {
         let Some((rel_idx, first)) = chars.next() else {
             return pos;
         };
-        pos = offset + rel_idx + first.len_utf8();
+        pos = start + rel_idx + first.len_utf8();
         if Some(first) == stop_char {
             return pos;
         }
@@ -593,7 +772,7 @@ impl<E: Clone> TextEditCore<E> {
         for (rel_idx, ch) in chars {
             if is_word {
                 if ch.is_alphanumeric() || ch == '_' {
-                    pos = offset + rel_idx + ch.len_utf8();
+                    pos = start + rel_idx + ch.len_utf8();
                 } else {
                     break;
                 }
@@ -602,7 +781,7 @@ impl<E: Clone> TextEditCore<E> {
                 && ch != '_'
                 && Some(ch) != stop_char
             {
-                pos = offset + rel_idx + ch.len_utf8();
+                pos = start + rel_idx + ch.len_utf8();
             } else {
                 break;
             }
@@ -611,41 +790,50 @@ impl<E: Clone> TextEditCore<E> {
     }
 
     /// Returns whether `new_text` inserted over `range` counts as a coalesced typing burst.
+    #[inline]
     pub fn is_typing_burst(range: &Range<usize>, new_text: &str) -> bool {
-        range.is_empty()
-            && new_text.chars().count() == 1
-            && !new_text.chars().all(char::is_whitespace)
+        if !range.is_empty() || new_text.is_empty() {
+            return false;
+        }
+        if new_text.len() == 1 {
+            return !new_text.as_bytes()[0].is_ascii_whitespace();
+        }
+        let mut chars = new_text.chars();
+        let Some(ch) = chars.next() else {
+            return false;
+        };
+        chars.next().is_none() && !ch.is_whitespace()
     }
 
-    /// Converts a UTF-8 byte offset in `content` to a UTF-16 code-unit offset.
+    /// Converts a UTF-8 byte offset in `content` to a UTF-16 code-unit offset (`O(1)` for ASCII).
+    #[inline]
     pub fn offset_to_utf16(&self, offset: usize) -> usize {
-        self.content[..offset.min(self.content.len())]
-            .encode_utf16()
-            .count()
+        let prefix = &self.content[..offset.min(self.content.len())];
+        if prefix.is_ascii() {
+            prefix.len()
+        } else {
+            prefix.encode_utf16().count()
+        }
     }
 
     /// Converts a UTF-16 code-unit offset to a UTF-8 byte offset in `content`.
+    #[inline]
     pub fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for ch in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-        utf8_offset
+        offset_from_utf16_str(&self.content, offset)
     }
 
     /// Converts a UTF-8 byte range to a UTF-16 code-unit range.
+    #[inline]
     pub fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
         self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
     }
 
-    /// Converts a UTF-16 code-unit range to a UTF-8 byte range.
+    /// Converts a UTF-16 code-unit range to a normalized UTF-8 byte range.
+    #[inline]
     pub fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        let a = self.offset_from_utf16(range_utf16.start);
+        let b = self.offset_from_utf16(range_utf16.end);
+        a.min(b)..a.max(b)
     }
 }
 
@@ -712,9 +900,11 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     core: TextEditCore,
     segment_layout: Option<TextSegmentLayout>,
-    compact: bool,
-    top_padding: Option<f32>,
+    shape_cache: TextSegmentLayoutCache,
     blink_task: Option<Task<()>>,
+    /// `NaN` represents `None` (saves 4 bytes over `Option<f32>`).
+    top_padding: f32,
+    compact: bool,
 }
 
 impl std::fmt::Debug for TextInput {
@@ -741,9 +931,10 @@ impl TextInput {
             focus_handle: cx.focus_handle(),
             core: TextEditCore::new(placeholder),
             segment_layout: None,
-            compact: false,
-            top_padding: None,
+            shape_cache: TextSegmentLayoutCache::default(),
             blink_task: None,
+            top_padding: f32::NAN,
+            compact: false,
         }
     }
 
@@ -755,8 +946,9 @@ impl TextInput {
 
     /// Overrides the top inner padding in pixels.
     pub fn set_top_padding(&mut self, top_padding: Option<f32>, cx: &mut Context<Self>) {
-        if self.top_padding != top_padding {
-            self.top_padding = top_padding;
+        let next = top_padding.unwrap_or(f32::NAN);
+        if self.top_padding.to_bits() != next.to_bits() {
+            self.top_padding = next;
             cx.notify();
         }
     }
@@ -770,6 +962,12 @@ impl TextInput {
     #[inline]
     pub const fn content_revision(&self) -> u64 {
         self.core.content_revision()
+    }
+
+    /// Total text-shaping passes executed by this input's layout cache.
+    #[inline]
+    pub fn shape_count(&self) -> u64 {
+        self.shape_cache.shape_count()
     }
 
     /// Updates placeholder text if changed.
@@ -1033,7 +1231,8 @@ impl TextInput {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
-            self.replace_text_in_range(None, &text, window, cx);
+            let normalized = normalize_line_endings(&text);
+            self.replace_text_in_range(None, &normalized, window, cx);
         }
     }
 
@@ -1223,10 +1422,11 @@ impl EntityInputHandler for TextInput {
 
 struct PlainTextElement {
     input: Entity<TextInput>,
+    shape_cache: TextSegmentLayoutCache,
 }
 
 impl Element for PlainTextElement {
-    type RequestLayoutState = TextSegmentLayoutCache;
+    type RequestLayoutState = ();
     type PrepaintState = PrepaintTextSegment;
 
     fn id(&self) -> Option<ElementId> {
@@ -1248,15 +1448,19 @@ impl Element for PlainTextElement {
         let input = self.input.read(cx);
         let seg_range = 0..input.core.content.len();
         let show_placeholder = input.core.content.is_empty();
-        request_text_segment_layout(
+        let layout_id = request_text_segment_layout_with_cache(
             &input.core.content,
             &input.core.placeholder,
+            input.core.content_revision(),
+            input.core.placeholder_revision(),
             &seg_range,
             show_placeholder,
             input.core.marked_range.as_ref(),
             &theme,
+            &self.shape_cache,
             window,
-        )
+        );
+        (layout_id, ())
     }
 
     fn prepaint(
@@ -1264,7 +1468,7 @@ impl Element for PlainTextElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        state: &mut Self::RequestLayoutState,
+        _state: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
@@ -1276,6 +1480,8 @@ impl Element for PlainTextElement {
             prepaint_text_segment(
                 &input.core.content,
                 &input.core.placeholder,
+                input.core.content_revision(),
+                input.core.placeholder_revision(),
                 &seg_range,
                 show_placeholder,
                 input.core.marked_range.as_ref(),
@@ -1283,7 +1489,7 @@ impl Element for PlainTextElement {
                 input.core.cursor_offset(),
                 bounds,
                 &theme,
-                state,
+                &self.shape_cache,
                 window,
             )
         };
@@ -1338,6 +1544,13 @@ impl Render for TextInput {
             cx,
             |this| (&mut this.core, &mut this.blink_task),
         );
+        let top_pad = if self.top_padding.is_finite() {
+            self.top_padding
+        } else if self.compact {
+            1.
+        } else {
+            6.
+        };
         div()
             .id("text-input")
             .relative()
@@ -1374,17 +1587,14 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .min_w_0()
-            .pt(px(self.top_padding.unwrap_or(if self.compact {
-                1.
-            } else {
-                6.
-            })))
+            .pt(px(top_pad))
             .pb(px(if self.compact { 1. } else { 6. }))
             .px(px(if self.compact { 2. } else { 6. }))
             .text_size(px(if self.compact { 12. } else { 13.5 }))
             .line_height(self.effective_line_height())
             .child(PlainTextElement {
                 input: cx.entity().clone(),
+                shape_cache: self.shape_cache.clone(),
             })
     }
 }

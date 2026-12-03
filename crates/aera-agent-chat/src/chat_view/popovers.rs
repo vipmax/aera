@@ -19,6 +19,7 @@ impl ChatView {
     }
 
     pub fn toggle_config_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        self.overlays.selection_menu = None;
         if self.overlays.config_menu.is_some() {
             self.overlays.config_menu = None;
         } else {

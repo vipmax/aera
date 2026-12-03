@@ -1,11 +1,16 @@
 use std::time::Duration;
 
-use gpui::{ClipboardItem, Context, MouseDownEvent, MouseMoveEvent, Pixels, Point, Window, px};
+use gpui::{
+    Anchor, AnyElement, ClipboardItem, Context, CursorStyle, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
+    prelude::FluentBuilder as _, px,
+};
 
-use crate::chat_view::{ChatView, ClearSelection, CopySelection, OpenFileRequested};
+use crate::chat_view::{ChatView, ClearSelection, CopySelection, Find, OpenFileRequested};
 use crate::selection::{
-    ChatSelection, TextAnchor, hit_test_blocks, hit_test_direct, hit_test_link,
-    plain_text_for_item, word_range_at,
+    ChatSelection, TextAnchor, for_each_text_range_rect, hit_test_blocks, hit_test_direct,
+    hit_test_link, plain_text_for_item, word_range_at,
 };
 
 #[derive(Clone, Copy)]
@@ -152,7 +157,80 @@ fn hex_val(byte: u8) -> Option<u8> {
 }
 
 impl ChatView {
-    pub fn copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
+    #[inline]
+    pub(crate) fn has_non_empty_selection(&self) -> bool {
+        self.selection_state
+            .selection
+            .filter(|sel| !sel.is_empty())
+            .is_some_and(|sel| sel.text_flags(&self.model.items).0)
+    }
+
+    #[inline]
+    pub(crate) fn close_selection_menu(&mut self, cx: &mut Context<Self>) {
+        if self.overlays.selection_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn is_point_in_selection(&self, pos: Point<Pixels>) -> bool {
+        let Some(sel) = self.selection_state.selection.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some((resolved, hint)) = sel.resolve_with_hint(
+            &self.model.items,
+            self.selection_state.resolved_index_hint.get(),
+        ) else {
+            return false;
+        };
+        self.selection_state.resolved_index_hint.set(Some(hint));
+
+        let blocks = self.selection_state.rendered_texts.borrow();
+        let mut inside = false;
+        for blk in blocks.iter() {
+            if blk.idx < resolved.start_ix || blk.idx > resolved.end_ix {
+                continue;
+            }
+            let sel_s = if blk.idx == resolved.start_ix {
+                resolved.start_offset
+            } else {
+                0
+            };
+            let sel_e = if blk.idx == resolved.end_ix {
+                resolved.end_offset
+            } else {
+                usize::MAX
+            };
+            let seg_s = sel_s.saturating_sub(blk.base_offset).min(blk.plain.len());
+            let seg_e = sel_e.saturating_sub(blk.base_offset).min(blk.plain.len());
+            if seg_s >= seg_e {
+                continue;
+            }
+            if pos.y < blk.bounds.top() - px(2.) || pos.y > blk.bounds.bottom() + px(2.) {
+                continue;
+            }
+            for_each_text_range_rect(&blk.layout, blk.bounds, &(seg_s..seg_e), |rect| {
+                if pos.x >= rect.left() - px(2.)
+                    && pos.x <= rect.right() + px(2.)
+                    && pos.y >= rect.top() - px(2.)
+                    && pos.y <= rect.bottom() + px(2.)
+                {
+                    inside = true;
+                }
+            });
+            if inside {
+                return true;
+            }
+            // Also treat right-margin padding on a row selected up to its block end as inside.
+            if (blk.idx < resolved.end_ix || sel_e >= blk.base_offset + blk.plain.len())
+                && pos.x >= blk.bounds.left()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn copy_chat_selection_to_clipboard(&self, cx: &mut Context<Self>) {
         let Some(sel) = self.selection_state.selection else {
             return;
         };
@@ -160,6 +238,11 @@ impl ChatView {
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+    }
+
+    pub fn copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_chat_selection_to_clipboard(cx);
+        self.close_selection_menu(cx);
     }
 
     pub fn clear_selection(
@@ -176,6 +259,11 @@ impl ChatView {
         if self.search.open {
             self.overlays.last_escape_at = None;
             self.close_find(window, cx);
+            return;
+        }
+        if self.overlays.selection_menu.is_some() {
+            self.overlays.last_escape_at = None;
+            self.close_selection_menu(cx);
             return;
         }
         if self.overlays.checkpoint_menu.is_some() {
@@ -211,6 +299,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        self.overlays.selection_menu = None;
         let hit = {
             let blocks = self.selection_state.rendered_texts.borrow();
             if ev.click_count >= 2 {
@@ -303,6 +392,147 @@ impl ChatView {
         self.selection_state.is_selecting = true;
         self.selection_state.drag_pos = Some(ev.position);
         cx.notify();
+    }
+
+    pub fn on_chat_right_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection_state.is_selecting = false;
+        self.selection_state.drag_pos = None;
+        self.overlays.config_menu = None;
+        self.overlays.checkpoint_menu = None;
+        self.avatars.popover = None;
+        if !self.has_non_empty_selection() {
+            self.close_selection_menu(cx);
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.stop_propagation();
+        self.overlays.selection_menu = Some(ev.position);
+        cx.notify();
+    }
+
+    pub(super) fn render_selection_menu(
+        &self,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &self.theme;
+        let hover_bg = t.hover;
+        let (can_copy, can_reply) = self
+            .selection_state
+            .selection
+            .filter(|sel| !sel.is_empty())
+            .map_or((false, false), |sel| sel.text_flags(&self.model.items));
+        let can_find = can_copy;
+
+        let menu_row =
+            |id: &'static str, label: &'static str, shortcut: &'static str, enabled: bool| {
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_string())
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .text_size(px(12.))
+                    .text_color(if enabled { t.fg } else { t.dim })
+                    .when(enabled, |d| {
+                        d.hover(move |s| s.bg(hover_bg))
+                            .cursor(CursorStyle::PointingHand)
+                    })
+                    .child(label)
+                    .when(!shortcut.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(if enabled { t.muted } else { t.dim })
+                                .child(shortcut),
+                        )
+                    })
+            };
+
+        deferred(
+            anchored()
+                .anchor(Anchor::TopLeft)
+                .position(anchor)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    div()
+                        .id("chat-selection-menu")
+                        .debug_selector(|| "chat-selection-menu".to_string())
+                        .w(px(216.))
+                        .p(px(5.))
+                        .rounded(px(10.))
+                        .bg(t.surface_elevated)
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .shadow_md()
+                        .occlude()
+                        .cursor(CursorStyle::Arrow)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.close_selection_menu(cx);
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .child(menu_row("chat-ctx-copy", "Copy", "⌘C", can_copy).when(
+                            can_copy,
+                            |d| {
+                                d.on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_chat_selection_to_clipboard(cx);
+                                    this.close_selection_menu(cx);
+                                }))
+                            },
+                        ))
+                        .child(
+                            menu_row("chat-ctx-reply", "Reply to Selection", "", can_reply).when(
+                                can_reply,
+                                |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_selection_menu(cx);
+                                        this.open_inline_quote_from_selection(window, cx);
+                                    }))
+                                },
+                            ),
+                        )
+                        .child(
+                            menu_row("chat-ctx-find", "Find in Chat", "⌘F", can_find).when(
+                                can_find,
+                                |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_selection_menu(cx);
+                                        this.find(&Find, window, cx);
+                                    }))
+                                },
+                            ),
+                        )
+                        .child(div().h(px(1.)).my(px(2.)).mx(px(4.)).bg(t.border_subtle))
+                        .child(
+                            menu_row("chat-ctx-clear", "Clear Selection", "Esc", true).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.overlays.selection_menu = None;
+                                    this.overlays.last_escape_at = None;
+                                    this.selection_state.selection = None;
+                                    this.selection_state.is_selecting = false;
+                                    this.selection_state.drag_pos = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                ),
+        )
+        .into_any_element()
     }
 
     fn anchor_ord(&self, a: TextAnchor) -> Option<(usize, usize)> {

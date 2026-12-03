@@ -299,6 +299,7 @@ impl ChatView {
             || self.selection_state.is_selecting
             || self.overlays.config_menu.is_some()
             || self.overlays.checkpoint_menu.is_some()
+            || self.overlays.selection_menu.is_some()
             || self.avatars.popover.is_some()
         {
             return;
@@ -375,6 +376,7 @@ impl ChatView {
         };
 
         let item_id = self.model.items[target_ix].id;
+        self.overlays.selection_menu = None;
         self.selection_state.selection = None;
         self.selection_state.is_selecting = false;
         self.selection_state.drag_pos = None;

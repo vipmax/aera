@@ -2,11 +2,9 @@
 
 mod element;
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 
 pub use aera_ui::text_input::{
@@ -15,17 +13,22 @@ pub use aera_ui::text_input::{
     SelectRight, SelectToNextWord, SelectToPrevWord, Submit, SubmitPrompt, Undo, Up,
 };
 use aera_ui::text_input::{
-    TextEditCore,
-    element::{TextSegmentLayout, cursor_screen_pos_in_segments, index_for_segment_mouse_position},
-    sync_caret_blink,
+    TextEditCore, TextSelectionMode,
+    element::{
+        TextSegmentLayout, TextSegmentLayoutCache, cursor_screen_pos_in_segments,
+        index_for_segment_mouse_position,
+    },
+    normalize_line_endings, sync_caret_blink,
 };
 use gpui::{
-    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, EntityInputHandler,
-    EventEmitter, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    PinchEvent, Pixels, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    Task, UTF16Selection, Window, canvas, div, point, prelude::FluentBuilder as _, px, rgb, size,
+    Anchor, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle,
+    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat,
+    InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, Task, UTF16Selection, Window, actions,
+    anchored, deferred, div, point, prelude::FluentBuilder as _, px, rgb, size,
 };
+use smallvec::SmallVec;
 
 use self::element::{Segment, TextSegmentElement};
 use crate::inline_image::{
@@ -34,9 +37,11 @@ use crate::inline_image::{
     build_inline_image_container, canonical_mime_for_format, compute_inline_zoom_bounds,
     fit_inline_image_size, image_spec_from_path, inline_zoom_factor_from_pinch,
     inline_zoom_factor_from_scroll, normalize_inline_image, render_inline_image_zoom_pill,
-    scaled_inline_image_size, step_inline_zoom,
+    step_inline_zoom,
 };
 use crate::theme::ChatTheme;
+
+actions!(prompt_input, [PastePlainText]);
 
 #[derive(Clone, Debug)]
 pub enum PromptPart {
@@ -55,23 +60,34 @@ pub struct OpenImageRequested {
 pub fn bind_keys(cx: &mut App) {
     aera_ui::init(cx);
     aera_ui::text_input::bind_keys_for_context(cx, "PromptInput");
+    cx.bind_keys([KeyBinding::new(
+        "cmd-shift-v",
+        PastePlainText,
+        Some("PromptInput"),
+    )]);
 }
 
 pub struct PromptInput {
     pub(super) focus_handle: FocusHandle,
     pub(super) core: TextEditCore<Vec<InlineImage>>,
     images: Vec<InlineImage>,
-    image_zooms: HashMap<u64, f32>,
-    zoom_pill: ZoomPillTimer,
-    next_image_id: u64,
     pub(super) segment_layouts: Vec<TextSegmentLayout>,
-    viewport_width: Rc<Cell<f32>>,
+    segment_caches: Vec<TextSegmentLayoutCache>,
+    /// Linear `(image_id, zoom)` pairs: zero heap alloc and zero `SipHash` RNG init when empty.
+    image_zooms: Vec<(u64, f32)>,
+    zoom_pill: ZoomPillTimer,
+    blink_task: Option<Task<()>>,
+    next_image_id: u64,
     layout_revision: u64,
     zoom_revision: u64,
+    /// Inner text-column width captured during prepaint (`0.0` until first prepaint).
+    pub(super) content_width: f32,
+    /// `NaN` represents `None` (default 20px line height).
+    inline_line_height: f32,
+    /// `NaN` represents `None`.
+    top_padding: f32,
+    context_menu: Option<Point<Pixels>>,
     compact: bool,
-    inline_line_height: Option<f32>,
-    top_padding: Option<f32>,
-    blink_task: Option<Task<()>>,
 }
 
 impl std::fmt::Debug for PromptInput {
@@ -99,17 +115,19 @@ impl PromptInput {
             focus_handle: cx.focus_handle(),
             core: TextEditCore::new(placeholder),
             images: Vec::new(),
-            image_zooms: HashMap::new(),
-            zoom_pill: ZoomPillTimer::default(),
-            next_image_id: 1,
             segment_layouts: Vec::new(),
-            viewport_width: Rc::new(Cell::new(0.0)),
+            segment_caches: Vec::new(),
+            image_zooms: Vec::new(),
+            zoom_pill: ZoomPillTimer::default(),
+            blink_task: None,
+            next_image_id: 1,
             layout_revision: 0,
             zoom_revision: 0,
+            content_width: 0.0,
+            inline_line_height: f32::NAN,
+            top_padding: f32::NAN,
+            context_menu: None,
             compact: false,
-            inline_line_height: None,
-            top_padding: None,
-            blink_task: None,
         }
     }
 
@@ -119,14 +137,19 @@ impl PromptInput {
     }
 
     pub fn with_inline_line_height(mut self, line_height: f32) -> Self {
-        self.inline_line_height = Some(line_height);
+        self.inline_line_height = line_height;
         self
     }
 
+    #[inline]
+    fn has_inline_line_height(&self) -> bool {
+        self.inline_line_height.is_finite() && self.inline_line_height > 0.0
+    }
+
     pub fn set_top_padding(&mut self, top_padding: Option<f32>, cx: &mut Context<Self>) {
-        let changed = self.top_padding != top_padding;
-        self.top_padding = top_padding;
-        if changed {
+        let next = top_padding.unwrap_or(f32::NAN);
+        if self.top_padding.to_bits() != next.to_bits() {
+            self.top_padding = next;
             self.layout_revision = self.layout_revision.wrapping_add(1);
             cx.notify();
         }
@@ -134,45 +157,89 @@ impl PromptInput {
 
     #[inline]
     pub(crate) fn effective_line_height(&self) -> Pixels {
-        px(self.inline_line_height.unwrap_or(20.))
+        px(if self.has_inline_line_height() {
+            self.inline_line_height
+        } else {
+            20.
+        })
     }
 
+    #[inline]
     pub fn layout_revision(&self) -> u64 {
         self.layout_revision
     }
 
+    #[inline]
     pub const fn content_revision(&self) -> u64 {
         self.core.content_revision()
     }
 
+    #[inline]
     pub fn zoom_revision(&self) -> u64 {
         self.zoom_revision
     }
 
+    /// Total text-shaping passes executed across all segment caches.
+    pub fn shape_count(&self) -> u64 {
+        self.segment_caches
+            .iter()
+            .map(TextSegmentLayoutCache::shape_count)
+            .sum()
+    }
+
+    #[inline]
     pub fn image_zoom(&self, image_id: u64) -> f32 {
-        self.image_zooms.get(&image_id).copied().unwrap_or(1.0)
+        self.image_zooms
+            .iter()
+            .find(|(id, _)| *id == image_id)
+            .map_or(1.0, |(_, zoom)| *zoom)
     }
 
     pub fn image_zoom_pill_visible(&self, image_id: u64) -> bool {
         self.zoom_pill.is_visible(image_id)
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn context_menu_anchor(&self) -> Option<Point<Pixels>> {
+        self.context_menu
+    }
+
+    #[inline]
+    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    #[inline]
     fn avail_image_width(&self) -> Option<f32> {
-        let h_pad = if self.inline_line_height.is_some() {
-            4.0
-        } else if self.compact {
-            2.0
+        (self.content_width > 1.0).then(|| self.content_width.max(120.0))
+    }
+
+    #[inline]
+    fn remove_zoom_entry(&mut self, image_id: u64) -> bool {
+        if let Some(ix) = self.image_zooms.iter().position(|(id, _)| *id == image_id) {
+            self.image_zooms.swap_remove(ix);
+            true
         } else {
-            6.0
-        };
-        let measured_w = self.viewport_width.get();
-        (measured_w > 1.0).then(|| (measured_w - h_pad * 2.0).max(120.0))
+            false
+        }
+    }
+
+    #[inline]
+    fn set_zoom_entry(&mut self, image_id: u64, zoom: f32) {
+        if let Some((_, slot)) = self.image_zooms.iter_mut().find(|(id, _)| *id == image_id) {
+            *slot = zoom;
+        } else {
+            self.image_zooms.push((image_id, zoom));
+        }
     }
 
     fn prune_image_zooms(&mut self) {
         if !self.image_zooms.is_empty() {
             self.image_zooms
-                .retain(|id, _| self.images.iter().any(|img| img.id == *id));
+                .retain(|(id, _)| self.images.iter().any(|img| img.id == *id));
         }
     }
 
@@ -203,9 +270,9 @@ impl PromptInput {
             return;
         }
         if (next - 1.0).abs() < 0.005 {
-            self.image_zooms.remove(&image_id);
+            self.remove_zoom_entry(image_id);
         } else {
-            self.image_zooms.insert(image_id, next);
+            self.set_zoom_entry(image_id, next);
         }
         self.zoom_revision = self.zoom_revision.wrapping_add(1);
         self.layout_revision = self.layout_revision.wrapping_add(1);
@@ -214,7 +281,7 @@ impl PromptInput {
     }
 
     pub fn reset_image_zoom(&mut self, image_id: u64, cx: &mut Context<Self>) {
-        let removed_zoom = self.image_zooms.remove(&image_id).is_some();
+        let removed_zoom = self.remove_zoom_entry(image_id);
         let removed_timer = self.zoom_pill.clear_for(image_id);
         if removed_zoom || removed_timer {
             if removed_zoom {
@@ -226,6 +293,9 @@ impl PromptInput {
     }
 
     fn drain_images_in_range(&mut self, range: &Range<usize>) {
+        if self.images.is_empty() || range.is_empty() {
+            return;
+        }
         let img_start = self.core.content[..range.start]
             .matches(INLINE_IMAGE_MARKER)
             .count();
@@ -234,7 +304,9 @@ impl PromptInput {
             .count();
         if removed_imgs > 0 {
             let end = (img_start + removed_imgs).min(self.images.len());
-            self.images.drain(img_start..end);
+            for removed in self.images.drain(img_start..end) {
+                self.zoom_pill.clear_for(removed.id);
+            }
             self.prune_image_zooms();
         }
     }
@@ -261,14 +333,21 @@ impl PromptInput {
         if same_text && same_images {
             return false;
         }
-        let next: SharedString = value.to_string().into();
+        let next: SharedString = if value.is_empty() {
+            SharedString::default()
+        } else {
+            value.to_string().into()
+        };
         let len = next.len();
         self.core.content = next;
         self.core.bump_content_revision();
         self.images = images.to_vec();
+        self.zoom_pill.clear();
         self.prune_image_zooms();
+        self.context_menu = None;
         self.core.selected_range = len..len;
         self.core.selection_reversed = false;
+        self.core.selection_mode = TextSelectionMode::Char;
         self.core.marked_range = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
         self.core.reset_cursor_blink();
@@ -286,18 +365,29 @@ impl PromptInput {
         }
     }
 
+    #[inline]
+    fn sanitize_plain_text(text: &str) -> Cow<'_, str> {
+        if text.contains(INLINE_IMAGE_MARKER) {
+            Cow::Owned(text.replace(INLINE_IMAGE_MARKER, ""))
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
     pub fn insert_text_at_cursor(&mut self, text: &str, cx: &mut Context<Self>) {
-        if text.is_empty() {
+        let clean = Self::sanitize_plain_text(text);
+        if clean.is_empty() {
             return;
         }
         let range = self.core.selected_range.clone();
         let images = &self.images;
         self.core.push_undo_with(
-            TextEditCore::<Vec<InlineImage>>::is_typing_burst(&range, text),
+            TextEditCore::<Vec<InlineImage>>::is_typing_burst(&range, &clean),
             || images.clone(),
         );
         self.drain_images_in_range(&range);
-        self.core.apply_replace(range, text);
+        self.core.apply_replace(range, &clean);
+        self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
         cx.notify();
     }
@@ -306,41 +396,79 @@ impl PromptInput {
         self.images.clear();
         self.image_zooms.clear();
         self.zoom_pill.clear();
+        self.context_menu = None;
         self.core.reset_value(value);
         self.layout_revision = self.layout_revision.wrapping_add(1);
         cx.notify();
     }
 
     pub fn set_parts(&mut self, parts: Vec<PromptPart>, cx: &mut Context<Self>) {
-        let mut content = String::new();
         let mut images = Vec::new();
-        for part in parts {
-            match part {
-                PromptPart::Text(text) => {
-                    if !content.is_empty() && !content.ends_with('\n') {
-                        content.push('\n');
+        let next_content: SharedString = match parts.len() {
+            0 => SharedString::default(),
+            1 => match parts.into_iter().next() {
+                Some(PromptPart::Text(text)) => {
+                    if text.contains(INLINE_IMAGE_MARKER) {
+                        text.replace(INLINE_IMAGE_MARKER, "").into()
+                    } else {
+                        text.into()
                     }
-                    content.push_str(&text);
                 }
-                PromptPart::Image(img) => {
-                    content.push(INLINE_IMAGE_MARKER);
+                Some(PromptPart::Image(img)) => {
                     images.push(img);
+                    SharedString::new_static("\u{FFFC}")
+                }
+                None => SharedString::default(),
+            },
+            _ => {
+                let cap: usize = parts
+                    .iter()
+                    .map(|p| match p {
+                        PromptPart::Text(t) => t.len() + 1,
+                        PromptPart::Image(_) => INLINE_IMAGE_MARKER.len_utf8(),
+                    })
+                    .sum();
+                let mut buf = String::with_capacity(cap);
+                for part in parts {
+                    match part {
+                        PromptPart::Text(text) => {
+                            let clean = Self::sanitize_plain_text(&text);
+                            if !clean.is_empty() {
+                                if !buf.is_empty() && !buf.ends_with('\n') {
+                                    buf.push('\n');
+                                }
+                                buf.push_str(&clean);
+                            }
+                        }
+                        PromptPart::Image(img) => {
+                            buf.push(INLINE_IMAGE_MARKER);
+                            images.push(img);
+                        }
+                    }
+                }
+                if buf.is_empty() {
+                    SharedString::default()
+                } else {
+                    buf.into()
                 }
             }
-        }
+        };
+
         if !self.core.content.is_empty() || !self.images.is_empty() {
             self.core.push_undo(false, self.images.clone());
         } else {
             self.core.clear_history();
         }
-        let len = content.len();
-        self.core.content = content.into();
+        let len = next_content.len();
+        self.core.content = next_content;
         self.core.bump_content_revision();
         self.images = images;
         self.image_zooms.clear();
         self.zoom_pill.clear();
+        self.context_menu = None;
         self.core.selected_range = len..len;
         self.core.selection_reversed = false;
+        self.core.selection_mode = TextSelectionMode::Char;
         self.core.marked_range = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
         self.core.reset_cursor_blink();
@@ -348,39 +476,48 @@ impl PromptInput {
     }
 
     /// Allocation-free check matching `!self.parts().is_empty()`.
+    #[inline]
     pub fn has_sendable_content(&self) -> bool {
-        let has_images = !self.images.is_empty();
-        for ch in self.core.content.chars() {
-            if ch == INLINE_IMAGE_MARKER {
-                if has_images {
-                    return true;
-                }
-            } else if !ch.is_whitespace() {
-                return true;
-            }
+        let content = self.core.content.as_ref();
+        if content.is_empty() {
+            return false;
         }
-        false
+        if !content.contains(INLINE_IMAGE_MARKER) {
+            return !content.trim().is_empty();
+        }
+        if !self.images.is_empty() {
+            return true;
+        }
+        content
+            .chars()
+            .any(|ch| ch != INLINE_IMAGE_MARKER && !ch.is_whitespace())
     }
 
     pub fn parts(&self) -> Vec<PromptPart> {
-        let mut out = Vec::new();
-        let mut text_start = 0usize;
-        let mut img_ix = 0usize;
-        for (byte_ix, ch) in self.core.content.char_indices() {
-            if ch == INLINE_IMAGE_MARKER {
-                let slice = self.core.content[text_start..byte_ix].trim();
-                if !slice.is_empty() {
-                    out.push(PromptPart::Text(slice.to_string()));
-                }
-                if let Some(img) = self.images.get(img_ix) {
-                    out.push(PromptPart::Image(img.clone()));
-                }
-                img_ix += 1;
-                text_start = byte_ix + ch.len_utf8();
-            }
+        let content = self.core.content.as_ref();
+        if self.images.is_empty() && !content.contains(INLINE_IMAGE_MARKER) {
+            let trimmed = content.trim();
+            return if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![PromptPart::Text(trimmed.to_string())]
+            };
         }
-        if text_start < self.core.content.len() {
-            let slice = self.core.content[text_start..].trim();
+
+        let mut out = Vec::with_capacity(self.images.len() * 2 + 1);
+        let mut text_start = 0usize;
+        for (img_ix, (byte_ix, marker)) in content.match_indices(INLINE_IMAGE_MARKER).enumerate() {
+            let slice = content[text_start..byte_ix].trim();
+            if !slice.is_empty() {
+                out.push(PromptPart::Text(slice.to_string()));
+            }
+            if let Some(img) = self.images.get(img_ix) {
+                out.push(PromptPart::Image(img.clone()));
+            }
+            text_start = byte_ix + marker.len();
+        }
+        if text_start < content.len() {
+            let slice = content[text_start..].trim();
             if !slice.is_empty() {
                 out.push(PromptPart::Text(slice.to_string()));
             }
@@ -469,9 +606,9 @@ impl PromptInput {
             id,
             bytes: normalized.bytes.into(),
             mime_type: normalized.mime_type,
+            gpui_image,
             width: normalized.width,
             height: normalized.height,
-            gpui_image,
         };
         self.images
             .insert(img_insert_ix.min(self.images.len()), inline_img);
@@ -479,6 +616,7 @@ impl PromptInput {
         let mut marker_buf = [0u8; 4];
         let marker = INLINE_IMAGE_MARKER.encode_utf8(&mut marker_buf);
         self.core.apply_replace(range, marker);
+        self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
         cx.notify();
     }
@@ -491,45 +629,76 @@ impl PromptInput {
             self.core.push_undo(false, self.images.clone());
             let prefix = &self.core.content[..byte_offset];
             let suffix = &self.core.content[byte_offset + marker_len..];
-            let mut next = String::with_capacity(prefix.len() + suffix.len());
-            next.push_str(prefix);
-            next.push_str(suffix);
-            self.core.content = next.into();
+            if prefix.is_empty() && suffix.is_empty() {
+                self.core.content = SharedString::default();
+            } else {
+                let mut next = String::with_capacity(prefix.len() + suffix.len());
+                next.push_str(prefix);
+                next.push_str(suffix);
+                self.core.content = next.into();
+            }
             self.core.bump_content_revision();
             if image_ix < self.images.len() {
                 let removed = self.images.remove(image_ix);
-                self.image_zooms.remove(&removed.id);
+                self.remove_zoom_entry(removed.id);
                 self.zoom_pill.clear_for(removed.id);
             }
+            let rm_start = byte_offset;
+            let rm_end = byte_offset + marker_len;
+            let shift = |off: usize| -> usize {
+                if off <= rm_start {
+                    off
+                } else if off >= rm_end {
+                    off - marker_len
+                } else {
+                    rm_start
+                }
+            };
             let clamp_end = self.core.content.len();
-            let start = self.core.selected_range.start.min(clamp_end);
-            let end = self.core.selected_range.end.min(clamp_end);
-            self.core.selected_range = start..end;
+            let start = aera_text::clamp_char_boundary(
+                &self.core.content,
+                shift(self.core.selected_range.start).min(clamp_end),
+            );
+            let end = aera_text::clamp_char_boundary(
+                &self.core.content,
+                shift(self.core.selected_range.end).min(clamp_end),
+            );
+            self.core.selected_range = start.min(end)..start.max(end);
+            if self.core.selected_range.is_empty() {
+                self.core.selection_reversed = false;
+            }
+            self.core.marked_range = None;
+            self.context_menu = None;
             self.layout_revision = self.layout_revision.wrapping_add(1);
             self.core.reset_cursor_blink();
             cx.notify();
         }
     }
 
-    fn segments(&self) -> Vec<Segment> {
-        let mut segs = Vec::new();
+    #[inline]
+    fn ensure_segment_cache(&mut self, slot: usize) -> TextSegmentLayoutCache {
+        while self.segment_caches.len() <= slot {
+            self.segment_caches.push(TextSegmentLayoutCache::default());
+        }
+        self.segment_caches[slot].clone()
+    }
+
+    fn segments(&self) -> SmallVec<[Segment; 5]> {
+        let mut segs = SmallVec::new();
         let mut text_start = 0usize;
-        let mut img_ix = 0usize;
-        for (byte_ix, ch) in self.core.content.char_indices() {
-            if ch == INLINE_IMAGE_MARKER {
-                segs.push(Segment::Text {
-                    byte_range: text_start..byte_ix,
-                });
-                segs.push(Segment::Image {
-                    byte_offset: byte_ix,
-                    image_ix: img_ix,
-                });
-                img_ix += 1;
-                text_start = byte_ix + ch.len_utf8();
-            }
+        let content = self.core.content.as_ref();
+        for (img_ix, (byte_ix, marker)) in content.match_indices(INLINE_IMAGE_MARKER).enumerate() {
+            segs.push(Segment::Text {
+                byte_range: text_start..byte_ix,
+            });
+            segs.push(Segment::Image {
+                byte_offset: byte_ix,
+                image_ix: img_ix,
+            });
+            text_start = byte_ix + marker.len();
         }
         segs.push(Segment::Text {
-            byte_range: text_start..self.core.content.len(),
+            byte_range: text_start..content.len(),
         });
         segs
     }
@@ -592,11 +761,26 @@ impl PromptInput {
         if let Some((cur_x, cur_y)) =
             cursor_screen_pos_in_segments(&self.segment_layouts, cur, line_height)
         {
-            let target_y = cur_y - line_height * 0.5;
+            let mut target_y = cur_y - line_height * 0.5;
+            if let Some(seg_ix) = self
+                .segment_layouts
+                .iter()
+                .position(|s| cur >= s.range.start && cur <= s.range.end)
+                && seg_ix > 0
+                && target_y < self.segment_layouts[seg_ix].bounds.top()
+            {
+                let prev = &self.segment_layouts[seg_ix - 1];
+                let prev_lh = if prev.line_height > px(0.) {
+                    prev.line_height
+                } else {
+                    line_height
+                };
+                target_y = (prev.bounds.bottom() - prev_lh * 0.5).max(prev.bounds.top());
+            }
             let next = index_for_segment_mouse_position(
                 &self.core.content,
                 &self.segment_layouts,
-                gpui::point(cur_x, target_y),
+                point(cur_x, target_y),
                 line_height,
             );
             self.move_to(next, cx);
@@ -611,11 +795,26 @@ impl PromptInput {
         if let Some((cur_x, cur_y)) =
             cursor_screen_pos_in_segments(&self.segment_layouts, cur, line_height)
         {
-            let target_y = cur_y + line_height * 1.5;
+            let mut target_y = cur_y + line_height * 1.5;
+            if let Some(seg_ix) = self
+                .segment_layouts
+                .iter()
+                .position(|s| cur >= s.range.start && cur <= s.range.end)
+                && seg_ix + 1 < self.segment_layouts.len()
+                && target_y > self.segment_layouts[seg_ix].bounds.bottom()
+            {
+                let next_seg = &self.segment_layouts[seg_ix + 1];
+                let next_lh = if next_seg.line_height > px(0.) {
+                    next_seg.line_height
+                } else {
+                    line_height
+                };
+                target_y = (next_seg.bounds.top() + next_lh * 0.5).min(next_seg.bounds.bottom());
+            }
             let next = index_for_segment_mouse_position(
                 &self.core.content,
                 &self.segment_layouts,
-                gpui::point(cur_x, target_y),
+                point(cur_x, target_y),
                 line_height,
             );
             self.move_to(next, cx);
@@ -736,7 +935,9 @@ impl PromptInput {
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(images) = self.core.undo(self.images.clone()) {
             self.images = images;
+            self.zoom_pill.clear();
             self.prune_image_zooms();
+            self.context_menu = None;
             self.layout_revision = self.layout_revision.wrapping_add(1);
             cx.notify();
         }
@@ -745,13 +946,15 @@ impl PromptInput {
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(images) = self.core.redo(self.images.clone()) {
             self.images = images;
+            self.zoom_pill.clear();
             self.prune_image_zooms();
+            self.context_menu = None;
             self.layout_revision = self.layout_revision.wrapping_add(1);
             cx.notify();
         }
     }
 
-    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+    fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -798,36 +1001,93 @@ impl PromptInput {
                     }
                 }
                 ClipboardEntry::String(text) => {
-                    self.replace_text_in_range(None, text.text(), window, cx);
+                    let normalized = normalize_line_endings(text.text());
+                    self.replace_text_in_range(None, &normalized, window, cx);
                     return;
                 }
             }
         }
     }
 
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.core.selected_range.is_empty() {
-            let text = self.core.content[self.core.selected_range.clone()]
-                .replace(INLINE_IMAGE_MARKER, "");
-            if !text.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
-        }
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_from_clipboard(window, cx);
     }
 
-    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+    fn paste_plain_text_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let normalized = normalize_line_endings(&text);
+        let clean = Self::sanitize_plain_text(&normalized);
+        if clean.is_empty() {
+            return;
+        }
+        self.replace_text_in_range(None, &clean, window, cx);
+    }
+
+    fn paste_plain_text(
+        &mut self,
+        _: &PastePlainText,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.paste_plain_text_from_clipboard(window, cx);
+    }
+
+    #[inline]
+    fn has_copyable_selection(&self) -> bool {
+        if self.core.selected_range.is_empty() {
+            return false;
+        }
+        self.core
+            .content
+            .get(self.core.selected_range.clone())
+            .is_some_and(|slice| {
+                slice
+                    .split(INLINE_IMAGE_MARKER)
+                    .any(|chunk| !chunk.is_empty())
+            })
+    }
+
+    fn copy_selection_to_clipboard(&self, cx: &mut Context<Self>) {
+        if self.core.selected_range.is_empty() {
+            return;
+        }
+        let slice = &self.core.content[self.core.selected_range.clone()];
+        if slice.is_empty() {
+            return;
+        }
+        if !slice.contains(INLINE_IMAGE_MARKER) {
+            cx.write_to_clipboard(ClipboardItem::new_string(slice.to_string()));
+            return;
+        }
+        if slice.split(INLINE_IMAGE_MARKER).all(str::is_empty) {
+            return;
+        }
+        let mut out = String::with_capacity(slice.len());
+        for chunk in slice.split(INLINE_IMAGE_MARKER) {
+            out.push_str(chunk);
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(out));
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_selection_to_clipboard(cx);
+    }
+
+    fn cut_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.core.selected_range.is_empty() {
-            let text = self.core.content[self.core.selected_range.clone()]
-                .replace(INLINE_IMAGE_MARKER, "");
-            if !text.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
+            self.copy_selection_to_clipboard(cx);
             self.replace_text_in_range(None, "", window, cx);
         }
     }
 
-    #[allow(clippy::unused_self)]
+    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        self.cut_selection(window, cx);
+    }
+
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         cx.emit(SubmitPrompt);
     }
 
@@ -843,6 +1103,7 @@ impl PromptInput {
     ) {
         window.focus(&self.focus_handle, cx);
         cx.stop_propagation();
+        self.context_menu = None;
         let idx = index_for_segment_mouse_position(
             &self.core.content,
             &self.segment_layouts,
@@ -852,6 +1113,162 @@ impl PromptInput {
         self.core
             .begin_mouse_selection(idx, event.click_count, event.modifiers.shift);
         cx.notify();
+    }
+
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        cx.stop_propagation();
+        let idx = index_for_segment_mouse_position(
+            &self.core.content,
+            &self.segment_layouts,
+            event.position,
+            self.effective_line_height(),
+        );
+        let keep_selection = !self.core.selected_range.is_empty()
+            && idx >= self.core.selected_range.start
+            && idx <= self.core.selected_range.end;
+        if !keep_selection {
+            self.core.move_to(idx);
+        }
+        self.context_menu = Some(event.position);
+        cx.notify();
+    }
+
+    fn render_context_menu(&self, anchor: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = ChatTheme::global(cx);
+        let hover_bg = theme.hover;
+        let can_cut = !self.core.selected_range.is_empty();
+        let can_copy = self.has_copyable_selection();
+        let clipboard = cx.read_from_clipboard();
+        let can_paste = clipboard
+            .as_ref()
+            .is_some_and(|item| !item.entries().is_empty());
+        let can_paste_plain = clipboard
+            .as_ref()
+            .and_then(ClipboardItem::text)
+            .is_some_and(|text| !text.is_empty());
+        let can_select_all = !self.core.content.is_empty();
+
+        let menu_row =
+            |id: &'static str, label: &'static str, shortcut: &'static str, enabled: bool| {
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_string())
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .text_size(px(12.))
+                    .text_color(if enabled { theme.fg } else { theme.dim })
+                    .when(enabled, |d| {
+                        d.hover(move |s| s.bg(hover_bg))
+                            .cursor(CursorStyle::PointingHand)
+                    })
+                    .child(label)
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(if enabled { theme.muted } else { theme.dim })
+                            .child(shortcut),
+                    )
+            };
+
+        deferred(
+            anchored()
+                .anchor(Anchor::TopLeft)
+                .position(anchor)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    div()
+                        .id("prompt-context-menu")
+                        .debug_selector(|| "prompt-context-menu".to_string())
+                        .w(px(216.))
+                        .p(px(5.))
+                        .rounded(px(10.))
+                        .bg(theme.surface_elevated)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .shadow_md()
+                        .occlude()
+                        .cursor(CursorStyle::Arrow)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.close_context_menu(cx);
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .child(menu_row("prompt-ctx-cut", "Cut", "⌘X", can_cut).when(
+                            can_cut,
+                            |d| {
+                                d.on_click(cx.listener(|this, _, window, cx| {
+                                    this.cut_selection(window, cx);
+                                    this.close_context_menu(cx);
+                                }))
+                            },
+                        ))
+                        .child(menu_row("prompt-ctx-copy", "Copy", "⌘C", can_copy).when(
+                            can_copy,
+                            |d| {
+                                d.on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_selection_to_clipboard(cx);
+                                    this.close_context_menu(cx);
+                                }))
+                            },
+                        ))
+                        .child(menu_row("prompt-ctx-paste", "Paste", "⌘V", can_paste).when(
+                            can_paste,
+                            |d| {
+                                d.on_click(cx.listener(|this, _, window, cx| {
+                                    this.paste_from_clipboard(window, cx);
+                                    this.close_context_menu(cx);
+                                }))
+                            },
+                        ))
+                        .child(
+                            menu_row(
+                                "prompt-ctx-paste-plain",
+                                "Paste as Plain Text",
+                                "⇧⌘V",
+                                can_paste_plain,
+                            )
+                            .when(can_paste_plain, |d| {
+                                d.on_click(cx.listener(|this, _, window, cx| {
+                                    this.paste_plain_text_from_clipboard(window, cx);
+                                    this.close_context_menu(cx);
+                                }))
+                            }),
+                        )
+                        .child(
+                            div()
+                                .h(px(1.))
+                                .my(px(2.))
+                                .mx(px(4.))
+                                .bg(theme.border_subtle),
+                        )
+                        .child(
+                            menu_row("prompt-ctx-select-all", "Select All", "⌘A", can_select_all)
+                                .when(can_select_all, |d| {
+                                    d.on_click(cx.listener(|this, _, _, cx| {
+                                        this.select_all_text(cx);
+                                        this.close_context_menu(cx);
+                                    }))
+                                }),
+                        ),
+                ),
+        )
+        .into_any_element()
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -929,14 +1346,16 @@ impl EntityInputHandler for PromptInput {
             .map(|r| self.core.range_from_utf16(r))
             .or(self.core.marked_range.clone())
             .unwrap_or(self.core.selected_range.clone());
+        let clean = Self::sanitize_plain_text(new_text);
 
         let images = &self.images;
         self.core.push_undo_with(
-            TextEditCore::<Vec<InlineImage>>::is_typing_burst(&range, new_text),
+            TextEditCore::<Vec<InlineImage>>::is_typing_burst(&range, &clean),
             || images.clone(),
         );
         self.drain_images_in_range(&range);
-        self.core.apply_replace(range, new_text);
+        self.core.apply_replace(range, &clean);
+        self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
         cx.notify();
     }
@@ -954,13 +1373,15 @@ impl EntityInputHandler for PromptInput {
             .map(|r| self.core.range_from_utf16(r))
             .or(self.core.marked_range.clone())
             .unwrap_or(self.core.selected_range.clone());
+        let clean = Self::sanitize_plain_text(new_text);
 
         if self.core.marked_range.is_none() {
             self.core.push_undo(false, self.images.clone());
         }
         self.drain_images_in_range(&range);
         self.core
-            .apply_replace_and_mark(range, new_text, new_selected_range_utf16);
+            .apply_replace_and_mark(range, &clean, new_selected_range_utf16);
+        self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
         cx.notify();
     }
@@ -1009,32 +1430,143 @@ impl Render for PromptInput {
             cx,
             |this| (&mut this.core, &mut this.blink_task),
         );
+        if self.context_menu.is_some() && !self.focus_handle.is_focused(window) {
+            self.context_menu = None;
+        }
+        let has_inline_lh = self.has_inline_line_height();
+        let line_height = self.effective_line_height();
+        let top_pad = if self.top_padding.is_finite() {
+            self.top_padding
+        } else if has_inline_lh {
+            0.
+        } else if self.compact {
+            1.
+        } else {
+            6.
+        };
+        let root = div()
+            .id("prompt-input")
+            .relative()
+            .key_context("PromptInput")
+            .track_focus(&self.focus_handle)
+            .cursor(CursorStyle::IBeam)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                cx.stop_propagation();
+                this.insert_image_paths(paths, window, cx);
+            }))
+            .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_to_prev_word))
+            .on_action(cx.listener(Self::delete_to_next_word))
+            .on_action(cx.listener(Self::left))
+            .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::move_to_prev_word))
+            .on_action(cx.listener(Self::move_to_next_word))
+            .on_action(cx.listener(Self::up))
+            .on_action(cx.listener(Self::down))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_to_prev_word))
+            .on_action(cx.listener(Self::select_to_next_word))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::home))
+            .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::paste_plain_text))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::newline))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .when(self.context_menu.is_some(), |d| {
+                d.capture_action(cx.listener(
+                    |this, _: &crate::chat_view::ClearSelection, _, cx| {
+                        this.close_context_menu(cx);
+                        cx.stop_propagation();
+                    },
+                ))
+                .capture_key_down(cx.listener(
+                    |this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.close_context_menu(cx);
+                            cx.stop_propagation();
+                        }
+                    },
+                ))
+            })
+            .w_full()
+            .min_w_0()
+            .pt(px(top_pad))
+            .pb(px(if has_inline_lh {
+                0.
+            } else if self.compact {
+                1.
+            } else {
+                6.
+            }))
+            .px(px(if has_inline_lh {
+                4.
+            } else if self.compact {
+                2.
+            } else {
+                6.
+            }))
+            .text_size(px(if has_inline_lh { 12.5 } else { 13.5 }))
+            .line_height(line_height)
+            .flex()
+            .flex_col()
+            .gap(px(if has_inline_lh { 0. } else { 6. }))
+            .when_some(self.context_menu, |d, anchor| {
+                d.child(self.render_context_menu(anchor, cx))
+            });
+
+        let is_empty = self.core.content.is_empty();
+        // Fast path: 99% of inputs contain zero inline images, so skip segment/children vecs completely.
+        if self.images.is_empty() && !self.core.content.contains(INLINE_IMAGE_MARKER) {
+            let cache = self.ensure_segment_cache(0);
+            self.segment_layouts.truncate(1);
+            self.segment_caches.truncate(1);
+            return root.child(TextSegmentElement {
+                input: cx.entity().clone(),
+                shape_cache: cache,
+                byte_range: 0..self.core.content.len(),
+                show_placeholder: is_empty,
+                register_input_handler: true,
+                segment_slot: 0,
+            });
+        }
+
         let theme = ChatTheme::global(cx);
         let segs = self.segments();
-        let is_empty = self.core.content.is_empty();
         let avail_w = self.avail_image_width();
-        let viewport_width = Rc::clone(&self.viewport_width);
-        let line_height = self.effective_line_height();
-        let mut children: Vec<gpui::AnyElement> = Vec::new();
+        let mut children: SmallVec<[gpui::AnyElement; 5]> = SmallVec::new();
         let mut text_slot = 0usize;
 
         for (seg_ix, seg) in segs.into_iter().enumerate() {
             match seg {
                 Segment::Text { byte_range } => {
-                    let is_tail_after_image = seg_ix > 0
+                    if seg_ix > 0
                         && byte_range.is_empty()
-                        && self.core.cursor_offset() < byte_range.start;
-                    if byte_range.is_empty() && !is_empty && seg_ix > 0 && is_tail_after_image {
+                        && !is_empty
+                        && self.core.cursor_offset() < byte_range.start
+                    {
                         continue;
                     }
                     let slot = text_slot;
                     text_slot += 1;
-                    let show_placeholder = is_empty && seg_ix == 0;
+                    let cache = self.ensure_segment_cache(slot);
                     children.push(
                         TextSegmentElement {
                             input: cx.entity().clone(),
+                            shape_cache: cache,
                             byte_range,
-                            show_placeholder,
+                            show_placeholder: is_empty && seg_ix == 0,
                             register_input_handler: seg_ix == 0,
                             segment_slot: slot,
                         }
@@ -1053,8 +1585,15 @@ impl Render for PromptInput {
                         let (min_z, max_z) =
                             compute_inline_zoom_bounds(base_w, base_h, nat_w, nat_h, avail_w);
                         let zoom = self.image_zoom(img_id).clamp(min_z, max_z);
-                        let (disp_w, disp_h) =
-                            scaled_inline_image_size(nat_w, nat_h, zoom, avail_w);
+                        let aspect = (base_w / base_h.max(1.0)).max(0.01);
+                        let mut disp_w = (base_w * zoom).round().max(1.0);
+                        let mut disp_h = (base_h * zoom).round().max(1.0);
+                        if let Some(aw) = avail_w.filter(|w| w.is_finite() && *w > 1.0)
+                            && disp_w > aw
+                        {
+                            disp_w = aw.floor().max(1.0);
+                            disp_h = (disp_w / aspect).round().max(1.0);
+                        }
                         let can_zoom_out = zoom > min_z + 0.01;
                         let can_zoom_in = zoom < max_z - 0.01;
                         let show_pill = self.image_zoom_pill_visible(img_id);
@@ -1171,96 +1710,8 @@ impl Render for PromptInput {
         }
 
         self.segment_layouts.truncate(text_slot);
+        self.segment_caches.truncate(text_slot);
 
-        div()
-            .id("prompt-input")
-            .relative()
-            .key_context("PromptInput")
-            .track_focus(&self.focus_handle)
-            .cursor(CursorStyle::IBeam)
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                cx.stop_propagation();
-                this.insert_image_paths(paths, window, cx);
-            }))
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::delete_to_prev_word))
-            .on_action(cx.listener(Self::delete_to_next_word))
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::move_to_prev_word))
-            .on_action(cx.listener(Self::move_to_next_word))
-            .on_action(cx.listener(Self::up))
-            .on_action(cx.listener(Self::down))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_to_prev_word))
-            .on_action(cx.listener(Self::select_to_next_word))
-            .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::undo))
-            .on_action(cx.listener(Self::redo))
-            .on_action(cx.listener(Self::submit))
-            .on_action(cx.listener(Self::newline))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .w_full()
-            .min_w_0()
-            .pt(px(self.top_padding.unwrap_or(
-                if self.inline_line_height.is_some() {
-                    0.
-                } else if self.compact {
-                    1.
-                } else {
-                    6.
-                },
-            )))
-            .pb(px(if self.inline_line_height.is_some() {
-                0.
-            } else if self.compact {
-                1.
-            } else {
-                6.
-            }))
-            .px(px(if self.inline_line_height.is_some() {
-                4.
-            } else if self.compact {
-                2.
-            } else {
-                6.
-            }))
-            .text_size(px(if self.inline_line_height.is_some() {
-                12.5
-            } else {
-                13.5
-            }))
-            .line_height(line_height)
-            .flex()
-            .flex_col()
-            .gap(px(if self.inline_line_height.is_some() {
-                0.
-            } else {
-                6.
-            }))
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        let w: f32 = bounds.size.width.into();
-                        if w > 1.0 {
-                            viewport_width.set(w);
-                        }
-                    },
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .children(children)
+        root.children(children)
     }
 }

@@ -445,6 +445,36 @@ impl ChatSelection {
         Some((resolved, next_hint))
     }
 
+    /// Returns `(has_any_text, has_non_whitespace_text)` without joining or retaining strings.
+    pub fn text_flags(&self, items: &[ChatBlockItem]) -> (bool, bool) {
+        let Some((start_ix, end_ix, start, end)) = self.ordered(items) else {
+            return (false, false);
+        };
+        let mut has_any = false;
+        for (ix, item) in items.iter().enumerate().take(end_ix + 1).skip(start_ix) {
+            let Some(plain) = plain_text_for_item(item) else {
+                continue;
+            };
+            let s = if ix == start_ix {
+                clamp_char_boundary(&plain, start.offset)
+            } else {
+                0
+            };
+            let e = if ix == end_ix {
+                clamp_char_boundary(&plain, end.offset)
+            } else {
+                plain.len()
+            };
+            if s < e {
+                has_any = true;
+                if !plain[s..e].trim().is_empty() {
+                    return (true, true);
+                }
+            }
+        }
+        (has_any, false)
+    }
+
     pub fn extract_text(&self, items: &[ChatBlockItem]) -> String {
         let Some((start_ix, end_ix, start, end)) = self.ordered(items) else {
             return String::new();
@@ -770,5 +800,52 @@ mod tests {
             (2, 3, 1, 2)
         );
         assert_eq!(hint3, (30, 3, 20, 2));
+    }
+
+    #[test]
+    fn text_flags_distinguish_empty_whitespace_and_content() {
+        let items = vec![ChatBlockItem::text(
+            1,
+            0,
+            crate::model::AuthorRole::Agent,
+            crate::model::TextKind::Paragraph,
+            "   hello",
+            None,
+        )];
+        let empty = ChatSelection {
+            anchor: TextAnchor {
+                item_id: 1,
+                offset: 2,
+            },
+            focus: TextAnchor {
+                item_id: 1,
+                offset: 2,
+            },
+        };
+        assert_eq!(empty.text_flags(&items), (false, false));
+
+        let ws_only = ChatSelection {
+            anchor: TextAnchor {
+                item_id: 1,
+                offset: 0,
+            },
+            focus: TextAnchor {
+                item_id: 1,
+                offset: 3,
+            },
+        };
+        assert_eq!(ws_only.text_flags(&items), (true, false));
+
+        let with_text = ChatSelection {
+            anchor: TextAnchor {
+                item_id: 1,
+                offset: 0,
+            },
+            focus: TextAnchor {
+                item_id: 1,
+                offset: 8,
+            },
+        };
+        assert_eq!(with_text.text_flags(&items), (true, true));
     }
 }

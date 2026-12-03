@@ -197,6 +197,7 @@ impl ChatView {
 
         let composer_div = div()
             .id("composer-row")
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .w_full()
             .px(px(18.))
             .when(row_idx == 0, |d| d.pt(px(14.)))

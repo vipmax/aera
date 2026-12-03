@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     App, Context, CursorStyle, FontWeight, Image, ImageFormat, MouseButton, PinchEvent,
-    ScrollDelta, ScrollEvent, Window, div, img, prelude::*, px, rgb, rgba,
+    ScrollDelta, ScrollEvent, SharedString, Window, div, img, prelude::*, px, rgb, rgba,
 };
 #[cfg(test)]
 use gpui::{Bounds, Pixels};
@@ -79,7 +79,7 @@ impl ZoomPillTimer {
 #[derive(Clone, Debug)]
 pub struct NormalizedInlineImage {
     pub bytes: Vec<u8>,
-    pub mime_type: String,
+    pub mime_type: SharedString,
     pub format: ImageFormat,
     pub width: u32,
     pub height: u32,
@@ -359,10 +359,10 @@ pub(crate) fn build_inline_image_container(
 pub struct InlineImage {
     pub id: u64,
     pub bytes: Arc<[u8]>,
-    pub mime_type: String,
+    pub mime_type: SharedString,
+    pub gpui_image: Arc<Image>,
     pub width: u32,
     pub height: u32,
-    pub gpui_image: Arc<Image>,
 }
 
 pub(crate) fn image_spec_from_path(path: &Path) -> Option<(&'static str, ImageFormat)> {
@@ -376,14 +376,14 @@ pub(crate) fn image_spec_from_path(path: &Path) -> Option<(&'static str, ImageFo
     }
 }
 
-pub(crate) fn canonical_mime_for_format(format: ImageFormat, fallback: &str) -> String {
+pub(crate) fn canonical_mime_for_format(format: ImageFormat, fallback: &str) -> SharedString {
     match format {
-        ImageFormat::Png => "image/png".to_string(),
-        ImageFormat::Jpeg => "image/jpeg".to_string(),
-        ImageFormat::Webp => "image/webp".to_string(),
-        ImageFormat::Gif => "image/gif".to_string(),
-        ImageFormat::Svg => "image/svg+xml".to_string(),
-        _ => fallback.to_string(),
+        ImageFormat::Png => SharedString::new_static("image/png"),
+        ImageFormat::Jpeg => SharedString::new_static("image/jpeg"),
+        ImageFormat::Webp => SharedString::new_static("image/webp"),
+        ImageFormat::Gif => SharedString::new_static("image/gif"),
+        ImageFormat::Svg => SharedString::new_static("image/svg+xml"),
+        _ => fallback.to_string().into(),
     }
 }
 
@@ -475,7 +475,7 @@ fn normalize_inline_image_with_limit(
 
     Some(NormalizedInlineImage {
         bytes: encoded_png,
-        mime_type: "image/png".to_string(),
+        mime_type: SharedString::new_static("image/png"),
         format: ImageFormat::Png,
         width: processed.width().max(1),
         height: processed.height().max(1),
@@ -484,10 +484,13 @@ fn normalize_inline_image_with_limit(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
-        INLINE_IMAGE_MAX_DIM, INLINE_IMAGE_MAX_H, INLINE_IMAGE_MAX_W, INLINE_ZOOM_SNAP_CLICK,
-        INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP, compute_inline_zoom_bounds,
-        fit_inline_image_size, inline_zoom_factor_from_pinch, inline_zoom_factor_from_scroll,
+        INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MAX_DIM, INLINE_IMAGE_MAX_H, INLINE_IMAGE_MAX_W,
+        INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP,
+        canonical_mime_for_format, compute_inline_zoom_bounds, fit_inline_image_size,
+        image_spec_from_path, inline_zoom_factor_from_pinch, inline_zoom_factor_from_scroll,
         normalize_inline_image, normalize_inline_image_with_limit, scaled_inline_image_size,
         step_inline_zoom,
     };
@@ -664,5 +667,134 @@ mod tests {
         let impossible =
             normalize_inline_image_with_limit(noisy_png, "image/png", ImageFormat::Png, 1568, 64);
         assert!(impossible.is_none());
+    }
+
+    #[test]
+    fn image_spec_from_path_and_canonical_mime_cover_all_formats() {
+        assert_eq!(
+            image_spec_from_path(Path::new("/tmp/a.png")),
+            Some(("image/png", ImageFormat::Png))
+        );
+        assert_eq!(
+            image_spec_from_path(Path::new("/tmp/photo.JPG")),
+            Some(("image/jpeg", ImageFormat::Jpeg))
+        );
+        assert_eq!(
+            image_spec_from_path(Path::new("/tmp/photo.jpeg")),
+            Some(("image/jpeg", ImageFormat::Jpeg))
+        );
+        assert_eq!(
+            image_spec_from_path(Path::new("/tmp/anim.webp")),
+            Some(("image/webp", ImageFormat::Webp))
+        );
+        assert_eq!(
+            image_spec_from_path(Path::new("/tmp/cat.gif")),
+            Some(("image/gif", ImageFormat::Gif))
+        );
+        assert_eq!(image_spec_from_path(Path::new("/tmp/notes.txt")), None);
+        assert_eq!(image_spec_from_path(Path::new("/tmp/README")), None);
+
+        assert_eq!(
+            canonical_mime_for_format(ImageFormat::Webp, "fallback"),
+            "image/webp"
+        );
+        assert_eq!(
+            canonical_mime_for_format(ImageFormat::Gif, "fallback"),
+            "image/gif"
+        );
+        assert_eq!(
+            canonical_mime_for_format(ImageFormat::Svg, "fallback"),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            canonical_mime_for_format(ImageFormat::Tiff, "image/tiff"),
+            "image/tiff"
+        );
+    }
+
+    #[test]
+    fn zoom_helpers_handle_non_finite_tiny_deltas_and_pixel_scrolls() {
+        let (base_w, base_h) = fit_inline_image_size(400, 200);
+        assert_eq!(
+            step_inline_zoom(1.5, f32::NAN, base_w, base_h, 400, 200, Some(500.0), 0.05),
+            1.5
+        );
+        assert_eq!(
+            step_inline_zoom(1.5, 0.0, base_w, base_h, 400, 200, Some(500.0), 0.05),
+            1.5
+        );
+        assert_eq!(
+            step_inline_zoom(1.5, -1.0, base_w, base_h, 400, 200, Some(500.0), 0.05),
+            1.5
+        );
+        let from_nan = step_inline_zoom(
+            f32::NAN,
+            INLINE_ZOOM_STEP,
+            base_w,
+            base_h,
+            400,
+            200,
+            Some(500.0),
+            0.0,
+        );
+        assert!((from_nan - INLINE_ZOOM_STEP).abs() < 0.001);
+
+        assert_eq!(
+            scaled_inline_image_size(400, 200, f32::NAN, None),
+            (400.0, 200.0)
+        );
+        let (clamped_w, clamped_h) = scaled_inline_image_size(400, 200, 1.0, Some(100.0));
+        assert_eq!((clamped_w, clamped_h), (100.0, 50.0));
+
+        let px_scroll = ScrollEvent {
+            position: point(px(5.), px(5.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(24.))),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        };
+        assert!(inline_zoom_factor_from_scroll(&px_scroll).is_some_and(|f| f > 1.0));
+
+        let tiny_scroll = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(0.001))),
+            ..px_scroll
+        };
+        assert!(inline_zoom_factor_from_scroll(&tiny_scroll).is_none());
+
+        let tiny_pinch = PinchEvent {
+            position: point(px(5.), px(5.)),
+            delta: 0.0001,
+            modifiers: Modifiers::default(),
+            phase: TouchPhase::Moved,
+        };
+        assert!(inline_zoom_factor_from_pinch(&tiny_pinch).is_none());
+    }
+
+    #[test]
+    fn normalize_rejects_empty_and_corrupt_raster_but_allows_gif_svg_fallback() {
+        assert!(normalize_inline_image(Vec::new(), "image/png", ImageFormat::Png).is_none());
+        assert!(
+            normalize_inline_image(b"not-a-png".to_vec(), "image/png", ImageFormat::Png).is_none()
+        );
+
+        let raw_gif = normalize_inline_image(b"GIF-stub".to_vec(), "image/gif", ImageFormat::Gif)
+            .expect("gif fallback");
+        assert_eq!((raw_gif.width, raw_gif.height), INLINE_IMAGE_FALLBACK_SIZE);
+        assert_eq!(raw_gif.mime_type, "image/gif");
+
+        let raw_svg =
+            normalize_inline_image(b"<svg></svg>".to_vec(), "image/svg+xml", ImageFormat::Svg)
+                .expect("svg fallback");
+        assert_eq!(raw_svg.mime_type, "image/svg+xml");
+
+        // 1x1 image exceeding an impossible byte cap breaks cleanly on width <= 1.
+        let one_by_one = encode_test_png(1, 1, false);
+        assert!(
+            normalize_inline_image_with_limit(one_by_one, "image/png", ImageFormat::Png, 1568, 1)
+                .is_none()
+        );
     }
 }

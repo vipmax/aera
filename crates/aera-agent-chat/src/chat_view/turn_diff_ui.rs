@@ -359,6 +359,7 @@ impl ChatView {
             return;
         }
         self.overlays.config_menu = None;
+        self.overlays.selection_menu = None;
         self.avatars.popover = None;
         self.overlays.checkpoint_menu = Some(CheckpointMenuState { turn_id, anchor });
         cx.notify();

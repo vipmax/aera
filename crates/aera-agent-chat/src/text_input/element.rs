@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use aera_ui::TextInputTheme;
 use aera_ui::text_input::element::{
-    PrepaintTextSegment, TextSegmentLayout, TextSegmentLayoutCache, paint_text_segment,
-    prepaint_text_segment, request_text_segment_layout,
+    PrepaintTextSegment, TextSegmentLayout, TextSegmentLayoutCache, empty_wrapped_lines,
+    paint_text_segment, prepaint_text_segment, request_text_segment_layout_with_cache,
 };
 use gpui::{
     App, Bounds, Element, ElementId, Entity, GlobalElementId, InspectorElementId, LayoutId, Pixels,
@@ -21,6 +21,7 @@ pub(super) enum Segment {
 
 pub(super) struct TextSegmentElement {
     pub input: Entity<PromptInput>,
+    pub shape_cache: TextSegmentLayoutCache,
     pub byte_range: Range<usize>,
     pub show_placeholder: bool,
     pub register_input_handler: bool,
@@ -28,7 +29,7 @@ pub(super) struct TextSegmentElement {
 }
 
 impl Element for TextSegmentElement {
-    type RequestLayoutState = TextSegmentLayoutCache;
+    type RequestLayoutState = ();
     type PrepaintState = PrepaintTextSegment;
 
     fn id(&self) -> Option<ElementId> {
@@ -48,15 +49,19 @@ impl Element for TextSegmentElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let theme = TextInputTheme::global(cx);
         let input = self.input.read(cx);
-        request_text_segment_layout(
+        let layout_id = request_text_segment_layout_with_cache(
             &input.core.content,
             &input.core.placeholder,
+            input.core.content_revision(),
+            input.core.placeholder_revision(),
             &self.byte_range,
             self.show_placeholder,
             input.core.marked_range.as_ref(),
             &theme,
+            &self.shape_cache,
             window,
-        )
+        );
+        (layout_id, ())
     }
 
     fn prepaint(
@@ -64,7 +69,7 @@ impl Element for TextSegmentElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        state: &mut Self::RequestLayoutState,
+        _state: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
@@ -74,6 +79,8 @@ impl Element for TextSegmentElement {
             prepaint_text_segment(
                 &input.core.content,
                 &input.core.placeholder,
+                input.core.content_revision(),
+                input.core.placeholder_revision(),
                 &self.byte_range,
                 self.show_placeholder,
                 input.core.marked_range.as_ref(),
@@ -81,7 +88,7 @@ impl Element for TextSegmentElement {
                 input.core.cursor_offset(),
                 bounds,
                 &theme,
-                state,
+                &self.shape_cache,
                 window,
             )
         };
@@ -91,10 +98,16 @@ impl Element for TextSegmentElement {
         let line_height = prepaint.line_height;
         let slot = self.segment_slot;
         self.input.update(cx, |inp, _| {
+            if slot == 0 {
+                let w = f32::from(bounds.size.width);
+                if w > 1.0 {
+                    inp.content_width = w;
+                }
+            }
             while inp.segment_layouts.len() <= slot {
                 inp.segment_layouts.push(TextSegmentLayout {
                     range: 0..0,
-                    lines: Arc::new(Vec::new()),
+                    lines: empty_wrapped_lines(),
                     bounds: Bounds::default(),
                     line_height,
                 });

@@ -362,7 +362,7 @@ fn serialize_and_restore_preserves_image_blocks() {
         PromptPart::Image(InlineImage {
             id: 1,
             bytes: png.clone().into(),
-            mime_type: "image/png".to_string(),
+            mime_type: "image/png".into(),
             width: 4,
             height: 2,
             gpui_image: gpui_img,
@@ -410,7 +410,7 @@ fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed
         PromptPart::Image(InlineImage {
             id: 1,
             bytes: png.clone().into(),
-            mime_type: "image/png".to_string(),
+            mime_type: "image/png".into(),
             width: 4,
             height: 2,
             gpui_image: gpui_img.clone(),
@@ -427,7 +427,7 @@ fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed
     model.begin_user_parts_and_agent_turn(&[PromptPart::Image(InlineImage {
         id: 2,
         bytes: png.clone().into(),
-        mime_type: "image/png".to_string(),
+        mime_type: "image/png".into(),
         width: 4,
         height: 2,
         gpui_image: gpui_img,

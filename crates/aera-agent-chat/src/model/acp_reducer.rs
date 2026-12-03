@@ -175,7 +175,7 @@ impl ChatSessionModel {
                             size: Some((img.width, img.height)),
                             data: Some(PersistedImage {
                                 data: encode_base64(&img.bytes),
-                                mime_type: img.mime_type.clone(),
+                                mime_type: img.mime_type.to_string(),
                                 hash: None,
                             }),
                         },
