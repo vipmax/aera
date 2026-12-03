@@ -17,6 +17,7 @@ mod settings;
 mod settings_view;
 mod storage;
 mod theme;
+mod update;
 mod watcher;
 mod widgets;
 mod workspace;

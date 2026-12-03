@@ -8,18 +8,36 @@ default:
 dev:
     RUST_BACKTRACE=1 cargo run --profile profiling
 
-# Build the release binary (or another Cargo profile, e.g. `just build dist`).
-build profile="release":
-    cargo build --profile {{profile}}
+# Build the release binary (or another Cargo profile/target, e.g. `just build dist aarch64-apple-darwin`).
+build profile="release" target="":
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    target_flag=()
+    if [[ -n "{{target}}" ]]; then
+        target_flag=(--target "{{target}}")
+    fi
+    cargo build --profile "{{profile}}" "${target_flag[@]}"
 
 # Build and package Aera.app and a .dmg installer into dist/.
-package profile="dist" sign="-":
+package profile="dist" sign="-" target="":
     #!/usr/bin/env zsh
     set -euo pipefail
 
-    cargo build --profile "{{profile}}"
-
+    target_flag=()
     bin="target/{{profile}}/aera"
+    arch="$(uname -m)"
+    if [[ -n "{{target}}" ]]; then
+        target_flag=(--target "{{target}}")
+        bin="target/{{target}}/{{profile}}/aera"
+        case "{{target}}" in
+            aarch64-apple-darwin) arch="arm64" ;;
+            x86_64-apple-darwin) arch="x86_64" ;;
+            *) arch="{{target}}" ;;
+        esac
+    fi
+
+    cargo build --profile "{{profile}}" --locked "${target_flag[@]}"
+
     icon="assets/AppIcon.icns"
     if [[ ! -x "$bin" ]]; then
         printf 'Missing binary at %s\n' "$bin" >&2
@@ -32,7 +50,6 @@ package profile="dist" sign="-":
 
     version="$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
     version="${version:-0.1.0}"
-    arch="$(uname -m)"
 
     app_dir="dist/Aera.app"
     contents_dir="$app_dir/Contents"
@@ -40,7 +57,7 @@ package profile="dist" sign="-":
     resources_dir="$contents_dir/Resources"
 
     rm -rf "$app_dir"
-    mkdir -p "$macos_dir" "$resources_dir"
+    mkdir -p "$macos_dir" "$resources_dir" dist
 
     cp "$bin" "$macos_dir/aera"
     chmod 755 "$macos_dir/aera"
@@ -85,15 +102,19 @@ package profile="dist" sign="-":
     EOF
 
     plutil -lint "$contents_dir/Info.plist" >/dev/null
-    codesign --force --deep --sign "{{sign}}" "$app_dir"
+    if [[ "{{sign}}" == "-" ]]; then
+        codesign --force --deep --sign "-" "$app_dir"
+    else
+        codesign --force --deep --options runtime --timestamp --sign "{{sign}}" "$app_dir"
+    fi
 
     dmg_path="dist/Aera-${version}-macos-${arch}.dmg"
-    dmg_stage="tmp/dmg-stage"
+    dmg_stage="tmp/dmg-stage-${arch}"
     rm -rf "$dmg_stage" "$dmg_path"
     mkdir -p "$dmg_stage"
     cp -R "$app_dir" "$dmg_stage/Aera.app"
     ln -s /Applications "$dmg_stage/Applications"
-    hdiutil create -volname "Aera" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_path" >/dev/null
+    hdiutil create -volname "Aera" -srcfolder "$dmg_stage" -ov -format ULMO "$dmg_path" >/dev/null
     rm -rf "$dmg_stage"
 
     printf 'App: %s\n' "$app_dir"

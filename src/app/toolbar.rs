@@ -218,6 +218,74 @@ impl AeraApp {
                         )
                     }),
             )
+            .when_some(self.available_update.as_ref(), |bar, update| {
+                bar.child(self.render_update_badge(update, cx))
+            })
+    }
+
+    fn render_update_badge(
+        &self,
+        update: &crate::update::AvailableUpdate,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let url = update.url.clone();
+        let label = format!("Update v{}", update.version);
+
+        div()
+            .ml_auto()
+            .flex()
+            .items_center()
+            .h(px(22.0))
+            .rounded(px(6.0))
+            .bg(theme.accent.alpha(0.14))
+            .border_1()
+            .border_color(theme.accent.alpha(0.32))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("toolbar-update-open")
+                    .h_full()
+                    .px(px(7.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(theme.accent.alpha(0.22)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(url.as_ref());
+                    })
+                    .child(crate::icons::render_icon(Icon::Tag, 11.5, theme.accent))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.accent)
+                            .whitespace_nowrap()
+                            .child(label),
+                    ),
+            )
+            .child(
+                div()
+                    .id("toolbar-update-dismiss")
+                    .w(px(18.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(theme.accent.alpha(0.22)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dismiss_available_update(cx);
+                    }))
+                    .child(crate::icons::render_icon(
+                        Icon::Close,
+                        10.0,
+                        theme.accent.alpha(0.8),
+                    )),
+            )
     }
 
     pub(super) fn render_divider(

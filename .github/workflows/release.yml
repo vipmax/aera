@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  release:
+    name: Build & Publish macOS Release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and verify version
+        id: meta
+        shell: zsh {0}
+        run: |
+          set -euo pipefail
+          version="$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ -z "$version" ]]; then
+            echo "Failed to read package version from Cargo.toml" >&2
+            exit 1
+          fi
+          expected_tag="v${version}"
+
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            tag="${{ github.ref_name }}"
+            if [[ "$tag" != "$expected_tag" ]]; then
+              echo "Tag $tag does not match Cargo.toml version $expected_tag" >&2
+              exit 1
+            fi
+          else
+            tag="${{ inputs.tag }}"
+            tag="${tag:-$expected_tag}"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: taiki-e/install-action@just
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-rust
+          cache-on-failure: true
+
+      - name: Package macOS Apple Silicon (arm64)
+        run: just package dist - aarch64-apple-darwin
+
+      - name: Package macOS Intel (x86_64)
+        run: just package dist - x86_64-apple-darwin
+
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: |
+          shasum -a 256 Aera-*.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Aera ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ### macOS Installation
+            - **Apple Silicon (M1–M4)**: `Aera-${{ steps.meta.outputs.version }}-macos-arm64.dmg`
+            - **Intel (`x86_64`)**: `Aera-${{ steps.meta.outputs.version }}-macos-x86_64.dmg`
+
+            > **Note (Ad-hoc signed build):** This release is not notarized with an Apple Developer ID yet. If macOS Gatekeeper blocks the first launch, drag `Aera.app` to `/Applications` and run:
+            > ```sh
+            > xattr -cr /Applications/Aera.app
+            > ```
+          files: |
+            dist/Aera-*.dmg
+            dist/SHA256SUMS.txt
