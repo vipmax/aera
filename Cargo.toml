@@ -66,7 +66,7 @@ missing_panics_doc = "allow"
 
 [package]
 name = "aera"
-version = "0.0.1"
+version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "A GPU-accelerated, panel-based workspace shell built on GPUI"
