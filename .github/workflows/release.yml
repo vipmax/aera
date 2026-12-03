@@ -22,10 +22,11 @@ jobs:
   release:
     name: Build & Publish macOS Release
     runs-on: [self-hosted, macOS, ARM64]
-    env:
-      CARGO_TARGET_DIR: ${{ runner.workspace }}/_cargo_target
     steps:
       - uses: actions/checkout@v4
+
+      - name: Configure local Cargo target dir
+        run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE%/*}/_cargo_target" >> "$GITHUB_ENV"
 
       - name: Resolve and verify version
         id: meta
