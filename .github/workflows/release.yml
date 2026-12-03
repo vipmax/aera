@@ -17,12 +17,13 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-  CARGO_TARGET_DIR: ${{ runner.workspace }}/_cargo_target
 
 jobs:
   release:
     name: Build & Publish macOS Release
     runs-on: [self-hosted, macOS, ARM64]
+    env:
+      CARGO_TARGET_DIR: ${{ runner.workspace }}/_cargo_target
     steps:
       - uses: actions/checkout@v4
 
