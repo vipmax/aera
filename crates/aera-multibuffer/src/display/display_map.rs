@@ -31,6 +31,17 @@ pub struct CodeLineAnchor {
     pub line_number: usize,
 }
 
+/// Logical viewport scroll anchor invariant across [`DisplayMap`] rebuilds and file edits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollAnchor {
+    pub file_path: Arc<str>,
+    pub line_number: Option<usize>,
+    pub is_header: bool,
+    pub is_deleted: bool,
+    pub inline_block: Option<(u64, usize)>,
+    pub pixel_offset_in_line: f64,
+}
+
 /// Range index representing an excerpt inside the virtual display space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcerptSliceRange {
@@ -907,6 +918,259 @@ impl DisplayMap {
         None
     }
 
+    fn code_line_coords(
+        excerpt: &Excerpt,
+        buffer: &Buffer,
+        code_offset: usize,
+    ) -> Option<(bool, Option<usize>)> {
+        if let Some(ref hunk) = excerpt.hunk {
+            let hl = hunk.line(code_offset)?;
+            if hl.kind == DiffLineKind::Deleted {
+                return Some((true, hl.old_lineno));
+            }
+            let fallback = buffer.start_line_number.saturating_sub(1)
+                + excerpt.buffer_range.start
+                + hunk.editable_lines_before(code_offset)
+                + 1;
+            Some((false, hl.new_lineno.or(hl.old_lineno).or(Some(fallback))))
+        } else if code_offset < excerpt.buffer_range.len() {
+            let lineno = buffer.start_line_number.saturating_sub(1)
+                + excerpt.buffer_range.start
+                + code_offset
+                + 1;
+            Some((false, Some(lineno)))
+        } else {
+            None
+        }
+    }
+
+    /// Captures a logical [`ScrollAnchor`] for the line currently at vertical scroll `scroll_y` in `O(log E)`.
+    pub fn capture_scroll_anchor(
+        &self,
+        scroll_y: f64,
+        line_height: f32,
+        header_height: f32,
+    ) -> Option<ScrollAnchor> {
+        let total = self.total_display_lines();
+        if total == 0 || !scroll_y.is_finite() {
+            return None;
+        }
+        let clamped_y = scroll_y.max(0.0);
+        let top_line_idx = self.line_at_y(clamped_y, line_height, header_height);
+        let line_y = self.y_for_line(top_line_idx, line_height, header_height);
+        let pixel_offset_in_line = clamped_y - line_y;
+
+        let loc_idx = self.excerpt_index_for_display_line(top_line_idx)?;
+        let loc = &self.excerpt_locations[loc_idx];
+        let excerpt = self.multi_buffer.excerpts.get(loc.excerpt_index)?;
+        let buffer = self.multi_buffer.buffer(excerpt.buffer_id)?;
+        let file_path = Arc::clone(&excerpt.file_path);
+
+        let mut cur = loc.display_range.start;
+        if loc.has_header {
+            if top_line_idx == cur {
+                return Some(ScrollAnchor {
+                    file_path,
+                    line_number: None,
+                    is_header: true,
+                    is_deleted: false,
+                    inline_block: None,
+                    pixel_offset_in_line,
+                });
+            }
+            cur += 1;
+        }
+
+        if loc.is_collapsed || loc.code_line_count == 0 {
+            return Some(ScrollAnchor {
+                file_path,
+                line_number: None,
+                is_header: true,
+                is_deleted: false,
+                inline_block: None,
+                pixel_offset_in_line,
+            });
+        }
+
+        if loc.has_top_gap {
+            if top_line_idx == cur {
+                let first_code_y = self.y_for_line(cur + 1, line_height, header_height);
+                let (is_deleted, line_number) = Self::code_line_coords(excerpt, buffer, 0)?;
+                return Some(ScrollAnchor {
+                    file_path,
+                    line_number,
+                    is_header: false,
+                    is_deleted,
+                    inline_block: None,
+                    pixel_offset_in_line: clamped_y - first_code_y,
+                });
+            }
+            cur += 1;
+        }
+
+        let body_len = loc.code_line_count + loc.inline_line_count;
+        if top_line_idx >= cur && top_line_idx < cur + body_len {
+            let blocks = Self::blocks_for_excerpt_slice(&self.inline_blocks, loc.excerpt_index);
+            return match Self::resolve_body_rel(blocks, loc.code_line_count, top_line_idx - cur)? {
+                BodySlot::Code(code_offset) => {
+                    let (is_deleted, line_number) =
+                        Self::code_line_coords(excerpt, buffer, code_offset)?;
+                    Some(ScrollAnchor {
+                        file_path,
+                        line_number,
+                        is_header: false,
+                        is_deleted,
+                        inline_block: None,
+                        pixel_offset_in_line,
+                    })
+                }
+                BodySlot::InlineQuote {
+                    block_id,
+                    line_in_block,
+                    ..
+                } => {
+                    let after_off = blocks
+                        .iter()
+                        .find(|b| b.id == block_id)
+                        .map_or(0, |b| b.after_code_offset.min(loc.code_line_count - 1));
+                    let (is_deleted, line_number) =
+                        Self::code_line_coords(excerpt, buffer, after_off).unwrap_or((false, None));
+                    Some(ScrollAnchor {
+                        file_path,
+                        line_number,
+                        is_header: false,
+                        is_deleted,
+                        inline_block: Some((block_id, line_in_block)),
+                        pixel_offset_in_line,
+                    })
+                }
+            };
+        }
+        cur += body_len;
+
+        if loc.has_bottom_gap && top_line_idx == cur {
+            let last_code_off = loc.code_line_count - 1;
+            let last_code_row = self
+                .display_line_for_code_anchor(loc.excerpt_index, last_code_off)
+                .unwrap_or(cur.saturating_sub(1));
+            let last_code_y = self.y_for_line(last_code_row, line_height, header_height);
+            let (is_deleted, line_number) = Self::code_line_coords(excerpt, buffer, last_code_off)?;
+            return Some(ScrollAnchor {
+                file_path,
+                line_number,
+                is_header: false,
+                is_deleted,
+                inline_block: None,
+                pixel_offset_in_line: clamped_y - last_code_y,
+            });
+        }
+
+        None
+    }
+
+    /// Resolves a [`ScrollAnchor`] back to `(display_row, apply_pixel_offset)` with graceful
+    /// fallback from exact line -> closest line -> file header.
+    pub fn resolve_scroll_anchor(&self, anchor: &ScrollAnchor) -> Option<(usize, bool)> {
+        if let Some((block_id, line_in_block)) = anchor.inline_block
+            && let Some(range) = self.inline_block_display_range(block_id)
+        {
+            let row = (range.start + line_in_block).min(range.end.saturating_sub(1));
+            return Some((row, true));
+        }
+
+        let inline_block_missed = anchor.inline_block.is_some();
+        let same_file = |ex: &Excerpt| {
+            Arc::ptr_eq(&ex.file_path, &anchor.file_path) || ex.file_path == anchor.file_path
+        };
+
+        if anchor.is_header {
+            for loc in self.excerpt_locations.iter() {
+                if let Some(excerpt) = self.multi_buffer.excerpts.get(loc.excerpt_index)
+                    && same_file(excerpt)
+                {
+                    return Some((loc.display_range.start, !inline_block_missed));
+                }
+            }
+            return None;
+        }
+
+        let mut first_file_row: Option<usize> = None;
+        let mut best_closest: Option<(usize, usize, usize)> = None;
+
+        for loc in self.excerpt_locations.iter() {
+            let Some(excerpt) = self.multi_buffer.excerpts.get(loc.excerpt_index) else {
+                continue;
+            };
+            if !same_file(excerpt) {
+                continue;
+            }
+            first_file_row.get_or_insert(loc.display_range.start);
+
+            if loc.is_collapsed || loc.code_line_count == 0 {
+                continue;
+            }
+            let Some(target_line) = anchor.line_number else {
+                continue;
+            };
+            let Some(buffer) = self.multi_buffer.buffer(excerpt.buffer_id) else {
+                continue;
+            };
+
+            if let Some(ref hunk) = excerpt.hunk {
+                let in_range = if anchor.is_deleted {
+                    hunk.old_range.contains(&target_line)
+                } else {
+                    hunk.new_range.contains(&target_line)
+                };
+                if in_range
+                    && let Some(offset) = hunk.find_line_offset(anchor.is_deleted, target_line)
+                    && let Some(row) = self.display_line_for_code_anchor(loc.excerpt_index, offset)
+                {
+                    return Some((row, !inline_block_missed));
+                }
+
+                let closest = hunk
+                    .find_closest_line_offset(anchor.is_deleted, target_line)
+                    .or_else(|| {
+                        anchor
+                            .is_deleted
+                            .then(|| hunk.find_closest_line_offset(false, target_line))
+                            .flatten()
+                    });
+                if let Some((offset, dist)) = closest
+                    && best_closest.is_none_or(|(best_dist, _, _)| dist < best_dist)
+                {
+                    best_closest = Some((dist, loc.excerpt_index, offset));
+                }
+            } else {
+                let base = buffer.start_line_number.saturating_sub(1);
+                let start_lineno = base + excerpt.buffer_range.start + 1;
+                let end_lineno = start_lineno + excerpt.buffer_range.len() - 1;
+                if !anchor.is_deleted && target_line >= start_lineno && target_line <= end_lineno {
+                    let offset = target_line - start_lineno;
+                    if let Some(row) = self.display_line_for_code_anchor(loc.excerpt_index, offset)
+                    {
+                        return Some((row, !inline_block_missed));
+                    }
+                }
+                let clamped = target_line.clamp(start_lineno, end_lineno);
+                let dist = target_line.abs_diff(clamped);
+                let offset = clamped - start_lineno;
+                if best_closest.is_none_or(|(best_dist, _, _)| dist < best_dist) {
+                    best_closest = Some((dist, loc.excerpt_index, offset));
+                }
+            }
+        }
+
+        if let Some((dist, ex_idx, offset)) = best_closest
+            && let Some(row) = self.display_line_for_code_anchor(ex_idx, offset)
+        {
+            return Some((row, !inline_block_missed && dist == 0));
+        }
+
+        first_file_row.map(|row| (row, false))
+    }
+
     /// Rebuilds the prefix-sum virtual range index across excerpts in `O(Excerpts)`.
     pub fn build_locations(multi_buffer: &MultiBuffer) -> Vec<ExcerptSliceRange> {
         Self::build_locations_inner(multi_buffer, &[], true)
@@ -1471,6 +1735,7 @@ impl DisplayMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::element::HEADER_HEIGHT;
     use crate::multibuffer::{Buffer, DiffHunk, DiffLine, Excerpt, FileDiffStatus};
 
     #[test]
@@ -2028,5 +2293,404 @@ mod tests {
         assert_eq!(dm1.excerpt_locations[0].top_hidden, 3);
         assert_eq!(dm1.excerpt_locations[0].bottom_hidden, 4);
         assert_eq!(dm1.excerpt_locations[0].code_line_count, 4);
+    }
+
+    #[test]
+    fn test_scroll_anchor_exact_and_reordered_file() {
+        let mut mb1 = MultiBuffer::new();
+        let b1 = Buffer::new("b.rs", (1..=6).map(|i| format!("b_{i}")).collect(), 1, 0, 0);
+        let id1 = mb1.add_buffer(b1);
+        mb1.add_excerpt(Excerpt::new(
+            id1,
+            "b.rs",
+            FileDiffStatus::Modified,
+            0..6,
+            None,
+            true,
+        ));
+        let dm1 = DisplayMap::new(mb1);
+        // Row 0 = header, row 1 = b_1, row 2 = b_2, row 3 = b_3
+        let line_h = 20.0_f32;
+        let row3_y = dm1.y_for_line(3, line_h, HEADER_HEIGHT);
+        let anchor = dm1
+            .capture_scroll_anchor(row3_y + 7.5, line_h, HEADER_HEIGHT)
+            .expect("capture scroll anchor");
+        assert_eq!(anchor.file_path.as_ref(), "b.rs");
+        assert_eq!(anchor.line_number, Some(3));
+        assert!(!anchor.is_header);
+        assert!(!anchor.is_deleted);
+        assert!((anchor.pixel_offset_in_line - 7.5).abs() < 1e-6);
+
+        // Prepend a new file "a.rs" above "b.rs"
+        let mut mb2 = MultiBuffer::new();
+        let a2 = Buffer::new("a.rs", (1..=5).map(|i| format!("a_{i}")).collect(), 1, 0, 0);
+        let id_a = mb2.add_buffer(a2);
+        mb2.add_excerpt(Excerpt::new(
+            id_a,
+            "a.rs",
+            FileDiffStatus::Modified,
+            0..5,
+            None,
+            true,
+        ));
+        let b2 = Buffer::new("b.rs", (1..=6).map(|i| format!("b_{i}")).collect(), 1, 0, 0);
+        let id_b = mb2.add_buffer(b2);
+        mb2.add_excerpt(Excerpt::new(
+            id_b,
+            "b.rs",
+            FileDiffStatus::Modified,
+            0..6,
+            None,
+            true,
+        ));
+        let dm2 = DisplayMap::new(mb2);
+
+        let (resolved_row, apply_px) = dm2
+            .resolve_scroll_anchor(&anchor)
+            .expect("resolve shifted file anchor");
+        assert!(apply_px);
+        assert!(matches!(
+            dm2.resolve_display_line(resolved_row),
+            Some(ResolvedDisplayLine::Code { text: "b_3", .. })
+        ));
+    }
+
+    #[test]
+    fn test_scroll_anchor_deleted_line_closest_and_sparse_hunk() {
+        // 1) Deleted DiffLine exact hit & fallback when that deleted line disappears
+        let hunk1 = Arc::new(DiffHunk::new(
+            10..13,
+            10..12,
+            vec![
+                DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    text: "old_10".into(),
+                    old_lineno: Some(10),
+                    new_lineno: None,
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    text: "old_11".into(),
+                    old_lineno: Some(11),
+                    new_lineno: None,
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    text: "old_12".into(),
+                    old_lineno: Some(12),
+                    new_lineno: None,
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "new_10".into(),
+                    old_lineno: None,
+                    new_lineno: Some(10),
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Unchanged,
+                    text: "ctx_11".into(),
+                    old_lineno: Some(13),
+                    new_lineno: Some(11),
+                    word_diff_ranges: None,
+                },
+            ],
+        ));
+        let mut mb1 = MultiBuffer::new();
+        let id1 = mb1.add_buffer(Buffer::new_lazy_diff("diff.rs", 10, 5, 1, 3));
+        mb1.add_excerpt(Excerpt::new(
+            id1,
+            "diff.rs",
+            FileDiffStatus::Modified,
+            0..5,
+            Some(hunk1),
+            true,
+        ));
+        let dm1 = DisplayMap::new(mb1);
+        let line_h = 20.0_f32;
+        // Row 0 = header, row 1 = old_10, row 2 = old_11
+        let y_old_11 = dm1.y_for_line(2, line_h, HEADER_HEIGHT);
+        let anchor = dm1
+            .capture_scroll_anchor(y_old_11 + 4.0, line_h, HEADER_HEIGHT)
+            .expect("deleted line anchor");
+        assert!(anchor.is_deleted);
+        assert_eq!(anchor.line_number, Some(11));
+
+        // Still present -> exact hit with apply_pixel_offset == true
+        let (exact_row, exact_px) = dm1
+            .resolve_scroll_anchor(&anchor)
+            .expect("exact deleted hit");
+        assert_eq!(exact_row, 2);
+        assert!(exact_px);
+
+        // Updated hunk where old_11 was reverted to Unchanged ctx_11 -> resolves to ctx_11 with dist == 0
+        let hunk_reverted = Arc::new(DiffHunk::new(
+            10..12,
+            10..12,
+            vec![
+                DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    text: "old_10".into(),
+                    old_lineno: Some(10),
+                    new_lineno: None,
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "new_10".into(),
+                    old_lineno: None,
+                    new_lineno: Some(10),
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Unchanged,
+                    text: "ctx_11".into(),
+                    old_lineno: Some(11),
+                    new_lineno: Some(11),
+                    word_diff_ranges: None,
+                },
+            ],
+        ));
+        let mut mb_rev = MultiBuffer::new();
+        let id_rev = mb_rev.add_buffer(Buffer::new_lazy_diff("diff.rs", 10, 3, 1, 1));
+        mb_rev.add_excerpt(Excerpt::new(
+            id_rev,
+            "diff.rs",
+            FileDiffStatus::Modified,
+            0..3,
+            Some(hunk_reverted),
+            true,
+        ));
+        let dm_rev = DisplayMap::new(mb_rev);
+        let (rev_row, rev_px) = dm_rev
+            .resolve_scroll_anchor(&anchor)
+            .expect("reverted deleted fallback");
+        assert!(rev_px);
+        assert!(matches!(
+            dm_rev.resolve_display_line(rev_row),
+            Some(ResolvedDisplayLine::Code { text: "ctx_11", .. })
+        ));
+
+        // Updated hunk where old_11 no longer appears in the hunk -> closest deleted line old_10 (dist > 0 => apply_px = false)
+        let hunk2 = Arc::new(DiffHunk::new(
+            10..11,
+            10..11,
+            vec![
+                DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    text: "old_10".into(),
+                    old_lineno: Some(10),
+                    new_lineno: None,
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "new_10".into(),
+                    old_lineno: None,
+                    new_lineno: Some(10),
+                    word_diff_ranges: None,
+                },
+            ],
+        ));
+        let mut mb2 = MultiBuffer::new();
+        let id2 = mb2.add_buffer(Buffer::new_lazy_diff("diff.rs", 10, 2, 1, 1));
+        mb2.add_excerpt(Excerpt::new(
+            id2,
+            "diff.rs",
+            FileDiffStatus::Modified,
+            0..2,
+            Some(hunk2),
+            true,
+        ));
+        let dm2 = DisplayMap::new(mb2);
+        let (closest_row, closest_px) = dm2
+            .resolve_scroll_anchor(&anchor)
+            .expect("closest deleted fallback");
+        assert!(!closest_px);
+        assert!(matches!(
+            dm2.resolve_display_line(closest_row),
+            Some(ResolvedDisplayLine::Code { text: "old_10", .. })
+        ));
+
+        // 2) SparseHunk pure deletion + closest line fallback when edited lines deleted
+        let mut mb_sparse = MultiBuffer::new();
+        let baseline: Vec<String> = (1..=8).map(|i| format!("s_{i}")).collect();
+        let disk = Buffer::from_disk_lines("sparse.rs", baseline.clone(), true, None, None);
+        let sid = mb_sparse.add_buffer(disk);
+        mb_sparse.add_excerpt(Excerpt::new(
+            sid,
+            "sparse.rs",
+            FileDiffStatus::Modified,
+            0..8,
+            None,
+            true,
+        ));
+        // Create a sparse diff by replacing line 4 ("s_4\ns_5") with a single edited line.
+        mb_sparse
+            .replace_buffer_range(sid, BufferPoint::new(3, 0), BufferPoint::new(4, 3), "s_4_5")
+            .expect("sparse edit");
+        assert!(
+            mb_sparse.excerpts[0]
+                .hunk
+                .as_ref()
+                .is_some_and(|h| h.is_sparse())
+        );
+        let dm_sparse = DisplayMap::new(mb_sparse.clone());
+        // Row for new line 8 ("s_8"): capture anchor on line 8, then truncate lines 6..=8 in buffer.
+        let row_8 = (0..dm_sparse.total_display_lines())
+            .find(|&r| {
+                matches!(
+                    dm_sparse.resolve_display_line(r),
+                    Some(ResolvedDisplayLine::Code { text: "s_8", .. })
+                )
+            })
+            .expect("s_8 row");
+        let y_8 = dm_sparse.y_for_line(row_8, line_h, HEADER_HEIGHT);
+        let anchor_8 = dm_sparse
+            .capture_scroll_anchor(y_8 + 5.0, line_h, HEADER_HEIGHT)
+            .expect("anchor s_8");
+        assert_eq!(anchor_8.line_number, Some(7)); // 8 lines -> 1 deleted+2? wait s_4_5 replaced s_4+s_5 so 7 lines total!
+
+        // Now delete lines from row 4 to end of buffer so target line 7 vanishes -> clamps closest in SparseHunk.
+        mb_sparse
+            .replace_buffer_range(sid, BufferPoint::new(4, 0), BufferPoint::new(6, 3), "")
+            .expect("delete tail");
+        let dm_sparse_after = DisplayMap::new(mb_sparse);
+        let (fallback_row, fallback_px) = dm_sparse_after
+            .resolve_scroll_anchor(&anchor_8)
+            .expect("sparse closest fallback");
+        assert!(!fallback_px);
+        assert!(matches!(
+            dm_sparse_after.resolve_display_line(fallback_row),
+            Some(ResolvedDisplayLine::Code { .. })
+        ));
+    }
+
+    #[test]
+    fn test_scroll_anchor_collapsed_vanished_gaps_and_inline_quote() {
+        let dir = std::env::temp_dir().join(format!(
+            "aera-dm-scroll-anchor-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let content = (1..=20)
+            .map(|i| format!("l_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(dir.join("g.rs"), content).expect("write");
+
+        let mut mb = MultiBuffer::new();
+        mb.base_directory = Some(dir.clone());
+        let mut buf = Buffer::new_lazy_diff("g.rs", 2, 2, 0, 0);
+        buf.is_full_file = false;
+        let id = mb.add_buffer(buf);
+        let hunk = Arc::new(DiffHunk::new(
+            8..10,
+            8..10,
+            vec![
+                DiffLine {
+                    kind: DiffLineKind::Unchanged,
+                    text: "l_8".into(),
+                    old_lineno: Some(8),
+                    new_lineno: Some(8),
+                    word_diff_ranges: None,
+                },
+                DiffLine {
+                    kind: DiffLineKind::Unchanged,
+                    text: "l_9".into(),
+                    old_lineno: Some(9),
+                    new_lineno: Some(9),
+                    word_diff_ranges: None,
+                },
+            ],
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "g.rs",
+            FileDiffStatus::Modified,
+            0..2,
+            Some(hunk),
+            true,
+        ));
+
+        let base_dm = DisplayMap::new(mb.clone());
+        let line_h = 20.0_f32;
+        // Row 0 = Header, Row 1 = TopGap, Row 2 = l_8, Row 3 = l_9, Row 4 = BottomGap
+        let y_top_gap = base_dm.y_for_line(1, line_h, HEADER_HEIGHT);
+        let y_first_code = base_dm.y_for_line(2, line_h, HEADER_HEIGHT);
+        let gap_anchor = base_dm
+            .capture_scroll_anchor(y_top_gap + 6.0, line_h, HEADER_HEIGHT)
+            .expect("top gap anchor");
+        assert_eq!(gap_anchor.line_number, Some(8));
+        assert!(gap_anchor.pixel_offset_in_line < 0.0);
+        assert!(
+            ((y_top_gap + 6.0) - (y_first_code + gap_anchor.pixel_offset_in_line)).abs() < 1e-6
+        );
+
+        // Expand top gap completely -> TopGap disappears, l_8 moves to row 1, screen Y stays pinned!
+        let mut expanded_mb = mb.clone();
+        expanded_mb.expand_excerpt(0, 10, 0);
+        let expanded_dm = DisplayMap::new(expanded_mb);
+        let (row_l8, apply_px) = expanded_dm
+            .resolve_scroll_anchor(&gap_anchor)
+            .expect("l_8 after top gap gone");
+        assert!(apply_px);
+        let next_scroll_y =
+            expanded_dm.y_for_line(row_l8, line_h, HEADER_HEIGHT) + gap_anchor.pixel_offset_in_line;
+        let l8_screen_y = expanded_dm.y_for_line(row_l8, line_h, HEADER_HEIGHT) - next_scroll_y;
+        assert!((l8_screen_y - (y_first_code - (y_top_gap + 6.0))).abs() < 1e-6);
+
+        // BottomGap anchor captures positive offset relative to last code line l_9
+        let y_bot_gap = base_dm.y_for_line(4, line_h, HEADER_HEIGHT);
+        let bot_anchor = base_dm
+            .capture_scroll_anchor(y_bot_gap + 3.0, line_h, HEADER_HEIGHT)
+            .expect("bottom gap anchor");
+        assert_eq!(bot_anchor.line_number, Some(9));
+        assert!(bot_anchor.pixel_offset_in_line > 0.0);
+
+        // InlineQuote block anchor: exact when block remains, falls back to anchored code line when removed
+        let dm_quote = base_dm.with_inline_blocks(vec![InlineQuoteBlock {
+            id: 99,
+            excerpt_index: 0,
+            after_code_offset: 0,
+            height_in_lines: 2,
+        }]);
+        // Row 0=Header, 1=TopGap, 2=l_8, 3=Quote[0], 4=Quote[1], 5=l_9
+        let y_quote_1 = dm_quote.y_for_line(4, line_h, HEADER_HEIGHT);
+        let quote_anchor = dm_quote
+            .capture_scroll_anchor(y_quote_1 + 4.0, line_h, HEADER_HEIGHT)
+            .expect("quote anchor");
+        assert_eq!(quote_anchor.inline_block, Some((99, 1)));
+        assert_eq!(quote_anchor.line_number, Some(8));
+        assert_eq!(
+            dm_quote.resolve_scroll_anchor(&quote_anchor),
+            Some((4, true))
+        );
+        // Block removed -> falls back to row 2 (l_8) without sub-line block pixel offset
+        assert_eq!(
+            base_dm.resolve_scroll_anchor(&quote_anchor),
+            Some((2, false))
+        );
+
+        // Collapsed file fallback -> header (row 0, false)
+        let mut collapsed_mb = mb;
+        collapsed_mb.excerpts[0].is_collapsed = true;
+        let collapsed_dm = DisplayMap::new(collapsed_mb);
+        assert_eq!(
+            collapsed_dm.resolve_scroll_anchor(&gap_anchor),
+            Some((0, false))
+        );
+
+        // Vanished file -> None
+        let empty_dm = DisplayMap::new(MultiBuffer::new());
+        assert_eq!(empty_dm.resolve_scroll_anchor(&gap_anchor), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

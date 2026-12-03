@@ -11,7 +11,7 @@ Three resizable panels (`Left`, `Center`, `Right`) can each host any workspace m
 
 * **Resizable 3-panel workspace**: Toggle left, center, and right panels independently, drag dividers to resize, and preserve preferred panel widths across window resizes and restarts.
 * **Projects, branches & worktrees**: Toolbar project switcher (`⌘O`, recent projects, path input, or folder drag-and-drop onto the window) and branch/worktree popover to compare against any local branch or create git worktrees.
-* **Live Changes & Multi-Buffer Diff Viewer**: Debounced repository watcher (`notify`), searchable modified-files list (`Changes`), and a virtualized multi-buffer unified & split diff viewer (`Editor`, powered by `aera-multibuffer`) with syntax highlighting, intra-line word diff highlighting, collapsible file headers, fold gaps, `⌘F` search, inline type-to-quote, and keyboard/mouse selection.
+* **Live Changes & Multi-Buffer Diff Viewer**: Debounced repository watcher (`notify`), searchable modified-files list (`Changes`), and a virtualized multi-buffer unified & split diff viewer (`Editor`, powered by `aera-multibuffer`) with syntax highlighting, intra-line word diff highlighting, scroll-anchored live updates, collapsible file headers, fold gaps, `⌘F` search, inline type-to-quote, and keyboard/mouse selection.
 * **Project Files & Global Search**: Lazy, virtualized repository file tree (`Files`) with live file filtering and a project-wide search & replace view (`⌘⇧F`) powered by `aera-multibuffer`.
 * **Git History Graph**: Topological commit graph (`History`) with multi-lane rails, commit details, and diff inspection.
 * **Integrated Terminal (`aera-terminal`)**: Built-in PTY terminal (`Terminal`) supporting both MultiBuffer block mode (command/output blocks with shell completion) and Interactive PTY mode with ANSI/VT screen emulation, configurable shell/options, inline type-to-quote, selection, and search.
@@ -90,9 +90,15 @@ Drag dividers between panels to resize them, or drop a directory onto the window
 │   ├── icons.rs          embedded SVG icons
 │   └── theme/            Theme struct and 30 built-in palettes
 └── crates/
-    ├── aera-agent-chat/  reusable GPUI agent chat view, ACP client/registry/profiles, turn diffs, checkpoints, queue, search & quotes
-    ├── aera-multibuffer/ virtualized GPUI multi-buffer & unified/split diff viewer with syntax, word-diff & search
-    └── aera-terminal/    integrated GPUI terminal with block mode, interactive PTY mode, inline quotes & completion
+    ├── aera-agent-chat/       reusable GPUI agent chat view, ACP client/registry/profiles, turn diffs, checkpoints, queue, search & quotes
+    ├── aera-file-icons/       embedded multi-color file and language SVG icons
+    ├── aera-markdown-preview/ CommonMark/GFM preview renderer with syntax highlighting, search & selection
+    ├── aera-mermaid/          Mermaid diagram layout and GPUI canvas renderer
+    ├── aera-multibuffer/      virtualized GPUI multi-buffer & unified/split diff viewer with syntax, word-diff & search
+    ├── aera-syntax/           lightweight incremental syntax highlighter and token span cache
+    ├── aera-terminal/         integrated GPUI terminal with block mode, interactive PTY mode, inline quotes & completion
+    ├── aera-text/             shared UTF-8/word boundary, search matching, and clamp primitives
+    └── aera-ui/               shared GPUI text input and overlay scrollbar primitives
 ```
 
 The design keeps behaviour out of the rendering code:

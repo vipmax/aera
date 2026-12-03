@@ -143,6 +143,12 @@ impl AeraApp {
             terminal_panel.update(cx, |tp, _| tp.set_working_dir(cwd));
         }
 
+        self.changes.git_files.clear();
+        let mut next_mb = MultiBuffer::new();
+        next_mb.base_directory = Some(resolved.clone());
+        self.multi_buffer = Arc::new(next_mb);
+        self.reset_editor_display_maps(cx);
+
         if let Some(root) = new_repo_root.clone() {
             let root_clone = root.clone();
             cx.spawn(async move |this, cx| {
@@ -170,11 +176,6 @@ impl AeraApp {
         } else {
             self.branch_popover.metadata = GitBranchMetadata::default();
             self.sync_agent_store_worktrees(cx);
-            self.changes.git_files.clear();
-            let mut next_mb = MultiBuffer::new();
-            next_mb.base_directory = Some(resolved.clone());
-            self.multi_buffer = Arc::new(next_mb);
-            self.refresh_display_map(cx);
         }
 
         let watch_root = new_repo_root.unwrap_or(resolved);

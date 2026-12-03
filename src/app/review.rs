@@ -73,7 +73,7 @@ impl AeraApp {
 
         if reuse_existing && let Some(review) = self.review_state.as_mut() {
             review.view.update(cx, |v, cx| {
-                v.set_display_map(dm, cx);
+                v.update_display_map_preserving_state(dm, cx);
                 if let Some(excerpt_idx) = target_excerpt {
                     v.scroll_to_excerpt(excerpt_idx, cx);
                 }

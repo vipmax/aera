@@ -21,7 +21,7 @@ use gpui::App;
 pub use display::{
     BufferLocation, CodeLineAnchor, CodeLineInfo, DisplayLine, DisplayLineItem, DisplayMap,
     ExcerptHeaderInfo, ExcerptSliceRange, ExpandDirection, ExpandInfo, FoldGapInfo,
-    InlineQuoteBlock, InlineQuoteInfo, ResolvedDisplayLine,
+    InlineQuoteBlock, InlineQuoteInfo, ResolvedDisplayLine, ScrollAnchor,
 };
 pub use multibuffer::{
     BaselineLines, Buffer, BufferId, BufferLineIter, BufferMap, BufferPoint, BufferStorage,

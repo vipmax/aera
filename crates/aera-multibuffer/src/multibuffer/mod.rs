@@ -1694,7 +1694,11 @@ impl MultiBuffer {
                 && b.buffer_range.start >= a.buffer_range.end
             {
                 let gap = b.buffer_range.start - a.buffer_range.end;
-                gap <= 2 && self.buffers.get(&a.buffer_id).is_some()
+                gap <= 2
+                    && self
+                        .buffers
+                        .get(&a.buffer_id)
+                        .is_some_and(|buf| buf.is_full_file)
             } else {
                 false
             }
@@ -1740,6 +1744,7 @@ impl MultiBuffer {
                     let gap = excerpt.buffer_range.start - last.buffer_range.end;
                     if gap <= 2
                         && let Some(buf) = self.buffers.get(&last.buffer_id)
+                        && buf.is_full_file
                     {
                         let new_hunk = DiffHunk::merge_with(
                             h1,

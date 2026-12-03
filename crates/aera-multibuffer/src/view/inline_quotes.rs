@@ -119,6 +119,8 @@ impl MultiBufferView {
         display_map: Arc<DisplayMap>,
         cx: &mut Context<Self>,
     ) {
+        let scroll_anchor = self.capture_scroll_anchor_for_view();
+        let saved_sel = self.capture_selection_points();
         let blocks: Vec<InlineQuoteBlock> = self
             .inline_quote_slots
             .iter()
@@ -130,15 +132,17 @@ impl MultiBufferView {
             Arc::new(display_map.with_inline_blocks(blocks))
         };
         self.cache.borrow_mut().clear();
-        self.current_scroll_x = 0.0;
-        self.target_scroll_x = 0.0;
-        self.max_code_width = 0.0;
         self.hovered_close_file = None;
         self.hovered_preview_file = None;
         self.hovered_expand_line = None;
-        self.selection = None;
-        self.is_selecting = false;
-        self.goal_char_col = None;
+        if self.selection.is_some() {
+            self.selection = self.restore_selection_points(saved_sel);
+            if self.selection.is_none() {
+                self.is_selecting = false;
+                self.goal_char_col = None;
+            }
+        }
+        self.apply_scroll_anchor_restore(scroll_anchor.as_ref());
         if self.search.open && self.search.show_bar {
             self.recompute_search_matches(false);
         }

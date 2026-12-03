@@ -361,6 +361,7 @@ impl AeraApp {
                 &self.files.manually_opened,
             );
             preserve_dirty_files_on_snapshot(&old_multi_buffer, next_mb);
+            preserve_collapsed_files_on_snapshot(&old_multi_buffer, next_mb);
             missing_manual
         };
 
@@ -374,7 +375,18 @@ impl AeraApp {
         self.display_map = Arc::new(DisplayMap::from_shared(self.multi_buffer.clone()));
         for editor in self.slots.iter().filter_map(|s| s.editor.as_ref()) {
             let dm = self.display_map.clone();
-            editor.update(cx, |view, cx| view.set_display_map(dm, cx));
+            editor.update(cx, |view, cx| {
+                view.update_display_map_preserving_state(dm, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn reset_editor_display_maps(&mut self, cx: &mut Context<Self>) {
+        self.display_map = Arc::new(DisplayMap::from_shared(self.multi_buffer.clone()));
+        for editor in self.slots.iter().filter_map(|s| s.editor.as_ref()) {
+            let dm = self.display_map.clone();
+            editor.update(cx, |view, cx| view.reset_display_map(dm, cx));
         }
         cx.notify();
     }
@@ -517,8 +529,8 @@ impl AeraApp {
             if self.multi_buffer.is_file_dirty(&path) {
                 continue;
             }
-            changed = true;
             if let Some(changed_file) = diff.file {
+                changed = true;
                 Arc::make_mut(&mut self.multi_buffer).replace_file(
                     &path,
                     diff.buffers,
@@ -541,11 +553,21 @@ impl AeraApp {
                     self.changes.git_files.insert(pos, changed_file);
                 }
             } else {
+                let prev_len = self.changes.git_files.len();
                 self.changes.git_files.retain(|f| f.path.as_ref() != path);
+                if self.changes.git_files.len() != prev_len {
+                    changed = true;
+                }
                 if self.files.manually_opened.contains(&path) {
                     clean_to_reload.push(path);
-                } else {
-                    Arc::make_mut(&mut self.multi_buffer).remove_file(&path);
+                } else if self
+                    .multi_buffer
+                    .excerpts
+                    .iter()
+                    .any(|e| e.file_path.as_ref() == path.as_str())
+                    && Arc::make_mut(&mut self.multi_buffer).remove_file(&path)
+                {
+                    changed = true;
                 }
             }
         }
@@ -1318,6 +1340,25 @@ fn preserve_dirty_files_on_snapshot(
             .collect();
         next_multi_buffer.replace_file(&rel_path, carried_buffers, carried_excerpts);
     }
+}
+
+pub(super) fn preserve_collapsed_files_on_snapshot(
+    old_multi_buffer: &MultiBuffer,
+    next_multi_buffer: &mut MultiBuffer,
+) {
+    let collapsed_paths: HashSet<&str> = old_multi_buffer
+        .excerpts
+        .iter()
+        .filter(|ex| ex.is_collapsed)
+        .map(|ex| ex.file_path.as_ref())
+        .collect();
+    if collapsed_paths.is_empty() {
+        return;
+    }
+    next_multi_buffer.excerpts.for_each_mut_matching(
+        |ex| collapsed_paths.contains(ex.file_path.as_ref()) && !ex.is_collapsed,
+        |ex| ex.is_collapsed = true,
+    );
 }
 
 pub(super) fn resolve_chat_file_path(

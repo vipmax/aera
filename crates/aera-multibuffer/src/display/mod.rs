@@ -7,5 +7,5 @@ pub use display_line::{
 };
 pub use display_map::{
     BufferLocation, CodeLineAnchor, DisplayLineItem, DisplayMap, ExcerptSliceRange,
-    ResolvedDisplayLine,
+    ResolvedDisplayLine, ScrollAnchor,
 };

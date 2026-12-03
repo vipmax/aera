@@ -466,6 +466,44 @@ impl DiffHunk {
         }
     }
 
+    /// Finds the closest line `(code_offset, line_distance)` to `lineno` (1-based) in either old
+    /// (`is_deleted`) or new (`!is_deleted`) coordinates.
+    pub fn find_closest_line_offset(
+        &self,
+        is_deleted: bool,
+        lineno: usize,
+    ) -> Option<(usize, usize)> {
+        match &self.storage {
+            DiffHunkStorage::Flat { lines, .. } => {
+                let mut best: Option<(usize, usize, bool)> = None;
+                for (offset, meta) in lines.iter().enumerate() {
+                    let (candidate, kind_match) = if is_deleted {
+                        (meta.old_lineno(), meta.kind == DiffLineKind::Deleted)
+                    } else {
+                        (meta.new_lineno(), meta.kind != DiffLineKind::Deleted)
+                    };
+                    if let Some(n) = candidate {
+                        let dist = lineno.abs_diff(n);
+                        let better = match best {
+                            None => true,
+                            Some((_, best_dist, best_kind)) => {
+                                dist < best_dist || (dist == best_dist && kind_match && !best_kind)
+                            }
+                        };
+                        if better {
+                            best = Some((offset, dist, kind_match));
+                            if dist == 0 && kind_match {
+                                break;
+                            }
+                        }
+                    }
+                }
+                best.map(|(offset, dist, _)| (offset, dist))
+            }
+            DiffHunkStorage::Sparse(sparse) => sparse.find_closest_line_offset(is_deleted, lineno),
+        }
+    }
+
     /// Approximate total byte size of all line strings in this hunk (used for buffer capacity hints).
     #[inline]
     pub fn estimated_text_bytes(&self) -> usize {

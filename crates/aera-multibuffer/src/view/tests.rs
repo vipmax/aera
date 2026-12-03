@@ -1781,3 +1781,778 @@ fn test_shift_click_expand_all_and_one_line_hunk_split_hit_test(cx: &mut gpui::T
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn test_update_display_map_preserves_scroll_anchor_delta_scroll_x_and_selection(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::multibuffer::{
+        Buffer, DiffHunk, DiffLine, DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer,
+    };
+
+    cx.update(crate::init);
+
+    let wide_suffix = "x".repeat(420);
+    let make_b_hunk = || {
+        let mut lines = vec![
+            DiffLine {
+                kind: DiffLineKind::Deleted,
+                text: "let old_target = 1;".into(),
+                old_lineno: Some(1),
+                new_lineno: None,
+                word_diff_ranges: None,
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                text: format!("let new_target = 2; // {wide_suffix}"),
+                old_lineno: None,
+                new_lineno: Some(1),
+                word_diff_ranges: None,
+            },
+        ];
+        for i in 2..=150 {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Unchanged,
+                text: format!("let b_line_{i} = {i}; // {wide_suffix}"),
+                old_lineno: Some(i),
+                new_lineno: Some(i),
+                word_diff_ranges: None,
+            });
+        }
+        Arc::new(DiffHunk::new(1..151, 1..151, lines))
+    };
+
+    let mut mb1 = MultiBuffer::new();
+    let b1 = Buffer::new_lazy_diff("b.rs", 1, 151, 1, 1);
+    let id_b1 = mb1.add_buffer(b1);
+    mb1.add_excerpt(Excerpt::new(
+        id_b1,
+        "b.rs",
+        FileDiffStatus::Modified,
+        0..151,
+        Some(make_b_hunk()),
+        true,
+    ));
+
+    let dm1 = Arc::new(DisplayMap::new(mb1));
+    let theme = Arc::new(MultiBufferTheme::default());
+    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm1, theme, cx));
+
+    // Draw once to populate last_viewport_height and max_code_width.
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let (old_scroll_y, old_b6_screen_y) = view.update(cx, |v, _| {
+        assert!(v.max_code_width > 400.0);
+        // Row 0 = header, Row 1 = old_target (Deleted), Row 2 = new_target (Added), ..., Row 6 = b_line_5
+        let y_row4 = v
+            .display_map
+            .y_for_line(4, v.theme.line_height, HEADER_HEIGHT);
+        v.current_scroll_y = y_row4 + 5.5;
+        v.target_scroll_y = v.current_scroll_y + 24.0;
+        v.current_scroll_x = 120.0;
+        v.target_scroll_x = 140.0;
+        v.selection = Some(Selection {
+            anchor: DisplayPoint::new(1, 4),
+            head: DisplayPoint::new(2, 8),
+        });
+        let b6_screen_y = v
+            .display_map
+            .y_for_line(6, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        (v.current_scroll_y, b6_screen_y)
+    });
+
+    // Build a completely fresh MultiBuffer (new BufferIds) with a new file "a.rs" prepended above "b.rs".
+    let mut mb2 = MultiBuffer::new();
+    let a2 = Buffer::new(
+        "a.rs",
+        (1..=20).map(|i| format!("let a_{i} = {i};")).collect(),
+        1,
+        0,
+        0,
+    );
+    let id_a2 = mb2.add_buffer(a2);
+    mb2.add_excerpt(Excerpt::new(
+        id_a2,
+        "a.rs",
+        FileDiffStatus::Added,
+        0..20,
+        None,
+        true,
+    ));
+    let b2 = Buffer::new_lazy_diff("b.rs", 1, 151, 1, 1);
+    let id_b2 = mb2.add_buffer(b2);
+    mb2.add_excerpt(Excerpt::new(
+        id_b2,
+        "b.rs",
+        FileDiffStatus::Modified,
+        0..151,
+        Some(make_b_hunk()),
+        true,
+    ));
+    let dm2 = Arc::new(DisplayMap::new(mb2));
+
+    view.update(cx, |v, cx| {
+        v.update_display_map_preserving_state(dm2, cx);
+        assert!(v.current_scroll_y > old_scroll_y + 100.0);
+        assert!(((v.target_scroll_y - v.current_scroll_y) - 24.0).abs() < 0.01);
+        assert!((v.current_scroll_x - 120.0).abs() < 0.01);
+        assert!((v.target_scroll_x - 140.0).abs() < 0.01);
+        assert!(v.max_code_width > 400.0);
+
+        let b5_row = (0..v.display_map.total_display_lines())
+            .find(|&r| {
+                v.code_line_text(r)
+                    .is_some_and(|t| t.starts_with("let b_line_5 = 5;"))
+            })
+            .expect("b_line_5 row");
+        let new_b6_screen_y = v
+            .display_map
+            .y_for_line(b5_row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        assert!((new_b6_screen_y - old_b6_screen_y).abs() < 0.01);
+
+        let sel = v.selection.expect("selection preserved across BufferIds");
+        assert_eq!(
+            v.code_line_text(sel.anchor.row),
+            Some("let old_target = 1;")
+        );
+        assert!(
+            v.code_line_text(sel.head.row)
+                .is_some_and(|t| t.starts_with("let new_target = 2;"))
+        );
+        assert_eq!(sel.anchor.col, 4);
+        assert_eq!(sel.head.col, 8);
+    });
+
+    // Drawing a frame must not clamp preserved scroll_x back to 0.
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.current_scroll_x > 100.0);
+    });
+}
+
+#[gpui::test]
+fn test_set_display_map_preserves_scroll_and_reset_clears_state(cx: &mut gpui::TestAppContext) {
+    use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+
+    cx.update(crate::init);
+
+    let wide = "w".repeat(420);
+    let make_dm = |extra_top: bool| {
+        let mut mb = MultiBuffer::new();
+        if extra_top {
+            let a = Buffer::new(
+                "top.rs",
+                (1..=10).map(|i| format!("top_{i}")).collect(),
+                1,
+                0,
+                0,
+            );
+            let id_a = mb.add_buffer(a);
+            mb.add_excerpt(Excerpt::new(
+                id_a,
+                "top.rs",
+                FileDiffStatus::Added,
+                0..10,
+                None,
+                true,
+            ));
+        }
+        let b = Buffer::new(
+            "main.rs",
+            (1..=150).map(|i| format!("main_{i} // {wide}")).collect(),
+            1,
+            0,
+            0,
+        );
+        let id_b = mb.add_buffer(b);
+        mb.add_excerpt(Excerpt::new(
+            id_b,
+            "main.rs",
+            FileDiffStatus::Modified,
+            0..150,
+            None,
+            true,
+        ));
+        Arc::new(DisplayMap::new(mb))
+    };
+
+    let dm1 = make_dm(false);
+    let theme = Arc::new(MultiBufferTheme::default());
+    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm1, theme, cx));
+
+    let removed_events = Rc::new(RefCell::new(Vec::<Vec<u64>>::new()));
+    let removed_clone = Rc::clone(&removed_events);
+    cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, evt, _| {
+            if let MultiBufferEvent::InlineQuoteSlotsRemoved(ids) = evt {
+                removed_clone.borrow_mut().push(ids.clone());
+            }
+        })
+        .detach();
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let old_main5_screen_y = view.update(cx, |v, cx| {
+        v.insert_inline_quote_slot(
+            InlineQuoteSlot {
+                block: InlineQuoteBlock {
+                    id: 55,
+                    excerpt_index: 0,
+                    after_code_offset: 1,
+                    height_in_lines: 2,
+                },
+                highlight: QuoteHighlightRange {
+                    block_id: 55,
+                    start_excerpt_index: 0,
+                    start_code_offset: 1,
+                    start_col: 0,
+                    end_excerpt_index: 0,
+                    end_code_offset: 1,
+                    end_col: 4,
+                },
+                render: Arc::new(|_, _| gpui::Empty.into_any_element()),
+            },
+            cx,
+        );
+        let main5_row = (0..v.display_map.total_display_lines())
+            .find(|&r| {
+                v.code_line_text(r)
+                    .is_some_and(|t| t.starts_with("main_5 "))
+            })
+            .expect("initial main_5 row");
+        let y5 = v
+            .display_map
+            .y_for_line(main5_row, v.theme.line_height, HEADER_HEIGHT);
+        v.current_scroll_y = y5 + 4.0;
+        v.target_scroll_y = y5 + 4.0;
+        v.current_scroll_x = 90.0;
+        v.target_scroll_x = 90.0;
+        v.selection = Some(Selection::caret(DisplayPoint::new(main5_row, 2)));
+        v.display_map
+            .y_for_line(main5_row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y
+    });
+
+    // set_display_map preserves scroll anchor & scroll_x while clearing selection
+    let dm2 = make_dm(true);
+    view.update(cx, |v, cx| {
+        v.set_display_map(dm2, cx);
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    view.read_with(cx, |v, _| {
+        assert!(v.selection.is_none());
+        assert!((v.current_scroll_x - 90.0).abs() < 0.01);
+        let main5_row = (0..v.display_map.total_display_lines())
+            .find(|&r| {
+                v.code_line_text(r)
+                    .is_some_and(|t| t.starts_with("main_5 "))
+            })
+            .expect("main_5 row");
+        let sy = v
+            .display_map
+            .y_for_line(main5_row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        assert!((sy - old_main5_screen_y).abs() < 0.01);
+        assert_eq!(v.inline_quote_slots.len(), 1);
+    });
+
+    // reset_display_map clears everything (project switch / clear search)
+    let dm3 = {
+        let mut mb = MultiBuffer::new();
+        let s = Buffer::new("short.rs", vec!["let x = 1;".into()], 1, 0, 0);
+        let id = mb.add_buffer(s);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            "short.rs",
+            FileDiffStatus::Modified,
+            0..1,
+            None,
+            true,
+        ));
+        Arc::new(DisplayMap::new(mb))
+    };
+    view.update(cx, |v, cx| {
+        v.reset_display_map(dm3, cx);
+        assert_eq!(v.max_code_width, 0.0);
+    });
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.current_scroll_y, 0.0);
+        assert_eq!(v.target_scroll_y, 0.0);
+        assert_eq!(v.current_scroll_x, 0.0);
+        assert_eq!(v.target_scroll_x, 0.0);
+        assert!(v.max_code_width < 200.0);
+        assert!(v.selection.is_none());
+        assert!(v.inline_quote_slots.is_empty());
+    });
+    assert_eq!(removed_events.borrow().as_slice(), &[vec![55]]);
+}
+
+#[gpui::test]
+fn test_collapse_and_inline_quote_removal_preserve_scroll_anchor(cx: &mut gpui::TestAppContext) {
+    use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+
+    cx.update(crate::init);
+
+    let wide = "z".repeat(420);
+    let mut mb = MultiBuffer::new();
+    let a = Buffer::new(
+        "a.rs",
+        (1..=12).map(|i| format!("a_{i}")).collect(),
+        1,
+        0,
+        0,
+    );
+    let id_a = mb.add_buffer(a);
+    mb.add_excerpt(Excerpt::new(
+        id_a,
+        "a.rs",
+        FileDiffStatus::Modified,
+        0..12,
+        None,
+        true,
+    ));
+    let b = Buffer::new(
+        "b.rs",
+        (1..=150).map(|i| format!("b_{i} // {wide}")).collect(),
+        1,
+        0,
+        0,
+    );
+    let id_b = mb.add_buffer(b);
+    mb.add_excerpt(Excerpt::new(
+        id_b,
+        "b.rs",
+        FileDiffStatus::Modified,
+        0..150,
+        None,
+        true,
+    ));
+    let c = Buffer::new(
+        "c.rs",
+        (1..=100).map(|i| format!("c_{i}")).collect(),
+        1,
+        0,
+        0,
+    );
+    let id_c = mb.add_buffer(c);
+    mb.add_excerpt(Excerpt::new(
+        id_c,
+        "c.rs",
+        FileDiffStatus::Modified,
+        0..100,
+        None,
+        true,
+    ));
+
+    let dm = Arc::new(DisplayMap::new(mb));
+    let theme = Arc::new(MultiBufferTheme::default());
+    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    // Insert inline quote in a.rs above viewport, then scroll into b.rs line 4 with horizontal offset
+    let b4_screen_y = view.update(cx, |v, cx| {
+        v.insert_inline_quote_slot(
+            InlineQuoteSlot {
+                block: InlineQuoteBlock {
+                    id: 11,
+                    excerpt_index: 0,
+                    after_code_offset: 2,
+                    height_in_lines: 3,
+                },
+                highlight: QuoteHighlightRange {
+                    block_id: 11,
+                    start_excerpt_index: 0,
+                    start_code_offset: 2,
+                    start_col: 0,
+                    end_excerpt_index: 0,
+                    end_code_offset: 2,
+                    end_col: 2,
+                },
+                render: Arc::new(|_, _| gpui::Empty.into_any_element()),
+            },
+            cx,
+        );
+        let b4_row = (0..v.display_map.total_display_lines())
+            .find(|&r| v.code_line_text(r).is_some_and(|t| t.starts_with("b_4 ")))
+            .expect("b_4 row");
+        let y_b4 = v
+            .display_map
+            .y_for_line(b4_row, v.theme.line_height, HEADER_HEIGHT);
+        v.current_scroll_y = y_b4 + 3.5;
+        v.target_scroll_y = y_b4 + 3.5;
+        v.current_scroll_x = 75.0;
+        v.target_scroll_x = 75.0;
+        v.selection = Some(Selection::caret(DisplayPoint::new(b4_row, 2)));
+        v.display_map
+            .y_for_line(b4_row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y
+    });
+
+    // Removing the inline quote in a.rs above viewport keeps b_4 pinned and scroll_x intact.
+    view.update(cx, |v, cx| {
+        v.remove_inline_quote_slot(11, cx);
+    });
+    view.read_with(cx, |v, _| {
+        let b4_row = (0..v.display_map.total_display_lines())
+            .find(|&r| v.code_line_text(r).is_some_and(|t| t.starts_with("b_4 ")))
+            .expect("b_4 row after quote removal");
+        let sy = v
+            .display_map
+            .y_for_line(b4_row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        assert!((sy - b4_screen_y).abs() < 0.01);
+        assert!((v.current_scroll_x - 75.0).abs() < 0.01);
+        let sel = v
+            .selection
+            .expect("selection preserved after quote removal");
+        assert_eq!(sel.head.row, b4_row);
+    });
+
+    // Collapsing a.rs above viewport keeps b_4 pinned and preserves scroll_x + selection!
+    view.update(cx, |v, cx| {
+        v.toggle_collapse(0, cx);
+    });
+    view.read_with(cx, |v, _| {
+        let b4_row = (0..v.display_map.total_display_lines())
+            .find(|&r| v.code_line_text(r).is_some_and(|t| t.starts_with("b_4 ")))
+            .expect("b_4 row after collapsing a.rs");
+        let sy = v
+            .display_map
+            .y_for_line(b4_row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        assert!((sy - b4_screen_y).abs() < 0.01);
+        assert!((v.current_scroll_x - 75.0).abs() < 0.01);
+        let sel = v.selection.expect("selection preserved after collapse");
+        assert_eq!(sel.head.row, b4_row);
+    });
+
+    // Collapsing b.rs while scrolled inside b.rs falls back cleanly to b.rs header.
+    view.update(cx, |v, cx| {
+        v.toggle_collapse(1, cx);
+    });
+    view.read_with(cx, |v, _| {
+        let b_header_y = v
+            .display_map
+            .y_for_line(1, v.theme.line_height, HEADER_HEIGHT);
+        assert!((v.current_scroll_y - b_header_y).abs() < 0.01);
+    });
+}
+
+#[gpui::test]
+fn test_multi_file_expand_from_gutter_and_collapse_preserve_anchor_scroll_x_and_selection(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::multibuffer::{
+        Buffer, DiffHunk, DiffLine, DiffLineKind, Excerpt, FileDiffStatus, MultiBuffer,
+    };
+    use std::cell::RefCell;
+
+    cx.update(crate::init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-view-multi-expand-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let wide = "x".repeat(420);
+    let write_file = |name: &str, prefix: &str, suffix: &str| {
+        let content = (1..=140)
+            .map(|i| format!("{prefix}_{i}{suffix}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(dir.join(name), content).expect("write test file");
+    };
+    write_file("a.rs", "a", "");
+    write_file("b.rs", "b", &format!(" // {wide}"));
+    write_file("c.rs", "c", "");
+
+    let mut mb = MultiBuffer::new();
+    mb.base_directory = Some(dir.clone());
+
+    let add_two_hunks = |mb: &mut MultiBuffer, name: &str, prefix: &str, suffix: &str| {
+        let h1 = Arc::new(DiffHunk::new(
+            5..6,
+            5..6,
+            vec![DiffLine {
+                kind: DiffLineKind::Added,
+                text: format!("{prefix}_5{suffix}"),
+                old_lineno: None,
+                new_lineno: Some(5),
+                word_diff_ranges: None,
+            }],
+        ));
+        let mut h2_lines = Vec::new();
+        for i in 20..=120usize {
+            h2_lines.push(DiffLine {
+                kind: if i == 20 {
+                    DiffLineKind::Added
+                } else {
+                    DiffLineKind::Unchanged
+                },
+                text: format!("{prefix}_{i}{suffix}"),
+                old_lineno: (i != 20).then_some(i),
+                new_lineno: Some(i),
+                word_diff_ranges: None,
+            });
+        }
+        let h2 = Arc::new(DiffHunk::new(20..121, 20..121, h2_lines));
+        let mut buf = Buffer::new_lazy_diff(name, 2, 102, 2, 0);
+        buf.is_full_file = false;
+        let id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            id,
+            name,
+            FileDiffStatus::Modified,
+            0..1,
+            Some(h1),
+            true,
+        ));
+        mb.add_excerpt(Excerpt::new(
+            id,
+            name,
+            FileDiffStatus::Modified,
+            1..102,
+            Some(h2),
+            false,
+        ));
+    };
+
+    add_two_hunks(&mut mb, "a.rs", "a", "");
+    add_two_hunks(&mut mb, "b.rs", "b", &format!(" // {wide}"));
+    add_two_hunks(&mut mb, "c.rs", "c", "");
+
+    let dm = Arc::new(DisplayMap::new(mb));
+    let theme = Arc::new(MultiBufferTheme::default());
+    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+
+    let expanded_events: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+    let remapped_events: Rc<RefCell<Vec<RemappedInlineQuoteSlot>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let exp_counter = expanded_events.clone();
+    let remap_log = remapped_events.clone();
+    cx.update(|window, cx| {
+        cx.subscribe(&view, move |_, ev: &MultiBufferEvent, _| match ev {
+            MultiBufferEvent::ExcerptExpanded => *exp_counter.borrow_mut() += 1,
+            MultiBufferEvent::InlineQuoteSlotsRemapped(items) => {
+                remap_log.borrow_mut().extend(items.iter().cloned());
+            }
+            _ => {}
+        })
+        .detach();
+        window.draw(cx).clear(cx);
+    });
+
+    // Attach an inline quote in c.rs (excerpt 5), then scroll into b.rs line 30 + 4.5px with scroll_x.
+    let (b30_screen_y, b30_row_init) = view.update(cx, |v, cx| {
+        v.insert_inline_quote_slot(
+            InlineQuoteSlot {
+                block: InlineQuoteBlock {
+                    id: 303,
+                    excerpt_index: 5,
+                    after_code_offset: 1,
+                    height_in_lines: 2,
+                },
+                highlight: QuoteHighlightRange {
+                    block_id: 303,
+                    start_excerpt_index: 5,
+                    start_code_offset: 1,
+                    start_col: 0,
+                    end_excerpt_index: 5,
+                    end_code_offset: 1,
+                    end_col: 4,
+                },
+                render: Arc::new(|_, _| gpui::Empty.into_any_element()),
+            },
+            cx,
+        );
+        let b30_row = (0..v.display_map.total_display_lines())
+            .find(|&r| v.code_line_text(r).is_some_and(|t| t.starts_with("b_30 ")))
+            .expect("b_30 row");
+        let b31_row = b30_row + 1;
+        let y_b30 = v
+            .display_map
+            .y_for_line(b30_row, v.theme.line_height, HEADER_HEIGHT);
+        v.current_scroll_y = y_b30 + 4.5;
+        v.target_scroll_y = y_b30 + 4.5;
+        v.selection = Some(Selection {
+            anchor: DisplayPoint::new(b30_row, 2),
+            head: DisplayPoint::new(b31_row, 5),
+        });
+        (y_b30 - v.current_scroll_y, b30_row)
+    });
+    assert!(b30_row_init > 0);
+    // Measure visible wide lines in b.rs, then scroll horizontally.
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.update(cx, |v, _| {
+        assert!(v.max_code_width > 400.0);
+        v.current_scroll_x = 85.0;
+        v.target_scroll_x = 85.0;
+    });
+
+    // 1) Expand full file on a.rs (merges excerpts 0 & 1 above viewport!)
+    cx.update(|window, cx| {
+        let (a_hunk1_row, a_info) = view.read_with(cx, |v, _| {
+            let row = (0..v.display_map.total_display_lines())
+                .find(|&r| v.code_line_text(r) == Some("a_5"))
+                .expect("a_5 row");
+            match v.display_map.resolve_display_line(row) {
+                Some(ResolvedDisplayLine::Code {
+                    expand_info: Some(info),
+                    ..
+                }) => (row, info),
+                other => panic!("expected expandable a_5 row, got {other:?}"),
+            }
+        });
+        assert!(view.update(cx, |v, cx| {
+            v.expand_from_gutter(a_hunk1_row, a_info, true, true, cx)
+        }));
+        window.draw(cx).clear(cx);
+    });
+
+    view.read_with(cx, |v, _| {
+        assert_eq!(*expanded_events.borrow(), 1);
+        assert_eq!(v.display_map.multi_buffer.excerpts[0].buffer_range, 0..140);
+        // c.rs inline quote remapped from excerpt 5 -> excerpt 4 after a.rs merged
+        assert_eq!(v.inline_quote_slots[0].block.excerpt_index, 4);
+        assert!(!remapped_events.borrow().is_empty());
+
+        let b30_row = (0..v.display_map.total_display_lines())
+            .find(|&r| v.code_line_text(r).is_some_and(|t| t.starts_with("b_30 ")))
+            .expect("b_30 row after a.rs expand");
+        let sy = v
+            .display_map
+            .y_for_line(b30_row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        assert!((sy - b30_screen_y).abs() < 0.01);
+        assert!((v.current_scroll_x - 85.0).abs() < 0.01);
+
+        let sel = v.selection.expect("selection preserved after a.rs expand");
+        assert!(
+            v.code_line_text(sel.anchor.row)
+                .is_some_and(|t| t.starts_with("b_30 "))
+        );
+        assert!(
+            v.code_line_text(sel.head.row)
+                .is_some_and(|t| t.starts_with("b_31 "))
+        );
+    });
+
+    // 2) Expand UP inside b.rs (the file currently in viewport!)
+    cx.update(|window, cx| {
+        let (b20_row, b_info) = view.read_with(cx, |v, _| {
+            let row = (0..v.display_map.total_display_lines())
+                .find(|&r| v.code_line_text(r).is_some_and(|t| t.starts_with("b_20 ")))
+                .expect("b_20 row");
+            match v.display_map.resolve_display_line(row) {
+                Some(ResolvedDisplayLine::Code {
+                    expand_info: Some(info),
+                    ..
+                }) => (row, info),
+                other => panic!("expected expandable b_20 row, got {other:?}"),
+            }
+        });
+        assert!(view.update(cx, |v, cx| {
+            v.expand_from_gutter(b20_row, b_info, true, false, cx)
+        }));
+        window.draw(cx).clear(cx);
+    });
+
+    view.read_with(cx, |v, _| {
+        assert_eq!(*expanded_events.borrow(), 2);
+        let b30_row = (0..v.display_map.total_display_lines())
+            .find(|&r| v.code_line_text(r).is_some_and(|t| t.starts_with("b_30 ")))
+            .expect("b_30 row after b.rs expand");
+        let sy = v
+            .display_map
+            .y_for_line(b30_row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        assert!((sy - b30_screen_y).abs() < 0.01);
+        assert!((v.current_scroll_x - 85.0).abs() < 0.01);
+        assert!(
+            v.code_line_text(v.selection.expect("sel").anchor.row)
+                .is_some_and(|t| t.starts_with("b_30 "))
+        );
+    });
+
+    // 3) Collapse a.rs, then expand a.rs back -> b_30 viewport anchor & scroll_x never move!
+    view.update(cx, |v, cx| v.toggle_collapse(0, cx));
+    view.update(cx, |v, cx| v.toggle_collapse(0, cx));
+    view.read_with(cx, |v, _| {
+        assert_eq!(*expanded_events.borrow(), 4);
+        assert!(!v.display_map.multi_buffer.is_file_collapsed("a.rs"));
+        let b30_row = (0..v.display_map.total_display_lines())
+            .find(|&r| v.code_line_text(r).is_some_and(|t| t.starts_with("b_30 ")))
+            .expect("b_30 row after a.rs collapse round-trip");
+        let sy = v
+            .display_map
+            .y_for_line(b30_row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        assert!((sy - b30_screen_y).abs() < 0.01);
+        assert!((v.current_scroll_x - 85.0).abs() < 0.01);
+    });
+
+    // 4) Collapsing b.rs while scrolled inside b.rs lands on b.rs header (c.rs keeps total height > viewport).
+    view.update(cx, |v, cx| {
+        let b_ex = v
+            .display_map
+            .multi_buffer
+            .excerpts
+            .iter()
+            .position(|ex| ex.file_path.as_ref() == "b.rs")
+            .expect("b.rs excerpt");
+        v.toggle_collapse(b_ex, cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.display_map.multi_buffer.is_file_collapsed("b.rs"));
+        let b_header_row = (0..v.display_map.total_display_lines())
+            .find(|&r| {
+                matches!(
+                    v.display_map.resolve_display_line(r),
+                    Some(ResolvedDisplayLine::Header {
+                        file_path: "b.rs",
+                        ..
+                    })
+                )
+            })
+            .expect("b.rs header row");
+        let b_header_y = v
+            .display_map
+            .y_for_line(b_header_row, v.theme.line_height, HEADER_HEIGHT);
+        assert!((v.current_scroll_y - b_header_y).abs() < 0.01);
+    });
+
+    // 5) toggle_collapse_all collapses remaining files (clamped cleanly to max_scroll) and restores all on second toggle.
+    view.update(cx, MultiBufferView::toggle_collapse_all);
+    view.read_with(cx, |v, _| {
+        assert!(v.are_all_collapsed());
+        assert_eq!(v.current_scroll_y, 0.0);
+    });
+    view.update(cx, MultiBufferView::toggle_collapse_all);
+    view.read_with(cx, |v, _| {
+        assert!(!v.are_all_collapsed());
+        assert_eq!(*expanded_events.borrow(), 7);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

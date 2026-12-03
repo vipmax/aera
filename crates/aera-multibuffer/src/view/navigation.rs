@@ -18,11 +18,16 @@ impl MultiBufferView {
         if line_idx >= self.display_map.total_display_lines() {
             return false;
         }
-        let scroll_anchor = self.display_map.code_line_anchor(line_idx);
         let original_screen_y =
             self.display_map
                 .y_for_line(line_idx, self.theme.line_height, HEADER_HEIGHT)
                 - self.current_scroll_y;
+        let line_h = f64::from(self.theme.line_height);
+        let is_line_visible = original_screen_y > -line_h
+            && (self.last_viewport_height <= 0.0 || original_screen_y < self.last_viewport_height);
+        let scroll_anchor = is_line_visible
+            .then(|| self.display_map.code_line_anchor(line_idx))
+            .flatten();
 
         self.apply_expand(
             scroll_anchor,
@@ -76,6 +81,7 @@ impl MultiBufferView {
             start_anchor: Option<CodeLineAnchor>,
             end_anchor: Option<CodeLineAnchor>,
         }
+        let viewport_scroll_anchor = self.capture_scroll_anchor_for_view();
         let old_dm = self.display_map.clone();
         let saved_quotes: Vec<SavedQuoteAnchors> = self
             .inline_quote_slots
@@ -209,28 +215,32 @@ impl MultiBufferView {
             };
         }
 
-        if let Some(code_anchor) = scroll_anchor {
-            let new_abs_y =
-                self.display_map
-                    .resolve_code_line_anchor(&code_anchor)
-                    .map(|(row, _, _)| {
-                        self.display_map
-                            .y_for_line(row, self.theme.line_height, HEADER_HEIGHT)
-                    });
-            if let Some(abs_y) = new_abs_y {
-                let total_h = self
-                    .display_map
-                    .total_height(self.theme.line_height, HEADER_HEIGHT);
-                let max_scroll = if self.last_viewport_height > 0.0 {
-                    (total_h - self.last_viewport_height).max(0.0)
+        if let Some(code_anchor) = scroll_anchor
+            && let Some((row, _, _)) = self.display_map.resolve_code_line_anchor(&code_anchor)
+        {
+            let abs_y = self
+                .display_map
+                .y_for_line(row, self.theme.line_height, HEADER_HEIGHT);
+            let total_h = self
+                .display_map
+                .total_height(self.theme.line_height, HEADER_HEIGHT);
+            let max_scroll = if self.last_viewport_height > 0.0 {
+                (total_h - self.last_viewport_height).max(0.0)
+            } else {
+                total_h.max(0.0)
+            };
+            let pending_delta =
+                if self.target_scroll_y.is_finite() && self.current_scroll_y.is_finite() {
+                    self.target_scroll_y - self.current_scroll_y
                 } else {
-                    total_h.max(0.0)
+                    0.0
                 };
-                let next_scroll = clamp_finite_f64(abs_y - original_screen_y, 0.0, max_scroll);
-                self.current_scroll_y = next_scroll;
-                self.target_scroll_y = next_scroll;
-                self.last_frame_time = None;
-            }
+            let next_scroll = clamp_finite_f64(abs_y - original_screen_y, 0.0, max_scroll);
+            self.current_scroll_y = next_scroll;
+            self.target_scroll_y = clamp_finite_f64(next_scroll + pending_delta, 0.0, max_scroll);
+            self.last_frame_time = None;
+        } else {
+            self.apply_scroll_anchor_restore(viewport_scroll_anchor.as_ref());
         }
 
         if self.search.open && self.search.show_bar {
@@ -245,6 +255,9 @@ impl MultiBufferView {
     }
 
     pub fn toggle_collapse(&mut self, excerpt_idx: usize, cx: &mut Context<Self>) {
+        if excerpt_idx >= self.display_map.multi_buffer.excerpts.len() {
+            return;
+        }
         let mut mb = (*self.display_map.multi_buffer).clone();
         mb.toggle_collapse(excerpt_idx);
         let dm = Arc::new(DisplayMap::from_shared_with_options(
@@ -253,6 +266,7 @@ impl MultiBufferView {
             self.display_map.show_headers,
         ));
         self.set_display_map_preserving_quotes(dm, cx);
+        cx.emit(MultiBufferEvent::ExcerptExpanded);
     }
 
     pub fn are_all_collapsed(&self) -> bool {
@@ -261,6 +275,9 @@ impl MultiBufferView {
     }
 
     pub fn toggle_collapse_all(&mut self, cx: &mut Context<Self>) {
+        if self.display_map.multi_buffer.excerpts.is_empty() {
+            return;
+        }
         let mut mb = (*self.display_map.multi_buffer).clone();
         if self.are_all_collapsed() {
             mb.expand_all();
@@ -273,6 +290,7 @@ impl MultiBufferView {
             self.display_map.show_headers,
         ));
         self.set_display_map_preserving_quotes(dm, cx);
+        cx.emit(MultiBufferEvent::ExcerptExpanded);
     }
 
     pub fn scroll_to_file_line(&mut self, file_path: &str, line: usize, cx: &mut Context<Self>) {

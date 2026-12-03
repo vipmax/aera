@@ -1,5 +1,6 @@
 use crate::display::{
     CodeLineAnchor, DisplayMap, ExpandDirection, ExpandInfo, InlineQuoteBlock, ResolvedDisplayLine,
+    ScrollAnchor,
 };
 use crate::element::{HEADER_HEIGHT, MultiBufferElement, ShapeCache, clamp_finite_f64};
 use crate::multibuffer::{BufferPoint, EditTransaction, MultiBuffer};
@@ -414,7 +415,250 @@ impl MultiBufferView {
         cx.notify();
     }
 
+    pub(super) fn capture_scroll_anchor_for_view(&self) -> Option<ScrollAnchor> {
+        if self.current_scroll_y <= 0.0 && self.target_scroll_y <= 0.0 {
+            return None;
+        }
+        self.display_map.capture_scroll_anchor(
+            self.current_scroll_y.max(0.0),
+            self.theme.line_height,
+            HEADER_HEIGHT,
+        )
+    }
+
+    pub(super) fn apply_scroll_anchor_restore(&mut self, anchor: Option<&ScrollAnchor>) {
+        if self.display_map.total_display_lines() == 0 {
+            self.current_scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
+            self.current_scroll_x = 0.0;
+            self.target_scroll_x = 0.0;
+            self.max_code_width = 0.0;
+            self.last_frame_time = None;
+            return;
+        }
+
+        let total_h = self
+            .display_map
+            .total_height(self.theme.line_height, HEADER_HEIGHT);
+        let max_scroll = if self.last_viewport_height > 0.0 {
+            (total_h - self.last_viewport_height).max(0.0)
+        } else {
+            total_h.max(0.0)
+        };
+        let pending_delta = if self.target_scroll_y.is_finite() && self.current_scroll_y.is_finite()
+        {
+            self.target_scroll_y - self.current_scroll_y
+        } else {
+            0.0
+        };
+
+        let next_scroll = if let Some(anchor) = anchor {
+            if let Some((row, apply_pixel_offset)) = self.display_map.resolve_scroll_anchor(anchor)
+            {
+                let line_y =
+                    self.display_map
+                        .y_for_line(row, self.theme.line_height, HEADER_HEIGHT);
+                let raw_y = if apply_pixel_offset && anchor.pixel_offset_in_line.is_finite() {
+                    line_y + anchor.pixel_offset_in_line
+                } else {
+                    line_y
+                };
+                clamp_finite_f64(raw_y, 0.0, max_scroll)
+            } else {
+                clamp_finite_f64(self.current_scroll_y, 0.0, max_scroll)
+            }
+        } else {
+            0.0
+        };
+
+        self.current_scroll_y = next_scroll;
+        self.target_scroll_y = clamp_finite_f64(next_scroll + pending_delta, 0.0, max_scroll);
+        self.current_scroll_x = if self.current_scroll_x.is_finite() {
+            self.current_scroll_x.max(0.0)
+        } else {
+            0.0
+        };
+        self.target_scroll_x = if self.target_scroll_x.is_finite() {
+            self.target_scroll_x.max(0.0)
+        } else {
+            0.0
+        };
+        self.last_frame_time = None;
+    }
+
+    pub(super) fn capture_selection_points(
+        &self,
+    ) -> Option<(SavedDisplayPoint, SavedDisplayPoint)> {
+        let sel = self.selection?;
+        Some((
+            self.capture_single_point(sel.anchor),
+            self.capture_single_point(sel.head),
+        ))
+    }
+
+    fn capture_single_point(&self, pt: DisplayPoint) -> SavedDisplayPoint {
+        let buffer_loc = self
+            .display_map
+            .display_point_to_buffer(pt.row, pt.col)
+            .filter(|loc| !loc.is_deleted)
+            .map(|loc| {
+                let was_full = self
+                    .display_map
+                    .multi_buffer
+                    .buffer(loc.buffer_id)
+                    .is_some_and(|b| b.is_full_file);
+                (loc.buffer_id, loc.point, was_full)
+            });
+        let code_anchor = self.display_map.code_line_anchor(pt.row);
+        SavedDisplayPoint {
+            buffer_loc,
+            code_anchor,
+            col: pt.col,
+        }
+    }
+
+    pub(super) fn restore_selection_points(
+        &self,
+        saved: Option<(SavedDisplayPoint, SavedDisplayPoint)>,
+    ) -> Option<Selection> {
+        let (anchor, head) = saved?;
+        let restored_anchor = self.restore_single_point(&anchor);
+        let restored_head = self.restore_single_point(&head);
+        match (restored_anchor, restored_head) {
+            (Some(a), Some(h)) => Some(Selection { anchor: a, head: h }),
+            (_, Some(h)) => Some(Selection::caret(h)),
+            (Some(a), _) => Some(Selection::caret(a)),
+            (None, None) => None,
+        }
+    }
+
+    fn restore_single_point(&self, saved: &SavedDisplayPoint) -> Option<DisplayPoint> {
+        if let Some((bid, pt, was_full)) = saved.buffer_loc
+            && let Some(buf) = self.display_map.multi_buffer.buffer(bid)
+        {
+            if !was_full
+                && buf.is_full_file
+                && let Some(ref anchor) = saved.code_anchor
+                && let Some((row, _, _)) = self.display_map.resolve_code_line_anchor(anchor)
+            {
+                let text = self.code_line_text(row).unwrap_or("");
+                return Some(DisplayPoint::new(row, clamp_char_boundary(text, saved.col)));
+            }
+            if let Some((r, c)) = self.display_map.buffer_point_to_display(bid, pt) {
+                return Some(DisplayPoint::new(r, c));
+            }
+        }
+
+        if let Some(ref anchor) = saved.code_anchor {
+            if let Some((row, _, _)) = self.display_map.resolve_code_line_anchor(anchor) {
+                let text = self.code_line_text(row).unwrap_or("");
+                return Some(DisplayPoint::new(row, clamp_char_boundary(text, saved.col)));
+            }
+            let scroll_fallback = ScrollAnchor {
+                file_path: Arc::clone(&anchor.file_path),
+                line_number: Some(anchor.line_number),
+                is_header: false,
+                is_deleted: anchor.is_deleted,
+                inline_block: None,
+                pixel_offset_in_line: 0.0,
+            };
+            if let Some((row, _)) = self.display_map.resolve_scroll_anchor(&scroll_fallback)
+                && let Some(text) = self.code_line_text(row)
+            {
+                return Some(DisplayPoint::new(row, clamp_char_boundary(text, saved.col)));
+            }
+        }
+
+        None
+    }
+
+    fn remap_inline_quote_slots_against(
+        &mut self,
+        target_dm: &DisplayMap,
+    ) -> (Vec<u64>, Vec<RemappedInlineQuoteSlot>) {
+        let mut pruned_ids = Vec::new();
+        let mut remapped = Vec::new();
+        if self.inline_quote_slots.is_empty() {
+            return (pruned_ids, remapped);
+        }
+
+        let old_slots = std::mem::take(&mut self.inline_quote_slots);
+        let mut preserved = Vec::with_capacity(old_slots.len());
+        for mut slot in old_slots {
+            let old_s_ex = slot.highlight.start_excerpt_index;
+            let old_s_off = slot.highlight.start_code_offset;
+            let old_s_col = slot.highlight.start_col;
+            let old_e_ex = slot.highlight.end_excerpt_index;
+            let old_e_off = slot.highlight.end_code_offset;
+            let old_e_col = slot.highlight.end_col;
+            let old_b_ex = slot.block.excerpt_index;
+            let old_b_off = slot.block.after_code_offset;
+            let old_s_lineno = self
+                .display_map
+                .line_number_for_code_anchor(old_s_ex, old_s_off);
+            let old_e_lineno = self
+                .display_map
+                .line_number_for_code_anchor(old_e_ex, old_e_off);
+
+            let start = Self::remap_code_anchor(&self.display_map, target_dm, old_s_ex, old_s_off);
+            let end = Self::remap_code_anchor(&self.display_map, target_dm, old_e_ex, old_e_off);
+            let anchor = Self::remap_code_anchor(&self.display_map, target_dm, old_b_ex, old_b_off);
+
+            if let (
+                Some((s_ex, s_off, s_len)),
+                Some((e_ex, e_off, e_len)),
+                Some((b_ex, b_off, _)),
+            ) = (start, end, anchor)
+            {
+                let next_s_col = old_s_col.min(s_len);
+                let next_e_col = old_e_col.min(e_len);
+                let new_s_lineno = target_dm.line_number_for_code_anchor(s_ex, s_off);
+                let new_e_lineno = target_dm.line_number_for_code_anchor(e_ex, e_off);
+                let changed = s_ex != old_s_ex
+                    || s_off != old_s_off
+                    || next_s_col != old_s_col
+                    || e_ex != old_e_ex
+                    || e_off != old_e_off
+                    || next_e_col != old_e_col
+                    || b_ex != old_b_ex
+                    || b_off != old_b_off
+                    || new_s_lineno != old_s_lineno
+                    || new_e_lineno != old_e_lineno;
+
+                slot.highlight.start_excerpt_index = s_ex;
+                slot.highlight.start_code_offset = s_off;
+                slot.highlight.start_col = next_s_col;
+                slot.highlight.end_excerpt_index = e_ex;
+                slot.highlight.end_code_offset = e_off;
+                slot.highlight.end_col = next_e_col;
+                slot.block.excerpt_index = b_ex;
+                slot.block.after_code_offset = b_off;
+
+                if changed {
+                    remapped.push(RemappedInlineQuoteSlot {
+                        block_id: slot.block.id,
+                        start_excerpt_index: s_ex,
+                        start_code_offset: s_off,
+                        start_col: next_s_col,
+                        end_excerpt_index: e_ex,
+                        end_code_offset: e_off,
+                        end_col: next_e_col,
+                        start_lineno: new_s_lineno,
+                        end_lineno: new_e_lineno,
+                    });
+                }
+                preserved.push(slot);
+            } else {
+                pruned_ids.push(slot.block.id);
+            }
+        }
+        self.inline_quote_slots = preserved;
+        (pruned_ids, remapped)
+    }
+
     fn rebuild_display_map_for_inline_blocks(&mut self) {
+        let scroll_anchor = self.capture_scroll_anchor_for_view();
+        let saved_sel = self.capture_selection_points();
         let blocks: Vec<InlineQuoteBlock> = self
             .inline_quote_slots
             .iter()
@@ -422,6 +666,10 @@ impl MultiBufferView {
             .collect();
         self.display_map = Arc::new(self.display_map.with_inline_blocks(blocks));
         self.cache.borrow_mut().clear();
+        if self.selection.is_some() {
+            self.selection = self.restore_selection_points(saved_sel);
+        }
+        self.apply_scroll_anchor_restore(scroll_anchor.as_ref());
         if self.search.open && self.search.show_bar {
             self.recompute_search_matches(false);
         }
@@ -461,62 +709,8 @@ impl MultiBufferView {
     }
 
     pub fn set_display_map(&mut self, display_map: Arc<DisplayMap>, cx: &mut Context<Self>) {
-        let mut pruned_ids = Vec::new();
-        let mut remapped = Vec::new();
-        if !self.inline_quote_slots.is_empty() {
-            let old_slots = std::mem::take(&mut self.inline_quote_slots);
-            let mut preserved = Vec::with_capacity(old_slots.len());
-            for mut slot in old_slots {
-                let start = Self::remap_code_anchor(
-                    &self.display_map,
-                    &display_map,
-                    slot.highlight.start_excerpt_index,
-                    slot.highlight.start_code_offset,
-                );
-                let end = Self::remap_code_anchor(
-                    &self.display_map,
-                    &display_map,
-                    slot.highlight.end_excerpt_index,
-                    slot.highlight.end_code_offset,
-                );
-                let anchor = Self::remap_code_anchor(
-                    &self.display_map,
-                    &display_map,
-                    slot.block.excerpt_index,
-                    slot.block.after_code_offset,
-                );
-                if let (
-                    Some((s_ex, s_off, s_len)),
-                    Some((e_ex, e_off, e_len)),
-                    Some((b_ex, b_off, _)),
-                ) = (start, end, anchor)
-                {
-                    slot.highlight.start_excerpt_index = s_ex;
-                    slot.highlight.start_code_offset = s_off;
-                    slot.highlight.start_col = slot.highlight.start_col.min(s_len);
-                    slot.highlight.end_excerpt_index = e_ex;
-                    slot.highlight.end_code_offset = e_off;
-                    slot.highlight.end_col = slot.highlight.end_col.min(e_len);
-                    slot.block.excerpt_index = b_ex;
-                    slot.block.after_code_offset = b_off;
-                    remapped.push(RemappedInlineQuoteSlot {
-                        block_id: slot.block.id,
-                        start_excerpt_index: s_ex,
-                        start_code_offset: s_off,
-                        start_col: slot.highlight.start_col,
-                        end_excerpt_index: e_ex,
-                        end_code_offset: e_off,
-                        end_col: slot.highlight.end_col,
-                        start_lineno: display_map.line_number_for_code_anchor(s_ex, s_off),
-                        end_lineno: display_map.line_number_for_code_anchor(e_ex, e_off),
-                    });
-                    preserved.push(slot);
-                } else {
-                    pruned_ids.push(slot.block.id);
-                }
-            }
-            self.inline_quote_slots = preserved;
-        }
+        let scroll_anchor = self.capture_scroll_anchor_for_view();
+        let (pruned_ids, remapped) = self.remap_inline_quote_slots_against(&display_map);
         let blocks: Vec<InlineQuoteBlock> = self
             .inline_quote_slots
             .iter()
@@ -528,9 +722,40 @@ impl MultiBufferView {
             Arc::new(display_map.with_inline_blocks(blocks))
         };
         self.cache.borrow_mut().clear();
+        self.hovered_close_file = None;
+        self.hovered_preview_file = None;
+        self.hovered_expand_line = None;
+        self.selection = None;
+        self.is_selecting = false;
+        self.goal_char_col = None;
+        self.apply_scroll_anchor_restore(scroll_anchor.as_ref());
+        if self.search.open && self.search.show_bar {
+            self.recompute_search_matches(false);
+        }
+        if !pruned_ids.is_empty() {
+            cx.emit(MultiBufferEvent::InlineQuoteSlotsRemoved(pruned_ids));
+        }
+        if !remapped.is_empty() {
+            cx.emit(MultiBufferEvent::InlineQuoteSlotsRemapped(remapped));
+        }
+        cx.notify();
+    }
+
+    /// Replaces `display_map` and resets viewport scroll, selection, hover state, and inline quotes.
+    pub fn reset_display_map(&mut self, display_map: Arc<DisplayMap>, cx: &mut Context<Self>) {
+        let pruned_ids: Vec<u64> = self
+            .inline_quote_slots
+            .drain(..)
+            .map(|s| s.block.id)
+            .collect();
+        self.display_map = display_map;
+        self.cache.borrow_mut().clear();
         self.current_scroll_x = 0.0;
         self.target_scroll_x = 0.0;
+        self.current_scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
         self.max_code_width = 0.0;
+        self.last_frame_time = None;
         self.hovered_close_file = None;
         self.hovered_preview_file = None;
         self.hovered_expand_line = None;
@@ -542,9 +767,6 @@ impl MultiBufferView {
         }
         if !pruned_ids.is_empty() {
             cx.emit(MultiBufferEvent::InlineQuoteSlotsRemoved(pruned_ids));
-        }
-        if !remapped.is_empty() {
-            cx.emit(MultiBufferEvent::InlineQuoteSlotsRemapped(remapped));
         }
         cx.notify();
     }
@@ -621,47 +843,9 @@ impl MultiBufferView {
         display_map: Arc<DisplayMap>,
         cx: &mut Context<Self>,
     ) {
-        let old_anchor_buf = self.selection.and_then(|sel| {
-            self.display_map
-                .display_point_to_buffer(sel.anchor.row, sel.anchor.col)
-                .filter(|loc| !loc.is_deleted)
-                .map(|loc| {
-                    let was_full = self
-                        .display_map
-                        .multi_buffer
-                        .buffer(loc.buffer_id)
-                        .is_some_and(|b| b.is_full_file);
-                    let code_anchor = self.display_map.code_line_anchor(sel.anchor.row);
-                    (
-                        loc.buffer_id,
-                        loc.point,
-                        was_full,
-                        code_anchor,
-                        sel.anchor.col,
-                    )
-                })
-        });
-        let old_head_buf = self.selection.and_then(|sel| {
-            self.display_map
-                .display_point_to_buffer(sel.head.row, sel.head.col)
-                .filter(|loc| !loc.is_deleted)
-                .map(|loc| {
-                    let was_full = self
-                        .display_map
-                        .multi_buffer
-                        .buffer(loc.buffer_id)
-                        .is_some_and(|b| b.is_full_file);
-                    let code_anchor = self.display_map.code_line_anchor(sel.head.row);
-                    (
-                        loc.buffer_id,
-                        loc.point,
-                        was_full,
-                        code_anchor,
-                        sel.head.col,
-                    )
-                })
-        });
-
+        let scroll_anchor = self.capture_scroll_anchor_for_view();
+        let saved_sel = self.capture_selection_points();
+        let (pruned_ids, remapped) = self.remap_inline_quote_slots_against(&display_map);
         let blocks: Vec<InlineQuoteBlock> = self
             .inline_quote_slots
             .iter()
@@ -673,59 +857,25 @@ impl MultiBufferView {
             Arc::new(display_map.with_inline_blocks(blocks))
         };
         self.cache.borrow_mut().clear();
+        self.hovered_close_file = None;
+        self.hovered_preview_file = None;
         self.hovered_expand_line = None;
-        if let Some(sel) = self.selection {
-            let remap_saved = |saved: Option<(
-                crate::multibuffer::BufferId,
-                BufferPoint,
-                bool,
-                Option<CodeLineAnchor>,
-                usize,
-            )>| {
-                let (bid, pt, was_full, code_anchor, col) = saved?;
-                let now_full = self
-                    .display_map
-                    .multi_buffer
-                    .buffer(bid)
-                    .is_some_and(|b| b.is_full_file);
-                if !was_full
-                    && now_full
-                    && let Some(anchor) = code_anchor
-                    && let Some((row, _, _)) = self.display_map.resolve_code_line_anchor(&anchor)
-                {
-                    let len = self.code_line_text(row).map_or(0, str::len);
-                    return Some(DisplayPoint::new(row, col.min(len)));
-                }
-                self.display_map
-                    .buffer_point_to_display(bid, pt)
-                    .map(|(r, c)| DisplayPoint::new(r, c))
-            };
-            let remapped_anchor = remap_saved(old_anchor_buf);
-            let remapped_head = remap_saved(old_head_buf);
-
-            self.selection = if let (Some(a), Some(h)) = (remapped_anchor, remapped_head) {
-                Some(Selection { anchor: a, head: h })
-            } else {
-                let anchor_row = self.nearest_code_line(sel.anchor.row, true);
-                let head_row = self.nearest_code_line(sel.head.row, true);
-                match (anchor_row, head_row) {
-                    (Some(ar), Some(hr)) => {
-                        let a_text = self.code_line_text(ar).unwrap_or("");
-                        let h_text = self.code_line_text(hr).unwrap_or("");
-                        Some(Selection {
-                            anchor: DisplayPoint::new(
-                                ar,
-                                clamp_char_boundary(a_text, sel.anchor.col),
-                            ),
-                            head: DisplayPoint::new(hr, clamp_char_boundary(h_text, sel.head.col)),
-                        })
-                    }
-                    _ => None,
-                }
-            };
+        if self.selection.is_some() {
+            self.selection = self.restore_selection_points(saved_sel);
+            if self.selection.is_none() {
+                self.is_selecting = false;
+                self.goal_char_col = None;
+            }
         }
+        self.apply_scroll_anchor_restore(scroll_anchor.as_ref());
         if self.search.open && self.search.show_bar {
             self.recompute_search_matches(false);
+        }
+        if !pruned_ids.is_empty() {
+            cx.emit(MultiBufferEvent::InlineQuoteSlotsRemoved(pruned_ids));
+        }
+        if !remapped.is_empty() {
+            cx.emit(MultiBufferEvent::InlineQuoteSlotsRemapped(remapped));
         }
         cx.notify();
     }
@@ -1098,6 +1248,12 @@ pub(crate) use aera_text::{
     clamp_char_boundary, next_char_boundary, next_word_boundary, prev_char_boundary,
     prev_word_boundary,
 };
+
+pub(super) struct SavedDisplayPoint {
+    buffer_loc: Option<(crate::multibuffer::BufferId, BufferPoint, bool)>,
+    code_anchor: Option<CodeLineAnchor>,
+    col: usize,
+}
 
 fn byte_to_char_col(s: &str, byte_idx: usize) -> usize {
     let clamped = clamp_char_boundary(s, byte_idx);

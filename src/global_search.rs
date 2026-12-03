@@ -328,7 +328,7 @@ impl AeraApp {
                 gs.regex_error = output.regex_error;
                 let view = gs.view.clone();
                 view.update(cx, |v, cx| {
-                    v.set_display_map(output.display_map, cx);
+                    v.update_display_map_preserving_state(output.display_map, cx);
                     v.set_external_search_results(output.matches, false, cx);
                 });
                 cx.notify();
@@ -364,7 +364,7 @@ impl AeraApp {
             let view = gs.view.clone();
             let empty_dm = Arc::new(DisplayMap::new(MultiBuffer::new()));
             view.update(cx, |v, cx| {
-                v.set_display_map(empty_dm, cx);
+                v.reset_display_map(empty_dm, cx);
                 v.set_external_search_results(Vec::new(), false, cx);
             });
             cx.notify();
@@ -411,7 +411,11 @@ impl AeraApp {
 
                 let view = gs.view.clone();
                 view.update(cx, |v, cx| {
-                    v.set_display_map(output.display_map, cx);
+                    if jump_to_first {
+                        v.reset_display_map(output.display_map, cx);
+                    } else {
+                        v.update_display_map_preserving_state(output.display_map, cx);
+                    }
                     v.set_external_search_results(output.matches, jump_to_first, cx);
                 });
                 cx.notify();

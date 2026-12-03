@@ -940,6 +940,101 @@ impl SparseHunk {
         }
     }
 
+    /// Finds the closest line `(code_offset, line_distance)` to `lineno` (1-based) in either old
+    /// (`is_deleted`) or new (`!is_deleted`) coordinates in `O(log R)`.
+    pub(crate) fn find_closest_line_offset(
+        &self,
+        is_deleted: bool,
+        lineno: usize,
+    ) -> Option<(usize, usize)> {
+        if self.runs.is_empty() || self.total_lines == 0 {
+            return None;
+        }
+        let row0 = lineno.saturating_sub(1);
+        let mut best: Option<(usize, usize)> = None;
+        let mut consider = |offset: usize, dist: usize| {
+            if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                best = Some((offset, dist));
+            }
+        };
+
+        let eval_run = |run: &SparseRun, consider: &mut dyn FnMut(usize, usize)| {
+            if is_deleted {
+                match &run.kind {
+                    SparseRunKind::Unchanged { len } => {
+                        let len = *len as usize;
+                        if len == 0 {
+                            return;
+                        }
+                        let start = run.old_start as usize + 1;
+                        let end = run.old_start as usize + len;
+                        let clamped = lineno.clamp(start, end);
+                        let local_idx = clamped - start;
+                        consider(run.code_offset + local_idx, lineno.abs_diff(clamped));
+                    }
+                    SparseRunKind::Edited(c) => {
+                        for (i, meta) in c.lines.iter().enumerate() {
+                            if let Some(rel) = meta.old_lineno() {
+                                let actual = run.old_start as usize + rel + 1;
+                                consider(run.code_offset + i, lineno.abs_diff(actual));
+                            }
+                        }
+                    }
+                }
+            } else {
+                match &run.kind {
+                    SparseRunKind::Unchanged { len } => {
+                        let len = *len as usize;
+                        if len == 0 {
+                            return;
+                        }
+                        let start = run.new_start as usize + 1;
+                        let end = run.new_start as usize + len;
+                        let clamped = lineno.clamp(start, end);
+                        let local_idx = clamped - start;
+                        consider(run.code_offset + local_idx, lineno.abs_diff(clamped));
+                    }
+                    SparseRunKind::Edited(c) => {
+                        for (i, meta) in c.lines.iter().enumerate() {
+                            if meta.kind != DiffLineKind::Deleted
+                                && let Some(rel) = meta.new_lineno()
+                            {
+                                let actual = run.new_start as usize + rel + 1;
+                                consider(run.code_offset + i, lineno.abs_diff(actual));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if is_deleted {
+            let run_idx = self.runs.partition_point(|r| r.old_end() <= row0);
+            if let Some(prev_idx) = self.runs[..run_idx].iter().rposition(|r| r.old_len() > 0) {
+                eval_run(&self.runs[prev_idx], &mut consider);
+            }
+            if let Some(rel_next) = self.runs[run_idx..].iter().position(|r| r.old_len() > 0) {
+                eval_run(&self.runs[run_idx + rel_next], &mut consider);
+            }
+        } else {
+            let run_idx = self.runs.partition_point(|r| r.new_end() <= row0);
+            if let Some(prev_idx) = self.runs[..run_idx]
+                .iter()
+                .rposition(|r| r.editable_len() > 0)
+            {
+                eval_run(&self.runs[prev_idx], &mut consider);
+            }
+            if let Some(rel_next) = self.runs[run_idx..]
+                .iter()
+                .position(|r| r.editable_len() > 0)
+            {
+                eval_run(&self.runs[run_idx + rel_next], &mut consider);
+            }
+        }
+
+        best
+    }
+
     pub(crate) fn shift_new_lines(&mut self, delta: isize) {
         if delta == 0 {
             return;

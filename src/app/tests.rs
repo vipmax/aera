@@ -1941,3 +1941,641 @@ fn editor_empty_state_renders_when_empty_and_clears_when_file_opens(cx: &mut gpu
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn apply_repo_snapshot_preserves_collapsed_files_scroll_and_selection(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use crate::git::{GitChangeStatus, GitChangedFile, GitRepoSnapshot};
+    use aera_multibuffer::{Buffer, DisplayPoint, Excerpt, FileDiffStatus, MultiBuffer, Selection};
+    const HEADER_HEIGHT: f32 = 34.0;
+    use std::sync::Arc;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-snapshot-anchor-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let wide = "x".repeat(420);
+    let make_snapshot = |include_extra: bool| {
+        let mut mb = MultiBuffer::new();
+        let mut files = Vec::new();
+        if include_extra {
+            let ex = Buffer::new(
+                "0_extra.rs",
+                (1..=15).map(|i| format!("extra_{i}")).collect(),
+                1,
+                0,
+                0,
+            );
+            let id_ex = mb.add_buffer(ex);
+            mb.add_excerpt(Excerpt::new(
+                id_ex,
+                "0_extra.rs",
+                FileDiffStatus::Added,
+                0..15,
+                None,
+                true,
+            ));
+            files.push(GitChangedFile {
+                path: Arc::from("0_extra.rs"),
+                status: GitChangeStatus::Added,
+                additions: 15,
+                deletions: 0,
+            });
+        }
+        let a_len = if include_extra { 20 } else { 15 };
+        let a = Buffer::new(
+            "a.rs",
+            (1..=a_len).map(|i| format!("a_{i}")).collect(),
+            1,
+            0,
+            0,
+        );
+        let id_a = mb.add_buffer(a);
+        mb.add_excerpt(Excerpt::new(
+            id_a,
+            "a.rs",
+            FileDiffStatus::Modified,
+            0..a_len,
+            None,
+            true,
+        ));
+        files.push(GitChangedFile {
+            path: Arc::from("a.rs"),
+            status: GitChangeStatus::Modified,
+            additions: 1,
+            deletions: 0,
+        });
+
+        let b = Buffer::new(
+            "b.rs",
+            (1..=150).map(|i| format!("b_{i} // {wide}")).collect(),
+            1,
+            0,
+            0,
+        );
+        let id_b = mb.add_buffer(b);
+        mb.add_excerpt(Excerpt::new(
+            id_b,
+            "b.rs",
+            FileDiffStatus::Modified,
+            0..150,
+            None,
+            true,
+        ));
+        files.push(GitChangedFile {
+            path: Arc::from("b.rs"),
+            status: GitChangeStatus::Modified,
+            additions: 1,
+            deletions: 0,
+        });
+
+        GitRepoSnapshot {
+            files,
+            multi_buffer: mb,
+        }
+    };
+
+    let snapshot1 = make_snapshot(false);
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.apply_repo_snapshot(snapshot1, cx);
+        app.ensure_editor_panel_visible(cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let editor = app.read_with(cx, |app, _| {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+            .and_then(|id| app.slots[id.index()].editor.clone())
+            .expect("editor panel")
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    // Collapse "a.rs" and flush its ExcerptExpanded sync back to app.multi_buffer.
+    editor.update(cx, |v, cx| {
+        v.toggle_collapse(0, cx);
+    });
+    cx.run_until_parked();
+
+    // Scroll into "b.rs" line 6 + 4.5px with horizontal offset & set selection on b_7.
+    let (old_scroll_y, old_b6_screen_y) = editor.update(cx, |v, _| {
+        let b6_row = (0..v.display_map.total_display_lines())
+            .find(|&r| v.code_line_text(r).is_some_and(|t| t.starts_with("b_6 ")))
+            .expect("b_6 row");
+        let b7_row = b6_row + 1;
+        let y_b6 = v
+            .display_map
+            .y_for_line(b6_row, v.theme.line_height, HEADER_HEIGHT);
+        v.current_scroll_y = y_b6 + 4.5;
+        v.target_scroll_y = y_b6 + 4.5;
+        v.current_scroll_x = 110.0;
+        v.target_scroll_x = 110.0;
+        v.selection = Some(Selection::caret(DisplayPoint::new(b7_row, 3)));
+        (v.current_scroll_y, y_b6 - v.current_scroll_y)
+    });
+
+    let snapshot2 = make_snapshot(true);
+    app.update(cx, |app, cx| {
+        app.apply_repo_snapshot(snapshot2, cx);
+    });
+
+    app.read_with(cx, |app, _| {
+        assert!(!app.multi_buffer.is_file_collapsed("0_extra.rs"));
+        assert!(app.multi_buffer.is_file_collapsed("a.rs"));
+        assert!(!app.multi_buffer.is_file_collapsed("b.rs"));
+    });
+
+    editor.read_with(cx, |v, _| {
+        assert!(v.current_scroll_y > old_scroll_y + 100.0);
+        assert!((v.current_scroll_x - 110.0).abs() < 0.01);
+        assert!((v.target_scroll_x - 110.0).abs() < 0.01);
+        assert!(v.max_code_width > 400.0);
+
+        let b6_row = (0..v.display_map.total_display_lines())
+            .find(|&r| v.code_line_text(r).is_some_and(|t| t.starts_with("b_6 ")))
+            .expect("b_6 row after snapshot");
+        let sy = v
+            .display_map
+            .y_for_line(b6_row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        assert!((sy - old_b6_screen_y).abs() < 0.01);
+
+        let sel = v.selection.expect("selection preserved after snapshot");
+        assert!(
+            v.code_line_text(sel.head.row)
+                .is_some_and(|t| t.starts_with("b_7 "))
+        );
+        assert_eq!(sel.head.col, 3);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn apply_file_updates_ignores_unrelated_clean_files_without_rebuilding_display_map(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use crate::git::{GitChangeStatus, GitChangedFile, GitRepoSnapshot, SingleFileDiff};
+    use aera_multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+    use std::sync::Arc;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-noop-file-update-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let mut mb = MultiBuffer::new();
+    let b = Buffer::new(
+        "tracked.rs",
+        (1..=60).map(|i| format!("line_{i}")).collect(),
+        1,
+        0,
+        0,
+    );
+    let id = mb.add_buffer(b);
+    mb.add_excerpt(Excerpt::new(
+        id,
+        "tracked.rs",
+        FileDiffStatus::Modified,
+        0..60,
+        None,
+        true,
+    ));
+    let snapshot = GitRepoSnapshot {
+        files: vec![GitChangedFile {
+            path: Arc::from("tracked.rs"),
+            status: GitChangeStatus::Modified,
+            additions: 1,
+            deletions: 0,
+        }],
+        multi_buffer: mb,
+    };
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.apply_repo_snapshot(snapshot, cx);
+        app.ensure_editor_panel_visible(cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let editor = app.read_with(cx, |app, _| {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+            .and_then(|id| app.slots[id.index()].editor.clone())
+            .expect("editor panel")
+    });
+
+    editor.update(cx, |v, _| {
+        v.current_scroll_y = 140.0;
+        v.target_scroll_y = 140.0;
+        v.current_scroll_x = 55.0;
+        v.target_scroll_x = 55.0;
+    });
+
+    let app_dm_before = app.read_with(cx, |app, _| Arc::clone(&app.display_map));
+    let editor_dm_before = editor.read_with(cx, |v, _| Arc::clone(&v.display_map));
+
+    app.update(cx, |app, cx| {
+        app.apply_file_updates(
+            vec![(
+                "target/debug/ignored.log".to_string(),
+                SingleFileDiff {
+                    file: None,
+                    buffers: Vec::new(),
+                    excerpts: Vec::new(),
+                },
+            )],
+            cx,
+        );
+    });
+
+    app.read_with(cx, |app, _| {
+        assert!(Arc::ptr_eq(&app.display_map, &app_dm_before));
+    });
+    editor.read_with(cx, |v, _| {
+        assert!(Arc::ptr_eq(&v.display_map, &editor_dm_before));
+        assert!((v.current_scroll_y - 140.0).abs() < 0.01);
+        assert!((v.current_scroll_x - 55.0).abs() < 0.01);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn multi_file_expand_collapse_and_updates_preserve_scroll_selection_and_expanded_ranges(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_multibuffer::{DisplayPoint, ResolvedDisplayLine, Selection};
+    use std::process::Command;
+
+    const HEADER_HEIGHT: f32 = 34.0;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-multi-file-expand-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    assert!(
+        Command::new("git")
+            .args(["init"])
+            .current_dir(&dir)
+            .status()
+            .expect("git init")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&dir)
+            .status()
+            .expect("git config email")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&dir)
+            .status()
+            .expect("git config name")
+            .success()
+    );
+
+    let wide = "w".repeat(420);
+    let make_content = |prefix: &str,
+                        count: usize,
+                        suffix: &str,
+                        mod_line_a: Option<usize>,
+                        mod_line_b: Option<usize>| {
+        (1..=count)
+            .map(|i| {
+                if Some(i) == mod_line_a || Some(i) == mod_line_b {
+                    format!("let {prefix}_{i} = {};{suffix}", i * 100)
+                } else {
+                    format!("let {prefix}_{i} = {i};{suffix}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+
+    // alpha.rs (30 lines), beta.rs (30 lines), gamma.rs (120 lines, wide)
+    std::fs::write(
+        dir.join("alpha.rs"),
+        make_content("alpha", 30, "", None, None),
+    )
+    .expect("write alpha");
+    std::fs::write(
+        dir.join("beta.rs"),
+        make_content("beta", 30, "", None, None),
+    )
+    .expect("write beta");
+    let gamma_suffix = format!(" // {wide}");
+    std::fs::write(
+        dir.join("gamma.rs"),
+        make_content("gamma", 120, &gamma_suffix, None, None),
+    )
+    .expect("write gamma");
+    // zeta.rs provides tall diff content below gamma.rs so gamma_24 sits well above max_scroll.
+    std::fs::write(
+        dir.join("zeta.rs"),
+        make_content("zeta", 60, "", None, None),
+    )
+    .expect("write zeta");
+
+    assert!(
+        Command::new("git")
+            .args(["add", "alpha.rs", "beta.rs", "gamma.rs", "zeta.rs"])
+            .current_dir(&dir)
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "init three files"])
+            .current_dir(&dir)
+            .status()
+            .expect("git commit")
+            .success()
+    );
+
+    // Give each file 2 separated hunks + fold gaps.
+    std::fs::write(
+        dir.join("alpha.rs"),
+        make_content("alpha", 30, "", Some(8), Some(24)),
+    )
+    .expect("modify alpha");
+    std::fs::write(
+        dir.join("beta.rs"),
+        make_content("beta", 30, "", Some(8), Some(24)),
+    )
+    .expect("modify beta");
+    std::fs::write(
+        dir.join("gamma.rs"),
+        make_content("gamma", 120, &gamma_suffix, Some(8), Some(24)),
+    )
+    .expect("modify gamma");
+    std::fs::write(
+        dir.join("zeta.rs"),
+        (1..=60)
+            .map(|i| format!("let zeta_{i} = {};", i * 10))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .expect("modify zeta");
+
+    let snapshot1 = crate::git::load_repo_snapshot(&dir);
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.set_repo_root(Some(dir.clone()));
+        app.apply_repo_snapshot(snapshot1, cx);
+        app.ensure_editor_panel_visible(cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let editor = app.read_with(cx, |app, _| {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+            .and_then(|id| app.slots[id.index()].editor.clone())
+            .expect("editor panel")
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    // 1) Collapse alpha.rs, and expand beta.rs to the full file via Shift+gutter expand!
+    editor.update(cx, |v, cx| {
+        let alpha_ex = v
+            .display_map
+            .multi_buffer
+            .excerpts
+            .iter()
+            .position(|ex| ex.file_path.as_ref() == "alpha.rs")
+            .expect("alpha excerpt");
+        v.toggle_collapse(alpha_ex, cx);
+
+        let (beta_row, beta_info) = (0..v.display_map.total_display_lines())
+            .find_map(|r| {
+                let is_beta = v
+                    .code_line_text(r)
+                    .is_some_and(|t| t.starts_with("let beta_5 = 5;"));
+                if !is_beta {
+                    return None;
+                }
+                match v.display_map.resolve_display_line(r) {
+                    Some(ResolvedDisplayLine::Code {
+                        expand_info: Some(info),
+                        ..
+                    }) => Some((r, info)),
+                    _ => None,
+                }
+            })
+            .expect("expandable beta hunk 1 row");
+        assert!(v.expand_from_gutter(beta_row, beta_info, true, true, cx));
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        assert!(app.multi_buffer.is_file_collapsed("alpha.rs"));
+        assert!(!app.multi_buffer.is_file_collapsed("beta.rs"));
+        let beta_excerpts: Vec<_> = app
+            .multi_buffer
+            .excerpts
+            .iter()
+            .filter(|ex| ex.file_path.as_ref() == "beta.rs")
+            .collect();
+        assert_eq!(beta_excerpts.len(), 1);
+        assert_eq!(beta_excerpts[0].buffer_range, 0..30);
+    });
+
+    // 2) Scroll into gamma.rs hunk 2 with sub-line pixel offset, horizontal scroll & selection.
+    let (gamma_24_screen_y, gamma_24_row) = editor.update(cx, |v, _| {
+        let row = (0..v.display_map.total_display_lines())
+            .find(|&r| {
+                v.code_line_text(r)
+                    .is_some_and(|t| t.starts_with("let gamma_24 = 2400;"))
+            })
+            .expect("gamma_24 row");
+        let y_row = v
+            .display_map
+            .y_for_line(row, v.theme.line_height, HEADER_HEIGHT);
+        v.current_scroll_y = y_row + 3.5;
+        v.target_scroll_y = y_row + 3.5;
+        v.selection = Some(Selection::caret(DisplayPoint::new(row + 1, 4)));
+        (y_row - v.current_scroll_y, row)
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    editor.update(cx, |v, _| {
+        assert!(v.max_code_width > 400.0);
+        v.current_scroll_x = 95.0;
+        v.target_scroll_x = 95.0;
+    });
+    assert!(gamma_24_row > 0);
+
+    // 3) Modify alpha.rs on disk (adding extra lines in its diff) and apply file update while alpha is collapsed:
+    //    alpha.rs stays collapsed, beta.rs stays expanded 0..30, gamma_24 screen Y, scroll_x, selection stay pinned!
+    std::fs::write(
+        dir.join("alpha.rs"),
+        make_content("alpha", 30, "", Some(3), Some(20)),
+    )
+    .expect("re-modify alpha");
+    let alpha_update = crate::git::load_file_diff(&dir, "alpha.rs", true);
+    app.update(cx, |app, cx| {
+        app.apply_file_updates(vec![("alpha.rs".to_string(), alpha_update)], cx);
+    });
+
+    editor.read_with(cx, |v, _| {
+        assert!(v.display_map.multi_buffer.is_file_collapsed("alpha.rs"));
+        let beta_excerpts: Vec<_> = v
+            .display_map
+            .multi_buffer
+            .excerpts
+            .iter()
+            .filter(|ex| ex.file_path.as_ref() == "beta.rs")
+            .collect();
+        assert_eq!(beta_excerpts.len(), 1);
+        assert_eq!(beta_excerpts[0].buffer_range, 0..30);
+
+        let row = (0..v.display_map.total_display_lines())
+            .find(|&r| {
+                v.code_line_text(r)
+                    .is_some_and(|t| t.starts_with("let gamma_24 = 2400;"))
+            })
+            .expect("gamma_24 row after alpha update");
+        let sy = v
+            .display_map
+            .y_for_line(row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        assert!((sy - gamma_24_screen_y).abs() < 0.01);
+        assert!((v.current_scroll_x - 95.0).abs() < 0.01);
+        let sel = v.selection.expect("selection preserved after alpha update");
+        assert_eq!(sel.head.row, row + 1);
+        assert_eq!(sel.head.col, 4);
+    });
+
+    // 4) Expand UP inside gamma.rs hunk 2 (lines inserted immediately above viewport anchor!):
+    //    gamma_24 stays pinned at exact screen Y, scroll_x & selection intact, alpha stays collapsed, beta stays full.
+    cx.update(|window, cx| {
+        let (row, info) = editor.read_with(cx, |v, _| {
+            let r = (0..v.display_map.total_display_lines())
+                .find(|&idx| {
+                    v.code_line_text(idx)
+                        .is_some_and(|t| t.starts_with("let gamma_21 = 21;"))
+                })
+                .expect("gamma_21 row before self expand");
+            match v.display_map.resolve_display_line(r) {
+                Some(ResolvedDisplayLine::Code {
+                    expand_info: Some(info),
+                    ..
+                }) => (r, info),
+                other => panic!("expected expandable gamma_21 row, got {other:?}"),
+            }
+        });
+        assert!(editor.update(cx, |v, cx| v.expand_from_gutter(row, info, true, false, cx)));
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    editor.read_with(cx, |v, _| {
+        assert!(v.display_map.multi_buffer.is_file_collapsed("alpha.rs"));
+        assert!(!v.display_map.multi_buffer.is_file_collapsed("beta.rs"));
+        let row = (0..v.display_map.total_display_lines())
+            .find(|&r| {
+                v.code_line_text(r)
+                    .is_some_and(|t| t.starts_with("let gamma_24 = 2400;"))
+            })
+            .expect("gamma_24 row after self expand");
+        let sy = v
+            .display_map
+            .y_for_line(row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        assert!((sy - gamma_24_screen_y).abs() < 0.01);
+        assert!((v.current_scroll_x - 95.0).abs() < 0.01);
+        let sel = v.selection.expect("selection preserved after gamma expand");
+        assert!(
+            v.code_line_text(sel.head.row)
+                .is_some_and(|t| t.starts_with("let gamma_25 = 25;"))
+        );
+    });
+
+    // 5) Full repo snapshot with a brand-new 0_top.rs file prepended (fresh BufferIds everywhere):
+    //    alpha.rs still stays collapsed, gamma_24 stays pinned, scroll_x & selection survive!
+    std::fs::write(
+        dir.join("0_top.rs"),
+        make_content("top", 20, "", None, None),
+    )
+    .expect("write 0_top");
+    assert!(
+        Command::new("git")
+            .args(["add", "0_top.rs"])
+            .current_dir(&dir)
+            .status()
+            .expect("git add 0_top")
+            .success()
+    );
+    let snapshot2 = crate::git::load_repo_snapshot(&dir);
+    app.update(cx, |app, cx| {
+        app.apply_repo_snapshot(snapshot2, cx);
+    });
+
+    editor.read_with(cx, |v, _| {
+        assert!(v.display_map.multi_buffer.is_file_collapsed("alpha.rs"));
+        assert!(!v.display_map.multi_buffer.is_file_collapsed("0_top.rs"));
+        assert!(!v.display_map.multi_buffer.is_file_collapsed("gamma.rs"));
+
+        let row = (0..v.display_map.total_display_lines())
+            .find(|&r| {
+                v.code_line_text(r)
+                    .is_some_and(|t| t.starts_with("let gamma_24 = 2400;"))
+            })
+            .expect("gamma_24 row after repo snapshot");
+        let sy = v
+            .display_map
+            .y_for_line(row, v.theme.line_height, HEADER_HEIGHT)
+            - v.current_scroll_y;
+        assert!((sy - gamma_24_screen_y).abs() < 0.01);
+        assert!((v.current_scroll_x - 95.0).abs() < 0.01);
+        let sel = v
+            .selection
+            .expect("selection preserved after repo snapshot");
+        assert!(
+            v.code_line_text(sel.head.row)
+                .is_some_and(|t| t.starts_with("let gamma_25 = 25;"))
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
