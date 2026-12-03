@@ -1356,6 +1356,7 @@ impl Render for ChatView {
                     })
                     .child({
                         let list_state = self.list_state.clone();
+                        let list_state_for_scroll = self.list_state.clone();
                         aera_ui::OverlayScrollbar::custom(
                             "chat-list-scrollbar",
                             self.theme.scrollbar,
@@ -1375,6 +1376,19 @@ impl Render for ChatView {
                                 (f32::from(max_y), f32::from(cur_y))
                             },
                         )
+                        .on_scroll(move |next_y, _window, _cx| {
+                            let max_y = list_state_for_scroll
+                                .max_offset_for_scrollbar()
+                                .y
+                                .max(px(0.));
+                            let target_y = if next_y >= f32::from(max_y) - 0.5 {
+                                px(-1_000_000.)
+                            } else {
+                                px(-next_y)
+                            };
+                            list_state_for_scroll
+                                .set_offset_from_scrollbar(Point::new(px(0.), target_y));
+                        })
                     })
                     .when_some(sticky_avatar_el, gpui::ParentElement::child)
                     .when(self.search.open, |d| d.child(self.render_search_bar(cx)))

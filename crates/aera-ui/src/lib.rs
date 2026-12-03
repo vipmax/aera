@@ -9,13 +9,17 @@ pub fn init(cx: &mut App) {
     text_input::bind_keys(cx);
 }
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use aera_text::clamp_finite_f32;
 use gpui::{
-    App, BorderStyle, Bounds, Corners, Edges, Element, ElementId, Font, GlobalElementId, Hsla,
-    InspectorElementId, LayoutId, PathBuilder, Pixels, Point, Position, ScrollHandle, Style, Task,
-    UniformListScrollHandle, Window, font, point, px, quad, size, transparent_black,
+    App, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element, ElementId, Font,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
+    Position, ScrollHandle, Style, Task, UniformListScrollHandle, Window, font, point, px, quad,
+    size, transparent_black,
 };
 
 /// Platform-appropriate default monospace font family name.
@@ -33,6 +37,7 @@ pub fn monospace_font() -> Font {
 
 const SCROLLBAR_HIDE_DELAY: Duration = Duration::from_millis(900);
 const SCROLL_DELTA_EPSILON: f32 = 0.25;
+const TRACK_HIT_PADDING: f32 = 4.0;
 
 #[inline]
 fn compute_thumb_with(
@@ -50,6 +55,95 @@ fn compute_thumb_with(
     let max_travel = (vp_f - thumb_len).max(0.0);
     let offset = clamp_finite_f32(cur_f / max_f, 0.0, 1.0) * max_travel;
     Some((offset, thumb_len))
+}
+
+#[inline]
+fn compute_scroll_from_pointer(
+    pointer_pos: f32,
+    track_start: f32,
+    vp_f: f32,
+    thumb_len: f32,
+    drag_offset: f32,
+    max_f: f32,
+) -> f32 {
+    if !pointer_pos.is_finite()
+        || !track_start.is_finite()
+        || !vp_f.is_finite()
+        || !thumb_len.is_finite()
+        || !max_f.is_finite()
+        || max_f <= 0.5
+        || vp_f <= 16.0
+    {
+        return 0.0;
+    }
+    let max_travel = vp_f - thumb_len;
+    if max_travel <= 0.5 {
+        return 0.0;
+    }
+    let clamped_offset = clamp_finite_f32(drag_offset, 0.0, thumb_len);
+    let desired_thumb_start = pointer_pos - track_start - clamped_offset;
+    let ratio = clamp_finite_f32(desired_thumb_start / max_travel, 0.0, 1.0);
+    clamp_finite_f32(ratio * max_f, 0.0, max_f)
+}
+
+#[inline]
+fn track_hit_bounds(
+    axis: ScrollAxis,
+    bounds: Bounds<Pixels>,
+    thumb_width: f32,
+    inset_edge: f32,
+    inset_along: f32,
+) -> Bounds<Pixels> {
+    match axis {
+        ScrollAxis::Vertical => {
+            let thumb_left = bounds.right() - px(inset_edge);
+            let thumb_right = thumb_left + px(thumb_width);
+            let left = (thumb_left - px(TRACK_HIT_PADDING))
+                .max(bounds.left())
+                .min(bounds.right());
+            let right = (thumb_right + px(TRACK_HIT_PADDING))
+                .min(bounds.right())
+                .max(left);
+            let top = (bounds.top() + px(inset_along)).min(bounds.bottom());
+            let bottom = (bounds.bottom() - px(inset_along)).max(top);
+            Bounds::from_corners(point(left, top), point(right, bottom))
+        }
+        ScrollAxis::Horizontal => {
+            let thumb_top = bounds.bottom() - px(inset_edge);
+            let thumb_bottom = thumb_top + px(thumb_width);
+            let top = (thumb_top - px(TRACK_HIT_PADDING))
+                .max(bounds.top())
+                .min(bounds.bottom());
+            let bottom = (thumb_bottom + px(TRACK_HIT_PADDING))
+                .min(bounds.bottom())
+                .max(top);
+            let left = (bounds.left() + px(inset_along)).min(bounds.right());
+            let right = (bounds.right() - px(inset_along)).max(left);
+            Bounds::from_corners(point(left, top), point(right, bottom))
+        }
+    }
+}
+
+#[inline]
+fn axis_viewport(axis: ScrollAxis, bounds: Bounds<Pixels>, inset_along: f32) -> (f32, f32) {
+    match axis {
+        ScrollAxis::Vertical => (
+            f32::from(bounds.top()) + inset_along,
+            f32::from(bounds.size.height) - 2.0 * inset_along,
+        ),
+        ScrollAxis::Horizontal => (
+            f32::from(bounds.left()) + inset_along,
+            f32::from(bounds.size.width) - 2.0 * inset_along,
+        ),
+    }
+}
+
+#[inline]
+fn axis_coord(axis: ScrollAxis, pos: Point<Pixels>) -> f32 {
+    match axis {
+        ScrollAxis::Vertical => f32::from(pos.y),
+        ScrollAxis::Horizontal => f32::from(pos.x),
+    }
 }
 
 /// Computes `(top_offset, thumb_height)` for a vertical overlay scrollbar with a custom
@@ -186,6 +280,7 @@ enum ScrollAxis {
 }
 
 type ScrollMetricsFn = Box<dyn FnMut() -> (f32, f32)>;
+type ScrollSetFn = Box<dyn FnMut(f32, &mut Window, &mut App)>;
 
 enum ScrollSource {
     Scroll(ScrollHandle),
@@ -220,6 +315,29 @@ impl ScrollSource {
             Self::Custom(f) => f(),
         }
     }
+
+    fn apply_scroll_builtin(&self, axis: ScrollAxis, next_cur: f32) {
+        match self {
+            Self::Scroll(handle) => {
+                let cur = handle.offset();
+                let next = match axis {
+                    ScrollAxis::Vertical => point(cur.x, px(-next_cur)),
+                    ScrollAxis::Horizontal => point(px(-next_cur), cur.y),
+                };
+                handle.set_offset(next);
+            }
+            Self::Uniform(handle) => {
+                let base = &handle.0.borrow().base_handle;
+                let cur = base.offset();
+                let next = match axis {
+                    ScrollAxis::Vertical => point(cur.x, px(-next_cur)),
+                    ScrollAxis::Horizontal => point(px(-next_cur), cur.y),
+                };
+                base.set_offset(next);
+            }
+            Self::Custom(_) => {}
+        }
+    }
 }
 
 #[derive(Default)]
@@ -227,6 +345,10 @@ struct OverlayScrollbarState {
     last_cur: Option<f32>,
     hide_at: Option<Instant>,
     hide_task: Option<Task<()>>,
+    is_hovered: bool,
+    is_dragging: bool,
+    drag_offset: f32,
+    pending_hide_timer: bool,
 }
 
 impl OverlayScrollbarState {
@@ -236,6 +358,9 @@ impl OverlayScrollbarState {
             self.last_cur = Some(0.0);
             self.hide_at = None;
             self.hide_task = None;
+            self.is_hovered = false;
+            self.is_dragging = false;
+            self.pending_hide_timer = false;
             return (false, false);
         }
         let cur_f = clamp_finite_f32(raw_cur, 0.0, max_f);
@@ -244,9 +369,24 @@ impl OverlayScrollbarState {
             .is_some_and(|prev| (cur_f - prev).abs() > SCROLL_DELTA_EPSILON);
         self.last_cur = Some(cur_f);
 
+        if self.is_dragging || self.is_hovered {
+            self.hide_at = None;
+            self.hide_task = None;
+            self.pending_hide_timer = false;
+            return (true, false);
+        }
+
         if moved {
             self.hide_at = Some(now + SCROLLBAR_HIDE_DELAY);
+            self.pending_hide_timer = false;
             return (true, true);
+        }
+
+        if self.pending_hide_timer {
+            self.pending_hide_timer = false;
+            if self.hide_at.is_some_and(|deadline| now < deadline) {
+                return (true, true);
+            }
         }
 
         if let Some(deadline) = self.hide_at {
@@ -258,16 +398,124 @@ impl OverlayScrollbarState {
         }
         (false, false)
     }
+
+    fn set_hovered(&mut self, hovered: bool, now: Instant) -> bool {
+        if self.is_hovered == hovered {
+            return false;
+        }
+        self.is_hovered = hovered;
+        if hovered {
+            self.hide_at = None;
+            self.hide_task = None;
+            self.pending_hide_timer = false;
+        } else if !self.is_dragging {
+            self.hide_at = Some(now + SCROLLBAR_HIDE_DELAY);
+            self.hide_task = None;
+            self.pending_hide_timer = true;
+        }
+        true
+    }
+
+    fn start_drag(&mut self, drag_offset: f32) {
+        self.is_dragging = true;
+        self.drag_offset = drag_offset;
+        self.hide_at = None;
+        self.hide_task = None;
+        self.pending_hide_timer = false;
+    }
+
+    fn end_drag(&mut self, hovered: bool, now: Instant) {
+        self.is_dragging = false;
+        self.is_hovered = hovered;
+        if hovered {
+            self.hide_at = None;
+            self.hide_task = None;
+            self.pending_hide_timer = false;
+        } else {
+            self.hide_at = Some(now + SCROLLBAR_HIDE_DELAY);
+            self.hide_task = None;
+            self.pending_hide_timer = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct OverlayScrollbarRuntime {
+    auto_hide: OverlayScrollbarState,
+    source: Option<ScrollSource>,
+    on_scroll: Option<ScrollSetFn>,
+    axis: ScrollAxis,
+    inset_along: f32,
+    min_thumb: f32,
+    bounds: Bounds<Pixels>,
+}
+
+impl OverlayScrollbarRuntime {
+    fn metrics(&mut self) -> (f32, f32) {
+        let Some(mut source) = self.source.take() else {
+            return (0.0, 0.0);
+        };
+        let metrics = source.metrics(self.axis);
+        self.source = Some(source);
+        metrics
+    }
+
+    fn apply_scroll(runtime: &Rc<RefCell<Self>>, next_cur: f32, window: &mut Window, cx: &mut App) {
+        let (axis, is_custom, mut on_scroll) = {
+            let mut inner = runtime.borrow_mut();
+            inner.auto_hide.last_cur = Some(next_cur);
+            if let Some(source) = inner.source.as_ref() {
+                source.apply_scroll_builtin(inner.axis, next_cur);
+            }
+            let is_custom = matches!(inner.source, Some(ScrollSource::Custom(_)));
+            let on_scroll = if is_custom {
+                inner.on_scroll.take()
+            } else {
+                None
+            };
+            (inner.axis, is_custom, on_scroll)
+        };
+        let _ = axis;
+        if is_custom && let Some(ref mut cb) = on_scroll {
+            cb(next_cur, window, cx);
+        }
+        if is_custom {
+            runtime.borrow_mut().on_scroll = on_scroll;
+        }
+    }
+}
+
+/// Shared element state handle for [`OverlayScrollbar`].
+#[derive(Default)]
+struct OverlayScrollbarHandle(Rc<RefCell<OverlayScrollbarRuntime>>);
+
+/// Prepaint payload for [`OverlayScrollbar`].
+pub struct OverlayScrollbarPrepaint {
+    hitbox: Option<Hitbox>,
+    max_f: f32,
+    raw_cur: f32,
+}
+
+impl std::fmt::Debug for OverlayScrollbarPrepaint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverlayScrollbarPrepaint")
+            .field("has_hitbox", &self.hitbox.is_some())
+            .field("max_f", &self.max_f)
+            .field("raw_cur", &self.raw_cur)
+            .finish()
+    }
 }
 
 /// Self-contained auto-hiding overlay scrollbar element (vertical or horizontal).
 ///
-/// Tracks scroll offset changes between frames in GPUI element state and manages
-/// a 900 ms hide timer internally so views do not store scrollbar visibility state.
+/// Tracks scroll offset changes between frames in GPUI element state, manages
+/// a 900 ms hide timer internally, and supports mouse hover, track-click jump,
+/// and thumb dragging.
 pub struct OverlayScrollbar {
     id: ElementId,
     axis: ScrollAxis,
-    source: ScrollSource,
+    source: Option<ScrollSource>,
+    on_scroll: Option<ScrollSetFn>,
     color: Hsla,
     thumb_width: f32,
     inset_edge: f32,
@@ -290,7 +538,8 @@ impl OverlayScrollbar {
         Self {
             id: id.into(),
             axis,
-            source,
+            source: Some(source),
+            on_scroll: None,
             color,
             thumb_width: 6.0,
             inset_edge: 8.0,
@@ -357,6 +606,16 @@ impl OverlayScrollbar {
         )
     }
 
+    /// Registers a callback invoked with the target scroll offset (in `[0.0, max_offset]`)
+    /// when the user clicks or drags a [`Self::custom`] / [`Self::custom_x`] scrollbar.
+    pub fn on_scroll(
+        mut self,
+        on_scroll: impl FnMut(f32, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_scroll = Some(Box::new(on_scroll));
+        self
+    }
+
     /// Switches this overlay scrollbar to horizontal orientation.
     pub fn horizontal(mut self) -> Self {
         self.axis = ScrollAxis::Horizontal;
@@ -398,11 +657,20 @@ impl OverlayScrollbar {
         self.min_thumb = min_thumb;
         self
     }
+
+    #[inline]
+    fn is_interactive(&self) -> bool {
+        match self.source.as_ref() {
+            Some(ScrollSource::Scroll(_) | ScrollSource::Uniform(_)) => true,
+            Some(ScrollSource::Custom(_)) => self.on_scroll.is_some(),
+            None => false,
+        }
+    }
 }
 
 impl Element for OverlayScrollbar {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = OverlayScrollbarPrepaint;
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -431,11 +699,34 @@ impl Element for OverlayScrollbar {
         &mut self,
         _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         (): &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
-    ) {
+    ) -> Self::PrepaintState {
+        let (max_f, raw_cur) = self
+            .source
+            .as_mut()
+            .map_or((0.0, 0.0), |source| source.metrics(self.axis));
+        let (_, vp_f) = axis_viewport(self.axis, bounds, self.inset_along);
+        let has_thumb = compute_thumb_with(vp_f, max_f, raw_cur, self.min_thumb).is_some();
+        let hitbox = if has_thumb && self.is_interactive() {
+            let track_bounds = track_hit_bounds(
+                self.axis,
+                bounds,
+                self.thumb_width,
+                self.inset_edge,
+                self.inset_along,
+            );
+            Some(window.insert_hitbox(track_bounds, HitboxBehavior::Normal))
+        } else {
+            None
+        };
+        OverlayScrollbarPrepaint {
+            hitbox,
+            max_f,
+            raw_cur,
+        }
     }
 
     fn paint(
@@ -444,35 +735,218 @@ impl Element for OverlayScrollbar {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         (): &mut Self::RequestLayoutState,
-        (): &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (max_f, raw_cur) = self.source.metrics(self.axis);
-        let should_paint = window.with_optional_element_state::<OverlayScrollbarState, _>(
-            global_id,
-            |prev_state, window| {
-                let mut state = prev_state.flatten().unwrap_or_default();
-                let (should_paint, needs_timer) = state.step(max_f, raw_cur, Instant::now());
-                if needs_timer {
-                    let current_view = window.current_view();
-                    state.hide_task = Some(window.spawn(cx, async move |cx| {
-                        cx.background_executor().timer(SCROLLBAR_HIDE_DELAY).await;
-                        let _ = cx.update(move |_, cx| {
-                            cx.notify(current_view);
-                        });
-                    }));
+        let max_f = prepaint.max_f;
+        let raw_cur = prepaint.raw_cur;
+        let source = self.source.take();
+        let on_scroll = self.on_scroll.take();
+        let axis = self.axis;
+        let inset_along = self.inset_along;
+        let min_thumb = self.min_thumb;
+        let current_view = window.current_view();
+
+        let (runtime_rc, should_paint, is_hovered, is_dragging) = window
+            .with_optional_element_state::<OverlayScrollbarHandle, _>(
+                global_id,
+                |prev_state, window| {
+                    let handle = prev_state.flatten().unwrap_or_default();
+                    let (should_paint, is_hovered, is_dragging) = {
+                        let mut inner = handle.0.borrow_mut();
+                        inner.source = source;
+                        inner.on_scroll = on_scroll;
+                        inner.axis = axis;
+                        inner.inset_along = inset_along;
+                        inner.min_thumb = min_thumb;
+                        inner.bounds = bounds;
+                        let (should_paint, needs_timer) =
+                            inner.auto_hide.step(max_f, raw_cur, Instant::now());
+                        if needs_timer {
+                            inner.auto_hide.hide_task = Some(window.spawn(cx, async move |cx| {
+                                cx.background_executor().timer(SCROLLBAR_HIDE_DELAY).await;
+                                let _ = cx.update(move |_, cx| {
+                                    cx.notify(current_view);
+                                });
+                            }));
+                        }
+                        (
+                            should_paint,
+                            inner.auto_hide.is_hovered,
+                            inner.auto_hide.is_dragging,
+                        )
+                    };
+                    (
+                        (Rc::clone(&handle.0), should_paint, is_hovered, is_dragging),
+                        Some(handle),
+                    )
+                },
+            );
+
+        if let Some(hb) = prepaint.hitbox.as_ref() {
+            window.set_cursor_style(CursorStyle::Arrow, hb);
+            let hb_down = hb.clone();
+            let rt_down = Rc::clone(&runtime_rc);
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble
+                    || ev.button != MouseButton::Left
+                    || !hb_down.is_hovered(window)
+                {
+                    return;
                 }
-                (should_paint, Some(state))
-            },
-        );
+                let (cur_max_f, cur_raw, axis, pos_start, vp_f, min_thumb) = {
+                    let mut inner = rt_down.borrow_mut();
+                    let axis = inner.axis;
+                    let (pos_start, vp_f) = axis_viewport(axis, inner.bounds, inner.inset_along);
+                    let min_thumb = inner.min_thumb;
+                    let (cur_max_f, cur_raw) = inner.metrics();
+                    (cur_max_f, cur_raw, axis, pos_start, vp_f, min_thumb)
+                };
+                let Some((thumb_off, thumb_len)) =
+                    compute_thumb_with(vp_f, cur_max_f, cur_raw, min_thumb)
+                else {
+                    return;
+                };
+                let ev_pos = axis_coord(axis, ev.position);
+                let thumb_start = pos_start + thumb_off;
+                let thumb_end = thumb_start + thumb_len;
+                if ev_pos >= thumb_start && ev_pos <= thumb_end {
+                    rt_down
+                        .borrow_mut()
+                        .auto_hide
+                        .start_drag(ev_pos - thumb_start);
+                } else {
+                    let drag_offset = thumb_len * 0.5;
+                    rt_down.borrow_mut().auto_hide.start_drag(drag_offset);
+                    let next_cur = compute_scroll_from_pointer(
+                        ev_pos,
+                        pos_start,
+                        vp_f,
+                        thumb_len,
+                        drag_offset,
+                        cur_max_f,
+                    );
+                    OverlayScrollbarRuntime::apply_scroll(&rt_down, next_cur, window, cx);
+                }
+                cx.notify(current_view);
+                cx.stop_propagation();
+            });
+
+            let hb_move = hb.clone();
+            let rt_move = Rc::clone(&runtime_rc);
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let over = hb_move.is_hovered(window);
+                let (was_dragging, was_hovered) = {
+                    let inner = rt_move.borrow();
+                    (inner.auto_hide.is_dragging, inner.auto_hide.is_hovered)
+                };
+                if !was_dragging && !was_hovered && !over {
+                    return;
+                }
+                if was_dragging {
+                    if !ev.dragging() {
+                        rt_move
+                            .borrow_mut()
+                            .auto_hide
+                            .end_drag(over, Instant::now());
+                        cx.notify(current_view);
+                        return;
+                    }
+                    let (cur_max_f, axis, pos_start, vp_f, min_thumb, drag_offset) = {
+                        let mut inner = rt_move.borrow_mut();
+                        let axis = inner.axis;
+                        let (pos_start, vp_f) =
+                            axis_viewport(axis, inner.bounds, inner.inset_along);
+                        let min_thumb = inner.min_thumb;
+                        let drag_offset = inner.auto_hide.drag_offset;
+                        let (cur_max_f, _) = inner.metrics();
+                        (cur_max_f, axis, pos_start, vp_f, min_thumb, drag_offset)
+                    };
+                    if let Some((_, thumb_len)) =
+                        compute_thumb_with(vp_f, cur_max_f, 0.0, min_thumb)
+                    {
+                        let ev_pos = axis_coord(axis, ev.position);
+                        let next_cur = compute_scroll_from_pointer(
+                            ev_pos,
+                            pos_start,
+                            vp_f,
+                            thumb_len,
+                            drag_offset,
+                            cur_max_f,
+                        );
+                        OverlayScrollbarRuntime::apply_scroll(&rt_move, next_cur, window, cx);
+                    }
+                    cx.notify(current_view);
+                    cx.stop_propagation();
+                    return;
+                }
+                if rt_move
+                    .borrow_mut()
+                    .auto_hide
+                    .set_hovered(over, Instant::now())
+                {
+                    cx.notify(current_view);
+                }
+            });
+
+            let hb_up = hb.clone();
+            let rt_up = Rc::clone(&runtime_rc);
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                    return;
+                }
+                let mut inner = rt_up.borrow_mut();
+                if !inner.auto_hide.is_dragging {
+                    return;
+                }
+                let over = hb_up.is_hovered(window);
+                inner.auto_hide.end_drag(over, Instant::now());
+                drop(inner);
+                cx.notify(current_view);
+                cx.stop_propagation();
+            });
+
+            if is_hovered && !is_dragging {
+                let rt_exit = Rc::clone(&runtime_rc);
+                window.on_mouse_event(move |_ev: &MouseExitEvent, phase, _window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let mut inner = rt_exit.borrow_mut();
+                    if !inner.auto_hide.is_dragging
+                        && inner.auto_hide.set_hovered(false, Instant::now())
+                    {
+                        drop(inner);
+                        cx.notify(current_view);
+                    }
+                });
+            }
+        }
+
         if should_paint {
+            let paint_color = if is_dragging {
+                Hsla {
+                    a: (self.color.a * 2.0).clamp(0.45, 0.95),
+                    ..self.color
+                }
+            } else if is_hovered {
+                Hsla {
+                    a: (self.color.a * 1.5).clamp(0.35, 0.85),
+                    ..self.color
+                }
+            } else {
+                self.color
+            };
             match self.axis {
                 ScrollAxis::Vertical => paint_vertical_scrollbar_thumb_styled(
                     bounds,
                     max_f,
                     raw_cur,
-                    self.color,
+                    paint_color,
                     self.thumb_width,
                     self.inset_edge,
                     self.inset_along,
@@ -483,7 +957,7 @@ impl Element for OverlayScrollbar {
                     bounds,
                     max_f,
                     raw_cur,
-                    self.color,
+                    paint_color,
                     self.thumb_width,
                     self.inset_edge,
                     self.inset_along,
@@ -583,5 +1057,109 @@ mod tests {
             state.step(0.0, 0.0, t0 + Duration::from_millis(930)),
             (false, false)
         );
+    }
+
+    #[test]
+    fn overlay_scrollbar_state_stays_visible_while_hovered_or_dragged() {
+        let mut state = OverlayScrollbarState::default();
+        let t0 = Instant::now();
+        assert_eq!(state.step(500.0, 0.0, t0), (false, false));
+
+        assert!(state.set_hovered(true, t0 + Duration::from_millis(10)));
+        assert_eq!(
+            state.step(500.0, 0.0, t0 + Duration::from_secs(5)),
+            (true, false)
+        );
+
+        state.start_drag(12.0);
+        assert!(state.set_hovered(false, t0 + Duration::from_secs(6)));
+        assert_eq!(
+            state.step(500.0, 0.0, t0 + Duration::from_secs(10)),
+            (true, false)
+        );
+
+        let release_t = t0 + Duration::from_secs(11);
+        state.end_drag(false, release_t);
+        assert_eq!(
+            state.step(500.0, 0.0, release_t + Duration::from_millis(10)),
+            (true, true)
+        );
+        assert_eq!(
+            state.step(500.0, 0.0, release_t + Duration::from_millis(950)),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn compute_scroll_from_pointer_maps_and_clamps() {
+        // vp=200, max=600 -> thumb_len=50, max_travel=150.
+        assert!(
+            (compute_scroll_from_pointer(10.0, 10.0, 200.0, 50.0, 0.0, 600.0) - 0.0).abs() < 0.01
+        );
+        assert!(
+            (compute_scroll_from_pointer(110.0, 10.0, 200.0, 50.0, 25.0, 600.0) - 300.0).abs()
+                < 0.01
+        );
+        assert!(
+            (compute_scroll_from_pointer(500.0, 10.0, 200.0, 50.0, 25.0, 600.0) - 600.0).abs()
+                < 0.01
+        );
+        assert!(
+            (compute_scroll_from_pointer(f32::NAN, 10.0, 200.0, 50.0, 0.0, 600.0) - 0.0).abs()
+                < f32::EPSILON
+        );
+        // Zero travel (thumb fills viewport) and out-of-range drag_offset clamp safely.
+        assert!(
+            (compute_scroll_from_pointer(100.0, 10.0, 200.0, 200.0, 10.0, 600.0) - 0.0).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (compute_scroll_from_pointer(10.0, 10.0, 200.0, 50.0, -50.0, 600.0) - 0.0).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (compute_scroll_from_pointer(160.0, 10.0, 200.0, 50.0, 999.0, 600.0) - 400.0).abs()
+                < 0.01
+        );
+    }
+
+    #[test]
+    fn overlay_scrollbar_state_resets_drag_and_hover_when_overflow_disappears() {
+        let mut state = OverlayScrollbarState::default();
+        let t0 = Instant::now();
+        assert!(state.set_hovered(true, t0));
+        state.start_drag(8.0);
+        assert!(state.is_hovered);
+        assert!(state.is_dragging);
+
+        // Overflow disappears mid-drag (e.g., collapse or resize).
+        assert_eq!(
+            state.step(0.0, 0.0, t0 + Duration::from_millis(16)),
+            (false, false)
+        );
+        assert!(!state.is_hovered);
+        assert!(!state.is_dragging);
+    }
+
+    #[test]
+    fn track_hit_bounds_respects_insets_and_clamps_small_bounds() {
+        let vp = Bounds::new(point(px(10.0), px(20.0)), size(px(300.0), px(400.0)));
+        let v_hit = track_hit_bounds(ScrollAxis::Vertical, vp, 6.0, 8.0, 12.0);
+        assert_eq!(v_hit.left(), px(298.0));
+        assert_eq!(v_hit.right(), px(310.0));
+        assert_eq!(v_hit.top(), px(32.0));
+        assert_eq!(v_hit.bottom(), px(408.0));
+
+        let h_hit = track_hit_bounds(ScrollAxis::Horizontal, vp, 4.0, 6.0, 10.0);
+        assert_eq!(h_hit.left(), px(20.0));
+        assert_eq!(h_hit.right(), px(300.0));
+        assert_eq!(h_hit.top(), px(410.0));
+        assert_eq!(h_hit.bottom(), px(420.0));
+
+        // Tiny bounds with huge insets must clamp without inverted corners.
+        let tiny = Bounds::new(point(px(0.0), px(0.0)), size(px(8.0), px(8.0)));
+        let clamped = track_hit_bounds(ScrollAxis::Vertical, tiny, 6.0, 20.0, 30.0);
+        assert!(clamped.left() <= clamped.right());
+        assert!(clamped.top() <= clamped.bottom());
     }
 }

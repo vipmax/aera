@@ -2034,3 +2034,619 @@ fn test_collapse_streaming_tool_group_barely_overflowing_viewport_does_not_jump_
         );
     });
 }
+
+#[gpui::test]
+fn test_chat_scrollbar_mouse_drag_scrolls_and_preserves_position(cx: &mut TestAppContext) {
+    use crate::model::{AuthorRole, ChatBlockItem, TextKind};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        for i in 0..80 {
+            v.model.items.push(
+                ChatBlockItem::text(
+                    8100 + i,
+                    1,
+                    AuthorRole::Agent,
+                    TextKind::Paragraph,
+                    format!(
+                        "Message {i} with enough content to overflow the chat viewport cleanly."
+                    ),
+                    None,
+                )
+                .with_turn_bounds(i == 0, i == 79),
+            );
+        }
+        v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
+        v
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let (vp, max_y, thumb_pt, thumb_h) = cx.update(|_window, cx| {
+        let v = view.read(cx);
+        let vp = v.list_state.viewport_bounds();
+        let max_y = v.list_state.max_offset_for_scrollbar().y;
+        let cur_y = v.current_scroll_y();
+        assert!(max_y > px(200.), "chat must overflow vertically: {max_y:?}");
+        assert!(v.is_at_bottom(), "chat must start at bottom");
+        let (thumb_off, thumb_h) = aera_ui::compute_vertical_thumb(
+            f32::from(vp.size.height),
+            f32::from(max_y),
+            f32::from(cur_y),
+        )
+        .expect("vertical scrollbar thumb");
+        let thumb_pt = gpui::point(
+            vp.right() - px(5.0),
+            vp.top() + px(thumb_off + thumb_h * 0.5),
+        );
+        (vp, max_y, thumb_pt, thumb_h)
+    });
+
+    // Hover and grab the scrollbar thumb, then drag to top even with horizontal pointer drift.
+    cx.simulate_mouse_move(thumb_pt, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        thumb_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+
+    let top_drag_pt = gpui::point(vp.right() - px(45.0), vp.top() + px(thumb_h * 0.5));
+    cx.simulate_mouse_move(
+        top_drag_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.current_scroll_y() <= px(2.0),
+            "dragging thumb to top must scroll near 0, got {:?}",
+            v.current_scroll_y()
+        );
+        assert!(!v.is_at_bottom(), "must no longer be at bottom");
+        assert!(
+            v.selection_state.selection.is_none() && !v.selection_state.is_selecting,
+            "scrollbar drag must not trigger chat text selection"
+        );
+    });
+
+    // Drag to mid-track and release.
+    let mid_drag_pt = gpui::point(vp.right() - px(25.0), vp.top() + vp.size.height * 0.5);
+    cx.simulate_mouse_move(
+        mid_drag_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        mid_drag_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+
+    let mid_y = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let cur_y = v.current_scroll_y();
+        assert!(
+            cur_y > px(20.0) && cur_y < max_y - px(20.0),
+            "mid-track drag must stay in middle range: cur={cur_y:?}, max={max_y:?}"
+        );
+        assert!(!v.is_at_bottom());
+        cur_y
+    });
+
+    // Drag back down to the bottom edge to re-engage tail alignment.
+    let mid_thumb_pt = cx.update(|_window, cx| {
+        let v = view.read(cx);
+        let cur_y = v.current_scroll_y();
+        let cur_max = v.list_state.max_offset_for_scrollbar().y;
+        let (thumb_off, h) = aera_ui::compute_vertical_thumb(
+            f32::from(vp.size.height),
+            f32::from(cur_max),
+            f32::from(cur_y),
+        )
+        .expect("mid thumb");
+        assert!(mid_y > px(20.0));
+        gpui::point(vp.right() - px(5.0), vp.top() + px(thumb_off + h * 0.5))
+    });
+    cx.simulate_mouse_move(mid_thumb_pt, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        mid_thumb_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    let bottom_pt = gpui::point(vp.right() - px(5.0), vp.bottom() - px(4.0));
+    cx.simulate_mouse_move(
+        bottom_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        bottom_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.is_at_bottom(),
+            "dragging thumb to bottom must reach bottom"
+        );
+    });
+
+    // Clicking on the track outside the thumb must jump directly to that offset without selecting text.
+    let track_top_pt = gpui::point(vp.right() - px(5.0), vp.top() + px(12.0));
+    cx.simulate_mouse_move(track_top_pt, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        track_top_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        track_top_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.current_scroll_y() <= px(4.0),
+            "track click near top must jump near 0, got {:?}",
+            v.current_scroll_y()
+        );
+        assert!(
+            v.selection_state.selection.is_none() && !v.selection_state.is_selecting,
+            "track click must not trigger chat text selection"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_chat_scrollbar_drag_during_streaming_preserves_scroll_and_reengages_tail(
+    cx: &mut TestAppContext,
+) {
+    use crate::acp_client::AcpEvent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("stream long reply", cx);
+            });
+            v.submit_input(cx);
+            let sid = v.model.session_id.clone();
+            let mut body = String::new();
+            for i in 0..45 {
+                use std::fmt::Write as _;
+                let _ = writeln!(&mut body, "Streaming paragraph {i}\n");
+            }
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(body),
+                    ))),
+                )),
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let (vp, thumb_pt, thumb_h) = cx.update(|_window, cx| {
+        let v = view.read(cx);
+        assert!(v.model.is_streaming);
+        let vp = v.list_state.viewport_bounds();
+        let max_y = v.list_state.max_offset_for_scrollbar().y;
+        let cur_y = v.current_scroll_y();
+        assert!(max_y > px(200.), "streamed chat must overflow: {max_y:?}");
+        assert!(v.is_at_bottom(), "streaming chat must start at bottom");
+        let (thumb_off, thumb_h) = aera_ui::compute_vertical_thumb(
+            f32::from(vp.size.height),
+            f32::from(max_y),
+            f32::from(cur_y),
+        )
+        .expect("thumb");
+        (
+            vp,
+            gpui::point(
+                vp.right() - px(5.0),
+                vp.top() + px(thumb_off + thumb_h * 0.5),
+            ),
+            thumb_h,
+        )
+    });
+
+    // Grab thumb and drag up mid-stream.
+    cx.simulate_mouse_move(thumb_pt, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        thumb_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    let mid_drag_pt = gpui::point(vp.right() - px(5.0), vp.top() + px(thumb_h * 0.5));
+    cx.simulate_mouse_move(
+        mid_drag_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        mid_drag_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+
+    let scrolled_up_y = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            !v.is_at_bottom(),
+            "dragged-up streaming chat must leave bottom"
+        );
+        v.current_scroll_y()
+    });
+
+    // Incoming streaming chunks must NOT yank scrolled-up user back to bottom.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(
+                            "\n\nExtra streamed chunk A\n\nExtra streamed chunk B\n\nExtra streamed chunk C",
+                        ),
+                    ))),
+                )),
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.is_at_bottom(), "streaming delta must not yank scrolled-up user");
+        assert!(
+            (v.current_scroll_y() - scrolled_up_y).abs() <= px(2.0),
+            "scroll_y drifted during streaming: before={scrolled_up_y:?}, after={:?}",
+            v.current_scroll_y()
+        );
+    });
+
+    // Drag thumb back to bottom while still streaming -> must re-engage tail following.
+    let top_thumb_pt = cx.update(|_window, cx| {
+        let v = view.read(cx);
+        let max_y = v.list_state.max_offset_for_scrollbar().y;
+        let cur_y = v.current_scroll_y();
+        let (thumb_off, h) = aera_ui::compute_vertical_thumb(
+            f32::from(vp.size.height),
+            f32::from(max_y),
+            f32::from(cur_y),
+        )
+        .expect("top thumb");
+        gpui::point(vp.right() - px(5.0), vp.top() + px(thumb_off + h * 0.5))
+    });
+    cx.simulate_mouse_move(top_thumb_pt, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        top_thumb_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    let bottom_pt = gpui::point(vp.right() - px(5.0), vp.bottom() - px(4.0));
+    cx.simulate_mouse_move(
+        bottom_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        bottom_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).is_at_bottom(), "drag to bottom must reach bottom");
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new("\n\nFinal streamed tail paragraph 1\n\nFinal streamed tail paragraph 2"),
+                    ))),
+                )),
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        assert!(
+            view.read(cx).is_at_bottom(),
+            "new streaming chunks after dragging to bottom must keep tail-following active"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_horizontal_table_scrollbar_mouse_drag_scrolls_builtin_scroll_handle(
+    cx: &mut TestAppContext,
+) {
+    use crate::chat_view::ChatLayoutWidths;
+    use crate::model::{AuthorRole, ChatBlockItem, TextKind};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        for i in 0..8 {
+            v.model.items.push(
+                ChatBlockItem::text(
+                    8200 + i,
+                    1,
+                    AuthorRole::Agent,
+                    TextKind::Paragraph,
+                    format!("Lead paragraph {i} before table."),
+                    None,
+                )
+                .with_turn_bounds(i == 0, false),
+            );
+        }
+        v.model.items.push(
+            ChatBlockItem::text(
+                8301,
+                1,
+                AuthorRole::Agent,
+                TextKind::Table,
+                "| C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 | C9 | C10 |\n|---|---|---|---|---|---|---|---|---|---|\n| alpha_one | beta_two | gamma_three | delta_four | epsilon_five | zeta_six | eta_seven | theta_eight | iota_nine | kappa_ten |",
+                None,
+            )
+            .with_turn_bounds(false, true),
+        );
+        v.layout_widths = ChatLayoutWidths {
+            text_max_width: Some(380.0),
+            tool_max_width: Some(520.0),
+        }
+        .clamped();
+        v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
+        v
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let (table_handle, thumb_pt, table_bounds, chat_y_before) = cx.update(|_window, cx| {
+        let v = view.read(cx);
+        let handle = v
+            .render_cache
+            .table_scrolls
+            .borrow()
+            .get(&8301)
+            .expect("wide table scroll handle")
+            .handle
+            .clone();
+        let bounds = handle.bounds();
+        let max_x = handle.max_offset().x;
+        assert!(
+            max_x > px(100.),
+            "table must overflow horizontally: {max_x:?}"
+        );
+        assert_eq!(handle.offset().x, px(0.));
+
+        // Matches `blocks_ui/mod.rs`: thumb_width(4.0), inset_bottom(6.0), inset_horizontal(6.0), min_thumb(28.0).
+        let vp_f = f32::from(bounds.size.width) - 12.0;
+        let (thumb_off, thumb_w) =
+            aera_ui::compute_horizontal_thumb_with(vp_f, f32::from(max_x), 0.0, 28.0)
+                .expect("horizontal thumb");
+        let thumb_pt = gpui::point(
+            bounds.left() + px(6.0 + thumb_off + thumb_w * 0.5),
+            bounds.bottom() - px(3.0),
+        );
+        (handle, thumb_pt, bounds, v.current_scroll_y())
+    });
+
+    cx.simulate_mouse_move(thumb_pt, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        thumb_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    let drag_mid_pt = gpui::point(
+        table_bounds.left() + table_bounds.size.width * 0.55,
+        table_bounds.bottom() - px(18.0),
+    );
+    cx.simulate_mouse_move(
+        drag_mid_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            table_handle.offset().x < px(-40.),
+            "dragging horizontal thumb must scroll table, got {:?}",
+            table_handle.offset()
+        );
+        assert!(
+            (v.current_scroll_y() - chat_y_before).abs() <= px(0.01),
+            "horizontal scrollbar drag must not scroll parent chat"
+        );
+        assert!(
+            v.selection_state.selection.is_none() && !v.selection_state.is_selecting,
+            "horizontal scrollbar drag must not trigger chat text selection"
+        );
+    });
+
+    let drag_end_pt = gpui::point(
+        table_bounds.right() - px(8.0),
+        table_bounds.bottom() - px(3.0),
+    );
+    cx.simulate_mouse_move(
+        drag_end_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        drag_end_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let off_x = table_handle.offset().x;
+        let max_x = table_handle.max_offset().x;
+        assert!(
+            (off_x + max_x).abs() <= px(2.0),
+            "dragging horizontal thumb to right edge must reach max_x={max_x:?}, got {off_x:?}"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_chat_scrollbar_drag_cancels_when_button_released_off_window_and_ignores_right_click(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::{AuthorRole, ChatBlockItem, TextKind};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        for i in 0..80 {
+            v.model.items.push(
+                ChatBlockItem::text(
+                    8400 + i,
+                    1,
+                    AuthorRole::Agent,
+                    TextKind::Paragraph,
+                    format!("Message {i} to make chat overflow vertically."),
+                    None,
+                )
+                .with_turn_bounds(i == 0, i == 79),
+            );
+        }
+        v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
+        v
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let (vp, thumb_pt) = cx.update(|_window, cx| {
+        let v = view.read(cx);
+        let vp = v.list_state.viewport_bounds();
+        let max_y = v.list_state.max_offset_for_scrollbar().y;
+        let cur_y = v.current_scroll_y();
+        let (thumb_off, thumb_h) = aera_ui::compute_vertical_thumb(
+            f32::from(vp.size.height),
+            f32::from(max_y),
+            f32::from(cur_y),
+        )
+        .expect("thumb");
+        (
+            vp,
+            gpui::point(
+                vp.right() - px(5.0),
+                vp.top() + px(thumb_off + thumb_h * 0.5),
+            ),
+        )
+    });
+
+    // Right-click on the thumb must not initiate dragging or move scroll.
+    let initial_y = cx.update(|_window, cx| view.read(cx).current_scroll_y());
+    cx.simulate_mouse_move(thumb_pt, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        thumb_pt,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        gpui::point(vp.right() - px(5.0), vp.top() + px(20.0)),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        gpui::point(vp.right() - px(5.0), vp.top() + px(20.0)),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).current_scroll_y(), initial_y);
+    });
+
+    // Left-drag halfway up, then simulate off-window release (MouseMove with `pressed_button: None`).
+    cx.simulate_mouse_move(thumb_pt, None, gpui::Modifiers::default());
+    cx.simulate_mouse_down(
+        thumb_pt,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    let mid_pt = gpui::point(vp.right() - px(5.0), vp.top() + vp.size.height * 0.5);
+    cx.simulate_mouse_move(mid_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+    let y_after_mid = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        view.read(cx).current_scroll_y()
+    });
+    assert!(y_after_mid < initial_y - px(40.0));
+
+    // Pointer returns with no button pressed -> drag must end immediately without moving scroll to top.
+    cx.simulate_mouse_move(
+        gpui::point(vp.right() - px(5.0), vp.top() + px(10.0)),
+        None,
+        gpui::Modifiers::default(),
+    );
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            (v.current_scroll_y() - y_after_mid).abs() <= px(1.0),
+            "unpressed mouse move after off-window release must not continue dragging: before={y_after_mid:?}, after={:?}",
+            v.current_scroll_y()
+        );
+    });
+}
