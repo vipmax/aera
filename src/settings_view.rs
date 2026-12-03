@@ -16,9 +16,48 @@ use crate::settings::{
     TerminalModeSetting, filter_settings, filter_shortcuts, filter_themes,
 };
 use crate::theme::Theme;
+use crate::update::{CURRENT_VERSION, UpdateState};
 use crate::widgets::IconButton;
 
 const SETTINGS_POPUP_SCOPE_ID: usize = 99;
+
+fn format_download_bytes(bytes: u64) -> String {
+    if bytes < 1024 * 1024 {
+        let kb = bytes / 1024;
+        format!("{kb} KB")
+    } else {
+        let tenths_mb = bytes.saturating_mul(10) / (1024 * 1024);
+        format!("{}.{} MB", tenths_mb / 10, tenths_mb % 10)
+    }
+}
+
+fn format_download_metrics(
+    progress: Option<f32>,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+) -> (String, Option<String>) {
+    let size_text = match (downloaded_bytes, total_bytes) {
+        (0, Some(total)) => format!("0 / {}", format_download_bytes(total)),
+        (0, None) => "Preparing...".to_string(),
+        (dl, Some(total)) => format!(
+            "{} / {}",
+            format_download_bytes(dl),
+            format_download_bytes(total)
+        ),
+        (dl, None) => format_download_bytes(dl),
+    };
+    let pct_text = if let Some(total) = total_bytes.filter(|&t| t > 0) {
+        let pct = (downloaded_bytes.saturating_mul(100) / total).min(100);
+        Some(format!("{pct}%"))
+    } else {
+        progress.map(|p| {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let pct = (p.clamp(0.0, 1.0) * 100.0).round() as u64;
+            format!("{pct}%")
+        })
+    };
+    (size_text, pct_text)
+}
 
 impl AeraApp {
     pub(crate) fn render_settings_header_extra(
@@ -749,11 +788,377 @@ impl AeraApp {
                 .child(self.render_yaml_actions(scope_id, cx))
                 .into_any_element(),
 
+            SettingId::AppUpdates => card
+                .child(header)
+                .child(self.render_app_updates_control(scope_id, cx))
+                .into_any_element(),
+
             SettingId::KeyboardShortcuts => card
                 .child(header)
                 .child(self.render_shortcuts_list(query))
                 .into_any_element(),
         }
+    }
+
+    fn render_app_updates_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        let version_badge = format!("v{CURRENT_VERSION} ({arch})");
+
+        let (status_icon, status_color, status_text): (Icon, Rgba, SharedString) =
+            match &self.update_state {
+                UpdateState::Idle => (
+                    Icon::Info,
+                    theme.gutter_foreground,
+                    "Not checked yet".into(),
+                ),
+                UpdateState::Checking => (
+                    Icon::Refresh,
+                    theme.accent,
+                    "Checking GitHub Releases...".into(),
+                ),
+                UpdateState::UpToDate => (
+                    Icon::Check,
+                    theme.diff_added_gutter,
+                    "You are on the latest version".into(),
+                ),
+                UpdateState::Available(update) => (
+                    Icon::Tag,
+                    theme.accent,
+                    format!("Version v{} is available", update.version).into(),
+                ),
+                UpdateState::Installing { update, stage, .. } => (
+                    Icon::Refresh,
+                    theme.accent,
+                    format!("v{}: {stage}", update.version).into(),
+                ),
+                UpdateState::ReadyToRestart { update, target_app } => (
+                    Icon::Check,
+                    theme.diff_added_gutter,
+                    format!(
+                        "Installed v{} to {} — restart to apply",
+                        update.version,
+                        target_app.display()
+                    )
+                    .into(),
+                ),
+                UpdateState::Failed { message, .. } => {
+                    (Icon::Info, theme.diff_deleted_gutter, message.clone())
+                }
+            };
+
+        let is_checking = matches!(self.update_state, UpdateState::Checking);
+        let install_progress = match &self.update_state {
+            UpdateState::Installing {
+                progress,
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => Some((*progress, *downloaded_bytes, *total_bytes)),
+            _ => None,
+        };
+        let is_installing = install_progress.is_some();
+        let is_ready = matches!(self.update_state, UpdateState::ReadyToRestart { .. });
+        let is_failed = matches!(self.update_state, UpdateState::Failed { .. });
+        let available_update = self.current_available_update();
+        let install_version = available_update.as_ref().and_then(|u| {
+            (u.dmg_asset.is_some() && u.checksums_asset.is_some()).then(|| u.version.clone())
+        });
+        let missing_installer = available_update.is_some() && install_version.is_none();
+        let release_url = match &self.update_state {
+            UpdateState::Available(u)
+            | UpdateState::Installing { update: u, .. }
+            | UpdateState::ReadyToRestart { update: u, .. }
+            | UpdateState::Failed {
+                update: Some(u), ..
+            } => Some(u.url.clone()),
+            _ => None,
+        };
+
+        let mut actions = div().w_full().flex().flex_wrap().items_center().gap_1p5();
+
+        if !is_installing && !is_ready {
+            let check_label = if is_checking {
+                "Checking..."
+            } else {
+                "Check for Updates"
+            };
+            actions = actions.child(
+                div()
+                    .id(("settings-updates-check", scope_id))
+                    .debug_selector(|| "settings-updates-check".to_string())
+                    .h(px(26.0))
+                    .px_2p5()
+                    .rounded(px(6.0))
+                    .bg(theme.button_bg())
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .when(!is_checking, |el| {
+                        el.cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(theme.button_hover_bg()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.check_for_updates_manually(cx);
+                            }))
+                    })
+                    .child(render_icon(
+                        Icon::Refresh,
+                        12.0,
+                        if is_checking {
+                            theme.gutter_foreground
+                        } else {
+                            theme.foreground
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_checking {
+                                theme.gutter_foreground
+                            } else {
+                                theme.foreground
+                            })
+                            .child(check_label),
+                    ),
+            );
+        }
+
+        if let Some(version) = install_version {
+            let label = if is_failed {
+                format!("Retry Install v{version}")
+            } else {
+                format!("Install v{version}")
+            };
+            actions = actions.child(
+                div()
+                    .id(("settings-updates-install", scope_id))
+                    .debug_selector(|| "settings-updates-install".to_string())
+                    .h(px(26.0))
+                    .px_2p5()
+                    .rounded(px(6.0))
+                    .bg(theme.accent.alpha(0.18))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(theme.accent.alpha(0.28)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.install_available_update(cx);
+                    }))
+                    .child(render_icon(Icon::Tag, 11.5, theme.accent))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent)
+                            .child(label),
+                    ),
+            );
+        } else if is_installing {
+            actions = actions.child(
+                div()
+                    .h(px(26.0))
+                    .px_2p5()
+                    .rounded(px(6.0))
+                    .bg(theme.accent.alpha(0.14))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(render_icon(Icon::Refresh, 11.5, theme.accent))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.accent)
+                            .child("Installing..."),
+                    ),
+            );
+        } else if is_ready {
+            actions = actions.child(
+                div()
+                    .id(("settings-updates-restart", scope_id))
+                    .debug_selector(|| "settings-updates-restart".to_string())
+                    .h(px(26.0))
+                    .px_2p5()
+                    .rounded(px(6.0))
+                    .bg(theme.diff_added_gutter.alpha(0.18))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(theme.diff_added_gutter.alpha(0.28)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.restart_to_apply_update(cx);
+                    }))
+                    .child(render_icon(Icon::Refresh, 11.5, theme.diff_added_gutter))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.diff_added_gutter)
+                            .child("Restart Now"),
+                    ),
+            );
+        }
+
+        if let Some(url) = release_url {
+            actions = actions.child(
+                div()
+                    .id(("settings-updates-release-notes", scope_id))
+                    .debug_selector(|| "settings-updates-release-notes".to_string())
+                    .h(px(26.0))
+                    .px_2p5()
+                    .rounded(px(6.0))
+                    .bg(theme.button_bg())
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(theme.button_hover_bg()))
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(url.as_ref());
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Release Notes"),
+                    ),
+            );
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(6.0))
+                    .bg(theme.panel_bg())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.gutter_foreground)
+                                    .child("Current Version"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.button_bg())
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(version_badge),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap_1p5()
+                            .child(div().pt(px(2.0)).child(render_icon(status_icon, 11.5, status_color)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.0))
+                                    .line_height(px(15.0))
+                                    .text_color(status_color)
+                                    .child(status_text),
+                            ),
+                    )
+                    .when_some(
+                        install_progress,
+                        |col, (progress, downloaded_bytes, total_bytes)| {
+                            let (size_text, pct_text) =
+                                format_download_metrics(progress, downloaded_bytes, total_bytes);
+                            let fill_frac = progress.map_or(0.06, |p| p.clamp(0.02, 1.0));
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .pt(px(2.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.gutter_foreground)
+                                                    .child(size_text),
+                                            )
+                                            .when_some(pct_text, |row, pct| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.accent)
+                                                        .child(pct),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("settings-updates-progress", scope_id))
+                                            .debug_selector(|| "settings-updates-progress".to_string())
+                                            .w_full()
+                                            .h(px(5.0))
+                                            .rounded_full()
+                                            .overflow_hidden()
+                                            .bg(theme.button_bg())
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui::relative(fill_frac))
+                                                    .rounded_full()
+                                                    .bg(theme.accent),
+                                            ),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(missing_installer, |col| {
+                        col.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.gutter_foreground)
+                                .child("No matching DMG or SHA256SUMS.txt asset in this release; open Release Notes to download manually."),
+                        )
+                    }),
+            )
+            .child(actions)
     }
 
     fn render_yaml_actions(&self, scope_id: usize, cx: &mut Context<Self>) -> impl IntoElement {

@@ -9,17 +9,19 @@ pub enum SettingCategory {
     History,
     Agent,
     Workspace,
+    Updates,
     Shortcuts,
 }
 
 impl SettingCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Editor,
         Self::Terminal,
         Self::History,
         Self::Agent,
         Self::Workspace,
+        Self::Updates,
         Self::Shortcuts,
     ];
 
@@ -31,6 +33,7 @@ impl SettingCategory {
             Self::History => "History",
             Self::Agent => "Agent Chat",
             Self::Workspace => "Workspace",
+            Self::Updates => "Updates",
             Self::Shortcuts => "Keyboard Shortcuts",
         }
     }
@@ -53,6 +56,7 @@ pub enum SettingId {
     RestoreLastProject,
     RememberWindowBounds,
     YamlConfig,
+    AppUpdates,
     KeyboardShortcuts,
 }
 
@@ -245,6 +249,16 @@ pub const SETTINGS_CATALOG: &[SettingDescriptor] = &[
         description: "Export current settings to a YAML file or import preferences from YAML",
         keywords: &[
             "yaml", "yml", "export", "import", "backup", "restore", "config", "file",
+        ],
+    },
+    SettingDescriptor {
+        id: SettingId::AppUpdates,
+        category: SettingCategory::Updates,
+        title: "Application Updates",
+        description: "Check GitHub Releases for newer builds and install verified macOS updates",
+        keywords: &[
+            "update", "updates", "upgrade", "version", "release", "check", "install", "download",
+            "github", "restart",
         ],
     },
     SettingDescriptor {

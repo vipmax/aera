@@ -1943,6 +1943,155 @@ fn editor_empty_state_renders_when_empty_and_clears_when_file_opens(cx: &mut gpu
 }
 
 #[gpui::test]
+fn updates_ui_badge_and_settings_card_reflect_update_states(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, init};
+    use crate::update::{AvailableUpdate, ReleaseAsset, UpdateState};
+    use gpui::Modifiers;
+    use std::path::PathBuf;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-updates-ui-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let (app, cx) = cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    cx.run_until_parked();
+
+    let sample_update = AvailableUpdate {
+        version: "9.9.9".into(),
+        url: "https://github.com/vipmax/aera/releases/tag/v9.9.9".into(),
+        dmg_asset: Some(ReleaseAsset {
+            name: "Aera-9.9.9-macos-arm64.dmg".into(),
+            api_url: "https://api.github.com/repos/vipmax/aera/releases/assets/1".into(),
+            browser_url:
+                "https://github.com/vipmax/aera/releases/download/v9.9.9/Aera-9.9.9-macos-arm64.dmg"
+                    .into(),
+            size: Some(10_485_760),
+        }),
+        checksums_asset: Some(ReleaseAsset {
+            name: "SHA256SUMS.txt".into(),
+            api_url: "https://api.github.com/repos/vipmax/aera/releases/assets/2".into(),
+            browser_url: "https://github.com/vipmax/aera/releases/download/v9.9.9/SHA256SUMS.txt"
+                .into(),
+            size: Some(96),
+        }),
+    };
+
+    app.update(cx, |app, cx| {
+        app.set_repo_root(Some(dir.clone()));
+        app.branch_popover.metadata.current_branch = "main".to_string();
+        app.update_state = UpdateState::Available(sample_update.clone());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+    });
+
+    let branch_bounds = cx
+        .debug_bounds("toolbar-branch-picker")
+        .expect("toolbar branch picker bounds");
+    let badge_bounds = cx
+        .debug_bounds("toolbar-update-open")
+        .expect("toolbar update badge bounds");
+    assert!(badge_bounds.origin.x > branch_bounds.right());
+    assert!(
+        badge_bounds.origin.x < branch_bounds.right() + gpui::px(32.0),
+        "expected update badge right after branch picker ({branch_bounds:?}), got {badge_bounds:?}"
+    );
+    let dismiss_bounds = cx
+        .debug_bounds("toolbar-update-dismiss")
+        .expect("toolbar dismiss bounds");
+
+    // Dismissing the toolbar pill hides it while keeping the update available in Settings.
+    cx.simulate_click(dismiss_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("toolbar-update-open").is_none());
+    app.read_with(cx, |app, _| {
+        assert!(app.update_badge_dismissed);
+        assert!(app.current_available_update().is_some());
+    });
+
+    // Opening Settings for updates filters straight to Application Updates with install controls.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_settings_for_updates(Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    app.read_with(cx, |app, cx| {
+        assert!(app.settings_ui.popup_open);
+        assert!(app.settings_ui.search_open);
+        assert_eq!(app.settings_ui.search_input.read(cx).value(), "update");
+    });
+    assert!(cx.debug_bounds("settings-updates-check").is_some());
+    assert!(cx.debug_bounds("settings-updates-install").is_some());
+    assert!(cx.debug_bounds("settings-updates-release-notes").is_some());
+
+    // Installing renders live progress in both the toolbar badge and the Settings card.
+    app.update(cx, |app, cx| {
+        app.update_state = UpdateState::Installing {
+            update: sample_update.clone(),
+            stage: "Downloading v9.9.9...".into(),
+            progress: Some(0.45),
+            downloaded_bytes: 4_718_592,
+            total_bytes: Some(10_485_760),
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("toolbar-update-installing").is_some());
+    assert!(cx.debug_bounds("settings-updates-progress").is_some());
+
+    // ReadyToRestart surfaces Restart Now in both toolbar and Settings.
+    app.update(cx, |app, cx| {
+        app.update_state = UpdateState::ReadyToRestart {
+            update: sample_update.clone(),
+            target_app: PathBuf::from("/Applications/Aera.app"),
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("toolbar-update-restart").is_some());
+    assert!(cx.debug_bounds("settings-updates-restart").is_some());
+
+    // Failed state preserves retry install + check controls.
+    app.update(cx, |app, cx| {
+        app.update_state = UpdateState::Failed {
+            message: "network timeout".into(),
+            update: Some(sample_update),
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("settings-updates-check").is_some());
+    assert!(cx.debug_bounds("settings-updates-install").is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn apply_repo_snapshot_preserves_collapsed_files_scroll_and_selection(
     cx: &mut gpui::TestAppContext,
 ) {

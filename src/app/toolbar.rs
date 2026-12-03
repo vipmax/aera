@@ -1,5 +1,18 @@
 use super::*;
 
+fn format_install_progress_pct(
+    progress: Option<f32>,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+) -> Option<u64> {
+    if let Some(total) = total_bytes.filter(|&t| t > 0) {
+        return Some((downloaded_bytes.saturating_mul(100) / total).min(100));
+    }
+    let frac = progress?.clamp(0.0, 1.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some((frac * 100.0).round() as u64)
+}
+
 impl AeraApp {
     pub(super) fn toggle_panel(&mut self, id: PanelId, cx: &mut Context<Self>) {
         self.workspace.toggle(id);
@@ -178,6 +191,7 @@ impl AeraApp {
                         group.child(
                             div()
                                 .id("toolbar-branch-picker")
+                                .debug_selector(|| "toolbar-branch-picker".to_string())
                                 .h(px(26.0))
                                 .px(px(6.0))
                                 .rounded(px(7.0))
@@ -218,74 +232,168 @@ impl AeraApp {
                         )
                     }),
             )
-            .when_some(self.available_update.as_ref(), |bar, update| {
-                bar.child(self.render_update_badge(update, cx))
-            })
+            .when_some(self.render_update_badge(cx), gpui::ParentElement::child)
     }
 
-    fn render_update_badge(
-        &self,
-        update: &crate::update::AvailableUpdate,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_update_badge(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let theme = self.theme;
-        let url = update.url.clone();
-        let label = format!("Update v{}", update.version);
-
-        div()
-            .ml_auto()
-            .flex()
-            .items_center()
-            .h(px(22.0))
-            .rounded(px(6.0))
-            .bg(theme.accent.alpha(0.14))
-            .border_1()
-            .border_color(theme.accent.alpha(0.32))
-            .overflow_hidden()
-            .child(
-                div()
-                    .id("toolbar-update-open")
-                    .h_full()
-                    .px(px(7.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.bg(theme.accent.alpha(0.22)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.open_url(url.as_ref());
-                    })
-                    .child(crate::icons::render_icon(Icon::Tag, 11.5, theme.accent))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.accent)
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            )
-            .child(
-                div()
-                    .id("toolbar-update-dismiss")
-                    .w(px(18.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.bg(theme.accent.alpha(0.22)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dismiss_available_update(cx);
-                    }))
-                    .child(crate::icons::render_icon(
-                        Icon::Close,
-                        10.0,
-                        theme.accent.alpha(0.8),
-                    )),
-            )
+        match &self.update_state {
+            crate::update::UpdateState::Available(update) if !self.update_badge_dismissed => {
+                let label = format!("Update v{}", update.version);
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("toolbar-update-open")
+                                .debug_selector(|| "toolbar-update-open".to_string())
+                                .h(px(26.0))
+                                .px(px(6.0))
+                                .rounded(px(7.0))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(|s| s.bg(theme.button_hover_bg()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings_for_updates(Some(window), cx);
+                                }))
+                                .child(crate::icons::render_icon(Icon::Tag, 11.5, theme.accent))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.accent)
+                                        .whitespace_nowrap()
+                                        .child(label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("toolbar-update-dismiss")
+                                .debug_selector(|| "toolbar-update-dismiss".to_string())
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(|s| s.bg(theme.button_hover_bg()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_available_update(cx);
+                                }))
+                                .child(crate::icons::render_icon(
+                                    Icon::Close,
+                                    10.0,
+                                    theme.accent.alpha(0.8),
+                                )),
+                        )
+                        .into_any_element(),
+                )
+            }
+            crate::update::UpdateState::Installing {
+                update,
+                progress,
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                let label =
+                    match format_install_progress_pct(*progress, *downloaded_bytes, *total_bytes) {
+                        Some(pct) => format!("Updating v{} ({pct}%)", update.version),
+                        None => format!("Updating v{}…", update.version),
+                    };
+                Some(
+                    div()
+                        .id("toolbar-update-installing")
+                        .debug_selector(|| "toolbar-update-installing".to_string())
+                        .relative()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .gap_1p5()
+                        .rounded(px(7.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.bg(theme.button_hover_bg()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_settings_for_updates(Some(window), cx);
+                        }))
+                        .child(crate::icons::render_icon(Icon::Refresh, 11.5, theme.accent))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.accent)
+                                .whitespace_nowrap()
+                                .child(label),
+                        )
+                        .when_some(*progress, |pill, frac| {
+                            let fill = frac.clamp(0.03, 1.0);
+                            pill.child(
+                                div()
+                                    .absolute()
+                                    .left(px(4.0))
+                                    .right(px(4.0))
+                                    .bottom(px(1.0))
+                                    .h(px(2.0))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(theme.button_bg())
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(fill))
+                                            .rounded_full()
+                                            .bg(theme.accent),
+                                    ),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            }
+            crate::update::UpdateState::ReadyToRestart { update, .. } => {
+                let label = format!("Restart to v{}", update.version);
+                let ok_color = theme.diff_added_gutter;
+                Some(
+                    div()
+                        .id("toolbar-update-restart")
+                        .debug_selector(|| "toolbar-update-restart".to_string())
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .gap_1p5()
+                        .rounded(px(7.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.bg(theme.button_hover_bg()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.restart_to_apply_update(cx);
+                        }))
+                        .child(crate::icons::render_icon(Icon::Refresh, 11.5, ok_color))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(ok_color)
+                                .whitespace_nowrap()
+                                .child(label),
+                        )
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn render_divider(

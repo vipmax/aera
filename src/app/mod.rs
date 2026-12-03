@@ -360,7 +360,9 @@ pub struct AeraApp {
     window_bounds_task: Option<gpui::Task<()>>,
     #[expect(dead_code, reason = "kept alive to hold app quit flush subscription")]
     quit_sub: gpui::Subscription,
-    available_update: Option<crate::update::AvailableUpdate>,
+    pub(crate) update_state: crate::update::UpdateState,
+    pub(crate) update_badge_dismissed: bool,
+    pub(crate) update_generation: u64,
 }
 
 mod branch_popover;
@@ -375,6 +377,7 @@ mod settings_panel;
 #[cfg(test)]
 mod tests;
 mod toolbar;
+mod updates;
 
 impl AeraApp {
     pub fn new(
@@ -827,13 +830,15 @@ impl AeraApp {
                     }
                 })
             }),
-            available_update: None,
+            update_state: crate::update::UpdateState::Idle,
+            update_badge_dismissed: false,
+            update_generation: 0,
         };
         if app.repo_root.is_some() {
             app.load_history_commits(true, cx);
         }
         app.sync_panel_entities(cx);
-        Self::spawn_update_check(cx);
+        app.spawn_startup_update_check(cx);
         app
     }
 
@@ -986,7 +991,9 @@ impl AeraApp {
             window_bounds_sub: cx.observe_window_bounds(window, |_, _, _| {}),
             window_bounds_task: None,
             quit_sub: cx.on_app_quit(|_, _| async {}),
-            available_update: None,
+            update_state: crate::update::UpdateState::Idle,
+            update_badge_dismissed: false,
+            update_generation: 0,
         };
         let mut app = app;
         app.sync_panel_entities(cx);
@@ -996,27 +1003,6 @@ impl AeraApp {
     pub(crate) fn set_repo_root(&mut self, root: Option<PathBuf>) {
         self.canonical_repo_root = root.as_deref().and_then(|p| std::fs::canonicalize(p).ok());
         self.repo_root = root;
-    }
-
-    fn spawn_update_check(cx: &mut Context<Self>) {
-        let http_client = cx.http_client();
-        cx.spawn(async move |this, cx| {
-            let update =
-                crate::update::check_for_update(http_client, crate::update::CURRENT_VERSION).await;
-            if let Some(update) = update {
-                let _ = this.update(cx, |app, cx| {
-                    app.available_update = Some(update);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    pub(crate) fn dismiss_available_update(&mut self, cx: &mut Context<Self>) {
-        if self.available_update.take().is_some() {
-            cx.notify();
-        }
     }
 
     pub(crate) fn save_settings(&self) {

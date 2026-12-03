@@ -343,6 +343,19 @@ fn chat_theme_from_builds_valid_themes_for_all_palettes() {
 }
 
 #[test]
+fn search_finds_app_updates_setting() {
+    for query in [
+        "update", "updates", "install", "upgrade", "check", "restart",
+    ] {
+        let matches = filter_settings(query);
+        assert!(
+            matches.iter().any(|s| s.id == SettingId::AppUpdates),
+            "expected query `{query}` to match SettingId::AppUpdates"
+        );
+    }
+}
+
+#[test]
 fn markdown_preview_theme_from_builds_valid_themes_for_all_palettes() {
     for theme in Theme::ALL {
         let md = markdown_preview_theme_from(theme, DEFAULT_FONT_SIZE);
