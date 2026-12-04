@@ -660,7 +660,11 @@ impl ChatView {
         let (base_w, base_h) = fit_inline_image_size(w, h);
         let avail_w = self.inline_image_avail_width();
         let (min_z, max_z) = compute_inline_zoom_bounds(base_w, base_h, w, h, avail_w);
-        let zoom = self.inline_image_zoom(item_id).clamp(min_z, max_z);
+        let zoom = img_blk
+            .zoom
+            .and_then(crate::inline_image::persisted_inline_zoom)
+            .unwrap_or(1.0)
+            .clamp(min_z, max_z);
         let (disp_w, disp_h) = scaled_inline_image_size(w, h, zoom, avail_w);
         let can_zoom_out = zoom > min_z + 0.01;
         let can_zoom_in = zoom < max_z - 0.01;

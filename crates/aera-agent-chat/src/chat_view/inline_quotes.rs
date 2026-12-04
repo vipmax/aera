@@ -61,9 +61,10 @@ impl ChatView {
                 return;
             }
             let content_changed = content_rev != last_content_rev;
+            let zoom_changed = zoom_rev != last_zoom_rev;
             last_content_rev = content_rev;
             let snap = QuoteInputSnapshot::read(&ent, cx);
-            let synced = content_changed
+            let synced = (content_changed || zoom_changed)
                 && peer.update(cx, |p, cx| p.sync_from_peer(&snap.val, &snap.imgs, cx));
             let mut size_changed = snap.zoom_rev != last_zoom_rev;
             last_zoom_rev = snap.zoom_rev;

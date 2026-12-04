@@ -1175,6 +1175,7 @@ mod tests {
                             mime_type: "image/png".to_string(),
                             hash: None,
                         }),
+                        zoom: None,
                     },
                 )
                 .with_turn_bounds(false, true),

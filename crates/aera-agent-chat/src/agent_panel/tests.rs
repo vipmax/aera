@@ -1014,6 +1014,7 @@ fn inline_image_clone_shares_arc_bytes_and_has_sendable_content_matches_parts(
             gpui::ImageFormat::Png,
             vec![1u8, 2, 3, 4],
         )),
+        zoom: 1.0,
     };
     let cloned = img.clone();
     assert!(Arc::ptr_eq(&img.bytes, &cloned.bytes));

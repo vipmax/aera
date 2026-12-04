@@ -2229,3 +2229,167 @@ fn test_avatar_popover_constant_size_and_escape_handling(cx: &mut TestAppContext
         assert!(v.input_state.read(cx).focus_handle(cx).is_focused(window));
     });
 }
+
+#[gpui::test]
+fn test_prompt_input_zoom_persists_across_submit_and_queue(cx: &mut TestAppContext) {
+    use std::io::Cursor;
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
+        v
+    });
+
+    let img = image::RgbaImage::from_pixel(400, 300, image::Rgba([90, 180, 120, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+
+    // 1. Insert two images in composer with distinct zooms (1.5x and 0.65x), then submit ->
+    //    both chat images preserve their individual zooms and rendered widths.
+    let (composer_bounds, zoom_1, zoom_2) = cx.update(|window, cx| {
+        let (z1, z2) = view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+                let id1 = input.images()[0].id;
+                let id2 = input.images()[1].id;
+                input.zoom_image_by(id1, 1.5, 0.0, cx);
+                input.zoom_image_by(id2, 0.65, 0.0, cx);
+                (input.image_zoom(id1), input.image_zoom(id2))
+            })
+        });
+        crate::inline_image::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let bounds = crate::inline_image::take_recorded_image_bounds();
+        assert_eq!(bounds.len(), 2, "expected 2 composer image bounds");
+        (bounds, z1, z2)
+    });
+    assert!((zoom_1 - 1.5).abs() < 0.01);
+    assert!((zoom_2 - 0.65).abs() < 0.01);
+    assert!(
+        composer_bounds[0].size.width > px(550.),
+        "first composer image should render zoomed (~600px): {:?}",
+        composer_bounds[0].size
+    );
+    assert!(
+        composer_bounds[1].size.width < px(280.),
+        "second composer image should render zoomed out (~260px): {:?}",
+        composer_bounds[1].size
+    );
+
+    let (chat_img_ids, chat_img_bounds) = cx.update(|window, cx| {
+        let ids: Vec<u64> = view.update(cx, |v, cx| {
+            v.submit_input(cx);
+            v.model
+                .items
+                .iter()
+                .filter(|b| b.kind() == crate::model::BlockKind::Image)
+                .map(|b| b.id)
+                .collect()
+        });
+        assert_eq!(ids.len(), 2, "expected 2 submitted chat image blocks");
+        crate::inline_image::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let bounds = crate::inline_image::take_recorded_image_bounds();
+        assert_eq!(bounds.len(), 2, "expected 2 submitted chat image bounds");
+        (ids, bounds)
+    });
+    view.read_with(cx, |v, _| {
+        assert!(
+            (v.inline_image_zoom(chat_img_ids[0]) - zoom_1).abs() < 0.01,
+            "first chat image zoom must match ({zoom_1}), got {}",
+            v.inline_image_zoom(chat_img_ids[0])
+        );
+        assert!(
+            (v.inline_image_zoom(chat_img_ids[1]) - zoom_2).abs() < 0.01,
+            "second chat image zoom must match ({zoom_2}), got {}",
+            v.inline_image_zoom(chat_img_ids[1])
+        );
+    });
+    assert!(
+        (f32::from(chat_img_bounds[0].size.width) - f32::from(composer_bounds[0].size.width)).abs()
+            <= 1.0,
+        "first chat image width must match composer: composer={:?}, chat={:?}",
+        composer_bounds[0].size,
+        chat_img_bounds[0].size
+    );
+    assert!(
+        (f32::from(chat_img_bounds[1].size.width) - f32::from(composer_bounds[1].size.width)).abs()
+            <= 1.0,
+        "second chat image width must match composer: composer={:?}, chat={:?}",
+        composer_bounds[1].size,
+        chat_img_bounds[1].size
+    );
+
+    // 2. While streaming, zoom another image in composer -> enqueue -> queued card & dispatched message keep zoom.
+    let queued_zoom = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let z = v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+                let img_id = input.images()[0].id;
+                input.zoom_image_by(img_id, 1.35, 0.0, cx);
+                input.image_zoom(img_id)
+            });
+            v.submit_input(cx);
+            z
+        })
+    });
+    assert!((queued_zoom - 1.35).abs() < 0.01);
+
+    let dispatched_img_id = cx.update(|window, cx| {
+        let queued_prompt_zoom = view.read_with(cx, |v, cx| {
+            assert_eq!(v.queue.queued_prompts.len(), 1);
+            let q_inp = v.queue.queued_prompts[0].input.read(cx);
+            let q_id = q_inp.images()[0].id;
+            q_inp.image_zoom(q_id)
+        });
+        assert!(
+            (queued_prompt_zoom - queued_zoom).abs() < 0.01,
+            "queued prompt image must keep zoom"
+        );
+
+        let img_id = view.update(cx, |v, cx| {
+            let ops = v.model.finish_acp_turn("end_turn");
+            v.apply_ops(ops);
+            assert!(v.dispatch_next_queued_if_ready(cx));
+            v.model
+                .items
+                .iter()
+                .rev()
+                .find(|b| b.kind() == crate::model::BlockKind::Image)
+                .expect("dispatched queued chat image block")
+                .id
+        });
+        window.draw(cx).clear(cx);
+        img_id
+    });
+    view.read_with(cx, |v, _| {
+        assert!(
+            (v.inline_image_zoom(dispatched_img_id) - queued_zoom).abs() < 0.01,
+            "dispatched queued chat image must preserve zoom ({queued_zoom}), got {}",
+            v.inline_image_zoom(dispatched_img_id)
+        );
+    });
+}

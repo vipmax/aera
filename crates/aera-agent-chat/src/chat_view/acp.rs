@@ -372,7 +372,6 @@ impl ChatView {
                         self.render_cache.mermaid_states.borrow_mut().clear();
                         self.render_cache.pending_mermaid_retain.set(false);
                         self.render_cache.pressed_tool_row.set(None);
-                        self.overlays.inline_image_zooms.clear();
                         self.overlays.zoom_pill.clear();
                         let _ = self.model.clear_for_replay();
                         for notif in std::mem::take(&mut self.acp.replay_buffer) {

@@ -37,7 +37,7 @@ use crate::inline_image::{
     build_inline_image_container, canonical_mime_for_format, compute_inline_zoom_bounds,
     fit_inline_image_size, image_spec_from_path, inline_zoom_factor_from_pinch,
     inline_zoom_factor_from_scroll, normalize_inline_image, render_inline_image_zoom_pill,
-    step_inline_zoom,
+    sanitized_inline_zoom, step_inline_zoom,
 };
 use crate::theme::ChatTheme;
 
@@ -73,8 +73,6 @@ pub struct PromptInput {
     images: Vec<InlineImage>,
     pub(super) segment_layouts: Vec<TextSegmentLayout>,
     segment_caches: Vec<TextSegmentLayoutCache>,
-    /// Linear `(image_id, zoom)` pairs: zero heap alloc and zero `SipHash` RNG init when empty.
-    image_zooms: Vec<(u64, f32)>,
     zoom_pill: ZoomPillTimer,
     blink_task: Option<Task<()>>,
     next_image_id: u64,
@@ -117,7 +115,6 @@ impl PromptInput {
             images: Vec::new(),
             segment_layouts: Vec::new(),
             segment_caches: Vec::new(),
-            image_zooms: Vec::new(),
             zoom_pill: ZoomPillTimer::default(),
             blink_task: None,
             next_image_id: 1,
@@ -189,10 +186,10 @@ impl PromptInput {
 
     #[inline]
     pub fn image_zoom(&self, image_id: u64) -> f32 {
-        self.image_zooms
+        self.images
             .iter()
-            .find(|(id, _)| *id == image_id)
-            .map_or(1.0, |(_, zoom)| *zoom)
+            .find(|img| img.id == image_id)
+            .map_or(1.0, |img| sanitized_inline_zoom(img.zoom))
     }
 
     pub fn image_zoom_pill_visible(&self, image_id: u64) -> bool {
@@ -217,32 +214,6 @@ impl PromptInput {
         (self.content_width > 1.0).then(|| self.content_width.max(120.0))
     }
 
-    #[inline]
-    fn remove_zoom_entry(&mut self, image_id: u64) -> bool {
-        if let Some(ix) = self.image_zooms.iter().position(|(id, _)| *id == image_id) {
-            self.image_zooms.swap_remove(ix);
-            true
-        } else {
-            false
-        }
-    }
-
-    #[inline]
-    fn set_zoom_entry(&mut self, image_id: u64, zoom: f32) {
-        if let Some((_, slot)) = self.image_zooms.iter_mut().find(|(id, _)| *id == image_id) {
-            *slot = zoom;
-        } else {
-            self.image_zooms.push((image_id, zoom));
-        }
-    }
-
-    fn prune_image_zooms(&mut self) {
-        if !self.image_zooms.is_empty() {
-            self.image_zooms
-                .retain(|(id, _)| self.images.iter().any(|img| img.id == *id));
-        }
-    }
-
     pub fn zoom_image_by(
         &mut self,
         image_id: u64,
@@ -250,30 +221,30 @@ impl PromptInput {
         snap_threshold: f32,
         cx: &mut Context<Self>,
     ) {
-        let Some(img) = self.images.iter().find(|img| img.id == image_id) else {
+        let Some(ix) = self.images.iter().position(|img| img.id == image_id) else {
             return;
         };
-        let (base_w, base_h) = fit_inline_image_size(img.width, img.height);
+        let (nat_w, nat_h) = (
+            u32::from(self.images[ix].width),
+            u32::from(self.images[ix].height),
+        );
+        let (base_w, base_h) = fit_inline_image_size(nat_w, nat_h);
         let avail_w = self.avail_image_width();
-        let cur = self.image_zoom(image_id);
+        let cur = sanitized_inline_zoom(self.images[ix].zoom);
         let next = step_inline_zoom(
             cur,
             factor,
             base_w,
             base_h,
-            img.width,
-            img.height,
+            nat_w,
+            nat_h,
             avail_w,
             snap_threshold,
         );
         if (next - cur).abs() < 0.001 {
             return;
         }
-        if (next - 1.0).abs() < 0.005 {
-            self.remove_zoom_entry(image_id);
-        } else {
-            self.set_zoom_entry(image_id, next);
-        }
+        self.images[ix].zoom = sanitized_inline_zoom(next);
         self.zoom_revision = self.zoom_revision.wrapping_add(1);
         self.layout_revision = self.layout_revision.wrapping_add(1);
         self.zoom_pill.flash(image_id, cx, |i| &mut i.zoom_pill);
@@ -281,7 +252,14 @@ impl PromptInput {
     }
 
     pub fn reset_image_zoom(&mut self, image_id: u64, cx: &mut Context<Self>) {
-        let removed_zoom = self.remove_zoom_entry(image_id);
+        let mut removed_zoom = false;
+        if let Some(img) = self.images.iter_mut().find(|img| img.id == image_id) {
+            let cur = sanitized_inline_zoom(img.zoom);
+            if (cur - 1.0).abs() >= 0.005 || !img.zoom.is_finite() {
+                img.zoom = 1.0;
+                removed_zoom = true;
+            }
+        }
         let removed_timer = self.zoom_pill.clear_for(image_id);
         if removed_zoom || removed_timer {
             if removed_zoom {
@@ -307,7 +285,6 @@ impl PromptInput {
             for removed in self.images.drain(img_start..end) {
                 self.zoom_pill.clear_for(removed.id);
             }
-            self.prune_image_zooms();
         }
     }
 
@@ -328,29 +305,48 @@ impl PromptInput {
         let same_text = self.core.content.as_ref() == value;
         let same_images = self.images.len() == images.len()
             && self.images.iter().zip(images.iter()).all(|(a, b)| {
-                a.id == b.id && (Arc::ptr_eq(&a.bytes, &b.bytes) || a.bytes == b.bytes)
+                a.id == b.id
+                    && (sanitized_inline_zoom(a.zoom) - sanitized_inline_zoom(b.zoom)).abs() < 0.001
+                    && (Arc::ptr_eq(&a.bytes, &b.bytes) || a.bytes == b.bytes)
             });
         if same_text && same_images {
             return false;
         }
-        let next: SharedString = if value.is_empty() {
-            SharedString::default()
-        } else {
-            value.to_string().into()
-        };
-        let len = next.len();
-        self.core.content = next;
-        self.core.bump_content_revision();
-        self.images = images.to_vec();
+        if !same_text {
+            let next: SharedString = if value.is_empty() {
+                SharedString::default()
+            } else {
+                value.to_string().into()
+            };
+            let len = next.len();
+            self.core.content = next;
+            self.core.bump_content_revision();
+            self.core.selected_range = len..len;
+            self.core.selection_reversed = false;
+            self.core.selection_mode = TextSelectionMode::Char;
+            self.core.marked_range = None;
+            self.core.reset_cursor_blink();
+        }
+        let zooms_changed = self.images.len() != images.len()
+            || self.images.iter().zip(images.iter()).any(|(a, b)| {
+                a.id != b.id
+                    || (sanitized_inline_zoom(a.zoom) - sanitized_inline_zoom(b.zoom)).abs()
+                        >= 0.001
+            });
+        self.images = images
+            .iter()
+            .cloned()
+            .map(|mut img| {
+                img.zoom = sanitized_inline_zoom(img.zoom);
+                img
+            })
+            .collect();
+        if zooms_changed {
+            self.zoom_revision = self.zoom_revision.wrapping_add(1);
+        }
         self.zoom_pill.clear();
-        self.prune_image_zooms();
         self.context_menu = None;
-        self.core.selected_range = len..len;
-        self.core.selection_reversed = false;
-        self.core.selection_mode = TextSelectionMode::Char;
-        self.core.marked_range = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
-        self.core.reset_cursor_blink();
         cx.notify();
         true
     }
@@ -394,7 +390,6 @@ impl PromptInput {
 
     pub fn set_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.images.clear();
-        self.image_zooms.clear();
         self.zoom_pill.clear();
         self.context_menu = None;
         self.core.reset_value(value);
@@ -402,8 +397,28 @@ impl PromptInput {
         cx.notify();
     }
 
+    #[inline]
+    fn push_unique_part_image(
+        images: &mut Vec<InlineImage>,
+        next_image_id: &mut u64,
+        mut img: InlineImage,
+    ) {
+        img.zoom = sanitized_inline_zoom(img.zoom);
+        if img.id == 0 || images.iter().any(|other| other.id == img.id) {
+            while images.iter().any(|other| other.id == *next_image_id) {
+                *next_image_id += 1;
+            }
+            img.id = *next_image_id;
+            *next_image_id += 1;
+        } else if img.id >= *next_image_id {
+            *next_image_id = img.id + 1;
+        }
+        images.push(img);
+    }
+
     pub fn set_parts(&mut self, parts: Vec<PromptPart>, cx: &mut Context<Self>) {
         let mut images = Vec::new();
+        let mut next_image_id = self.next_image_id;
         let next_content: SharedString = match parts.len() {
             0 => SharedString::default(),
             1 => match parts.into_iter().next() {
@@ -415,7 +430,7 @@ impl PromptInput {
                     }
                 }
                 Some(PromptPart::Image(img)) => {
-                    images.push(img);
+                    Self::push_unique_part_image(&mut images, &mut next_image_id, img);
                     SharedString::new_static("\u{FFFC}")
                 }
                 None => SharedString::default(),
@@ -442,7 +457,7 @@ impl PromptInput {
                         }
                         PromptPart::Image(img) => {
                             buf.push(INLINE_IMAGE_MARKER);
-                            images.push(img);
+                            Self::push_unique_part_image(&mut images, &mut next_image_id, img);
                         }
                     }
                 }
@@ -453,6 +468,7 @@ impl PromptInput {
                 }
             }
         };
+        self.next_image_id = next_image_id;
 
         if !self.core.content.is_empty() || !self.images.is_empty() {
             self.core.push_undo(false, self.images.clone());
@@ -462,8 +478,13 @@ impl PromptInput {
         let len = next_content.len();
         self.core.content = next_content;
         self.core.bump_content_revision();
+        let has_custom_zoom = images
+            .iter()
+            .any(|img| (sanitized_inline_zoom(img.zoom) - 1.0).abs() >= 0.005);
         self.images = images;
-        self.image_zooms.clear();
+        if has_custom_zoom {
+            self.zoom_revision = self.zoom_revision.wrapping_add(1);
+        }
         self.zoom_pill.clear();
         self.context_menu = None;
         self.core.selected_range = len..len;
@@ -607,8 +628,9 @@ impl PromptInput {
             bytes: normalized.bytes.into(),
             mime_type: normalized.mime_type,
             gpui_image,
-            width: normalized.width,
-            height: normalized.height,
+            width: u16::try_from(normalized.width).unwrap_or(u16::MAX),
+            height: u16::try_from(normalized.height).unwrap_or(u16::MAX),
+            zoom: 1.0,
         };
         self.images
             .insert(img_insert_ix.min(self.images.len()), inline_img);
@@ -640,7 +662,6 @@ impl PromptInput {
             self.core.bump_content_revision();
             if image_ix < self.images.len() {
                 let removed = self.images.remove(image_ix);
-                self.remove_zoom_entry(removed.id);
                 self.zoom_pill.clear_for(removed.id);
             }
             let rm_start = byte_offset;
@@ -945,24 +966,29 @@ impl PromptInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
+    fn restore_images_from_history(&mut self, mut images: Vec<InlineImage>) {
+        for restored in &mut images {
+            if let Some(live) = self.images.iter().find(|cur| cur.id == restored.id) {
+                restored.zoom = live.zoom;
+            }
+            restored.zoom = sanitized_inline_zoom(restored.zoom);
+        }
+        self.images = images;
+        self.zoom_pill.clear();
+        self.context_menu = None;
+        self.layout_revision = self.layout_revision.wrapping_add(1);
+    }
+
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(images) = self.core.undo(self.images.clone()) {
-            self.images = images;
-            self.zoom_pill.clear();
-            self.prune_image_zooms();
-            self.context_menu = None;
-            self.layout_revision = self.layout_revision.wrapping_add(1);
+            self.restore_images_from_history(images);
             cx.notify();
         }
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(images) = self.core.redo(self.images.clone()) {
-            self.images = images;
-            self.zoom_pill.clear();
-            self.prune_image_zooms();
-            self.context_menu = None;
-            self.layout_revision = self.layout_revision.wrapping_add(1);
+            self.restore_images_from_history(images);
             cx.notify();
         }
     }
@@ -1608,8 +1634,8 @@ impl Render for PromptInput {
                 } => {
                     if let Some(inline_img) = self.images.get(image_ix) {
                         let img_id = inline_img.id;
-                        let nat_w = inline_img.width;
-                        let nat_h = inline_img.height;
+                        let nat_w = u32::from(inline_img.width);
+                        let nat_h = u32::from(inline_img.height);
                         let (base_w, base_h) = fit_inline_image_size(nat_w, nat_h);
                         let (min_z, max_z) =
                             compute_inline_zoom_bounds(base_w, base_h, nat_w, nat_h, avail_w);

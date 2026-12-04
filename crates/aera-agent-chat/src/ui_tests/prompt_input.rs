@@ -845,8 +845,11 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
         let inp = input.read(cx);
         assert_eq!(inp.images().len(), 3);
         let last = inp.images().last().expect("resized image");
-        assert!(last.width <= INLINE_IMAGE_MAX_DIM);
-        assert_eq!((last.width, last.height), (INLINE_IMAGE_MAX_DIM, 784));
+        assert!(u32::from(last.width) <= INLINE_IMAGE_MAX_DIM);
+        assert_eq!(
+            (u32::from(last.width), u32::from(last.height)),
+            (INLINE_IMAGE_MAX_DIM, 784)
+        );
     });
 }
 

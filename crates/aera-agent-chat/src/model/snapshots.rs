@@ -68,6 +68,9 @@ impl ChatSessionModel {
             max_group = max_group.max(item.group_id);
             match &mut item.payload {
                 BlockPayload::Image(img) => {
+                    img.zoom = img
+                        .zoom
+                        .and_then(crate::inline_image::persisted_inline_zoom);
                     if img.image.is_none()
                         && let Some(ref persisted) = img.data
                     {
@@ -364,6 +367,16 @@ impl ChatSessionModel {
             if let Some(r_ix) = saved_to_replayed[s_ix] {
                 let target = &replayed[r_ix];
                 if target.has_images {
+                    let mut saved_iter = saved.images.iter();
+                    for item in &mut self.items[target.start_idx..target.end_idx] {
+                        if let Some(replayed_img) = item.as_image_mut()
+                            && let Some(saved_item) = saved_iter.next()
+                            && let Some(saved_img) = saved_item.as_image()
+                            && replayed_img.zoom.is_none()
+                        {
+                            replayed_img.zoom = saved_img.zoom;
+                        }
+                    }
                     continue;
                 }
                 let insert_idx = if saved.insert_before_text {

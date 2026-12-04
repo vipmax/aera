@@ -366,6 +366,7 @@ fn serialize_and_restore_preserves_image_blocks() {
             width: 4,
             height: 2,
             gpui_image: gpui_img,
+            zoom: 1.55,
         }),
     ]);
     model.finish_acp_turn("end_turn");
@@ -389,6 +390,11 @@ fn serialize_and_restore_preserves_image_blocks() {
     assert_eq!(
         img_block.data.as_ref().map(|d| d.mime_type.as_str()),
         Some("image/png")
+    );
+    assert!(
+        img_block.zoom.is_some_and(|z| (z - 1.55).abs() < 0.001),
+        "zoom should roundtrip across serialize_items / restore_items, got {:?}",
+        img_block.zoom
     );
 }
 
@@ -414,6 +420,7 @@ fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed
             width: 4,
             height: 2,
             gpui_image: gpui_img.clone(),
+            zoom: 1.5,
         }),
     ]);
     model.apply_acp_notification(SessionNotification::new(
@@ -431,6 +438,7 @@ fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed
         width: 4,
         height: 2,
         gpui_image: gpui_img,
+        zoom: 0.75,
     })]);
     model.apply_acp_notification(SessionNotification::new(
         sid.clone(),
@@ -469,6 +477,12 @@ fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed
         .filter(|b| b.as_image().is_some_and(|img| img.image.is_some()))
         .count();
     assert_eq!(img_count, 2, "both omitted user images should be restored");
+    let zooms_a: Vec<Option<f32>> = model
+        .items
+        .iter()
+        .filter_map(|b| b.as_image().map(|img| img.zoom))
+        .collect();
+    assert_eq!(zooms_a, vec![Some(1.5), Some(0.75)]);
 
     // Case B: ACP replay includes ContentBlock::Image for turn 1 -> no duplicates!
     let _ = model.clear_for_replay();
@@ -499,6 +513,12 @@ fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed
         .filter(|b| b.as_image().is_some_and(|img| img.image.is_some()))
         .count();
     assert_eq!(img_count_after_replayed, 2);
+    let zooms_b: Vec<Option<f32>> = model
+        .items
+        .iter()
+        .filter_map(|b| b.as_image().map(|img| img.zoom))
+        .collect();
+    assert_eq!(zooms_b, vec![Some(1.5), Some(0.75)]);
 }
 
 #[test]

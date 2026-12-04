@@ -500,7 +500,6 @@ pub(crate) struct ChatAvatarState {
 }
 
 pub(crate) struct ChatUiOverlays {
-    pub(crate) inline_image_zooms: HashMap<u64, f32>,
     pub(crate) zoom_pill: ZoomPillTimer,
     pub(crate) image_viewer: Option<Entity<ImageViewerModal>>,
     pub(crate) external_image_viewer: bool,
@@ -884,10 +883,13 @@ impl ChatView {
     }
 
     pub fn inline_image_zoom(&self, item_id: u64) -> f32 {
-        self.overlays
-            .inline_image_zooms
-            .get(&item_id)
-            .copied()
+        self.model
+            .items
+            .iter()
+            .rfind(|b| b.id == item_id && b.kind() == BlockKind::Image)
+            .and_then(|b| b.as_image())
+            .and_then(|img| img.zoom)
+            .and_then(crate::inline_image::persisted_inline_zoom)
             .unwrap_or(1.0)
     }
 
@@ -913,19 +915,24 @@ impl ChatView {
         snap_threshold: f32,
         cx: &mut Context<Self>,
     ) {
-        let Some(img) = self
+        let Some(ix) = self
             .model
             .items
             .iter()
-            .find(|b| b.id == item_id && b.kind() == BlockKind::Image)
-            .and_then(|b| b.as_image())
+            .rposition(|b| b.id == item_id && b.kind() == BlockKind::Image)
         else {
             return;
         };
+        let Some(img) = self.model.items[ix].as_image() else {
+            return;
+        };
         let (nat_w, nat_h) = img.size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
+        let cur = img
+            .zoom
+            .and_then(crate::inline_image::persisted_inline_zoom)
+            .unwrap_or(1.0);
         let (base_w, base_h) = fit_inline_image_size(nat_w, nat_h);
         let avail_w = self.inline_image_avail_width();
-        let cur = self.inline_image_zoom(item_id);
         let next = step_inline_zoom(
             cur,
             factor,
@@ -939,12 +946,11 @@ impl ChatView {
         if (next - cur).abs() < 0.001 {
             return;
         }
-        if (next - 1.0).abs() < 0.005 {
-            self.overlays.inline_image_zooms.remove(&item_id);
-        } else {
-            self.overlays.inline_image_zooms.insert(item_id, next);
+        if let Some(img_mut) = self.model.items[ix].as_image_mut() {
+            img_mut.zoom = crate::inline_image::persisted_inline_zoom(next);
+            self.model.metadata_revision = self.model.metadata_revision.wrapping_add(1);
         }
-        self.remeasure_item_by_id(item_id);
+        self.apply_ops(vec![ListOp::Remeasure(ix..ix + 1)]);
         self.overlays
             .zoom_pill
             .flash(item_id, cx, |v| &mut v.overlays.zoom_pill);
@@ -952,12 +958,21 @@ impl ChatView {
     }
 
     pub fn reset_inline_image_zoom(&mut self, item_id: u64, cx: &mut Context<Self>) {
-        let removed_zoom = self.overlays.inline_image_zooms.remove(&item_id).is_some();
+        let mut removed_zoom = false;
+        if let Some(ix) = self
+            .model
+            .items
+            .iter()
+            .rposition(|b| b.id == item_id && b.kind() == BlockKind::Image)
+            && let Some(img) = self.model.items[ix].as_image_mut()
+            && img.zoom.take().is_some()
+        {
+            removed_zoom = true;
+            self.model.metadata_revision = self.model.metadata_revision.wrapping_add(1);
+            self.apply_ops(vec![ListOp::Remeasure(ix..ix + 1)]);
+        }
         let removed_timer = self.overlays.zoom_pill.clear_for(item_id);
         if removed_zoom || removed_timer {
-            if removed_zoom {
-                self.remeasure_item_by_id(item_id);
-            }
             cx.notify();
         }
     }
@@ -1134,7 +1149,6 @@ impl ChatView {
                 popover: None,
             },
             overlays: ChatUiOverlays {
-                inline_image_zooms: HashMap::new(),
                 zoom_pill: ZoomPillTimer::default(),
                 image_viewer: None,
                 external_image_viewer: false,

@@ -31,6 +31,28 @@ pub const INLINE_ZOOM_SNAP_GESTURE: f32 = 0.035;
 const INLINE_ZOOM_MIN_PX: f32 = 48.0;
 pub const INLINE_ZOOM_PILL_HIDE_DELAY: Duration = Duration::from_secs(1);
 
+#[inline]
+pub(crate) fn sanitized_inline_zoom(zoom: f32) -> f32 {
+    if !zoom.is_finite() {
+        return 1.0;
+    }
+    let clamped = zoom.clamp(INLINE_ZOOM_MIN, INLINE_ZOOM_MAX);
+    if (clamped - 1.0).abs() < 0.005 {
+        1.0
+    } else {
+        clamped
+    }
+}
+
+#[inline]
+pub(crate) fn persisted_inline_zoom(zoom: f32) -> Option<f32> {
+    if !zoom.is_finite() {
+        return None;
+    }
+    let clamped = zoom.clamp(INLINE_ZOOM_MIN, INLINE_ZOOM_MAX);
+    ((clamped - 1.0).abs() >= 0.005).then_some(clamped)
+}
+
 #[derive(Default)]
 pub(crate) struct ZoomPillTimer {
     active: Option<(u64, gpui::Task<()>)>,
@@ -361,8 +383,9 @@ pub struct InlineImage {
     pub bytes: Arc<[u8]>,
     pub mime_type: SharedString,
     pub gpui_image: Arc<Image>,
-    pub width: u32,
-    pub height: u32,
+    pub width: u16,
+    pub height: u16,
+    pub zoom: f32,
 }
 
 pub(crate) fn image_spec_from_path(path: &Path) -> Option<(&'static str, ImageFormat)> {

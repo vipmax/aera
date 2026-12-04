@@ -259,6 +259,8 @@ pub struct ImageBlock {
     pub size: Option<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<PersistedImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1096,6 +1098,7 @@ impl ChatSessionModel {
                     mime_type: mime_type.to_string(),
                     hash: None,
                 }),
+                zoom: None,
             },
         )
     }

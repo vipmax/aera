@@ -187,12 +187,13 @@ impl ChatSessionModel {
                         AuthorRole::User,
                         ImageBlock {
                             image: Some(img.gpui_image.clone()),
-                            size: Some((img.width, img.height)),
+                            size: Some((u32::from(img.width), u32::from(img.height))),
                             data: Some(PersistedImage {
                                 data: encode_base64(&img.bytes),
                                 mime_type: img.mime_type.to_string(),
                                 hash: None,
                             }),
+                            zoom: crate::inline_image::persisted_inline_zoom(img.zoom),
                         },
                     );
                     self.push_block(item, &mut ops);
