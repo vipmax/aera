@@ -1600,3 +1600,145 @@ fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) 
         assert!(input.read(cx).context_menu_anchor().is_none());
     });
 }
+
+#[gpui::test]
+fn test_prompt_input_leading_image_collapses_empty_leading_line_and_restores_on_nav(
+    cx: &mut TestAppContext,
+) {
+    let (view, input, cx) = setup_focused_chat_input(cx);
+    let png_bytes = make_test_png(220, 120);
+    let composer_row_idx = cx.update(|_, cx| view.read(cx).model.items.len());
+
+    let empty_top_offset = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let row_top = view
+            .read(cx)
+            .row_bounds(composer_row_idx)
+            .expect("composer row bounds")
+            .top();
+        input.read(cx).segment_layouts[0].bounds.top() - row_top
+    });
+
+    // 1. Pasting an image first must align the image at `empty_top_offset` with no blank line above.
+    let img_bounds = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::Png, window, cx);
+        });
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert_eq!(inp.segment_layouts.len(), 1);
+        assert_eq!(inp.segment_layouts[0].range, 3..3);
+        take_recorded_image_bounds()[0]
+    });
+    let img_top_offset = cx.update(|_, cx| {
+        let row_top = view
+            .read(cx)
+            .row_bounds(composer_row_idx)
+            .expect("composer row bounds")
+            .top();
+        img_bounds.top() - row_top
+    });
+    assert!(
+        (f32::from(img_top_offset) - f32::from(empty_top_offset)).abs() <= 1.0,
+        "leading image top offset {img_top_offset:?} must align with empty input top offset {empty_top_offset:?}"
+    );
+
+    // 2. Typing text after the image keeps the leading line collapsed.
+    cx.simulate_keystrokes("o k");
+    let img_after_type = cx.update(|window, cx| {
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), format!("{INLINE_IMAGE_MARKER}ok"));
+        assert_eq!(inp.segment_layouts.len(), 1);
+        assert_eq!(inp.segment_layouts[0].range, 3..inp.value().len());
+        let row_top = view
+            .read(cx)
+            .row_bounds(composer_row_idx)
+            .expect("composer row bounds")
+            .top();
+        let b = take_recorded_image_bounds()[0];
+        assert!((f32::from(b.top() - row_top) - f32::from(empty_top_offset)).abs() <= 1.0);
+        b
+    });
+
+    // 3. Clicking to the right of the leading image keeps caret after the image (no layout jump).
+    let beside_img = point(img_after_type.right() + px(24.), img_after_type.center().y);
+    cx.simulate_click(beside_img, Modifiers::default());
+    cx.update(|window, cx| {
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert_eq!(inp.core.cursor_offset(), 3);
+        assert_eq!(inp.segment_layouts.len(), 1);
+        let row_top = view
+            .read(cx)
+            .row_bounds(composer_row_idx)
+            .expect("composer row bounds")
+            .top();
+        let b = take_recorded_image_bounds()[0];
+        assert!((f32::from(b.top() - row_top) - f32::from(empty_top_offset)).abs() <= 1.0);
+    });
+
+    // 4. Reversed Shift+Left selection across the image must not pop open a blank leading line.
+    cx.simulate_keystrokes("shift-left");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert_eq!(inp.core.selected_range, 0..3);
+        assert!(inp.core.selection_reversed);
+        assert_eq!(inp.segment_layouts.len(), 1);
+    });
+
+    // 5. Collapsing to offset 0 (Left/Home/Up) opens the leading line so text can be typed before.
+    cx.simulate_keystrokes("left");
+    cx.update(|window, cx| {
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert_eq!(inp.core.cursor_offset(), 0);
+        assert_eq!(inp.core.selected_range, 0..0);
+        assert_eq!(inp.segment_layouts.len(), 2);
+        assert_eq!(inp.segment_layouts[0].range, 0..0);
+        let b = take_recorded_image_bounds()[0];
+        assert!(b.top() > inp.segment_layouts[0].bounds.bottom());
+    });
+    cx.simulate_keystrokes("h i space");
+    cx.update(|_, cx| {
+        assert_eq!(
+            input.read(cx).value(),
+            format!("hi {INLINE_IMAGE_MARKER}ok")
+        );
+    });
+
+    // 6. Consecutive pasted images must not leave phantom blank lines above or between images.
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("", cx);
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+        });
+        window.draw(cx).clear(cx);
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert_eq!(inp.segment_layouts.len(), 1);
+        assert_eq!(inp.segment_layouts[0].range, 6..6);
+        let row_top = view
+            .read(cx)
+            .row_bounds(composer_row_idx)
+            .expect("composer row bounds")
+            .top();
+        let imgs = take_recorded_image_bounds();
+        assert_eq!(imgs.len(), 2);
+        assert!((f32::from(imgs[0].top() - row_top) - f32::from(empty_top_offset)).abs() <= 1.0);
+        assert!(
+            imgs[1].top() - imgs[0].bottom() <= px(8.),
+            "consecutive images must only be separated by flex gap, got {:?}",
+            imgs[1].top() - imgs[0].bottom()
+        );
+    });
+}

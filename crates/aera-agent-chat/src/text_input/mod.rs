@@ -766,16 +766,21 @@ impl PromptInput {
                 .segment_layouts
                 .iter()
                 .position(|s| cur >= s.range.start && cur <= s.range.end)
-                && seg_ix > 0
                 && target_y < self.segment_layouts[seg_ix].bounds.top()
             {
-                let prev = &self.segment_layouts[seg_ix - 1];
-                let prev_lh = if prev.line_height > px(0.) {
-                    prev.line_height
-                } else {
-                    line_height
-                };
-                target_y = (prev.bounds.bottom() - prev_lh * 0.5).max(prev.bounds.top());
+                if seg_ix > 0 {
+                    let prev = &self.segment_layouts[seg_ix - 1];
+                    let prev_lh = if prev.line_height > px(0.) {
+                        prev.line_height
+                    } else {
+                        line_height
+                    };
+                    target_y = (prev.bounds.bottom() - prev_lh * 0.5).max(prev.bounds.top());
+                } else if self.segment_layouts[0].range.start > 0 {
+                    let prev = self.core.prev_boundary(self.segment_layouts[0].range.start);
+                    self.move_to(prev, cx);
+                    return;
+                }
             }
             let next = index_for_segment_mouse_position(
                 &self.core.content,
@@ -800,16 +805,24 @@ impl PromptInput {
                 .segment_layouts
                 .iter()
                 .position(|s| cur >= s.range.start && cur <= s.range.end)
-                && seg_ix + 1 < self.segment_layouts.len()
                 && target_y > self.segment_layouts[seg_ix].bounds.bottom()
             {
-                let next_seg = &self.segment_layouts[seg_ix + 1];
-                let next_lh = if next_seg.line_height > px(0.) {
-                    next_seg.line_height
-                } else {
-                    line_height
-                };
-                target_y = (next_seg.bounds.top() + next_lh * 0.5).min(next_seg.bounds.bottom());
+                if seg_ix + 1 < self.segment_layouts.len() {
+                    let next_seg = &self.segment_layouts[seg_ix + 1];
+                    let next_lh = if next_seg.line_height > px(0.) {
+                        next_seg.line_height
+                    } else {
+                        line_height
+                    };
+                    target_y =
+                        (next_seg.bounds.top() + next_lh * 0.5).min(next_seg.bounds.bottom());
+                } else if self.segment_layouts[seg_ix].range.end < self.core.content.len() {
+                    let next = self
+                        .core
+                        .next_boundary(self.segment_layouts[seg_ix].range.end);
+                    self.move_to(next, cx);
+                    return;
+                }
             }
             let next = index_for_segment_mouse_position(
                 &self.core.content,
@@ -1095,6 +1108,25 @@ impl PromptInput {
         self.replace_text_in_range(None, "\n", window, cx);
     }
 
+    #[inline]
+    fn mouse_position_index(&self, pos: Point<Pixels>) -> usize {
+        // When a leading empty text slot before an image is collapsed, clicking next to the
+        // image should place the caret right after the leading image instead of popping open
+        // a blank line above it (use Up/Home/Left or drag-select to jump before byte 0).
+        if let Some(first) = self.segment_layouts.first()
+            && first.range.start > 0
+            && pos.y < first.bounds.top()
+        {
+            return first.range.start;
+        }
+        index_for_segment_mouse_position(
+            &self.core.content,
+            &self.segment_layouts,
+            pos,
+            self.effective_line_height(),
+        )
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1104,12 +1136,7 @@ impl PromptInput {
         window.focus(&self.focus_handle, cx);
         cx.stop_propagation();
         self.context_menu = None;
-        let idx = index_for_segment_mouse_position(
-            &self.core.content,
-            &self.segment_layouts,
-            event.position,
-            self.effective_line_height(),
-        );
+        let idx = self.mouse_position_index(event.position);
         self.core
             .begin_mouse_selection(idx, event.click_count, event.modifiers.shift);
         cx.notify();
@@ -1123,12 +1150,7 @@ impl PromptInput {
     ) {
         window.focus(&self.focus_handle, cx);
         cx.stop_propagation();
-        let idx = index_for_segment_mouse_position(
-            &self.core.content,
-            &self.segment_layouts,
-            event.position,
-            self.effective_line_height(),
-        );
+        let idx = self.mouse_position_index(event.position);
         let keep_selection = !self.core.selected_range.is_empty()
             && idx >= self.core.selected_range.start
             && idx <= self.core.selected_range.end;
@@ -1410,12 +1432,7 @@ impl EntityInputHandler for PromptInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let offset = index_for_segment_mouse_position(
-            &self.core.content,
-            &self.segment_layouts,
-            point,
-            self.effective_line_height(),
-        );
+        let offset = self.mouse_position_index(point);
         Some(self.core.offset_to_utf16(offset))
     }
 }
@@ -1547,16 +1564,28 @@ impl Render for PromptInput {
         let avail_w = self.avail_image_width();
         let mut children: SmallVec<[gpui::AnyElement; 5]> = SmallVec::new();
         let mut text_slot = 0usize;
+        let cursor_offset = self.core.cursor_offset();
+        let selection_empty = self.core.selected_range.is_empty();
+        let content_len = self.core.content.len();
+        let marked_bounds = self.core.marked_range.as_ref().map(|m| (m.start, m.end));
+        let has_non_empty_text = segs
+            .iter()
+            .any(|s| matches!(s, Segment::Text { byte_range } if !byte_range.is_empty()));
 
-        for (seg_ix, seg) in segs.into_iter().enumerate() {
+        for seg in segs {
             match seg {
                 Segment::Text { byte_range } => {
-                    if seg_ix > 0
-                        && byte_range.is_empty()
-                        && !is_empty
-                        && self.core.cursor_offset() < byte_range.start
-                    {
-                        continue;
+                    if byte_range.is_empty() && !is_empty {
+                        let has_marked_here = marked_bounds.is_some_and(|(start, end)| {
+                            start <= byte_range.start && byte_range.start <= end
+                        });
+                        let show_caret_slot = selection_empty && cursor_offset == byte_range.start;
+                        let fallback_handler_slot = !selection_empty
+                            && !has_non_empty_text
+                            && byte_range.start == content_len;
+                        if !has_marked_here && !show_caret_slot && !fallback_handler_slot {
+                            continue;
+                        }
                     }
                     let slot = text_slot;
                     text_slot += 1;
@@ -1566,8 +1595,8 @@ impl Render for PromptInput {
                             input: cx.entity().clone(),
                             shape_cache: cache,
                             byte_range,
-                            show_placeholder: is_empty && seg_ix == 0,
-                            register_input_handler: seg_ix == 0,
+                            show_placeholder: is_empty && slot == 0,
+                            register_input_handler: slot == 0,
                             segment_slot: slot,
                         }
                         .into_any_element(),
