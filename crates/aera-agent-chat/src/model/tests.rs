@@ -1313,3 +1313,171 @@ fn streaming_message_preserves_whitespace_chunks_inside_active_message() {
         ]
     );
 }
+
+#[test]
+fn search_tool_call_extracts_query_and_preserves_across_updates() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, SessionId, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
+        ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    };
+
+    let sid = SessionId::new("s-search-query");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("search web");
+
+    // Empty "description" must not mask "query", and "Running search_web" must not win.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("sw-1", "Running search_web")
+                .kind(ToolKind::Search)
+                .status(ToolCallStatus::InProgress)
+                .raw_input(serde_json::json!({
+                    "description": "",
+                    "query": "gpui desktop 2025",
+                    "cwd": "/Users/max/dev/aera"
+                })),
+        ),
+    ));
+
+    let gid = model
+        .items
+        .iter()
+        .find(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("tool group")
+        .group_id;
+    let group_ix = model
+        .items
+        .iter()
+        .position(|b| b.group_id == gid)
+        .expect("group ix");
+    model.toggle_expanded(group_ix);
+
+    let tool = model
+        .items
+        .iter()
+        .find_map(|b| b.as_tool_call().filter(|t| t.tool_id.as_ref() == "sw-1"))
+        .expect("sw-1");
+    assert_eq!(tool.title.as_ref(), "gpui desktop 2025");
+
+    // Subsequent completion update without raw_input must NOT regress title back to "Running search_web".
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "sw-1",
+            ToolCallUpdateFields::new()
+                .title("Running search_web")
+                .status(ToolCallStatus::Completed)
+                .raw_output(serde_json::Value::String(
+                    "**Главные новости и обновления**\n\nДлинный текст ответа...".to_string(),
+                ))
+                .content(vec![ToolCallContent::Content(
+                    agent_client_protocol::v1::schema::Content::new(ContentBlock::Text(
+                        TextContent::new("Search result body"),
+                    )),
+                )]),
+        )),
+    ));
+
+    let tool = model
+        .items
+        .iter()
+        .find_map(|b| b.as_tool_call().filter(|t| t.tool_id.as_ref() == "sw-1"))
+        .expect("sw-1 updated");
+    assert_eq!(tool.title.as_ref(), "gpui desktop 2025");
+    assert_eq!(tool.detail, "Search result body");
+}
+
+#[test]
+fn search_tool_call_handles_arrays_nested_objects_and_content_preview_fallback() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, SessionId, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
+        ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    };
+
+    let sid = SessionId::new("s-search-variants");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("search variants");
+
+    // 1. Array of queries
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("sw-arr", "Search")
+                .kind(ToolKind::Search)
+                .status(ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({ "queries": ["gpui 2025", "metal rust"] })),
+        ),
+    ));
+
+    // 2. Nested action payload (Codex/OpenAI style)
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("sw-nested", "")
+                .kind(ToolKind::Search)
+                .status(ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({
+                    "action": { "type": "search", "query": "aera workspace" }
+                })),
+        ),
+    ));
+
+    // 3. Local grep search with SearchDirectory + Pattern keeps the pattern
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("sw-grep", "Running grep_search")
+                .kind(ToolKind::Search)
+                .status(ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({
+                    "SearchDirectory": "/Users/max/dev/aera",
+                    "Pattern": "ToolBadge"
+                })),
+        ),
+    ));
+
+    // 4. Empty title + no raw_input falls back to content preview on update
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("sw-empty", "")
+                .kind(ToolKind::Search)
+                .status(ToolCallStatus::InProgress),
+        ),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "sw-empty",
+            ToolCallUpdateFields::new()
+                .status(ToolCallStatus::Completed)
+                .content(vec![ToolCallContent::Content(
+                    agent_client_protocol::v1::schema::Content::new(ContentBlock::Text(
+                        TextContent::new("### Desktop GUI apps\nDetails here"),
+                    )),
+                )]),
+        )),
+    ));
+
+    let group_ix = model
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("group ix");
+    model.toggle_expanded(group_ix);
+
+    let title_of = |id: &str| {
+        model
+            .items
+            .iter()
+            .find_map(|b| b.as_tool_call().filter(|t| t.tool_id.as_ref() == id))
+            .expect("tool")
+            .title
+            .to_string()
+    };
+    assert_eq!(title_of("sw-arr"), "gpui 2025, metal rust");
+    assert_eq!(title_of("sw-nested"), "aera workspace");
+    assert_eq!(title_of("sw-grep"), "ToolBadge (aera)");
+    assert_eq!(title_of("sw-empty"), "Desktop GUI apps");
+}

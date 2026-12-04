@@ -1087,7 +1087,7 @@ pub(super) fn extract_file_label(tool_title: &str, badge: ToolBadge) -> String {
     let trimmed = tool_title.trim();
     for token in trimmed.split_whitespace().rev() {
         let clean = token.trim_matches(|c| c == '`' || c == '\'' || c == '"' || c == ',');
-        if clean.contains('.') || clean.contains('/') {
+        if (!clean.ends_with('.') && clean.contains('.')) || clean.contains('/') {
             return clean.to_string();
         }
     }

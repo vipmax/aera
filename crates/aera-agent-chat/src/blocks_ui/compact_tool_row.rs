@@ -474,7 +474,13 @@ impl CompactToolRow {
                 let Some(tool) = item.as_tool_call() else {
                     return;
                 };
-                let raw_src = tool.title.as_ref();
+                let raw_src =
+                    if !has_diffs && tool.title.trim().is_empty() && !tool.detail.trim().is_empty()
+                    {
+                        fallback_detail_header(&tool.detail)
+                    } else {
+                        tool.title.as_ref()
+                    };
                 let first_diff_path = tool.diffs.first().map_or("", |d| d.path.as_str());
                 let diff_count = tool.diffs.len();
                 if let Some(entry) = headers.get(self.item_id)
@@ -830,6 +836,16 @@ fn shape_single_line(
     window
         .text_system()
         .shape_line(text, font_size, &runs, None)
+}
+
+fn fallback_detail_header(detail: &str) -> &str {
+    for line in detail.lines() {
+        let trimmed = line.trim().trim_start_matches(['#', '*', '-', '>']).trim();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    detail
 }
 
 fn slice_prefix(raw: &str) -> Box<str> {

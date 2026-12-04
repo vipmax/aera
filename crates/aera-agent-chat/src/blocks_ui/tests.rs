@@ -349,3 +349,55 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
         "leaving review chip must immediately refresh window to clear hover state"
     );
 }
+
+#[gpui::test]
+fn compact_tool_row_falls_back_to_detail_when_persisted_search_title_is_empty(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::chat_view::{ChatView, bind_chat_keys};
+    use crate::model::{BlockKind, ChatBlockItem, ToolBadge, ToolCallBlock, ToolStatus};
+    use crate::text_input;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(ChatView::new);
+    let item_id = cx.update(|window, cx| {
+        let id = view.update(cx, |v, _cx| {
+            let mut item = ChatBlockItem::tool_call(
+                9001,
+                1,
+                ToolCallBlock {
+                    tool_id: "legacy-search-1".into(),
+                    badge: ToolBadge::Search,
+                    status: ToolStatus::Completed,
+                    title: "".into(),
+                    detail: "### Overview: Automated GUI App Demo Recording\nMore text".to_string(),
+                    diffs: Vec::new(),
+                    content_revision: 0,
+                },
+            );
+            item.is_first_in_turn = true;
+            item.is_last_in_turn = true;
+            v.model.items.push(item);
+            v.list_state.splice(0..0, v.model.items.len());
+            9001u64
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.model
+                .items
+                .iter()
+                .any(|b| b.kind() == BlockKind::ToolCall)
+        );
+        let headers = v.render_cache.tool_headers.borrow();
+        let cached = headers.get(id).expect("header must be cached");
+        assert_eq!(
+            cached.title_text.as_ref(),
+            "Overview: Automated GUI App Demo Recording"
+        );
+        id
+    });
+    assert_eq!(item_id, 9001);
+}

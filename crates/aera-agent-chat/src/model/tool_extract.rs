@@ -3,6 +3,121 @@ use super::{
     ToolCallUpdateFields, ToolDiff, ToolKind, ToolStatus,
 };
 
+const SEARCH_QUERY_KEYS: &[&str] = &[
+    "query",
+    "Query",
+    "search_query",
+    "searchQuery",
+    "SearchQuery",
+    "q",
+    "queries",
+    "Queries",
+    "search_queries",
+    "searchQueries",
+    "webSearchQueries",
+    "pattern",
+    "Pattern",
+    "searchTerm",
+    "search_term",
+    "term",
+    "Term",
+    "keywords",
+    "keyword",
+    "glob",
+    "Glob",
+    "file_pattern",
+    "filePattern",
+    "regex",
+    "url",
+    "Url",
+    "URL",
+];
+
+const DESC_KEYS: &[&str] = &[
+    "toolSummary",
+    "summary",
+    "description",
+    "Description",
+    "Instruction",
+    "instruction",
+    "toolAction",
+    "title",
+    "label",
+    "prompt",
+];
+
+const NESTED_PAYLOAD_KEYS: &[&str] = &[
+    "action",
+    "arguments",
+    "args",
+    "input",
+    "params",
+    "parameters",
+    "payload",
+    "search",
+    "web_search",
+    "result",
+    "data",
+    "output",
+    "response",
+    "metadata",
+    "groundingMetadata",
+];
+
+const EXPLICIT_PATH_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "filePath",
+    "TargetFile",
+    "target_file",
+    "target_path",
+    "file",
+    "AbsolutePath",
+    "absolute_path",
+    "filename",
+    "fileName",
+    "uri",
+    "directory_path",
+    "directoryPath",
+    "directory",
+    "dir",
+    "SearchDirectory",
+    "search_directory",
+    "searchDirectory",
+    "SearchPath",
+    "search_path",
+    "searchPath",
+];
+
+const ALL_PATH_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "filePath",
+    "TargetFile",
+    "target_file",
+    "target_path",
+    "file",
+    "AbsolutePath",
+    "absolute_path",
+    "filename",
+    "fileName",
+    "uri",
+    "directory_path",
+    "directoryPath",
+    "directory",
+    "dir",
+    "cwd",
+    "SearchDirectory",
+    "search_directory",
+    "searchDirectory",
+    "SearchPath",
+    "search_path",
+    "searchPath",
+];
+
+const MAX_JOINED_ARRAY_ITEMS: usize = 4;
+const MAX_CONTENT_PREVIEW_BYTES: usize = 160;
+
 pub(super) fn extract_full_path(
     locations: &[ToolCallLocation],
     raw_input: Option<&serde_json::Value>,
@@ -13,7 +128,7 @@ pub(super) fn extract_full_path(
         return Some(loc.path.clone());
     }
     if let Some(serde_json::Value::Object(map)) = raw_input
-        && let Some(p) = first_json_str(
+        && let Some(p) = first_non_empty_json_str(
             map,
             &[
                 "path",
@@ -67,15 +182,6 @@ pub(super) fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCal
     }
     let content_slice = fields.content.as_deref().unwrap_or(&[]);
     let loc_slice = fields.locations.as_deref().unwrap_or(&[]);
-    let next_title = fields.title.as_deref().unwrap_or(&tool.title);
-    tool.title = resolve_tool_title(
-        tool.badge,
-        next_title,
-        loc_slice,
-        fields.raw_input.as_ref(),
-        fields.raw_output.as_ref(),
-    )
-    .into_boxed_str();
     let updated_detail = format_tool_detail(
         content_slice,
         loc_slice,
@@ -88,6 +194,44 @@ pub(super) fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCal
         fields.raw_input.as_ref(),
         fields.raw_output.as_ref(),
     );
+
+    let incoming_title = fields
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let prev_title = tool.title.as_ref();
+    let prev_concrete = !is_generic_tool_title(prev_title);
+
+    let next_title = if let Some(explicit) = resolve_explicit_update_title(
+        tool.badge,
+        prev_title,
+        prev_concrete,
+        incoming_title,
+        loc_slice,
+        fields.raw_input.as_ref(),
+        fields.raw_output.as_ref(),
+    ) {
+        explicit
+    } else if prev_concrete {
+        prev_title.to_string()
+    } else if let Some(preview) = extract_content_preview(content_slice) {
+        preview
+    } else if !updated_detail.is_empty()
+        && let Some(preview) = preview_from_text(&updated_detail)
+    {
+        preview
+    } else if !tool.detail.is_empty()
+        && let Some(preview) = preview_from_text(&tool.detail)
+    {
+        preview
+    } else if let Some(inc) = incoming_title {
+        inc.to_string()
+    } else {
+        prev_title.to_string()
+    };
+
+    tool.title = next_title.into_boxed_str();
     if !updated_diffs.is_empty() {
         tool.diffs = updated_diffs;
     }
@@ -97,13 +241,67 @@ pub(super) fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCal
     tool.bump_revision();
 }
 
-pub(super) fn sanitize_server_title(raw: &str) -> Option<&str> {
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+#[inline]
+pub(super) fn is_placeholder_server_title(raw: &str) -> bool {
     let title = raw.trim();
     if title.is_empty() {
-        return None;
+        return true;
     }
-    let lower = title.to_ascii_lowercase();
-    if lower.starts_with("running ") || lower.starts_with("executing ") {
+    starts_with_ignore_ascii_case(title, "running ")
+        || starts_with_ignore_ascii_case(title, "executing ")
+        || (starts_with_ignore_ascii_case(title, "run ") && title.ends_with('?'))
+}
+
+#[inline]
+pub(super) fn is_generic_tool_title(raw: &str) -> bool {
+    const GENERIC_NAMES: &[&str] = &[
+        "search",
+        "web search",
+        "web_search",
+        "search_web",
+        "google_search",
+        "grep_search",
+        "grep",
+        "ripgrep",
+        "rg",
+        "code_search",
+        "find_by_name",
+        "find_file",
+        "find_files",
+        "list_dir",
+        "list_directory",
+        "search_directory",
+        "search_in_file",
+        "glob",
+        "find",
+        "fetch",
+        "web_fetch",
+        "read_url_content",
+        "read_url",
+        "tool",
+        "search tool",
+        "google search",
+        "search results",
+    ];
+    let title = raw.trim();
+    if is_placeholder_server_title(title) {
+        return true;
+    }
+    GENERIC_NAMES
+        .iter()
+        .any(|name| title.eq_ignore_ascii_case(name))
+}
+
+pub(super) fn sanitize_server_title(raw: &str) -> Option<&str> {
+    let title = raw.trim();
+    if is_placeholder_server_title(title) {
         return None;
     }
     Some(title)
@@ -117,14 +315,30 @@ pub(super) fn short_file_label(path: &str) -> String {
         .map_or_else(|| path.to_string(), str::to_string)
 }
 
+#[inline]
+fn is_http_url(s: &str) -> bool {
+    starts_with_ignore_ascii_case(s, "https://") || starts_with_ignore_ascii_case(s, "http://")
+}
+
 pub(super) fn extract_path_and_lines(
     locations: &[ToolCallLocation],
     raw_input: Option<&serde_json::Value>,
     raw_output: Option<&serde_json::Value>,
 ) -> Option<String> {
+    extract_path_and_lines_with_keys(locations, raw_input, raw_output, ALL_PATH_KEYS)
+}
+
+fn extract_path_and_lines_with_keys(
+    locations: &[ToolCallLocation],
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+    path_keys: &[&str],
+) -> Option<String> {
     let mut name = locations
         .first()
-        .map(|l| short_file_label(&l.path.to_string_lossy()))
+        .map(|l| l.path.to_string_lossy())
+        .filter(|s| !s.is_empty() && !is_http_url(s))
+        .map(|s| short_file_label(&s))
         .filter(|s| !s.is_empty());
     let mut start: Option<u64> = locations.first().and_then(|l| l.line.map(u64::from));
     let mut end: Option<u64> = None;
@@ -132,33 +346,10 @@ pub(super) fn extract_path_and_lines(
     for payload in [raw_input, raw_output].into_iter().flatten() {
         if let serde_json::Value::Object(map) = payload {
             if name.is_none()
-                && let Some(path) = first_json_str(
-                    map,
-                    &[
-                        "path",
-                        "file_path",
-                        "filePath",
-                        "TargetFile",
-                        "target_file",
-                        "target_path",
-                        "file",
-                        "AbsolutePath",
-                        "absolute_path",
-                        "filename",
-                        "fileName",
-                        "uri",
-                        "directory_path",
-                        "directoryPath",
-                        "directory",
-                        "dir",
-                        "cwd",
-                        "SearchDirectory",
-                        "search_directory",
-                        "searchDirectory",
-                    ],
-                )
+                && let Some(path) = first_non_empty_json_str(map, path_keys)
+                && !is_http_url(path)
             {
-                let label = short_file_label(&path);
+                let label = short_file_label(path);
                 if !label.is_empty() {
                     name = Some(label);
                 }
@@ -194,59 +385,369 @@ pub(super) fn extract_path_and_lines(
     })
 }
 
+fn join_non_empty_strings(arr: &[serde_json::Value]) -> Option<String> {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for item in arr {
+        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if count > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(s);
+            count += 1;
+            if count >= MAX_JOINED_ARRAY_ITEMS {
+                break;
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn first_json_str_or_array(
+    map: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<String> {
+    for &key in keys {
+        let Some(val) = map.get(key) else {
+            continue;
+        };
+        match val {
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                if let Some(joined) = join_non_empty_strings(arr) {
+                    return Some(joined);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_from_json_value(
+    val: &serde_json::Value,
+    primary_keys: &[&str],
+    secondary_keys: Option<&[&str]>,
+    allow_plain_string: bool,
+    depth: u8,
+) -> Option<String> {
+    if depth > 3 {
+        return None;
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(found) = first_json_str_or_array(map, primary_keys) {
+                return Some(found);
+            }
+            for &nested_key in NESTED_PAYLOAD_KEYS {
+                if let Some(nested) = map.get(nested_key)
+                    && let Some(found) = extract_from_json_value(
+                        nested,
+                        primary_keys,
+                        secondary_keys,
+                        false,
+                        depth + 1,
+                    )
+                {
+                    return Some(found);
+                }
+            }
+            if let Some(sec_keys) = secondary_keys
+                && let Some(found) = first_json_str_or_array(map, sec_keys)
+            {
+                return Some(found);
+            }
+            for list_key in ["results", "groundingChunks"] {
+                if let Some(serde_json::Value::Array(items)) = map.get(list_key) {
+                    for item in items {
+                        if let Some(found) = extract_from_json_value(
+                            item,
+                            &["query", "title", "url", "uri"],
+                            None,
+                            false,
+                            depth + 1,
+                        ) {
+                            return Some(found);
+                        }
+                        if let Some(web) = item.get("web")
+                            && let Some(found) = extract_from_json_value(
+                                web,
+                                &["title", "uri", "url"],
+                                None,
+                                false,
+                                depth + 1,
+                            )
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+            {
+                return extract_from_json_value(
+                    &parsed,
+                    primary_keys,
+                    secondary_keys,
+                    allow_plain_string,
+                    depth + 1,
+                );
+            }
+            (depth == 0 && allow_plain_string).then(|| trimmed.to_string())
+        }
+        serde_json::Value::Array(arr) => {
+            if (depth > 0 || allow_plain_string)
+                && let Some(joined) = join_non_empty_strings(arr)
+            {
+                return Some(joined);
+            }
+            for item in arr {
+                if let Some(found) =
+                    extract_from_json_value(item, primary_keys, secondary_keys, false, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_search_query(
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+    allow_desc_fallback: bool,
+) -> Option<String> {
+    let sec = allow_desc_fallback.then_some(DESC_KEYS);
+    if let Some(inp) = raw_input
+        && let Some(found) = extract_from_json_value(inp, SEARCH_QUERY_KEYS, sec, true, 0)
+    {
+        return Some(found);
+    }
+    if let Some(out) = raw_output
+        && let Some(found) = extract_from_json_value(out, SEARCH_QUERY_KEYS, sec, false, 0)
+    {
+        return Some(found);
+    }
+    None
+}
+
 pub(super) fn extract_tool_desc(
     raw_input: Option<&serde_json::Value>,
     raw_output: Option<&serde_json::Value>,
 ) -> Option<String> {
-    for payload in [raw_input, raw_output].into_iter().flatten() {
-        if let serde_json::Value::Object(map) = payload
-            && let Some(desc) = first_json_str(
-                map,
-                &[
-                    "description",
-                    "Description",
-                    "Instruction",
-                    "instruction",
-                    "toolSummary",
-                    "summary",
-                    "title",
-                    "label",
-                    "prompt",
-                    "query",
-                    "Query",
-                    "pattern",
-                    "Pattern",
-                    "searchTerm",
-                    "search_term",
-                ],
-            )
+    if let Some(inp) = raw_input
+        && let Some(found) =
+            extract_from_json_value(inp, DESC_KEYS, Some(SEARCH_QUERY_KEYS), true, 0)
+    {
+        return Some(found);
+    }
+    if let Some(out) = raw_output
+        && let Some(found) =
+            extract_from_json_value(out, DESC_KEYS, Some(SEARCH_QUERY_KEYS), false, 0)
+    {
+        return Some(found);
+    }
+    None
+}
+
+fn preview_from_text(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let cleaned = line.trim().trim_start_matches(['#', '*', '-', '>']).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.len() <= MAX_CONTENT_PREVIEW_BYTES {
+            return Some(cleaned.to_string());
+        }
+        let mut end = MAX_CONTENT_PREVIEW_BYTES;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        let slice = cleaned[..end].trim_end();
+        if !slice.is_empty() {
+            return Some(format!("{slice}…"));
+        }
+    }
+    None
+}
+
+fn extract_content_preview(contents: &[ToolCallContent]) -> Option<String> {
+    for c in contents {
+        if let ToolCallContent::Content(inner) = c {
+            let text = extract_text_from_block(&inner.content);
+            if let Some(preview) = preview_from_text(&text) {
+                return Some(preview);
+            }
+        }
+    }
+    None
+}
+
+fn format_search_query_with_scope(
+    query: String,
+    locations: &[ToolCallLocation],
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+) -> String {
+    if let Some(dir) =
+        extract_path_and_lines_with_keys(locations, raw_input, raw_output, EXPLICIT_PATH_KEYS)
+        && dir != "."
+        && !query.contains(&dir)
+    {
+        return format!("{query} ({dir})");
+    }
+    query
+}
+
+fn resolve_explicit_update_title(
+    badge: ToolBadge,
+    prev_title: &str,
+    prev_concrete: bool,
+    incoming_title: Option<&str>,
+    locations: &[ToolCallLocation],
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+) -> Option<String> {
+    if badge == ToolBadge::Search {
+        let query_output = (!prev_concrete).then_some(raw_output).flatten();
+        if let Some(query) = extract_search_query(raw_input, query_output, !prev_concrete) {
+            return Some(format_search_query_with_scope(
+                query,
+                locations,
+                raw_input,
+                query_output,
+            ));
+        }
+        if let Some(inc) = incoming_title
+            && !is_generic_tool_title(inc)
         {
+            return Some(inc.to_string());
+        }
+        if !prev_concrete
+            && let Some(path_label) = extract_path_and_lines(locations, raw_input, raw_output)
+        {
+            return Some(path_label);
+        }
+        return None;
+    }
+
+    if matches!(
+        badge,
+        ToolBadge::Read | ToolBadge::Edit | ToolBadge::Delete | ToolBadge::Move
+    ) && let Some(path_label) = extract_path_and_lines(locations, raw_input, raw_output)
+    {
+        return Some(path_label);
+    }
+
+    if let Some(inc) = incoming_title
+        && !is_generic_tool_title(inc)
+    {
+        return Some(inc.to_string());
+    }
+
+    if !prev_concrete || raw_input.is_some() {
+        let desc_source_input = raw_input;
+        let desc_source_output = (!prev_concrete).then_some(raw_output).flatten();
+        if let Some(desc) = extract_tool_desc(desc_source_input, desc_source_output) {
             return Some(desc);
         }
     }
+
+    if prev_concrete && incoming_title.is_some_and(is_generic_tool_title) {
+        return Some(prev_title.to_string());
+    }
+
     None
 }
 
 pub(super) fn resolve_tool_title(
     badge: ToolBadge,
     raw_title: &str,
+    contents: &[ToolCallContent],
     locations: &[ToolCallLocation],
     raw_input: Option<&serde_json::Value>,
     raw_output: Option<&serde_json::Value>,
 ) -> String {
+    if badge == ToolBadge::Search {
+        if let Some(query) = extract_search_query(raw_input, raw_output, false) {
+            return format_search_query_with_scope(query, locations, raw_input, raw_output);
+        }
+        if let Some(cleaned) = sanitize_server_title(raw_title)
+            && !is_generic_tool_title(cleaned)
+        {
+            return cleaned.to_string();
+        }
+        if let Some(path_label) =
+            extract_path_and_lines_with_keys(locations, raw_input, raw_output, EXPLICIT_PATH_KEYS)
+        {
+            return path_label;
+        }
+        if let Some(desc) = extract_tool_desc(raw_input, raw_output) {
+            return desc;
+        }
+        if let Some(path_label) = extract_path_and_lines(locations, raw_input, raw_output) {
+            return path_label;
+        }
+        if let Some(preview) = extract_content_preview(contents) {
+            return preview;
+        }
+        return raw_title.trim().to_string();
+    }
+
     if matches!(
         badge,
-        ToolBadge::Read | ToolBadge::Edit | ToolBadge::Delete | ToolBadge::Move | ToolBadge::Search
+        ToolBadge::Read | ToolBadge::Edit | ToolBadge::Delete | ToolBadge::Move
     ) && let Some(path_label) = extract_path_and_lines(locations, raw_input, raw_output)
     {
         return path_label;
+    }
+
+    if let Some(cleaned) = sanitize_server_title(raw_title)
+        && !is_generic_tool_title(cleaned)
+    {
+        return cleaned.to_string();
+    }
+
+    if let Some(desc) = extract_tool_desc(raw_input, raw_output) {
+        return desc;
     }
 
     if let Some(cleaned) = sanitize_server_title(raw_title) {
         return cleaned.to_string();
     }
 
-    extract_tool_desc(raw_input, raw_output).unwrap_or_else(|| raw_title.to_string())
+    if let Some(preview) = extract_content_preview(contents) {
+        return preview;
+    }
+
+    raw_title.trim().to_string()
+}
+
+pub(super) fn first_non_empty_json_str<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+        map.get(*k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
 }
 
 pub(super) fn first_json_str(
@@ -332,7 +833,7 @@ pub(super) fn extract_diffs_from_json(
         return;
     };
 
-    let path = first_json_str(
+    let path = first_non_empty_json_str(
         map,
         &[
             "TargetFile",
@@ -343,14 +844,14 @@ pub(super) fn extract_diffs_from_json(
             "AbsolutePath",
         ],
     )
-    .unwrap_or_else(|| fallback_path.to_string());
+    .map_or_else(|| fallback_path.to_string(), str::to_string);
 
     for array_key in ["ReplacementChunks", "edits", "changes"] {
         if let Some(chunks) = map.get(array_key).and_then(|v| v.as_array()) {
             for chunk in chunks {
                 if let Some(cmap) = chunk.as_object() {
-                    let chunk_path = first_json_str(cmap, &["path", "file_path", "file"])
-                        .unwrap_or_else(|| path.clone());
+                    let chunk_path = first_non_empty_json_str(cmap, &["path", "file_path", "file"])
+                        .map_or_else(|| path.clone(), str::to_string);
                     let old_text = first_json_str(
                         cmap,
                         &[

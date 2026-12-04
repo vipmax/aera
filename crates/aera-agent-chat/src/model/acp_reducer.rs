@@ -1038,6 +1038,7 @@ impl ChatSessionModel {
                 let resolved_title = resolve_tool_title(
                     badge,
                     &tc.title,
+                    &tc.content,
                     &tc.locations,
                     tc.raw_input.as_ref(),
                     tc.raw_output.as_ref(),
