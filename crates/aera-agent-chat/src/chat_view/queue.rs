@@ -25,7 +25,7 @@ impl ChatView {
         if main_parts.is_empty() && !has_inline_sendable {
             return;
         }
-        if self.acp.is_acp && self.acp.cmd_tx.is_none() {
+        if self.acp.is_acp && self.acp.cmd_tx.is_none() && !self.acp.is_auth_required() {
             self.show_toast("Agent disconnected", cx);
             return;
         }
@@ -66,6 +66,7 @@ impl ChatView {
         }
 
         if self.acp.is_connecting
+            || self.acp.is_auth_required()
             || self.model.is_streaming
             || self.turn_diff.finalizing
             || self.acp.pending_replay_clear
@@ -290,6 +291,7 @@ impl ChatView {
 
     pub fn dispatch_next_queued_if_ready(&mut self, cx: &mut Context<Self>) -> bool {
         if self.acp.is_connecting
+            || self.acp.is_auth_required()
             || self.model.is_streaming
             || self.turn_diff.finalizing
             || self.acp.pending_replay_clear
@@ -323,6 +325,7 @@ impl ChatView {
 
     pub fn send_queued_prompt_now(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.acp.is_connecting
+            || self.acp.is_auth_required()
             || self.model.is_streaming
             || self.acp.pending_replay_clear
             || self.queue.pending_permission.is_some()
@@ -693,7 +696,9 @@ impl ChatView {
             && !self.acp.is_connecting
             && !self.acp.pending_replay_clear
             && self.queue.pending_permission.is_none();
-        let can_dispatch_now = is_paused && (!self.acp.is_acp || self.acp.cmd_tx.is_some());
+        let can_dispatch_now = is_paused
+            && !self.acp.is_auth_required()
+            && (!self.acp.is_acp || self.acp.cmd_tx.is_some());
         let count = self.queue.queued_prompts.len();
         let status_col_w = if is_paused {
             if count >= 1000 { px(56.) } else { px(52.) }

@@ -599,11 +599,12 @@ impl AgentSessionStore {
         chat: &Entity<ChatView>,
         cx: &mut Context<Self>,
     ) {
-        let (is_streaming, is_connecting, msg_count, metadata_rev) = {
+        let (is_streaming, is_connecting, is_auth_required, msg_count, metadata_rev) = {
             let view = chat.read(cx);
             (
                 view.model.is_streaming,
                 view.acp.is_connecting,
+                view.acp.is_auth_required(),
                 view.model.non_loading_item_count(),
                 view.model.metadata_revision,
             )
@@ -617,7 +618,8 @@ impl AgentSessionStore {
             return;
         };
 
-        let needs_acp_sid = self.sessions[ix].agent.is_some() && !is_connecting;
+        let needs_acp_sid =
+            self.sessions[ix].agent.is_some() && !is_connecting && !is_auth_required;
         let acp_sid = needs_acp_sid
             .then(|| {
                 let view = chat.read(cx);
@@ -1153,6 +1155,8 @@ impl AgentSessionStore {
             is_streaming: bool,
             is_connecting: bool,
             connecting_tick: u8,
+            is_auth_required: bool,
+            is_authenticating: bool,
             can_send: bool,
             notifications_enabled: bool,
             metadata_revision: u64,
@@ -1170,6 +1174,8 @@ impl AgentSessionStore {
                     is_streaming: view.model.is_streaming,
                     is_connecting: view.acp.is_connecting,
                     connecting_tick: view.acp.connecting_tick,
+                    is_auth_required: view.acp.is_auth_required(),
+                    is_authenticating: view.acp.is_authenticating(),
                     can_send: view.can_send(cx),
                     notifications_enabled: view.notifications_enabled,
                     metadata_revision: view.model.metadata_revision,
@@ -1186,6 +1192,8 @@ impl AgentSessionStore {
                     && self.is_streaming == view.model.is_streaming
                     && self.is_connecting == view.acp.is_connecting
                     && self.connecting_tick == view.acp.connecting_tick
+                    && self.is_auth_required == view.acp.is_auth_required()
+                    && self.is_authenticating == view.acp.is_authenticating()
                     && self.can_send == view.can_send(cx)
                     && self.notifications_enabled == view.notifications_enabled
                     && self.metadata_revision == view.model.metadata_revision

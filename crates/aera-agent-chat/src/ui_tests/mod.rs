@@ -1,3 +1,4 @@
+mod acp_auth;
 mod inline_quotes_chat;
 mod inline_quotes_external;
 mod input_selection;

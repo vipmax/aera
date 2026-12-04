@@ -26,8 +26,8 @@ use gpui::{
 };
 
 use crate::acp_client::{
-    AcpCommand, AcpEvent, AcpLaunchConfig, PermissionKind, PermissionOptionChoice,
-    run_acp_connection,
+    AcpAuthMethod, AcpAuthMethodKind, AcpCommand, AcpEvent, AcpLaunchConfig, PermissionKind,
+    PermissionOptionChoice, run_acp_connection,
 };
 use crate::acp_mock;
 use crate::blocks_ui::AuraState;
@@ -581,9 +581,21 @@ pub(crate) struct ChatTurnDiffState {
     pub(crate) live_diff_task: Option<gpui::Task<()>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AcpAuthState {
+    pub(crate) agent_name: Option<String>,
+    pub(crate) methods: Vec<AcpAuthMethod>,
+    pub(crate) is_authenticating: bool,
+    pub(crate) auth_url: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) pending_method_id: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct AcpRuntimeState {
     pub(crate) cmd_tx: Option<async_channel::Sender<AcpCommand>>,
+    pub(crate) launch_config: Option<AcpLaunchConfig>,
+    pub(crate) auth: Option<AcpAuthState>,
     pub(crate) is_acp: bool,
     pub(crate) is_connecting: bool,
     pub(crate) connecting_tick: u8,
@@ -592,6 +604,16 @@ pub(crate) struct AcpRuntimeState {
     pub(crate) active_prompt_task: Option<gpui::Task<()>>,
     pub(crate) mock_stream_task: Option<gpui::Task<()>>,
     pub(crate) tasks: Vec<gpui::Task<()>>,
+}
+
+impl AcpRuntimeState {
+    pub(crate) fn is_auth_required(&self) -> bool {
+        self.auth.is_some()
+    }
+
+    pub(crate) fn is_authenticating(&self) -> bool {
+        self.auth.as_ref().is_some_and(|a| a.is_authenticating)
+    }
 }
 
 pub(crate) struct ComposerQueueState {
@@ -654,6 +676,7 @@ pub(super) fn tool_multibuffer_theme(chat_theme: &ChatTheme) -> aera_multibuffer
 }
 
 mod acp;
+mod auth;
 mod inline_quotes;
 mod popovers;
 mod queue;
@@ -674,13 +697,16 @@ impl ChatView {
     pub fn can_send(&self, cx: &App) -> bool {
         !self.model.is_streaming
             && !self.turn_diff.finalizing
+            && !self.acp.is_auth_required()
             && (!self.acp.is_acp || self.acp.cmd_tx.is_some())
             && (self.input_state.read(cx).has_sendable_content()
                 || self.has_sendable_inline_quotes(cx))
     }
 
     fn sync_input_placeholder(&self, cx: &mut Context<Self>) {
-        let placeholder = if self.model.is_streaming
+        let placeholder = if self.acp.is_auth_required() {
+            "Sign in to continue…"
+        } else if self.model.is_streaming
             || self.turn_diff.finalizing
             || self.acp.is_connecting
             || self.acp.pending_replay_clear
@@ -1290,6 +1316,169 @@ impl Render for ChatView {
             None
         };
 
+        let has_messages_or_queue =
+            !self.model.items.is_empty() || !self.queue.queued_prompts.is_empty();
+        let auth_empty_el = if has_messages_or_queue {
+            None
+        } else {
+            self.acp
+                .auth
+                .as_ref()
+                .map(|auth| self.render_auth_empty_state(auth, cx))
+        };
+        let auth_banner_el = if has_messages_or_queue {
+            self.acp
+                .auth
+                .as_ref()
+                .map(|auth| self.render_auth_top_banner(auth, cx))
+        } else {
+            None
+        };
+        let toast_overlay = self.overlays.toast.clone().map(|msg| {
+            div()
+                .absolute()
+                .top(px(10.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .px(px(12.))
+                        .py(px(5.))
+                        .rounded_full()
+                        .bg(self.theme.hover)
+                        .text_xs()
+                        .text_color(self.theme.fg)
+                        .child(msg),
+                )
+        });
+
+        let viewport_body = if let Some(auth_empty) = auth_empty_el {
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(auth_empty)
+                .when_some(toast_overlay, gpui::ParentElement::child)
+                .into_any_element()
+        } else {
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child({
+                    let weak_move = cx.weak_entity();
+                    let weak_up = cx.weak_entity();
+                    PrepaintReset::new(
+                        self.selection_state.rendered_texts.clone(),
+                        self.selection_state.rendered_row_bounds.clone(),
+                        self.selection_state.rendered_inline_quote_bounds.clone(),
+                        move |ev, _, cx| {
+                            let _ = weak_move
+                                .update(cx, |this, cx| this.handle_global_mouse_move(ev, cx));
+                        },
+                        move |ev, _, cx| {
+                            let pos = ev.position;
+                            let _ =
+                                weak_up.update(cx, |this, cx| this.handle_global_mouse_up(pos, cx));
+                        },
+                    )
+                })
+                .child(chat_list)
+                .child({
+                    let weak_sync = cx.weak_entity();
+                    PostListSync::new(move |_, cx| {
+                        let _ = weak_sync.update(cx, ChatView::sync_after_list_prepaint);
+                    })
+                })
+                .child({
+                    let list_state = self.list_state.clone();
+                    let list_state_for_scroll = self.list_state.clone();
+                    aera_ui::OverlayScrollbar::custom(
+                        "chat-list-scrollbar",
+                        self.theme.scrollbar,
+                        move || {
+                            let max_y = list_state.max_offset_for_scrollbar().y.max(px(0.));
+                            let count = list_state.item_count();
+                            let cur_y = if list_state.logical_scroll_top().item_ix >= count {
+                                max_y
+                            } else {
+                                let raw_y = -list_state.scroll_px_offset_for_scrollbar().y;
+                                if f32::from(raw_y).is_finite() {
+                                    raw_y.clamp(px(0.), max_y)
+                                } else {
+                                    px(0.)
+                                }
+                            };
+                            (f32::from(max_y), f32::from(cur_y))
+                        },
+                    )
+                    .on_scroll(move |next_y, _window, _cx| {
+                        let max_y = list_state_for_scroll
+                            .max_offset_for_scrollbar()
+                            .y
+                            .max(px(0.));
+                        let target_y = if next_y >= f32::from(max_y) - 0.5 {
+                            px(-1_000_000.)
+                        } else {
+                            px(-next_y)
+                        };
+                        list_state_for_scroll
+                            .set_offset_from_scrollbar(Point::new(px(0.), target_y));
+                    })
+                })
+                .when_some(sticky_avatar_el, gpui::ParentElement::child)
+                .when(self.search.open, |d| d.child(self.render_search_bar(cx)))
+                .when_some(toast_overlay, gpui::ParentElement::child)
+                .when(scrolled_up, |d| {
+                    d.child(
+                        div()
+                            .id("scroll-to-bottom")
+                            .absolute()
+                            .right(px(22.))
+                            .bottom(px(16.))
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded_full()
+                            .bg(self.theme.control)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover({
+                                let hover_bg = self.theme.hover;
+                                move |s| s.bg(hover_bg)
+                            })
+                            .text_size(px(15.))
+                            .text_color(self.theme.fg)
+                            .child("↓")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.scroll_to_end();
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when_some(self.overlays.config_menu.as_ref(), |d, menu| {
+                    d.child(self.render_config_popover(menu, cx))
+                })
+                .when_some(self.overlays.checkpoint_menu.as_ref(), |d, menu| {
+                    d.child(self.render_checkpoint_popover(menu, cx))
+                })
+                .when_some(self.overlays.selection_menu, |d, anchor| {
+                    d.child(self.render_selection_menu(anchor, cx))
+                })
+                .when_some(self.avatars.popover.as_ref(), |d, pop| {
+                    d.child(self.render_avatar_popover(pop, cx))
+                })
+                .into_any_element()
+        };
+
         div()
             .id("chat-view-root")
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -1352,136 +1541,14 @@ impl Render for ChatView {
                             && self.selection_state.hovered_link.is_some(),
                         |d| d.cursor(CursorStyle::PointingHand),
                     )
-                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .child({
-                        let weak_move = cx.weak_entity();
-                        let weak_up = cx.weak_entity();
-                        PrepaintReset::new(
-                            self.selection_state.rendered_texts.clone(),
-                            self.selection_state.rendered_row_bounds.clone(),
-                            self.selection_state.rendered_inline_quote_bounds.clone(),
-                            move |ev, _, cx| {
-                                let _ = weak_move
-                                    .update(cx, |this, cx| this.handle_global_mouse_move(ev, cx));
-                            },
-                            move |ev, _, cx| {
-                                let pos = ev.position;
-                                let _ = weak_up
-                                    .update(cx, |this, cx| this.handle_global_mouse_up(pos, cx));
-                            },
-                        )
-                    })
-                    .child(chat_list)
-                    .child({
-                        let weak_sync = cx.weak_entity();
-                        PostListSync::new(move |_, cx| {
-                            let _ = weak_sync.update(cx, ChatView::sync_after_list_prepaint);
-                        })
-                    })
-                    .child({
-                        let list_state = self.list_state.clone();
-                        let list_state_for_scroll = self.list_state.clone();
-                        aera_ui::OverlayScrollbar::custom(
-                            "chat-list-scrollbar",
-                            self.theme.scrollbar,
-                            move || {
-                                let max_y = list_state.max_offset_for_scrollbar().y.max(px(0.));
-                                let count = list_state.item_count();
-                                let cur_y = if list_state.logical_scroll_top().item_ix >= count {
-                                    max_y
-                                } else {
-                                    let raw_y = -list_state.scroll_px_offset_for_scrollbar().y;
-                                    if f32::from(raw_y).is_finite() {
-                                        raw_y.clamp(px(0.), max_y)
-                                    } else {
-                                        px(0.)
-                                    }
-                                };
-                                (f32::from(max_y), f32::from(cur_y))
-                            },
-                        )
-                        .on_scroll(move |next_y, _window, _cx| {
-                            let max_y = list_state_for_scroll
-                                .max_offset_for_scrollbar()
-                                .y
-                                .max(px(0.));
-                            let target_y = if next_y >= f32::from(max_y) - 0.5 {
-                                px(-1_000_000.)
-                            } else {
-                                px(-next_y)
-                            };
-                            list_state_for_scroll
-                                .set_offset_from_scrollbar(Point::new(px(0.), target_y));
-                        })
-                    })
-                    .when_some(sticky_avatar_el, gpui::ParentElement::child)
-                    .when(self.search.open, |d| d.child(self.render_search_bar(cx)))
-                    .when_some(self.overlays.toast.clone(), |d, msg| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(10.))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .px(px(12.))
-                                        .py(px(5.))
-                                        .rounded_full()
-                                        .bg(self.theme.hover)
-                                        .text_xs()
-                                        .text_color(self.theme.fg)
-                                        .child(msg),
-                                ),
-                        )
-                    })
-                    .when(scrolled_up, |d| {
-                        d.child(
-                            div()
-                                .id("scroll-to-bottom")
-                                .absolute()
-                                .right(px(22.))
-                                .bottom(px(16.))
-                                .w(px(34.))
-                                .h(px(34.))
-                                .rounded_full()
-                                .bg(self.theme.control)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover({
-                                    let hover_bg = self.theme.hover;
-                                    move |s| s.bg(hover_bg)
-                                })
-                                .text_size(px(15.))
-                                .text_color(self.theme.fg)
-                                .child("↓")
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.scroll_to_end();
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when_some(self.overlays.config_menu.as_ref(), |d, menu| {
-                        d.child(self.render_config_popover(menu, cx))
-                    })
-                    .when_some(self.overlays.checkpoint_menu.as_ref(), |d, menu| {
-                        d.child(self.render_checkpoint_popover(menu, cx))
-                    })
-                    .when_some(self.overlays.selection_menu, |d, anchor| {
-                        d.child(self.render_selection_menu(anchor, cx))
-                    })
-                    .when_some(self.avatars.popover.as_ref(), |d, pop| {
-                        d.child(self.render_avatar_popover(pop, cx))
-                    }),
+                    .when_some(auth_banner_el, gpui::ParentElement::child)
+                    .child(viewport_body),
             )
             .when_some(self.overlays.image_viewer.as_ref(), |d, viewer| {
                 d.child(viewer.clone())

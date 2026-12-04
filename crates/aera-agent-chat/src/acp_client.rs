@@ -5,20 +5,23 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, ContentBlock, FileSystemCapabilities,
-    InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
-    ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
+    AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification, ClientCapabilities,
+    ContentBlock, FileSystemCapabilities, InitializeRequest, LoadSessionRequest, NewSessionRequest,
+    PermissionOptionKind, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
     SessionConfigOption as AcpSchemaConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
     SessionNotification, SetSessionConfigOptionRequest, SystemPrompt, SystemPromptMode,
     TextContent, ToolCallUpdateFields, ToolKind, WriteTextFileRequest, WriteTextFileResponse,
 };
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ErrorCode, LineDirection};
 use futures::FutureExt as _;
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +65,152 @@ impl AcpLaunchConfig {
             resume_session_id: None,
             system_prompt: None,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpAuthMethodKind {
+    Agent,
+    Terminal {
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpAuthMethod {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub kind: AcpAuthMethodKind,
+}
+
+pub(crate) fn convert_auth_methods(raw: &[AuthMethod]) -> Vec<AcpAuthMethod> {
+    raw.iter()
+        .map(|method| match method {
+            AuthMethod::Agent(agent) => AcpAuthMethod {
+                id: agent.id.0.to_string(),
+                name: agent.name.clone(),
+                description: agent.description.clone(),
+                kind: AcpAuthMethodKind::Agent,
+            },
+            AuthMethod::Terminal(term) => AcpAuthMethod {
+                id: term.id.0.to_string(),
+                name: term.name.clone(),
+                description: term.description.clone(),
+                kind: AcpAuthMethodKind::Terminal {
+                    args: term.args.clone(),
+                    env: term
+                        .env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                },
+            },
+            _ => AcpAuthMethod {
+                id: method.id().0.to_string(),
+                name: method.name().to_string(),
+                description: method.description().map(str::to_string),
+                kind: AcpAuthMethodKind::Agent,
+            },
+        })
+        .collect()
+}
+
+pub(crate) fn fallback_auth_methods(methods: Vec<AcpAuthMethod>) -> Vec<AcpAuthMethod> {
+    if methods.is_empty() {
+        vec![AcpAuthMethod {
+            id: "default".to_string(),
+            name: "Authenticate".to_string(),
+            description: None,
+            kind: AcpAuthMethodKind::Agent,
+        }]
+    } else {
+        methods
+    }
+}
+
+fn json_value_text(value: &serde_json::Value) -> String {
+    if let Some(s) = value.as_str() {
+        return s.to_string();
+    }
+    if let Some(msg) = value.get("message").and_then(serde_json::Value::as_str) {
+        return msg.to_string();
+    }
+    value.to_string()
+}
+
+pub(crate) fn format_acp_error(err: &agent_client_protocol::Error) -> String {
+    let base = if err.message.is_empty() {
+        err.code.value().to_string()
+    } else {
+        err.message.clone()
+    };
+    let Some(data) = &err.data else {
+        return base;
+    };
+    let detail = json_value_text(data);
+    let trimmed = detail.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed.eq_ignore_ascii_case(&base) {
+        base
+    } else if base.eq_ignore_ascii_case("Authentication required") {
+        trimmed.to_string()
+    } else {
+        format!("{base}: {trimmed}")
+    }
+}
+
+pub(crate) fn is_auth_required_error(err: &agent_client_protocol::Error) -> bool {
+    let msg_lower = err.message.to_ascii_lowercase();
+    if msg_lower.contains("authentication required") || msg_lower.contains("auth required") {
+        return true;
+    }
+    let data_lower = err
+        .data
+        .as_ref()
+        .map_or_default(json_value_text)
+        .to_ascii_lowercase();
+    if data_lower.contains("authentication required")
+        || data_lower.contains("auth required")
+        || data_lower.contains("no authentication method selected")
+    {
+        return true;
+    }
+    err.code == ErrorCode::AUTH_REQUIRED
+        && (msg_lower.contains("auth") || data_lower.contains("auth"))
+}
+
+fn auth_required_detail(reason: &str, had_auth_attempt: bool) -> Option<String> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !had_auth_attempt
+        && (trimmed.contains("No authentication method selected")
+            || trimmed.eq_ignore_ascii_case("Authentication required"))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub(crate) fn extract_first_http_url(line: &str) -> Option<String> {
+    let start = match (line.find("https://"), line.find("http://")) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let rest = &line[start..];
+    let raw: String = rest
+        .chars()
+        .take_while(|ch| !ch.is_whitespace() && !matches!(ch, '"' | '\'' | '<' | '>'))
+        .collect();
+    let trimmed = raw.trim_end_matches(['.', ',', ';', ')', ']']);
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else {
+        None
     }
 }
 
@@ -119,6 +268,7 @@ pub struct PermissionOptionChoice {
 
 #[derive(Debug, Clone)]
 pub enum AcpCommand {
+    Authenticate { method_id: String },
     SendPrompt(Vec<ContentBlock>),
     Cancel,
     SetConfigOption { config_id: String, value: String },
@@ -128,6 +278,14 @@ pub enum AcpCommand {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum AcpEvent {
+    AuthRequired {
+        agent_name: Option<String>,
+        methods: Vec<AcpAuthMethod>,
+        error: Option<String>,
+    },
+    AuthUrl(String),
+    AuthFailed(String),
+    AuthSucceeded,
     Connected {
         session_id: SessionId,
         agent_name: Option<String>,
@@ -199,20 +357,327 @@ pub fn convert_acp_config_options(raw: &[AcpSchemaConfigOption]) -> Vec<SessionC
         .collect()
 }
 
+enum EstablishSessionError {
+    AuthRequired(String),
+    Fatal(agent_client_protocol::Error),
+}
+
+async fn establish_session(
+    connection: &ConnectionTo<Agent>,
+    config: &AcpLaunchConfig,
+    supports_load: bool,
+    native_system_prompt: Option<SystemPrompt>,
+    fallback_prompt: Option<String>,
+) -> Result<(SessionId, Vec<SessionConfigOption>, Option<String>), EstablishSessionError> {
+    if let Some(ref resume_id) = config.resume_session_id
+        && supports_load
+    {
+        let mut req =
+            LoadSessionRequest::new(SessionId::new(resume_id.clone()), config.cwd.clone());
+        if let Some(sys) = native_system_prompt.clone() {
+            req = req.system_prompt(sys);
+        }
+        match connection.send_request(req).block_task().await {
+            Ok(resp) => {
+                return Ok((
+                    SessionId::new(resume_id.clone()),
+                    resp.config_options
+                        .as_deref()
+                        .map_or_default(convert_acp_config_options),
+                    None,
+                ));
+            }
+            Err(err) if is_auth_required_error(&err) => {
+                return Err(EstablishSessionError::AuthRequired(format_acp_error(&err)));
+            }
+            Err(_) => {}
+        }
+    }
+
+    let mut new_req = NewSessionRequest::new(config.cwd.clone());
+    if let Some(sys) = native_system_prompt {
+        new_req = new_req.system_prompt(sys);
+    }
+    match connection.send_request(new_req).block_task().await {
+        Ok(new_resp) => {
+            let opts = new_resp
+                .config_options
+                .as_deref()
+                .map_or_default(convert_acp_config_options);
+            Ok((new_resp.session_id, opts, fallback_prompt))
+        }
+        Err(err) if is_auth_required_error(&err) => {
+            Err(EstablishSessionError::AuthRequired(format_acp_error(&err)))
+        }
+        Err(err) => Err(EstablishSessionError::Fatal(err)),
+    }
+}
+
+pub(crate) async fn drive_acp_connection(
+    connection: ConnectionTo<Agent>,
+    config: AcpLaunchConfig,
+    cmd_rx: async_channel::Receiver<AcpCommand>,
+    conn_tx: async_channel::Sender<AcpEvent>,
+    auth_active: Arc<AtomicBool>,
+) -> Result<(), agent_client_protocol::Error> {
+    let capabilities = ClientCapabilities::new().fs(FileSystemCapabilities::new()
+        .read_text_file(true)
+        .write_text_file(true));
+    let init_resp = connection
+        .send_request(InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities))
+        .block_task()
+        .await?;
+
+    let agent_name = init_resp.agent_info.map(|info| {
+        info.title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(info.name)
+    });
+    let supports_load = init_resp.agent_capabilities.load_session;
+    let advertised_methods = convert_auth_methods(&init_resp.auth_methods);
+    let sys_caps = init_resp
+        .agent_capabilities
+        .session_capabilities
+        .system_prompt
+        .as_ref();
+    let supports_system_prompt = sys_caps.is_some();
+    let supports_override = sys_caps
+        .and_then(|c| c.mode.as_ref())
+        .and_then(|m| m.override_.as_ref())
+        .is_some();
+    let (native_system_prompt, fallback_prompt) = resolve_acp_system_prompt(
+        config.system_prompt.as_ref(),
+        supports_system_prompt,
+        supports_override,
+    );
+
+    let mut had_auth_attempt = false;
+    let (session_id, config_options, mut pending_fallback_prompt) = loop {
+        match establish_session(
+            &connection,
+            &config,
+            supports_load,
+            native_system_prompt.clone(),
+            fallback_prompt.clone(),
+        )
+        .await
+        {
+            Ok(session) => break session,
+            Err(EstablishSessionError::Fatal(err)) => return Err(err),
+            Err(EstablishSessionError::AuthRequired(reason)) => {
+                let methods = fallback_auth_methods(advertised_methods.clone());
+                let detail = auth_required_detail(&reason, had_auth_attempt);
+                let _ = conn_tx
+                    .send(AcpEvent::AuthRequired {
+                        agent_name: agent_name.clone(),
+                        methods,
+                        error: detail,
+                    })
+                    .await;
+
+                loop {
+                    let Ok(cmd) = cmd_rx.recv().await else {
+                        return Ok(());
+                    };
+                    match cmd {
+                        AcpCommand::Shutdown => return Ok(()),
+                        AcpCommand::Authenticate { method_id } => {
+                            auth_active.store(true, Ordering::Relaxed);
+                            let req = AuthenticateRequest::new(AuthMethodId::new(method_id));
+                            let auth_raw =
+                                std::pin::pin!(connection.send_request(req).block_task());
+                            let mut auth_fut = auth_raw.fuse();
+                            let mut retry_session = false;
+                            let mut shutdown = false;
+
+                            loop {
+                                let next_cmd_raw = std::pin::pin!(cmd_rx.recv());
+                                let mut next_cmd_fut = next_cmd_raw.fuse();
+                                futures::select! {
+                                    res = auth_fut => {
+                                        auth_active.store(false, Ordering::Relaxed);
+                                        match res {
+                                            Ok(_) => {
+                                                had_auth_attempt = true;
+                                                let _ = conn_tx.send(AcpEvent::AuthSucceeded).await;
+                                                retry_session = true;
+                                            }
+                                            Err(err) => {
+                                                let _ = conn_tx
+                                                    .send(AcpEvent::AuthFailed(format_acp_error(&err)))
+                                                    .await;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    next_cmd = next_cmd_fut => {
+                                        match next_cmd {
+                                            Ok(AcpCommand::Shutdown | AcpCommand::Cancel) | Err(_) => {
+                                                auth_active.store(false, Ordering::Relaxed);
+                                                shutdown = true;
+                                                break;
+                                            }
+                                            Ok(
+                                                AcpCommand::Authenticate { .. }
+                                                | AcpCommand::SendPrompt(_)
+                                                | AcpCommand::SetConfigOption { .. },
+                                            ) => {}
+                                        }
+                                    }
+                                }
+                            }
+
+                            if shutdown {
+                                return Ok(());
+                            }
+                            if retry_session {
+                                break;
+                            }
+                        }
+                        AcpCommand::Cancel
+                        | AcpCommand::SendPrompt(_)
+                        | AcpCommand::SetConfigOption { .. } => {}
+                    }
+                }
+            }
+        }
+    };
+
+    let _ = conn_tx
+        .send(AcpEvent::Connected {
+            session_id: session_id.clone(),
+            agent_name,
+            config_options,
+        })
+        .await;
+
+    while let Ok(cmd) = cmd_rx.recv().await {
+        match cmd {
+            AcpCommand::Shutdown => break,
+            AcpCommand::Cancel => {
+                let _ = connection.send_notification(CancelNotification::new(session_id.clone()));
+            }
+            AcpCommand::SetConfigOption { config_id, value } => {
+                let req = SetSessionConfigOptionRequest::new(
+                    session_id.clone(),
+                    SessionConfigId::new(config_id),
+                    SessionConfigOptionValue::from(SessionConfigValueId::new(value)),
+                );
+                match connection.send_request(req).block_task().await {
+                    Ok(resp) => {
+                        let converted = convert_acp_config_options(&resp.config_options);
+                        let _ = conn_tx
+                            .send(AcpEvent::ConfigOptionsUpdated(converted))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = conn_tx
+                            .send(AcpEvent::Error(format!(
+                                "Failed to update config option: {}",
+                                format_acp_error(&err)
+                            )))
+                            .await;
+                    }
+                }
+            }
+            AcpCommand::SendPrompt(blocks) => {
+                let blocks = match pending_fallback_prompt.take() {
+                    Some(prompt) => prepend_fallback_system_prompt(&prompt, blocks),
+                    None => blocks,
+                };
+                let req = PromptRequest::new(session_id.clone(), blocks);
+                let prompt_raw = std::pin::pin!(connection.send_request(req).block_task());
+                let mut prompt_fut = prompt_raw.fuse();
+                let mut shutdown = false;
+
+                loop {
+                    let cmd_raw = std::pin::pin!(cmd_rx.recv());
+                    let mut cmd_fut = cmd_raw.fuse();
+                    futures::select! {
+                        res = prompt_fut => {
+                            match res {
+                                Ok(resp) => {
+                                    let _ = conn_tx
+                                        .send(AcpEvent::TurnFinished {
+                                            stop_reason: format!("{:?}", resp.stop_reason),
+                                        })
+                                        .await;
+                                }
+                                Err(err) => {
+                                    let _ = conn_tx
+                                        .send(AcpEvent::Error(format!(
+                                            "Prompt error: {}",
+                                            format_acp_error(&err)
+                                        )))
+                                        .await;
+                                }
+                            }
+                            break;
+                        }
+                        next_cmd = cmd_fut => {
+                            match next_cmd {
+                                Ok(AcpCommand::Cancel) => {
+                                    let _ = connection.send_notification(
+                                        CancelNotification::new(session_id.clone())
+                                    );
+                                }
+                                Ok(AcpCommand::Shutdown) | Err(_) => {
+                                    let _ = connection.send_notification(
+                                        CancelNotification::new(session_id.clone())
+                                    );
+                                    shutdown = true;
+                                    break;
+                                }
+                                Ok(AcpCommand::SetConfigOption { config_id, value }) => {
+                                    let req = SetSessionConfigOptionRequest::new(
+                                        session_id.clone(),
+                                        SessionConfigId::new(config_id),
+                                        SessionConfigOptionValue::from(SessionConfigValueId::new(value)),
+                                    );
+                                    let _ = connection.send_request(req).block_task().await;
+                                }
+                                Ok(AcpCommand::Authenticate { .. } | AcpCommand::SendPrompt(_)) => {}
+                            }
+                        }
+                    }
+                }
+
+                if shutdown {
+                    break;
+                }
+            }
+            AcpCommand::Authenticate { .. } => {}
+        }
+    }
+
+    Ok(())
+}
+
 pub async fn run_acp_connection(
     config: AcpLaunchConfig,
     cmd_rx: async_channel::Receiver<AcpCommand>,
     event_tx: async_channel::Sender<AcpEvent>,
 ) {
-    let agent_cfg = AcpAgentConfig::new(config.command)
-        .args(config.args)
-        .envs(config.env);
-    let agent = AcpAgent::new(agent_cfg);
+    let agent_cfg = AcpAgentConfig::new(config.command.clone())
+        .args(config.args.clone())
+        .envs(config.env.clone());
+    let auth_active = Arc::new(AtomicBool::new(false));
+    let auth_active_dbg = Arc::clone(&auth_active);
+    let dbg_tx = event_tx.clone();
+    let agent = AcpAgent::new(agent_cfg).with_debug(move |line, direction| {
+        if direction == LineDirection::Stderr
+            && auth_active_dbg.load(Ordering::Relaxed)
+            && let Some(url) = extract_first_http_url(line)
+        {
+            let _ = dbg_tx.try_send(AcpEvent::AuthUrl(url));
+        }
+    });
 
     let notif_tx = event_tx.clone();
     let fs_tx = event_tx.clone();
     let perm_tx = event_tx.clone();
     let conn_tx = event_tx.clone();
+    let auth_active_conn = Arc::clone(&auth_active);
 
     let result = agent_client_protocol::Client
         .v1()
@@ -306,188 +771,16 @@ pub async fn run_acp_connection(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(agent, |connection: ConnectionTo<Agent>| async move {
-            let capabilities = ClientCapabilities::new().fs(
-                FileSystemCapabilities::new()
-                    .read_text_file(true)
-                    .write_text_file(true),
-            );
-            let init_resp = connection
-                .send_request(
-                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities),
-                )
-                .block_task()
-                .await?;
-
-            let agent_name = init_resp.agent_info.map(|info| info.name);
-            let supports_load = init_resp.agent_capabilities.load_session;
-            let sys_caps = init_resp
-                .agent_capabilities
-                .session_capabilities
-                .system_prompt
-                .as_ref();
-            let supports_system_prompt = sys_caps.is_some();
-            let supports_override = sys_caps
-                .and_then(|c| c.mode.as_ref())
-                .and_then(|m| m.override_.as_ref())
-                .is_some();
-            let (native_system_prompt, fallback_prompt) = resolve_acp_system_prompt(
-                config.system_prompt.as_ref(),
-                supports_system_prompt,
-                supports_override,
-            );
-
-            let (session_id, config_options, mut pending_fallback_prompt) =
-                if let Some(ref resume_id) = config.resume_session_id
-                    && supports_load
-                {
-                    let mut req =
-                        LoadSessionRequest::new(SessionId::new(resume_id.clone()), config.cwd.clone());
-                    if let Some(sys) = native_system_prompt.clone() {
-                        req = req.system_prompt(sys);
-                    }
-                    if let Ok(resp) = connection.send_request(req).block_task().await {
-                        (
-                            SessionId::new(resume_id.clone()),
-                            resp.config_options
-                                .as_deref()
-                                .map_or_default(convert_acp_config_options),
-                            None,
-                        )
-                    } else {
-                        let mut new_req = NewSessionRequest::new(config.cwd);
-                        if let Some(sys) = native_system_prompt {
-                            new_req = new_req.system_prompt(sys);
-                        }
-                        let new_resp = connection.send_request(new_req).block_task().await?;
-                        let opts = new_resp
-                            .config_options
-                            .as_deref()
-                            .map_or_default(convert_acp_config_options);
-                        (new_resp.session_id, opts, fallback_prompt)
-                    }
-                } else {
-                    let mut new_req = NewSessionRequest::new(config.cwd);
-                    if let Some(sys) = native_system_prompt {
-                        new_req = new_req.system_prompt(sys);
-                    }
-                    let new_sess_resp = connection.send_request(new_req).block_task().await?;
-                    let opts = new_sess_resp
-                        .config_options
-                        .as_deref()
-                        .map_or_default(convert_acp_config_options);
-                    (new_sess_resp.session_id, opts, fallback_prompt)
-                };
-
-            let _ = conn_tx
-                .send(AcpEvent::Connected {
-                    session_id: session_id.clone(),
-                    agent_name,
-                    config_options,
-                })
-                .await;
-
-            while let Ok(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    AcpCommand::Shutdown => break,
-                    AcpCommand::Cancel => {
-                        let _ = connection
-                            .send_notification(CancelNotification::new(session_id.clone()));
-                    }
-                    AcpCommand::SetConfigOption { config_id, value } => {
-                        let req = SetSessionConfigOptionRequest::new(
-                            session_id.clone(),
-                            SessionConfigId::new(config_id),
-                            SessionConfigOptionValue::from(SessionConfigValueId::new(value)),
-                        );
-                        match connection.send_request(req).block_task().await {
-                            Ok(resp) => {
-                                let converted = convert_acp_config_options(&resp.config_options);
-                                let _ = conn_tx
-                                    .send(AcpEvent::ConfigOptionsUpdated(converted))
-                                    .await;
-                            }
-                            Err(err) => {
-                                let _ = conn_tx
-                                    .send(AcpEvent::Error(format!(
-                                        "Failed to update config option: {err}"
-                                    )))
-                                    .await;
-                            }
-                        }
-                    }
-                    AcpCommand::SendPrompt(blocks) => {
-                        let blocks = match pending_fallback_prompt.take() {
-                            Some(prompt) => prepend_fallback_system_prompt(&prompt, blocks),
-                            None => blocks,
-                        };
-                        let req = PromptRequest::new(session_id.clone(), blocks);
-                        let prompt_raw = std::pin::pin!(connection.send_request(req).block_task());
-                        let mut prompt_fut = prompt_raw.fuse();
-                        let mut shutdown = false;
-
-                        loop {
-                            let cmd_raw = std::pin::pin!(cmd_rx.recv());
-                            let mut cmd_fut = cmd_raw.fuse();
-                            futures::select! {
-                                res = prompt_fut => {
-                                    match res {
-                                        Ok(resp) => {
-                                            let _ = conn_tx
-                                                .send(AcpEvent::TurnFinished {
-                                                    stop_reason: format!("{:?}", resp.stop_reason),
-                                                })
-                                                .await;
-                                        }
-                                        Err(err) => {
-                                            let _ = conn_tx
-                                                .send(AcpEvent::Error(format!("Prompt error: {err}")))
-                                                .await;
-                                        }
-                                    }
-                                    break;
-                                }
-                                next_cmd = cmd_fut => {
-                                    match next_cmd {
-                                        Ok(AcpCommand::Cancel) => {
-                                            let _ = connection.send_notification(
-                                                CancelNotification::new(session_id.clone())
-                                            );
-                                        }
-                                        Ok(AcpCommand::Shutdown) | Err(_) => {
-                                            let _ = connection.send_notification(
-                                                CancelNotification::new(session_id.clone())
-                                            );
-                                            shutdown = true;
-                                            break;
-                                        }
-                                        Ok(AcpCommand::SetConfigOption { config_id, value }) => {
-                                            let req = SetSessionConfigOptionRequest::new(
-                                                session_id.clone(),
-                                                SessionConfigId::new(config_id),
-                                                SessionConfigOptionValue::from(SessionConfigValueId::new(value)),
-                                            );
-                                            let _ = connection.send_request(req).block_task().await;
-                                        }
-                                        Ok(AcpCommand::SendPrompt(_)) => {}
-                                    }
-                                }
-                            }
-                        }
-
-                        if shutdown {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            Ok(())
+            drive_acp_connection(connection, config, cmd_rx, conn_tx, auth_active_conn).await
         })
         .await;
 
     if let Err(err) = result {
         let _ = event_tx
-            .send(AcpEvent::Error(format!("ACP connection error: {err}")))
+            .send(AcpEvent::Error(format!(
+                "ACP connection error: {}",
+                format_acp_error(&err)
+            )))
             .await;
     }
     let _ = event_tx.send(AcpEvent::Disconnected).await;
@@ -604,6 +897,13 @@ fn extract_permission_detail(fields: &ToolCallUpdateFields, title: &str) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::v1::schema::{
+        AgentCapabilities, AuthMethodAgent, AuthMethodTerminal, AuthenticateResponse,
+        Implementation, InitializeResponse, NewSessionResponse,
+    };
+    use agent_client_protocol::{ByteStreams, Client};
+    use futures::{AsyncReadExt, Stream as _};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt as _, BufReader};
 
     #[test]
     fn resolve_acp_system_prompt_ignores_empty_or_whitespace() {
@@ -676,5 +976,338 @@ mod tests {
             ))
         );
         assert_eq!(blocks[1], ContentBlock::Text(TextContent::new("hello")));
+    }
+
+    #[test]
+    fn detects_auth_required_errors_and_formats_messages() {
+        let auth_code =
+            agent_client_protocol::Error::new(ErrorCode::AUTH_REQUIRED, "Authentication required")
+                .data(serde_json::json!({
+                    "message": "No authentication method selected."
+                }));
+        assert!(is_auth_required_error(&auth_code));
+        assert_eq!(
+            format_acp_error(&auth_code),
+            "No authentication method selected."
+        );
+        assert!(
+            auth_required_detail(&format_acp_error(&auth_code), false).is_none(),
+            "generic initial prompt should not show a red error banner"
+        );
+        assert!(
+            auth_required_detail(&format_acp_error(&auth_code), true).is_some(),
+            "post-attempt retry should surface detail"
+        );
+
+        let missing_env = agent_client_protocol::Error::new(
+            ErrorCode::AUTH_REQUIRED,
+            "auth.type is set to 'gemini-api-key' but GEMINI_API_KEY env var is not set",
+        );
+        assert!(is_auth_required_error(&missing_env));
+        assert!(auth_required_detail(&format_acp_error(&missing_env), false).is_some());
+
+        let non_auth_server = agent_client_protocol::Error::new(
+            ErrorCode::AUTH_REQUIRED,
+            "Internal server error: file not found",
+        );
+        assert!(!is_auth_required_error(&non_auth_server));
+
+        let msg_only = agent_client_protocol::Error::new(
+            ErrorCode::new(-1),
+            "Please complete authentication required for session",
+        );
+        assert!(is_auth_required_error(&msg_only));
+    }
+
+    #[test]
+    fn converts_and_falls_back_auth_methods() {
+        let converted = convert_auth_methods(&[
+            AuthMethod::Agent(
+                AuthMethodAgent::new("oauth-personal", "Log in with Google")
+                    .description("Use Google account"),
+            ),
+            AuthMethod::Terminal(AuthMethodTerminal::new("cli-login", "Terminal Login")),
+        ]);
+        assert_eq!(converted.len(), 2);
+        assert_eq!(converted[0].id, "oauth-personal");
+        assert_eq!(converted[0].name, "Log in with Google");
+        assert_eq!(
+            converted[0].description.as_deref(),
+            Some("Use Google account")
+        );
+        assert_eq!(converted[0].kind, AcpAuthMethodKind::Agent);
+        assert!(matches!(
+            converted[1].kind,
+            AcpAuthMethodKind::Terminal { .. }
+        ));
+
+        let fb = fallback_auth_methods(Vec::new());
+        assert_eq!(fb.len(), 1);
+        assert_eq!(fb[0].id, "default");
+        assert_eq!(fb[0].name, "Authenticate");
+    }
+
+    #[test]
+    fn extracts_oauth_urls_from_stderr_lines() {
+        let line = "Open the following link to authenticate the ACP server: https://accounts.google.com/o/oauth2/v2/auth?response_type=code&state=abc123\n";
+        assert_eq!(
+            extract_first_http_url(line).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/v2/auth?response_type=code&state=abc123")
+        );
+        assert_eq!(
+            extract_first_http_url("Visit <http://127.0.0.1:8080/login?next=/done>.").as_deref(),
+            Some("http://127.0.0.1:8080/login?next=/done")
+        );
+        assert_eq!(extract_first_http_url("No url on this line"), None);
+    }
+
+    struct ChannelStream {
+        rx: futures::channel::mpsc::UnboundedReceiver<Vec<u8>>,
+        tx: futures::channel::mpsc::UnboundedSender<Vec<u8>>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+    impl futures::AsyncRead for ChannelStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            out: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.pos < self.buf.len() {
+                let n = (self.buf.len() - self.pos).min(out.len());
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                return std::task::Poll::Ready(Ok(n));
+            }
+            match std::pin::Pin::new(&mut self.rx).poll_next(cx) {
+                std::task::Poll::Ready(Some(chunk)) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                    let n = self.buf.len().min(out.len());
+                    out[..n].copy_from_slice(&self.buf[..n]);
+                    self.pos = n;
+                    std::task::Poll::Ready(Ok(n))
+                }
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(0)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        }
+    }
+    impl futures::AsyncWrite for ChannelStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let _ = self.tx.unbounded_send(buf.to_vec());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.tx.close_channel();
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn drive_acp_connection_handles_auth_required_then_connects() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let (client_to_agent, agent_from_client) = tokio::io::duplex(64 * 1024);
+            let (agent_to_client, client_from_agent) = tokio::io::duplex(64 * 1024);
+
+            let (c_read, _c_write) = tokio::io::split(client_from_agent);
+            let (_a_read_unused, c_tx) = tokio::io::split(client_to_agent);
+            let (a_read, _a_write_unused) = tokio::io::split(agent_from_client);
+            let (_a_read2, a_write) = tokio::io::split(agent_to_client);
+
+            // Spawn a mock JSON-RPC ACP agent speaking raw stdio lines.
+            let agent_task = tokio::spawn(async move {
+                let mut reader = BufReader::new(a_read).lines();
+                let mut writer = a_write;
+                let mut authed = false;
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let req: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+                    let id = req.get("id").cloned();
+                    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    let reply = match method {
+                        "initialize" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": InitializeResponse::new(ProtocolVersion::V1)
+                                .agent_info(Implementation::new("test-agent", "1.0.0").title("Test Agent"))
+                                .agent_capabilities(AgentCapabilities::new())
+                                .auth_methods(vec![AuthMethod::Agent(
+                                    AuthMethodAgent::new("oauth-personal", "Log in with Google")
+                                        .description("Google account"),
+                                )])
+                        }),
+                        "session/new" => {
+                            if authed {
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": NewSessionResponse::new(SessionId::new("sess-auth-1"))
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32000,
+                                        "message": "Authentication required",
+                                        "data": { "message": "No authentication method selected." }
+                                    }
+                                })
+                            }
+                        }
+                        "authenticate" => {
+                            let mid = req
+                                .pointer("/params/methodId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if mid == "bad-method" {
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32000, "message": "Invalid credentials" }
+                                })
+                            } else {
+                                authed = true;
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": AuthenticateResponse::new()
+                                })
+                            }
+                        }
+                        _ => continue,
+                    };
+                    let mut raw = serde_json::to_string(&reply).expect("serialize reply");
+                    raw.push('\n');
+                    writer.write_all(raw.as_bytes()).await.expect("write reply");
+                    writer.flush().await.expect("flush");
+                }
+            });
+
+            // Bridge tokio AsyncRead/AsyncWrite to futures AsyncRead/AsyncWrite via futures::channel::mpsc.
+            let (in_tx, in_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+            let (out_tx, mut out_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+
+            tokio::spawn(async move {
+                let mut reader = c_read;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if in_tx.unbounded_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let mut writer = c_tx;
+                while let Some(chunk) = futures::StreamExt::next(&mut out_rx).await {
+                    if writer.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    let _ = writer.flush().await;
+                }
+            });
+
+
+
+            let stream = ChannelStream {
+                rx: in_rx,
+                tx: out_tx,
+                buf: Vec::new(),
+                pos: 0,
+            };
+            let (r, w) = stream.split();
+            let transport = ByteStreams::new(w, r);
+
+            let (cmd_tx, cmd_rx) = async_channel::unbounded();
+            let (event_tx, event_rx) = async_channel::unbounded();
+            let auth_active = Arc::new(AtomicBool::new(false));
+            let config = AcpLaunchConfig {
+                command: "test".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: PathBuf::from("/tmp"),
+                resume_session_id: None,
+                system_prompt: None,
+            };
+
+            let conn_task = tokio::spawn(async move {
+                Client
+                    .v1()
+                    .name("aera-test")
+                    .connect_with(transport, |connection| async move {
+                        drive_acp_connection(connection, config, cmd_rx, event_tx, auth_active).await
+                    })
+                    .await
+            });
+
+            let ev1 = event_rx.recv().await.expect("auth required event");
+            match ev1 {
+                AcpEvent::AuthRequired {
+                    agent_name,
+                    methods,
+                    error,
+                } => {
+                    assert_eq!(agent_name.as_deref(), Some("Test Agent"));
+                    assert_eq!(methods.len(), 1);
+                    assert_eq!(methods[0].id, "oauth-personal");
+                    assert!(error.is_none());
+                }
+                other => panic!("expected AuthRequired, got {other:?}"),
+            }
+
+            // Test failed attempt keeps us in the auth loop.
+            cmd_tx
+                .send(AcpCommand::Authenticate {
+                    method_id: "bad-method".to_string(),
+                })
+                .await
+                .expect("send command");
+            let ev2 = event_rx.recv().await.expect("auth failed event");
+            assert!(matches!(ev2, AcpEvent::AuthFailed(_)));
+
+            // Test successful auth retries session/new and connects.
+            cmd_tx
+                .send(AcpCommand::Authenticate {
+                    method_id: "oauth-personal".to_string(),
+                })
+                .await
+                .expect("send command");
+            let ev3 = event_rx.recv().await.expect("auth succeeded event");
+            assert!(matches!(ev3, AcpEvent::AuthSucceeded));
+
+            let ev4 = event_rx.recv().await.expect("connected event");
+            match ev4 {
+                AcpEvent::Connected { session_id, .. } => {
+                    assert_eq!(session_id.0.as_ref(), "sess-auth-1");
+                }
+                other => panic!("expected Connected, got {other:?}"),
+            }
+
+            cmd_tx.send(AcpCommand::Shutdown).await.expect("send shutdown");
+            let res = conn_task.await.expect("join conn task");
+            assert!(res.is_ok(), "unexpected error: {res:?}");
+            agent_task.abort();
+        });
     }
 }

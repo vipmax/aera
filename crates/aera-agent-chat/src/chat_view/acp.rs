@@ -5,11 +5,51 @@ impl ChatView {
         let mut model = ChatSessionModel::default();
         model.status_text = "Connecting…".to_string();
 
+        let working_dir = (!config.cwd.as_os_str().is_empty()).then(|| config.cwd.clone());
+        let is_resuming = config.resume_session_id.is_some();
+
+        let mut view = Self::init_common(
+            ChatViewInit {
+                model,
+                list_alignment: ListAlignment::Top,
+                placeholder: "Queue a follow-up… (Enter)",
+                show_titlebar: false,
+                working_dir,
+                acp: AcpRuntimeState {
+                    cmd_tx: None,
+                    launch_config: Some(config.clone()),
+                    auth: None,
+                    is_acp: true,
+                    is_connecting: true,
+                    connecting_tick: 0,
+                    pending_replay_clear: is_resuming,
+                    replay_buffer: Vec::new(),
+                    active_prompt_task: None,
+                    mock_stream_task: None,
+                    tasks: Vec::new(),
+                },
+            },
+            cx,
+        );
+        view.spawn_acp_connection(config, cx);
+        view
+    }
+
+    pub(crate) fn spawn_acp_connection(&mut self, config: AcpLaunchConfig, cx: &mut Context<Self>) {
+        if let Some(prev_tx) = self.acp.cmd_tx.take() {
+            let _ = prev_tx.try_send(AcpCommand::Shutdown);
+        }
+        self.acp.tasks.clear();
+
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
 
-        let working_dir = (!config.cwd.as_os_str().is_empty()).then(|| config.cwd.clone());
-        let is_resuming = config.resume_session_id.is_some();
+        self.acp.cmd_tx = Some(cmd_tx);
+        self.acp.is_connecting = true;
+        self.acp.connecting_tick = 0;
+        self.acp.pending_replay_clear = config.resume_session_id.is_some();
+        self.model.status_text = "Connecting…".to_string();
+
         let bg_task = cx
             .background_executor()
             .spawn(run_acp_connection(config, cmd_rx, event_tx));
@@ -46,27 +86,91 @@ impl ChatView {
             }
         });
 
-        Self::init_common(
-            ChatViewInit {
-                model,
-                list_alignment: ListAlignment::Top,
-                placeholder: "Queue a follow-up… (Enter)",
-                show_titlebar: false,
-                working_dir,
-                acp: AcpRuntimeState {
-                    cmd_tx: Some(cmd_tx),
-                    is_acp: true,
-                    is_connecting: true,
-                    connecting_tick: 0,
-                    pending_replay_clear: is_resuming,
-                    replay_buffer: Vec::new(),
-                    active_prompt_task: None,
-                    mock_stream_task: None,
-                    tasks: vec![bg_task, ui_task, tick_task],
-                },
-            },
-            cx,
-        )
+        self.acp.tasks = vec![bg_task, ui_task, tick_task];
+        self.sync_input_placeholder(cx);
+    }
+
+    pub fn authenticate(&mut self, method_id: String, cx: &mut Context<Self>) {
+        let Some(auth) = self.acp.auth.as_mut() else {
+            return;
+        };
+        if let Some(method) = auth.methods.iter().find(|m| m.id == method_id)
+            && matches!(method.kind, AcpAuthMethodKind::Terminal { .. })
+        {
+            auth.is_authenticating = false;
+            auth.auth_url = None;
+            auth.pending_method_id = None;
+            auth.error = Some(format!(
+                "Authentication method \"{}\" requires interactive terminal sign-in, which is not yet supported.",
+                method.name
+            ));
+            cx.notify();
+            return;
+        }
+
+        auth.is_authenticating = true;
+        auth.auth_url = None;
+        auth.error = None;
+        self.model.status_text = "Authenticating…".to_string();
+
+        if let Some(tx) = &self.acp.cmd_tx
+            && tx
+                .try_send(AcpCommand::Authenticate {
+                    method_id: method_id.clone(),
+                })
+                .is_ok()
+        {
+            cx.notify();
+            return;
+        }
+
+        if let Some(config) = self.acp.launch_config.clone() {
+            if let Some(auth) = self.acp.auth.as_mut() {
+                auth.pending_method_id = Some(method_id);
+            }
+            self.spawn_acp_connection(config, cx);
+            self.acp.is_connecting = false;
+            self.model.status_text = "Authenticating…".to_string();
+        } else if let Some(auth) = self.acp.auth.as_mut() {
+            auth.is_authenticating = false;
+            auth.pending_method_id = None;
+            auth.error = Some("Agent process disconnected. Unable to authenticate.".to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_authentication(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = self.acp.auth.as_mut() else {
+            return;
+        };
+        if !auth.is_authenticating && auth.pending_method_id.is_none() {
+            return;
+        }
+        auth.is_authenticating = false;
+        auth.auth_url = None;
+        auth.pending_method_id = None;
+        auth.error = None;
+        self.acp.is_connecting = false;
+        self.model.status_text = "Authentication required".to_string();
+        if let Some(tx) = self.acp.cmd_tx.take() {
+            let _ = tx.try_send(AcpCommand::Cancel);
+        }
+        self.sync_input_placeholder(cx);
+        cx.notify();
+    }
+
+    pub fn retry_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(config) = self.acp.launch_config.clone() else {
+            return;
+        };
+        if let Some(auth) = self.acp.auth.as_mut() {
+            auth.is_authenticating = false;
+            auth.auth_url = None;
+            auth.pending_method_id = None;
+            auth.error = None;
+        }
+        self.spawn_acp_connection(config, cx);
+        cx.notify();
     }
 
     fn drain_pending_snapshot_ops(&mut self, cx: &mut Context<Self>) {
@@ -108,12 +212,71 @@ impl ChatView {
 
     pub(crate) fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
         match event {
+            AcpEvent::AuthRequired {
+                agent_name,
+                methods,
+                error,
+            } => {
+                self.acp.is_connecting = false;
+                self.acp.pending_replay_clear = false;
+                self.model.status_text = "Authentication required".to_string();
+                let pending = self
+                    .acp
+                    .auth
+                    .as_mut()
+                    .and_then(|prev| prev.pending_method_id.take());
+                self.acp.auth = Some(AcpAuthState {
+                    agent_name,
+                    methods,
+                    is_authenticating: false,
+                    auth_url: None,
+                    error,
+                    pending_method_id: None,
+                });
+                self.sync_input_placeholder(cx);
+                if let Some(method_id) = pending {
+                    self.authenticate(method_id, cx);
+                }
+            }
+            AcpEvent::AuthUrl(url) => {
+                if let Some(auth) = self.acp.auth.as_mut()
+                    && auth.is_authenticating
+                {
+                    auth.auth_url = Some(url);
+                }
+            }
+            AcpEvent::AuthFailed(err) => {
+                self.acp.is_connecting = false;
+                self.model.status_text = "Authentication failed".to_string();
+                if let Some(auth) = self.acp.auth.as_mut() {
+                    auth.is_authenticating = false;
+                    auth.auth_url = None;
+                    auth.pending_method_id = None;
+                    auth.error = Some(err);
+                } else {
+                    let ops = self.model.push_system_error(&err);
+                    self.apply_ops(ops);
+                }
+                self.sync_input_placeholder(cx);
+            }
+            AcpEvent::AuthSucceeded => {
+                self.acp.is_connecting = true;
+                self.model.status_text = "Connecting…".to_string();
+                if let Some(auth) = self.acp.auth.as_mut() {
+                    auth.is_authenticating = true;
+                    auth.auth_url = None;
+                    auth.pending_method_id = None;
+                    auth.error = None;
+                }
+                self.sync_input_placeholder(cx);
+            }
             AcpEvent::Connected {
                 session_id,
                 agent_name,
                 config_options,
             } => {
                 self.acp.is_connecting = false;
+                self.acp.auth = None;
                 self.acp.pending_replay_clear = false;
                 self.model.session_id = session_id;
                 self.model.config_options = config_options;
@@ -388,6 +551,17 @@ impl ChatView {
                 self.sync_input_placeholder(cx);
             }
             AcpEvent::Error(err) => {
+                if let Some(auth) = self.acp.auth.as_mut() {
+                    self.acp.is_connecting = false;
+                    auth.is_authenticating = false;
+                    auth.auth_url = None;
+                    auth.pending_method_id = None;
+                    auth.error = Some(err);
+                    self.model.status_text = "Authentication error".to_string();
+                    self.sync_input_placeholder(cx);
+                    cx.notify();
+                    return;
+                }
                 let prev_turn = self.model.active_streaming_turn_id();
                 self.acp.is_connecting = false;
                 let ops = self.model.push_system_error(&err);
@@ -404,12 +578,30 @@ impl ChatView {
                 });
             }
             AcpEvent::Disconnected => {
-                let prev_turn = self.model.active_streaming_turn_id();
+                let had_tx = self.acp.cmd_tx.take().is_some();
                 self.acp.is_connecting = false;
+                if let Some(auth) = self.acp.auth.as_mut() {
+                    let was_authenticating = auth.is_authenticating;
+                    auth.is_authenticating = false;
+                    auth.auth_url = None;
+                    auth.pending_method_id = None;
+                    if was_authenticating {
+                        auth.error = Some(
+                            "Connection closed during authentication. Choose a sign-in method to retry."
+                                .to_string(),
+                        );
+                        self.model.status_text = "Authentication required".to_string();
+                    } else if had_tx && auth.error.is_none() {
+                        self.model.status_text = "Disconnected".to_string();
+                    }
+                    self.sync_input_placeholder(cx);
+                    cx.notify();
+                    return;
+                }
+                let prev_turn = self.model.active_streaming_turn_id();
                 let ops = self.model.finish_acp_turn("Disconnected");
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
-                self.acp.cmd_tx = None;
                 self.finalize_turn_diff(prev_turn, false, cx);
                 self.sync_input_placeholder(cx);
                 let had_perm = self.queue.pending_permission.take().is_some();
@@ -424,6 +616,10 @@ impl ChatView {
     }
 
     pub fn cancel_turn(&mut self, cx: &mut Context<Self>) {
+        if self.acp.is_authenticating() {
+            self.cancel_authentication(cx);
+            return;
+        }
         self.overlays.last_escape_at = None;
         let had_perm = if let Some(perm) = self.queue.pending_permission.take() {
             let _ = perm.reply.try_send(None);
@@ -459,6 +655,8 @@ impl ChatView {
         if let Some(tx) = self.acp.cmd_tx.take() {
             let _ = tx.try_send(AcpCommand::Shutdown);
         }
+        self.acp.auth = None;
+        self.acp.launch_config = None;
         self.acp.mock_stream_task = None;
         self.acp.active_prompt_task = None;
         self.turn_diff.turn_diff_task = None;
