@@ -1389,16 +1389,15 @@ impl Render for AeraApp {
             .on_action(cx.listener(|this, _: &SaveFiles, _, cx| {
                 this.flush_dirty_saves(cx);
             }))
-            .on_mouse_move(cx.listener(Self::handle_mouse_move))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
-            )
             .size_full()
             .flex()
             .flex_col()
             .bg(self.theme.panel_bg())
             .text_color(self.theme.foreground)
+            .child(toolbar::DividerDragTracker::new(
+                cx.entity(),
+                self.workspace.is_dragging(),
+            ))
             .child(self.render_toolbar(toolbar_left_inset, cx))
             .child(body)
             .when(self.project_popover.open, |root| {

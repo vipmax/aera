@@ -413,6 +413,7 @@ impl AeraApp {
 
         div()
             .id(id)
+            .debug_selector(move || id.to_string())
             .group(group)
             .w(px(DIVIDER_WIDTH))
             .h_full()
@@ -433,6 +434,7 @@ impl AeraApp {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.start_drag(divider, event, window, cx);
+                    cx.stop_propagation();
                 }),
             )
     }
@@ -797,5 +799,106 @@ impl AeraApp {
                 theme,
                 cx.listener(|this, _, _, cx| this.show_all_panels(cx)),
             ))
+    }
+}
+
+/// Window-level mouse capture for panel divider drags.
+///
+/// Placed as the first child of the root view so its `DispatchPhase::Capture`
+/// listeners run before all panel elements and continue tracking drags even when
+/// the cursor rapidly crosses `.occlude()` overlays (such as the empty editor
+/// state or inline images) or leaves the window bounds.
+#[derive(Debug)]
+pub(super) struct DividerDragTracker {
+    app: Entity<AeraApp>,
+    is_dragging: bool,
+}
+
+impl DividerDragTracker {
+    pub(super) const fn new(app: Entity<AeraApp>, is_dragging: bool) -> Self {
+        Self { app, is_dragging }
+    }
+}
+
+impl gpui::Element for DividerDragTracker {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let style = gpui::Style {
+            position: gpui::Position::Absolute,
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: gpui::Bounds<gpui::Pixels>,
+        (): &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: gpui::Bounds<gpui::Pixels>,
+        (): &mut Self::RequestLayoutState,
+        (): &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        if self.is_dragging {
+            window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+        }
+
+        let app_move = self.app.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != gpui::DispatchPhase::Capture {
+                return;
+            }
+            if !app_move.read(cx).workspace.is_dragging() {
+                return;
+            }
+            app_move.update(cx, |this, cx| {
+                this.handle_mouse_move(event, window, cx);
+            });
+            if event.pressed_button == Some(MouseButton::Left) {
+                cx.stop_propagation();
+            }
+        });
+
+        let app_up = self.app.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+            if phase != gpui::DispatchPhase::Capture || event.button != MouseButton::Left {
+                return;
+            }
+            if !app_up.read(cx).workspace.is_dragging() {
+                return;
+            }
+            app_up.update(cx, |this, cx| {
+                this.end_drag(cx);
+            });
+            cx.stop_propagation();
+        });
     }
 }

@@ -2728,3 +2728,92 @@ fn multi_file_expand_collapse_and_updates_preserve_scroll_selection_and_expanded
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn dragging_divider_rapidly_across_occluded_empty_editor_resizes_and_releases(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use gpui::{Modifiers, MouseButton, point};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-divider-occlude-drag-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Agent, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Editor, cx);
+        if !app.workspace.panel(PanelId::Left).visible {
+            app.workspace.toggle(PanelId::Left);
+        }
+        if !app.workspace.panel(PanelId::Center).visible {
+            app.workspace.toggle(PanelId::Center);
+        }
+        if app.workspace.panel(PanelId::Right).visible {
+            app.workspace.toggle(PanelId::Right);
+        }
+        app
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+    });
+
+    let divider_bounds = cx
+        .debug_bounds("divider-left")
+        .expect("left divider bounds");
+    let empty_bounds = cx
+        .debug_bounds("editor-empty-state-center")
+        .expect("empty editor state bounds");
+    let initial_width = app.read_with(cx, |app, _| app.workspace.panel(PanelId::Left).width);
+
+    // Start dragging the divider and jump straight over the `.occlude()` empty editor state
+    // before any intermediate redraw (simulating a fast rightwards drag).
+    let start = divider_bounds.center();
+    let jump_right = empty_bounds.center();
+    assert!(
+        f32::from(jump_right.x) > f32::from(start.x) + 40.0,
+        "target point must be well inside the occluded right panel"
+    );
+
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    assert!(app.read_with(cx, |app, _| app.workspace.is_dragging()));
+
+    cx.simulate_mouse_move(jump_right, Some(MouseButton::Left), Modifiers::default());
+    let width_after_fast_jump =
+        app.read_with(cx, |app, _| app.workspace.panel(PanelId::Left).width);
+    assert!(
+        width_after_fast_jump > initial_width + 20.0,
+        "fast drag over occluded empty editor must resize panel: initial={initial_width}, after={width_after_fast_jump}"
+    );
+
+    // Draw mid-drag and continue moving further right over the occluded overlay.
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let further_right = point(jump_right.x + gpui::px(30.0), jump_right.y);
+    cx.simulate_mouse_move(further_right, Some(MouseButton::Left), Modifiers::default());
+    let width_after_second_move =
+        app.read_with(cx, |app, _| app.workspace.panel(PanelId::Left).width);
+    assert!(
+        width_after_second_move > width_after_fast_jump,
+        "subsequent drag move over occluded panel must keep resizing: prev={width_after_fast_jump}, next={width_after_second_move}"
+    );
+
+    // Releasing the mouse over the occluded overlay must end the drag cleanly.
+    cx.simulate_mouse_up(further_right, MouseButton::Left, Modifiers::default());
+    assert!(
+        !app.read_with(cx, |app, _| app.workspace.is_dragging()),
+        "mouse up over occluded overlay must release divider drag"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

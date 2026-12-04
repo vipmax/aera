@@ -195,17 +195,25 @@ impl Workspace {
 
     /// Applies the pointer position `x` to the dragged panel.
     ///
-    /// Returns `true` when a drag is in progress, i.e. a redraw is needed.
+    /// Returns `true` when the panel width changed, i.e. a redraw is needed.
     pub fn update_drag(&mut self, x: f32, viewport: f32) -> bool {
         let Some(drag) = self.drag else {
             return false;
         };
+        if !x.is_finite() || !viewport.is_finite() {
+            return false;
+        }
         let id = drag.divider.panel();
         let max_width = max_side_width(&self.specs(), viewport, id);
         let delta = x - drag.start_x;
-        self.panel_mut(id).width = (drag.start_width + drag.divider.direction() * delta)
+        let next_width = (drag.start_width + drag.divider.direction() * delta)
             .max(MIN_SIDE_WIDTH)
             .min(max_width);
+        let panel = self.panel_mut(id);
+        if (panel.width - next_width).abs() < 1e-3 {
+            return false;
+        }
+        panel.width = next_width;
         true
     }
 
