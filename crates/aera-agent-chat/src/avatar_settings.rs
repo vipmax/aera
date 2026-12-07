@@ -14,8 +14,8 @@ use image::imageops::FilterType;
 use crate::chat_view::{AvatarSettingsChanged, ChatView};
 use crate::theme::ChatTheme;
 
-/// Minimal theme-tinted vector silhouette used for the user avatar when no custom photo is set.
-pub(crate) const DEFAULT_USER_AVATAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="9.2" r="3.9"/><path d="M4.5 22.5c.45-3.95 3.65-6.7 7.5-6.7s7.05 2.75 7.5 6.7Z"/></svg>"#;
+/// Minimal theme-tinted vector silhouette whose lower arc matches the r=12 circular avatar clip.
+pub(crate) const DEFAULT_USER_AVATAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="9.1" r="3.9"/><path d="M2.713 19.6C4.4 16.3 7.8 14.7 12 14.7s7.6 1.6 9.287 4.9A12 12 0 0 1 2.713 19.6Z"/></svg>"#;
 
 pub(crate) fn render_default_user_avatar(size_px: f32, theme: &ChatTheme) -> AnyElement {
     div()
@@ -24,7 +24,7 @@ pub(crate) fn render_default_user_avatar(size_px: f32, theme: &ChatTheme) -> Any
         .rounded_full()
         .overflow_hidden()
         .flex_shrink_0()
-        .bg(theme.surface.blend(theme.fg.alpha(0.08)))
+        .bg(theme.surface.blend(theme.fg.alpha(0.07)))
         .flex()
         .items_center()
         .justify_center()
@@ -32,7 +32,7 @@ pub(crate) fn render_default_user_avatar(size_px: f32, theme: &ChatTheme) -> Any
             svg()
                 .data(DEFAULT_USER_AVATAR_SVG)
                 .size(px(size_px))
-                .text_color(theme.muted),
+                .text_color(theme.muted.alpha(0.75)),
         )
         .into_any_element()
 }
