@@ -1056,31 +1056,12 @@ impl ChatSessionModel {
     pub fn push_system_error(&mut self, message: &str) -> Vec<ListOp> {
         let mut ops = Vec::new();
         self.finish_active_thought(&mut ops);
-        self.begin_turn(AuthorRole::Agent);
+        self.remove_loading_placeholders(&mut ops);
+        self.begin_turn(AuthorRole::Agent, &mut ops);
         self.clear_active_tool_group();
         for block in split_markdown_blocks(&format!("**Error:** {message}")) {
             let item = self.make_text_block(AuthorRole::Agent, block);
             self.push_block(item, &mut ops);
-        }
-        let mut removed_loading = false;
-        while let Some(loading_idx) = self.items.iter().rposition(ChatBlockItem::is_loading) {
-            let removed_turn = self.items[loading_idx].turn_id;
-            self.items.remove(loading_idx);
-            removed_loading = true;
-            ops.push(ListOp::Splice {
-                range: loading_idx..loading_idx + 1,
-                count: 0,
-            });
-            if loading_idx > 0
-                && loading_idx <= self.items.len()
-                && self.items[loading_idx - 1].turn_id == removed_turn
-            {
-                self.items[loading_idx - 1].is_last_in_turn = true;
-                ops.push(ListOp::Remeasure((loading_idx - 1)..loading_idx));
-            }
-        }
-        if removed_loading {
-            self.rebuild_tool_and_group_indices();
         }
         self.is_streaming = false;
         self.status_text = format!("Error: {message}");

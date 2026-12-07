@@ -2775,3 +2775,298 @@ fn test_offscreen_caret_stops_blink_timer_without_extra_renders(app_cx: &mut gpu
     cx.executor().run_until_parked();
     assert_eq!(notify_count.get(), 1);
 }
+
+#[gpui::test]
+fn test_offscreen_redraws_do_not_thrash_blink_task(app_cx: &mut gpui::TestAppContext) {
+    use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+
+    app_cx.update(crate::init);
+
+    let mut mb = MultiBuffer::new();
+    let lines: Vec<String> = (0..120).map(|i| format!("let line_{i} = {i};")).collect();
+    let buf = Buffer::new("src/long.rs", lines, 1, 0, 0);
+    let buf_id = mb.add_buffer(buf);
+    mb.add_excerpt(Excerpt::new(
+        buf_id,
+        "src/long.rs",
+        FileDiffStatus::Modified,
+        0..120,
+        None,
+        true,
+    ));
+    let dm = Arc::new(DisplayMap::new_headless(mb));
+    let theme = Arc::new(MultiBufferTheme::default());
+
+    let (view, cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.executor().run_until_parked();
+
+    // Focus with visible caret -> blink task starts.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            window.focus(&v.focus_handle, cx);
+            v.selection = Some(Selection::caret(DisplayPoint::new(1, 0)));
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.has_blink_task());
+        assert!(v.is_caret_painted_visible());
+    });
+
+    // Scroll caret offscreen -> paint pauses blink and clears caret_painted_visible.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.current_scroll_y = 1400.0;
+            v.target_scroll_y = 1400.0;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(!v.has_blink_task());
+        assert!(!v.is_caret_painted_visible());
+    });
+
+    // Repeated sync_blink_task + redraws while still offscreen must NOT spawn a blink task.
+    for _ in 0..3 {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.sync_blink_task(window, cx);
+                assert!(
+                    !v.has_blink_task(),
+                    "sync_blink_task must not spawn a blink task while caret is offscreen"
+                );
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        view.read_with(cx, |v, _| {
+            assert!(!v.has_blink_task());
+            assert!(!v.is_caret_painted_visible());
+        });
+    }
+
+    // Scrolling back into view without touching cursor activity resumes blink from paint.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.current_scroll_y = 0.0;
+            v.target_scroll_y = 0.0;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.has_blink_task());
+        assert!(v.is_caret_painted_visible());
+    });
+
+    // Empty multibuffer (total_lines == 0) with a stale selection must never spawn a blink task.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_display_map(Arc::new(DisplayMap::new_headless(MultiBuffer::new())), cx);
+            v.selection = Some(Selection::caret(DisplayPoint::new(0, 0)));
+            v.sync_blink_task(window, cx);
+            assert!(!v.has_blink_task());
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| assert!(!v.has_blink_task()));
+}
+
+#[gpui::test]
+fn test_search_bar_blink_lifecycle_and_clip_pause(app_cx: &mut gpui::TestAppContext) {
+    use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+
+    app_cx.update(crate::init);
+
+    let mut mb = MultiBuffer::new();
+    let buf = Buffer::new(
+        "src/search.rs",
+        vec!["let alpha = 1;".into(), "let beta = 2;".into()],
+        1,
+        0,
+        0,
+    );
+    let buf_id = mb.add_buffer(buf);
+    mb.add_excerpt(Excerpt::new(
+        buf_id,
+        "src/search.rs",
+        FileDiffStatus::Modified,
+        0..2,
+        None,
+        true,
+    ));
+    let dm = Arc::new(DisplayMap::new_headless(mb));
+    let theme = Arc::new(MultiBufferTheme::default());
+
+    let (view, cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.executor().run_until_parked();
+
+    // Opening search focuses search bar and starts blinking.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.find(&Find, window, cx);
+            v.last_cursor_activity = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("1s ago");
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.has_blink_task());
+        assert!(v.is_caret_painted_visible());
+        assert!(v.cursor_visible);
+    });
+
+    cx.executor().advance_clock(Duration::from_millis(540));
+    cx.executor().run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(!v.cursor_visible);
+        assert!(v.has_blink_task());
+    });
+
+    // Moving search caret past the 170px input box clips it -> pauses blink immediately without thrashing.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.search.query = "x".repeat(200);
+            v.search.cursor = v.search.query.len();
+            v.search.anchor = None;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(
+            !v.has_blink_task(),
+            "clipped search-bar caret must pause blink immediately"
+        );
+        assert!(v.cursor_visible);
+        assert!(!v.is_caret_painted_visible());
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.sync_blink_task(window, cx);
+            assert!(
+                !v.has_blink_task(),
+                "redrawing while search caret is clipped must not respawn blink task"
+            );
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| assert!(!v.has_blink_task()));
+
+    // Returning search caret inside the input box resumes blink from paint.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.search.cursor = 0;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.has_blink_task());
+        assert!(v.is_caret_painted_visible());
+    });
+
+    // Closing search with no editor selection stops blinking immediately.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.close_find(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(!v.has_blink_task());
+        assert!(v.cursor_visible);
+    });
+}
+
+#[gpui::test]
+fn test_sticky_header_occlusion_pauses_caret_blink(app_cx: &mut gpui::TestAppContext) {
+    use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+
+    app_cx.update(crate::init);
+
+    let mut mb = MultiBuffer::new();
+    let lines: Vec<String> = (0..80).map(|i| format!("let row_{i} = {i};")).collect();
+    let buf = Buffer::new("src/sticky.rs", lines, 1, 0, 0);
+    let buf_id = mb.add_buffer(buf);
+    mb.add_excerpt(Excerpt::new(
+        buf_id,
+        "src/sticky.rs",
+        FileDiffStatus::Modified,
+        0..80,
+        None,
+        true,
+    ));
+    let dm = Arc::new(DisplayMap::new(mb));
+    let theme = Arc::new(MultiBufferTheme::default());
+
+    let (view, cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.executor().run_until_parked();
+
+    // Row 0 is the file header (height = HEADER_HEIGHT), row 1 is the first code line.
+    // At scroll 0, row 1 sits below the header with no sticky header active -> caret visible.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            window.focus(&v.focus_handle, cx);
+            v.selection = Some(Selection::caret(DisplayPoint::new(1, 0)));
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.has_blink_task());
+        assert!(v.is_caret_painted_visible());
+    });
+
+    // Scroll by HEADER_HEIGHT so row 1 is at y = 0..line_h inside the viewport,
+    // completely occluded behind the sticky file header (y = 0..HEADER_HEIGHT).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let scroll = f64::from(HEADER_HEIGHT);
+            v.current_scroll_y = scroll;
+            v.target_scroll_y = scroll;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(
+            !v.has_blink_task(),
+            "caret occluded behind sticky file header must pause blink"
+        );
+        assert!(!v.is_caret_painted_visible());
+        assert!(v.cursor_visible);
+    });
+
+    // Unrelated redraw while still occluded behind sticky header must not thrash.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.sync_blink_task(window, cx);
+            assert!(!v.has_blink_task());
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| assert!(!v.has_blink_task()));
+
+    // Scroll back to 0 so row 1 emerges below the header -> blink resumes from paint.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.current_scroll_y = 0.0;
+            v.target_scroll_y = 0.0;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.has_blink_task());
+        assert!(v.is_caret_painted_visible());
+    });
+}

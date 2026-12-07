@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
@@ -43,7 +43,6 @@ impl Hasher for U64FastHasher {
 }
 
 type RowSlotMap = HashMap<u64, CachedRowSlot, BuildHasherDefault<U64FastHasher>>;
-type LiveIdSet = HashSet<u64, BuildHasherDefault<U64FastHasher>>;
 
 #[inline]
 fn mix_u64(hash: &mut u64, val: u64) {
@@ -249,6 +248,7 @@ pub(crate) struct CachedRowContentKey {
 impl CachedRowContentKey {
     fn affects_layout(&self, other: &Self) -> bool {
         self.idx != other.idx
+            || self.style_epoch != other.style_epoch
             || self.avatar_size_bits != other.avatar_size_bits
             || self.item_fp != other.item_fp
             || self.prev_is_thematic_break != other.prev_is_thematic_break
@@ -257,7 +257,6 @@ impl CachedRowContentKey {
             || self.followed_by_permission != other.followed_by_permission
             || self.has_turn_diff_backend != other.has_turn_diff_backend
             || self.has_user_checkpoint != other.has_user_checkpoint
-            || self.is_live_streaming != other.is_live_streaming
             || self.is_reverting != other.is_reverting
             || self.allow_incomplete_links != other.allow_incomplete_links
     }
@@ -280,6 +279,7 @@ struct CachedRowSlot {
     key: CachedRowContentKey,
     local_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
     last_used: Cell<u64>,
+    prune_gen: u64,
     #[cfg(test)]
     render_count: Rc<Cell<usize>>,
 }
@@ -289,6 +289,7 @@ pub(crate) struct ChatRowCache {
     slots: RefCell<RowSlotMap>,
     style_epoch: Cell<u64>,
     clock: Cell<u64>,
+    prune_gen: Cell<u64>,
 }
 
 impl std::fmt::Debug for ChatRowCache {
@@ -297,6 +298,7 @@ impl std::fmt::Debug for ChatRowCache {
             .field("cached_rows", &self.slots.borrow().len())
             .field("style_epoch", &self.style_epoch.get())
             .field("clock", &self.clock.get())
+            .field("prune_gen", &self.prune_gen.get())
             .finish()
     }
 }
@@ -305,6 +307,7 @@ impl ChatRowCache {
     pub(crate) fn clear(&self) {
         self.slots.borrow_mut().clear();
         self.clock.set(0);
+        self.prune_gen.set(0);
     }
 
     pub(crate) fn remove(&self, item_id: u64) {
@@ -365,11 +368,32 @@ impl ChatRowCache {
 
     pub(crate) fn prune_missing(&self, items: &[ChatBlockItem]) {
         let mut slots = self.slots.borrow_mut();
-        if slots.len() <= items.len().saturating_add(32) {
+        if slots.is_empty() {
             return;
         }
-        let live_ids: LiveIdSet = items.iter().map(|b| b.id).collect();
-        slots.retain(|id, _| live_ids.contains(id));
+        if items.is_empty() {
+            slots.clear();
+            return;
+        }
+        let mut prune_gen = self.prune_gen.get().wrapping_add(1);
+        if prune_gen == 0 {
+            prune_gen = 1;
+        }
+        self.prune_gen.set(prune_gen);
+        let target = slots.len();
+        let mut found = 0usize;
+        for b in items {
+            if let Some(slot) = slots.get_mut(&b.id)
+                && slot.prune_gen != prune_gen
+            {
+                slot.prune_gen = prune_gen;
+                found += 1;
+                if found == target {
+                    return;
+                }
+            }
+        }
+        slots.retain(|_, slot| slot.prune_gen == prune_gen);
     }
 }
 
@@ -567,6 +591,64 @@ impl ChatView {
         true
     }
 
+    fn wrap_row_with_live_aura(
+        &self,
+        idx: usize,
+        item: &ChatBlockItem,
+        aura_state: AuraState,
+        inner: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let row_top_pad = if idx == 0 { 14.0 } else { 0.0 };
+        let aura_id = SharedString::from(format!("chat-inline-aura-{}", item.turn_id));
+        let row_body = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(inner)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(18.))
+                    .top(px(row_top_pad))
+                    .child(self.render_avatar_with_aura(&item.author, aura_state, aura_id, cx)),
+            )
+            .into_any_element();
+        crate::chat_view::TrackRowBounds::new(
+            idx,
+            self.selection_state.rendered_row_bounds.clone(),
+            row_body,
+        )
+        .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_uncached_row(
+        &self,
+        idx: usize,
+        item: &ChatBlockItem,
+        sticky: &StickyAvatarState,
+        resolved_sel: Option<ResolvedSelection>,
+        has_live_inline_aura: bool,
+        aura_state: AuraState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if has_live_inline_aura {
+            let body = self.render_row_body(
+                idx,
+                item,
+                sticky,
+                resolved_sel,
+                false,
+                &self.selection_state.rendered_texts,
+                cx,
+            );
+            self.wrap_row_with_live_aura(idx, item, aura_state, body, cx)
+        } else {
+            self.render_row(idx, item, sticky, resolved_sel, cx)
+        }
+    }
+
     pub(crate) fn render_list_row_with_metrics(
         &self,
         metrics: ChatListItemMetrics,
@@ -579,14 +661,6 @@ impl ChatView {
         }
         let Some(item) = self.model.items.get(metrics.index) else {
             return div().into_any_element();
-        };
-        if !self.is_row_cacheable(item) {
-            self.render_cache.row_cache.remove(item.id);
-            return self.render_row(metrics.index, item, sticky, resolved_sel, cx);
-        }
-        let Some(measured_h) = metrics.measured_height else {
-            self.render_cache.row_cache.remove(item.id);
-            return self.render_row(metrics.index, item, sticky, resolved_sel, cx);
         };
 
         let idx = metrics.index;
@@ -604,6 +678,31 @@ impl ChatView {
         };
         let has_live_inline_aura = show_inline_avatar && aura_state != AuraState::Hidden;
         let allow_inline_avatar = !has_live_inline_aura;
+
+        if !self.is_row_cacheable(item) {
+            self.render_cache.row_cache.remove(item.id);
+            return self.render_uncached_row(
+                idx,
+                item,
+                sticky,
+                resolved_sel,
+                has_live_inline_aura,
+                aura_state,
+                cx,
+            );
+        }
+        let Some(measured_h) = metrics.measured_height else {
+            self.render_cache.row_cache.remove(item.id);
+            return self.render_uncached_row(
+                idx,
+                item,
+                sticky,
+                resolved_sel,
+                has_live_inline_aura,
+                aura_state,
+                cx,
+            );
+        };
 
         let next_item = self.model.items.get(idx + 1);
         let next_is_same_turn = next_item.is_some_and(|next| next.turn_id == item.turn_id);
@@ -670,7 +769,15 @@ impl ChatView {
         };
         if layout_changed {
             self.render_cache.row_cache.remove(item_id);
-            return self.render_row(metrics.index, item, sticky, resolved_sel, cx);
+            return self.render_uncached_row(
+                idx,
+                item,
+                sticky,
+                resolved_sel,
+                has_live_inline_aura,
+                aura_state,
+                cx,
+            );
         }
 
         let (entity, local_texts) = if let Some(hit) = cached_hit {
@@ -702,6 +809,7 @@ impl ChatView {
                     key: new_key,
                     local_texts: Rc::clone(&local_texts),
                     last_used: Cell::new(tick),
+                    prune_gen: 0,
                     #[cfg(test)]
                     render_count,
                 },
@@ -720,31 +828,16 @@ impl ChatView {
         }
         .into_any_element();
 
-        let row_body =
-            if has_live_inline_aura {
-                let row_top_pad = if idx == 0 { 14.0 } else { 0.0 };
-                let aura_id = SharedString::from(format!("chat-inline-aura-{}", item.turn_id));
-                div()
-                    .relative()
-                    .w_full()
-                    .min_w_0()
-                    .child(replayed)
-                    .child(
-                        div().absolute().left(px(18.)).top(px(row_top_pad)).child(
-                            self.render_avatar_with_aura(&item.author, aura_state, aura_id, cx),
-                        ),
-                    )
-                    .into_any_element()
-            } else {
-                replayed
-            };
-
-        crate::chat_view::TrackRowBounds::new(
-            idx,
-            self.selection_state.rendered_row_bounds.clone(),
-            row_body,
-        )
-        .into_any_element()
+        if has_live_inline_aura {
+            self.wrap_row_with_live_aura(idx, item, aura_state, replayed, cx)
+        } else {
+            crate::chat_view::TrackRowBounds::new(
+                idx,
+                self.selection_state.rendered_row_bounds.clone(),
+                replayed,
+            )
+            .into_any_element()
+        }
     }
 }
 

@@ -16,10 +16,11 @@ use gpui::{
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Global, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, SharedString,
-    Styled as _, Subscription, Task, UTF16Selection, Window, actions, div, point, px, rgb, rgba,
-    size,
+    Styled as _, Subscription, Task, UTF16Selection, Window, WindowId, actions, div, point, px,
+    rgb, rgba, size,
 };
 
+pub use self::element::bounds_visible_in_mask;
 use self::element::{
     PrepaintTextSegment, TextSegmentLayout, TextSegmentLayoutCache, cursor_screen_pos_in_segments,
     index_for_segment_mouse_position, paint_text_segment, prepaint_text_segment,
@@ -455,6 +456,12 @@ impl<E: Clone> TextEditCore<E> {
         Some(self.restore_snapshot(next))
     }
 
+    /// Monotonically increasing epoch bumped on cursor/text activity.
+    #[inline]
+    pub const fn activity_epoch(&self) -> u32 {
+        self.activity_epoch
+    }
+
     /// Resets the caret blink phase to visible right now.
     pub fn reset_cursor_blink(&mut self) {
         self.cursor_visible = true;
@@ -841,11 +848,30 @@ impl<E: Clone> TextEditCore<E> {
 }
 
 /// Per-input caret blink task and visibility state shared with [`sync_caret_blink`].
-#[derive(Default)]
 pub struct CaretBlinkState {
     task: Option<Task<()>>,
-    activation_sub: Option<Subscription>,
+    subscribed_window: Option<WindowId>,
+    subscriptions: Vec<Subscription>,
+    /// Whether the caret was last painted within the active content mask (initialized `true`
+    /// so initial focus starts blinking normally; cleared when clipped/offscreen to prevent
+    /// render-spawn / paint-kill thrashing).
     painted_visible: Rc<Cell<bool>>,
+    /// Per-tick paint proof consumed by the 530ms timer so unmounted inputs stop blinking.
+    painted_since_tick: Rc<Cell<bool>>,
+    last_activity_epoch: u32,
+}
+
+impl Default for CaretBlinkState {
+    fn default() -> Self {
+        Self {
+            task: None,
+            subscribed_window: None,
+            subscriptions: Vec::new(),
+            painted_visible: Rc::new(Cell::new(true)),
+            painted_since_tick: Rc::new(Cell::new(false)),
+            last_activity_epoch: 0,
+        }
+    }
 }
 
 impl std::fmt::Debug for CaretBlinkState {
@@ -864,15 +890,212 @@ impl CaretBlinkState {
         self.task.is_some()
     }
 
+    /// Returns whether the caret was last observed visible within the active content mask.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.painted_visible.get()
+    }
+
     /// Cancels any active caret-blink timer, returning `true` if one was running.
     pub fn pause(&mut self) -> bool {
+        self.painted_visible.set(false);
+        self.painted_since_tick.set(false);
         self.task.take().is_some()
     }
 
     /// Records whether the input's caret is visibly painted within the active content mask.
     pub fn set_visible(&self, visible: bool) {
         self.painted_visible.set(visible);
+        self.painted_since_tick.set(visible);
     }
+
+    /// Records the latest observed [`TextEditCore::activity_epoch`] alongside an offscreen pause.
+    pub fn sync_activity_epoch(&mut self, epoch: u32) {
+        self.last_activity_epoch = epoch;
+    }
+
+    #[inline]
+    fn should_spawn_on_render(&mut self, activity_epoch: u32) -> bool {
+        if self.task.is_some() {
+            return false;
+        }
+        if activity_epoch != self.last_activity_epoch {
+            self.painted_visible.set(true);
+        }
+        self.painted_visible.get()
+    }
+}
+
+fn spawn_caret_blink_task<V: 'static, E: Clone + 'static>(
+    blink: &mut CaretBlinkState,
+    focus_handle: &FocusHandle,
+    core: &mut TextEditCore<E>,
+    cx: &mut Context<V>,
+    get_state: fn(&mut V) -> (&mut TextEditCore<E>, &mut CaretBlinkState),
+    already_painted_visible: bool,
+) {
+    blink.painted_since_tick.set(already_painted_visible);
+    core.reset_cursor_blink();
+    blink.last_activity_epoch = core.activity_epoch;
+    let mut last_seen_epoch = core.activity_epoch;
+    let focus = focus_handle.clone();
+    let painted_visible = Rc::clone(&blink.painted_visible);
+    let painted_since_tick = Rc::clone(&blink.painted_since_tick);
+    blink.task = Some(cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(CARET_BLINK_INTERVAL).await;
+            let is_focused_active = cx.update(|cx| {
+                cx.windows().iter().any(|w| {
+                    w.update(cx, |_, window, _| {
+                        window.is_window_active() && focus.is_focused(window)
+                    })
+                    .unwrap_or(false)
+                })
+            });
+            let keep_going = this
+                .update(cx, |view, cx| {
+                    let (core, blink_state) = get_state(view);
+                    if !is_focused_active {
+                        core.cursor_visible = true;
+                        blink_state.task = None;
+                        painted_visible.set(true);
+                        painted_since_tick.set(false);
+                        return false;
+                    }
+                    if !painted_since_tick.replace(false) {
+                        core.cursor_visible = true;
+                        blink_state.task = None;
+                        painted_visible.set(false);
+                        return false;
+                    }
+                    if core.activity_epoch == last_seen_epoch {
+                        core.cursor_visible = !core.cursor_visible;
+                        cx.notify();
+                    } else {
+                        last_seen_epoch = core.activity_epoch;
+                        blink_state.last_activity_epoch = core.activity_epoch;
+                        core.cursor_visible = true;
+                        painted_since_tick.set(true);
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        }
+    }));
+}
+
+#[derive(Clone, Copy)]
+enum BlinkFocusEvent {
+    FocusIn,
+    FocusOut,
+    FocusLost,
+    WindowActivation,
+}
+
+fn handle_blink_focus_change<V: 'static, E: Clone + 'static>(
+    this: &mut V,
+    focus: &FocusHandle,
+    event: BlinkFocusEvent,
+    window: &Window,
+    cx: &mut Context<V>,
+    get_state: fn(&mut V) -> (&mut TextEditCore<E>, &mut CaretBlinkState),
+) {
+    let (core, blink) = get_state(this);
+    let had_task = blink.task.is_some();
+    let is_focused = focus.is_focused(window);
+    if !window.is_window_active() || !is_focused {
+        if blink.task.take().is_some() {
+            core.cursor_visible = true;
+        }
+        if !is_focused {
+            blink.painted_visible.set(true);
+        }
+        blink.painted_since_tick.set(false);
+        let notify_even_without_task =
+            matches!(event, BlinkFocusEvent::FocusIn | BlinkFocusEvent::FocusOut);
+        if had_task || notify_even_without_task {
+            cx.notify();
+        }
+        return;
+    }
+    match event {
+        BlinkFocusEvent::FocusOut | BlinkFocusEvent::FocusLost => return,
+        BlinkFocusEvent::FocusIn => blink.painted_visible.set(true),
+        BlinkFocusEvent::WindowActivation => {}
+    }
+    if !blink.painted_visible.get() {
+        return;
+    }
+    if !had_task {
+        spawn_caret_blink_task(blink, focus, core, cx, get_state, false);
+    }
+    cx.notify();
+}
+
+fn ensure_blink_subscriptions<V: 'static, E: Clone + 'static>(
+    blink: &mut CaretBlinkState,
+    focus_handle: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    get_state: fn(&mut V) -> (&mut TextEditCore<E>, &mut CaretBlinkState),
+) {
+    let window_id = window.window_handle().window_id();
+    if blink.subscribed_window == Some(window_id) && !blink.subscriptions.is_empty() {
+        return;
+    }
+    blink.subscriptions.clear();
+    blink.subscribed_window = Some(window_id);
+
+    let focus_on_focus = focus_handle.clone();
+    let focus_on_out = focus_handle.clone();
+    let focus_on_lost = focus_handle.clone();
+    let focus_on_act = focus_handle.clone();
+
+    blink.subscriptions.extend([
+        cx.on_focus(focus_handle, window, move |this, window, cx| {
+            handle_blink_focus_change(
+                this,
+                &focus_on_focus,
+                BlinkFocusEvent::FocusIn,
+                window,
+                cx,
+                get_state,
+            );
+        }),
+        cx.on_focus_out(focus_handle, window, move |this, _, window, cx| {
+            handle_blink_focus_change(
+                this,
+                &focus_on_out,
+                BlinkFocusEvent::FocusOut,
+                window,
+                cx,
+                get_state,
+            );
+        }),
+        cx.on_focus_lost(window, move |this, window, cx| {
+            handle_blink_focus_change(
+                this,
+                &focus_on_lost,
+                BlinkFocusEvent::FocusLost,
+                window,
+                cx,
+                get_state,
+            );
+        }),
+        cx.observe_window_activation(window, move |this, window, cx| {
+            handle_blink_focus_change(
+                this,
+                &focus_on_act,
+                BlinkFocusEvent::WindowActivation,
+                window,
+                cx,
+                get_state,
+            );
+        }),
+    ]);
 }
 
 /// Keeps the 530ms caret-blink timer running only while `focus_handle` is focused,
@@ -888,61 +1111,47 @@ pub fn sync_caret_blink<V: 'static, E: Clone + 'static>(
     cx: &mut Context<V>,
     get_state: fn(&mut V) -> (&mut TextEditCore<E>, &mut CaretBlinkState),
 ) {
-    if blink.activation_sub.is_none() {
-        blink.activation_sub = Some(cx.observe_window_activation(window, |_, _, cx| {
-            cx.notify();
-        }));
+    ensure_blink_subscriptions(blink, focus_handle, window, cx, get_state);
+    let is_focused = focus_handle.is_focused(window);
+    if !window.is_window_active() || !is_focused {
+        if blink.task.take().is_some() {
+            core.cursor_visible = true;
+        }
+        if !is_focused {
+            blink.painted_visible.set(true);
+        }
+        blink.painted_since_tick.set(false);
+        return;
     }
+    if !blink.should_spawn_on_render(core.activity_epoch) {
+        return;
+    }
+    spawn_caret_blink_task(blink, focus_handle, core, cx, get_state, false);
+}
+
+/// Resumes caret blinking from `Element::paint` after the caret has been painted
+/// visibly within the active content mask, without calling `cx.notify()` synchronously.
+pub fn resume_caret_blink<V: 'static, E: Clone + 'static>(
+    blink: &mut CaretBlinkState,
+    focus_handle: &FocusHandle,
+    core: &mut TextEditCore<E>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    get_state: fn(&mut V) -> (&mut TextEditCore<E>, &mut CaretBlinkState),
+) {
+    ensure_blink_subscriptions(blink, focus_handle, window, cx, get_state);
+    blink.painted_visible.set(true);
+    blink.painted_since_tick.set(true);
     if !window.is_window_active() || !focus_handle.is_focused(window) {
         if blink.task.take().is_some() {
             core.cursor_visible = true;
         }
-        blink.painted_visible.set(false);
+        blink.painted_since_tick.set(false);
         return;
     }
-    if blink.task.is_some() {
-        return;
+    if blink.task.is_none() {
+        spawn_caret_blink_task(blink, focus_handle, core, cx, get_state, true);
     }
-    blink.painted_visible.set(false);
-    core.reset_cursor_blink();
-    let mut last_seen_epoch = core.activity_epoch;
-    let focus = focus_handle.clone();
-    let painted_visible = Rc::clone(&blink.painted_visible);
-    blink.task = Some(cx.spawn(async move |this, cx| {
-        loop {
-            cx.background_executor().timer(CARET_BLINK_INTERVAL).await;
-            let is_focused_active = cx.update(|cx| {
-                cx.windows().iter().any(|w| {
-                    w.update(cx, |_, window, _| {
-                        window.is_window_active() && focus.is_focused(window)
-                    })
-                    .unwrap_or(false)
-                })
-            });
-            let keep_going = this
-                .update(cx, |view, cx| {
-                    let (core, blink_state) = get_state(view);
-                    if !is_focused_active || !painted_visible.replace(false) {
-                        core.cursor_visible = true;
-                        blink_state.task = None;
-                        return false;
-                    }
-                    if core.activity_epoch == last_seen_epoch {
-                        core.cursor_visible = !core.cursor_visible;
-                        cx.notify();
-                    } else {
-                        last_seen_epoch = core.activity_epoch;
-                        core.cursor_visible = true;
-                        painted_visible.set(true);
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !keep_going {
-                break;
-            }
-        }
-    }));
 }
 
 /// Reusable plain-text single/multi-line GPUI input field with IME, selection, and undo/redo.
@@ -1592,9 +1801,28 @@ impl Element for PlainTextElement {
             && window.is_window_active()
             && focus_handle.is_focused(window)
         {
-            self.input.read(cx).blink.set_visible(caret_in_mask);
-            if !caret_in_mask && self.input.read(cx).blink.is_active() {
+            let (was_visible, has_task) = {
+                let inp = self.input.read(cx);
+                let was_visible = inp.blink.is_visible();
+                inp.blink.set_visible(caret_in_mask);
+                (was_visible, inp.blink.is_active())
+            };
+            if caret_in_mask {
+                if !was_visible || !has_task {
+                    self.input.update(cx, |inp, cx| {
+                        resume_caret_blink(
+                            &mut inp.blink,
+                            &inp.focus_handle,
+                            &mut inp.core,
+                            window,
+                            cx,
+                            |this| (&mut this.core, &mut this.blink),
+                        );
+                    });
+                }
+            } else if has_task {
                 self.input.update(cx, |inp, _| {
+                    inp.blink.sync_activity_epoch(inp.core.activity_epoch());
                     if inp.blink.pause() {
                         inp.core.cursor_visible = true;
                     }
@@ -1666,5 +1894,89 @@ impl Render for TextInput {
                 input: cx.entity().clone(),
                 shape_cache: self.shape_cache.clone(),
             })
+    }
+}
+
+#[cfg(test)]
+mod blink_tests {
+    use gpui::{Bounds, point, px, size};
+
+    use super::CaretBlinkState;
+    use super::element::bounds_intersect_mask;
+
+    #[test]
+    fn bounds_intersect_mask_rejects_empty_inverted_and_non_finite_masks() {
+        let caret = Bounds::new(point(px(10.0), px(10.0)), size(px(2.0), px(16.0)));
+        let valid_mask = Bounds::new(point(px(0.0), px(0.0)), size(px(200.0), px(100.0)));
+        assert!(bounds_intersect_mask(caret, valid_mask));
+
+        // 0x0 mask at or around the caret must return false.
+        let empty_mask = Bounds::new(point(px(10.0), px(10.0)), size(px(0.0), px(0.0)));
+        assert!(!bounds_intersect_mask(caret, empty_mask));
+        assert!(!bounds_intersect_mask(
+            caret,
+            Bounds::new(point(px(0.0), px(0.0)), size(px(200.0), px(0.0))),
+        ));
+        assert!(!bounds_intersect_mask(
+            caret,
+            Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(100.0))),
+        ));
+
+        // Negative/inverted mask or caret dimensions must return false.
+        assert!(!bounds_intersect_mask(
+            caret,
+            Bounds::new(point(px(20.0), px(20.0)), size(px(-50.0), px(50.0))),
+        ));
+        assert!(!bounds_intersect_mask(
+            Bounds::new(point(px(10.0), px(10.0)), size(px(0.0), px(16.0))),
+            valid_mask,
+        ));
+        assert!(!bounds_intersect_mask(
+            Bounds::new(point(px(10.0), px(10.0)), size(px(2.0), px(-4.0))),
+            valid_mask,
+        ));
+
+        // Non-finite coordinates/sizes must return false.
+        assert!(!bounds_intersect_mask(
+            Bounds::new(point(px(f32::NAN), px(10.0)), size(px(2.0), px(16.0))),
+            valid_mask,
+        ));
+        assert!(!bounds_intersect_mask(
+            caret,
+            Bounds::new(point(px(0.0), px(0.0)), size(px(f32::INFINITY), px(100.0))),
+        ));
+
+        // Touching edges without overlap must return false.
+        let disjoint_mask = Bounds::new(point(px(12.0), px(10.0)), size(px(100.0), px(100.0)));
+        assert!(!bounds_intersect_mask(caret, disjoint_mask));
+    }
+
+    #[test]
+    fn caret_blink_state_suppresses_offscreen_respawn_until_activity_or_visible() {
+        let mut blink = CaretBlinkState::default();
+        assert!(blink.is_visible());
+        assert!(!blink.is_active());
+        assert!(blink.should_spawn_on_render(0));
+        assert!(format!("{blink:?}").contains("CaretBlinkState"));
+
+        // Paint observes caret clipped offscreen -> subsequent redraws with same epoch do not thrash.
+        blink.sync_activity_epoch(3);
+        blink.set_visible(false);
+        assert!(!blink.is_visible());
+        assert!(!blink.pause());
+        assert!(!blink.should_spawn_on_render(3));
+        assert!(!blink.should_spawn_on_render(3));
+
+        // Cursor/text activity advances epoch -> next render is allowed to spawn again.
+        assert!(blink.should_spawn_on_render(4));
+        assert!(blink.is_visible());
+
+        // Scrolling back onscreen also re-enables blinking without epoch changes.
+        blink.sync_activity_epoch(4);
+        blink.set_visible(false);
+        assert!(!blink.should_spawn_on_render(4));
+        blink.set_visible(true);
+        assert!(blink.is_visible());
+        assert!(blink.should_spawn_on_render(4));
     }
 }

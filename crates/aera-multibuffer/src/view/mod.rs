@@ -287,9 +287,13 @@ pub struct MultiBufferView {
     pub goal_char_col: Option<usize>,
     pub cursor_visible: bool,
     last_cursor_activity: Instant,
+    last_blink_activity: Instant,
+    last_blink_selection: Option<Selection>,
     blink_task: Option<gpui::Task<()>>,
+    blink_subscribed_window: Option<gpui::WindowId>,
     blink_focus_subscriptions: Vec<Subscription>,
     blink_painted_visible: Rc<Cell<bool>>,
+    caret_painted_visible: Rc<Cell<bool>>,
 
     pub search: SearchState,
 
@@ -333,6 +337,7 @@ impl MultiBufferView {
         theme: Arc<MultiBufferTheme>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let now = Instant::now();
         Self {
             focus_handle: cx.focus_handle(),
             search_focus_handle: cx.focus_handle(),
@@ -361,10 +366,14 @@ impl MultiBufferView {
             selection_mode: SelectionMode::Char,
             goal_char_col: None,
             cursor_visible: true,
-            last_cursor_activity: Instant::now(),
+            last_cursor_activity: now,
+            last_blink_activity: now,
+            last_blink_selection: None,
             blink_task: None,
+            blink_subscribed_window: None,
             blink_focus_subscriptions: Vec::new(),
             blink_painted_visible: Rc::new(Cell::new(false)),
+            caret_painted_visible: Rc::new(Cell::new(true)),
             search: SearchState::default(),
             is_editable: false,
             inline_quote_enabled: false,
@@ -374,11 +383,18 @@ impl MultiBufferView {
         }
     }
 
+    #[must_use]
     pub(crate) fn has_blink_task(&self) -> bool {
         self.blink_task.is_some()
     }
 
+    #[must_use]
+    pub(crate) fn is_caret_painted_visible(&self) -> bool {
+        self.caret_painted_visible.get()
+    }
+
     pub(crate) fn set_blink_visible(&self, visible: bool) {
+        self.caret_painted_visible.set(visible);
         self.blink_painted_visible.set(visible);
     }
 
@@ -387,6 +403,26 @@ impl MultiBufferView {
             self.cursor_visible = true;
         }
         self.blink_painted_visible.set(false);
+        self.last_blink_activity = self.last_cursor_activity;
+        self.last_blink_selection = self.selection;
+    }
+
+    pub(crate) fn resume_blink_from_paint(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.caret_painted_visible.set(true);
+        self.blink_painted_visible.set(true);
+        let window_active = window.is_window_active();
+        let main_focused = self.focus_handle.is_focused(window);
+        let search_focused = self.search_focus_handle.is_focused(window);
+        if !self.should_blink_for_focus(window_active, main_focused, search_focused) {
+            if self.blink_task.take().is_some() {
+                self.cursor_visible = true;
+            }
+            self.blink_painted_visible.set(false);
+            return;
+        }
+        if self.blink_task.is_none() {
+            self.spawn_blink_task(cx, true);
+        }
     }
 
     fn should_blink_for_focus(
@@ -396,40 +432,74 @@ impl MultiBufferView {
         search_focused: bool,
     ) -> bool {
         window_active
-            && ((main_focused && self.selection.is_some())
+            && ((main_focused
+                && self.selection.is_some()
+                && self.display_map.total_display_lines() > 0)
                 || (search_focused && self.search.open && self.search.show_bar))
     }
 
     fn ensure_blink_focus_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.blink_focus_subscriptions.is_empty() {
+        let window_id = window.window_handle().window_id();
+        if self.blink_subscribed_window == Some(window_id)
+            && !self.blink_focus_subscriptions.is_empty()
+        {
             return;
         }
+        self.blink_focus_subscriptions.clear();
+        self.blink_subscribed_window = Some(window_id);
         let main_focus = self.focus_handle.clone();
         let search_focus = self.search_focus_handle.clone();
         self.blink_focus_subscriptions.extend([
             cx.on_focus(&main_focus, window, |this, window, cx| {
-                this.handle_blink_focus_change(window, cx);
+                this.handle_blink_focus_change(true, true, window, cx);
             }),
             cx.on_focus_out(&main_focus, window, |this, _, window, cx| {
-                this.handle_blink_focus_change(window, cx);
+                this.handle_blink_focus_change(false, false, window, cx);
             }),
             cx.on_focus(&search_focus, window, |this, window, cx| {
-                this.handle_blink_focus_change(window, cx);
+                this.handle_blink_focus_change(true, true, window, cx);
             }),
             cx.on_focus_out(&search_focus, window, |this, _, window, cx| {
-                this.handle_blink_focus_change(window, cx);
+                this.handle_blink_focus_change(false, false, window, cx);
             }),
             cx.on_focus_lost(window, |this, window, cx| {
-                this.handle_blink_focus_change(window, cx);
+                this.handle_blink_focus_change(false, false, window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                this.handle_blink_focus_change(window, cx);
+                this.handle_blink_focus_change(true, false, window, cx);
             }),
         ]);
     }
 
-    fn handle_blink_focus_change(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn handle_blink_focus_change(
+        &mut self,
+        allow_spawn: bool,
+        reset_visibility: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let had_task = self.blink_task.is_some();
+        if !allow_spawn {
+            let window_active = window.is_window_active();
+            let main_focused = self.focus_handle.is_focused(window);
+            let search_focused = self.search_focus_handle.is_focused(window);
+            if !self.should_blink_for_focus(window_active, main_focused, search_focused) {
+                if self.blink_task.take().is_some() {
+                    self.cursor_visible = true;
+                }
+                self.blink_painted_visible.set(false);
+                if !main_focused && !search_focused {
+                    self.caret_painted_visible.set(true);
+                }
+                if had_task {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if reset_visibility {
+            self.caret_painted_visible.set(true);
+        }
         self.sync_blink_task(window, cx);
         if had_task || self.blink_task.is_some() {
             cx.notify();
@@ -445,16 +515,34 @@ impl MultiBufferView {
                 self.cursor_visible = true;
             }
             self.blink_painted_visible.set(false);
+            if !main_focused && !search_focused {
+                self.caret_painted_visible.set(true);
+            }
             return;
         }
         if self.blink_task.is_some() {
             return;
         }
-        self.blink_painted_visible.set(false);
+        if self.last_cursor_activity != self.last_blink_activity
+            || self.selection != self.last_blink_selection
+        {
+            self.caret_painted_visible.set(true);
+        }
+        if !self.caret_painted_visible.get() {
+            return;
+        }
+        self.spawn_blink_task(cx, false);
+    }
+
+    fn spawn_blink_task(&mut self, cx: &mut Context<Self>, already_painted_visible: bool) {
+        self.blink_painted_visible.set(already_painted_visible);
+        self.last_blink_activity = self.last_cursor_activity;
+        self.last_blink_selection = self.selection;
         self.cursor_visible = true;
         let main_focus = self.focus_handle.clone();
         let search_focus = self.search_focus_handle.clone();
         let painted_visible = Rc::clone(&self.blink_painted_visible);
+        let caret_visible = Rc::clone(&self.caret_painted_visible);
         self.blink_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -479,10 +567,17 @@ impl MultiBufferView {
                 let keep_going = this
                     .update(cx, |view, cx| {
                         if !view.should_blink_for_focus(window_active, main_focused, search_focused)
-                            || !painted_visible.replace(false)
                         {
                             view.cursor_visible = true;
                             view.blink_task = None;
+                            painted_visible.set(false);
+                            caret_visible.set(true);
+                            return false;
+                        }
+                        if !painted_visible.replace(false) {
+                            view.cursor_visible = true;
+                            view.blink_task = None;
+                            caret_visible.set(false);
                             return false;
                         }
                         if view.last_cursor_activity.elapsed() >= Duration::from_millis(500) {

@@ -663,16 +663,43 @@ pub fn prepaint_text_segment(
     }
 }
 
-/// Returns `true` when `bounds` has non-zero area intersecting the active content mask.
+#[inline]
+#[must_use]
+pub(crate) fn bounds_intersect_mask(bounds: Bounds<Pixels>, mask: Bounds<Pixels>) -> bool {
+    let bx = f32::from(bounds.origin.x);
+    let by = f32::from(bounds.origin.y);
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    let mx = f32::from(mask.origin.x);
+    let my = f32::from(mask.origin.y);
+    let mw = f32::from(mask.size.width);
+    let mh = f32::from(mask.size.height);
+    if !bx.is_finite()
+        || !by.is_finite()
+        || !bw.is_finite()
+        || !bh.is_finite()
+        || !mx.is_finite()
+        || !my.is_finite()
+        || !mw.is_finite()
+        || !mh.is_finite()
+    {
+        return false;
+    }
+    bw > 0.0
+        && bh > 0.0
+        && mw > 0.0
+        && mh > 0.0
+        && bx + bw > mx
+        && bx < mx + mw
+        && by + bh > my
+        && by < my + mh
+}
+
+/// Returns `true` when `bounds` and the active content mask both have finite, non-zero area
+/// and intersect.
 #[must_use]
 pub fn bounds_visible_in_mask(bounds: Bounds<Pixels>, window: &Window) -> bool {
-    let mask = window.content_mask().bounds;
-    bounds.size.width > px(0.)
-        && bounds.size.height > px(0.)
-        && bounds.right() > mask.left()
-        && bounds.left() < mask.right()
-        && bounds.bottom() > mask.top()
-        && bounds.top() < mask.bottom()
+    bounds_intersect_mask(bounds, window.content_mask().bounds)
 }
 
 /// Paints a prepared text segment, optionally registering the GPUI IME [`ElementInputHandler`].

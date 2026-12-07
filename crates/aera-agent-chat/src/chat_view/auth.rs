@@ -571,6 +571,10 @@ impl ChatView {
     pub(crate) fn render_disconnected_top_banner(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
         let accent_hover = t.accent_hover;
+        let subtitle: SharedString = self.acp.disconnect_error.as_deref().map_or_else(
+            || SharedString::new_static("Connection lost. Reconnect or send a message to retry."),
+            |err| SharedString::from(err.to_string()),
+        );
 
         div()
             .id("acp-disconnected-top-banner")
@@ -618,9 +622,7 @@ impl ChatView {
                                     .text_size(px(11.))
                                     .text_color(t.muted)
                                     .truncate()
-                                    .child(
-                                        "Connection lost. Reconnect or send a message to retry.",
-                                    ),
+                                    .child(subtitle),
                             ),
                     ),
             )

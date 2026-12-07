@@ -569,13 +569,17 @@ impl Element for MultiBufferElement {
 
         if total_lines == 0 {
             window.paint_quad(fill(bounds, self.theme.bg_editor));
-            let (is_focused, has_task) = {
-                let v = self.view.read(cx);
-                (v.focus_handle.is_focused(window), v.has_blink_task())
-            };
-            if is_focused && window.is_window_active() {
-                self.view.read(cx).set_blink_visible(false);
-                if has_task {
+            if window.is_window_active() {
+                let (should_pause, has_task) = {
+                    let v = self.view.read(cx);
+                    let focused_with_sel =
+                        v.focus_handle.is_focused(window) && v.selection.is_some();
+                    if focused_with_sel {
+                        v.set_blink_visible(false);
+                    }
+                    (focused_with_sel, v.has_blink_task())
+                };
+                if should_pause && has_task {
                     self.view.update(cx, |this, _| this.pause_blink_if_active());
                 }
             }
@@ -630,8 +634,22 @@ impl Element for MultiBufferElement {
             )
         };
 
+        let sticky_header_inset =
+            sticky_header_state(&self.display_map, current_scroll, line_height).map_or(
+                px(0.0),
+                |(_, sticky_offset_y)| {
+                    if sticky_offset_y.is_finite() {
+                        px((sticky_offset_y + HEADER_HEIGHT).max(0.0))
+                    } else {
+                        px(0.0)
+                    }
+                },
+            );
+        let content_clip_top = bounds.top() + sticky_header_inset;
+
         let frame_ctx = paint::PaintFrameContext {
             bounds,
+            content_clip_top,
             line_h,
             scroll_x_px: px(current_scroll_x as f32),
             selection,
@@ -738,10 +756,20 @@ impl Element for MultiBufferElement {
             );
         }
 
-        if is_focused && window.is_window_active() {
+        if is_focused && selection.is_some() && window.is_window_active() {
             let caret_visible = frame_ctx.caret_painted_visible.get();
-            self.view.read(cx).set_blink_visible(caret_visible);
-            if !caret_visible && self.view.read(cx).has_blink_task() {
+            let (was_visible, has_task) = {
+                let v = self.view.read(cx);
+                let was_visible = v.is_caret_painted_visible();
+                v.set_blink_visible(caret_visible);
+                (was_visible, v.has_blink_task())
+            };
+            if caret_visible {
+                if !was_visible || !has_task {
+                    self.view
+                        .update(cx, |this, cx| this.resume_blink_from_paint(window, cx));
+                }
+            } else if has_task {
                 self.view.update(cx, |this, _| this.pause_blink_if_active());
             }
         }

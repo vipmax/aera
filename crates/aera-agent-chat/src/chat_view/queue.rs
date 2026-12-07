@@ -151,7 +151,21 @@ impl ChatView {
         if parts.is_empty() {
             return false;
         }
-        if self.acp.is_acp && self.acp.cmd_tx.is_none() {
+        if self.acp.is_acp
+            && self
+                .acp
+                .cmd_tx
+                .as_ref()
+                .is_none_or(async_channel::Sender::is_closed)
+        {
+            if self.acp.cmd_tx.take().is_some() {
+                self.acp.is_connecting = false;
+                self.model.status_text = "Disconnected".to_string();
+                self.sync_input_placeholder(cx);
+                if !self.queue.queued_prompts.is_empty() {
+                    self.remeasure_composer_row();
+                }
+            }
             self.show_toast("Agent disconnected", cx);
             return false;
         }
@@ -302,14 +316,17 @@ impl ChatView {
             .acp
             .cmd_tx
             .as_ref()
-            .is_some_and(async_channel::Sender::is_closed);
+            .is_none_or(async_channel::Sender::is_closed);
         if closed {
             self.acp.cmd_tx = None;
             self.acp.is_connecting = false;
         }
-        let ops = self
-            .model
-            .push_system_error("Agent disconnected before prompt could be sent.");
+        let err_msg = if closed {
+            "Agent disconnected before prompt could be sent."
+        } else {
+            "Agent command queue is full; prompt could not be sent."
+        };
+        let ops = self.model.push_system_error(err_msg);
         self.apply_ops(ops);
         if closed {
             self.model.status_text = "Disconnected".to_string();
@@ -317,6 +334,9 @@ impl ChatView {
         self.start_aura_fade_if_needed(prev_turn, cx);
         self.finalize_turn_diff(prev_turn, false, cx);
         self.sync_input_placeholder(cx);
+        if !self.queue.queued_prompts.is_empty() {
+            self.remeasure_composer_row();
+        }
         self.show_toast("Failed to send message", cx);
         cx.notify();
     }

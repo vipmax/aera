@@ -105,8 +105,8 @@ impl ChatSessionModel {
         self.next_turn_id = 1;
         self.normalize_turn_ids_monotonically();
         self.recompute_turn_boundaries();
-        self.next_item_id = max_id + 1;
-        self.next_group_id = max_group + 1;
+        self.next_item_id = max_id.saturating_add(1);
+        self.next_group_id = max_group.saturating_add(1);
         self.next_thought_seq = self
             .items
             .iter()
@@ -167,18 +167,21 @@ impl ChatSessionModel {
                 BlockPayload::ToolGroup { .. } => {
                     if let Some(children) = self.collapsed_groups.get_mut(&gid) {
                         for child in children {
-                            if let Some(tool) = child.as_tool_call_mut()
-                                && tool.badge == ToolBadge::Edit
-                            {
-                                if let Some(diffs) = saved.get(ix)
-                                    && tool.diffs.is_empty()
-                                    && !diffs.is_empty()
-                                {
-                                    tool.diffs.clone_from(diffs);
-                                    tool.bump_revision();
-                                }
-                                ix += 1;
+                            let Some(tool) = child.as_tool_call() else {
+                                continue;
+                            };
+                            if tool.badge != ToolBadge::Edit {
+                                continue;
                             }
+                            if tool.diffs.is_empty()
+                                && let Some(diffs) = saved.get(ix)
+                                && !diffs.is_empty()
+                                && let Some(tool) = child.as_tool_call_mut()
+                            {
+                                tool.diffs.clone_from(diffs);
+                                tool.bump_revision();
+                            }
+                            ix += 1;
                         }
                     }
                 }
@@ -371,12 +374,17 @@ impl ChatSessionModel {
                 if target.has_images {
                     let mut saved_iter = saved.images.iter();
                     for item in &mut self.items[target.start_idx..target.end_idx] {
-                        if let Some(replayed_img) = item.as_image_mut()
-                            && let Some(saved_item) = saved_iter.next()
-                            && let Some(saved_img) = saved_item.as_image()
-                            && replayed_img.zoom.is_none()
+                        let Some(replayed_img) = item.as_image() else {
+                            continue;
+                        };
+                        let Some(saved_item) = saved_iter.next() else {
+                            continue;
+                        };
+                        if replayed_img.zoom.is_none()
+                            && let Some(zoom) = saved_item.as_image().and_then(|img| img.zoom)
+                            && let Some(replayed_img) = item.as_image_mut()
                         {
-                            replayed_img.zoom = saved_img.zoom;
+                            replayed_img.zoom = Some(zoom);
                         }
                     }
                     continue;
@@ -419,8 +427,10 @@ impl ChatSessionModel {
             for img_item in &mut imgs {
                 img_item.id = self.alloc_id();
                 img_item.turn_id = turn_id;
-                if let Some(img) = img_item.as_image_mut()
-                    && img.image.is_none()
+                if img_item
+                    .as_image()
+                    .is_some_and(|img| img.image.is_none() && img.data.is_some())
+                    && let Some(img) = img_item.as_image_mut()
                     && let Some(ref persisted) = img.data
                 {
                     let (decoded, measured) =
@@ -452,7 +462,7 @@ impl ChatSessionModel {
                 .all(|w| w[0].turn_id > 0 && w[0].turn_id <= w[1].turn_id);
         if already_monotonic {
             let max_turn = self.items.last().map_or(0, |b| b.turn_id);
-            self.next_turn_id = self.next_turn_id.max(max_turn + 1);
+            self.next_turn_id = self.next_turn_id.max(max_turn.saturating_add(1));
             return;
         }
 
@@ -476,10 +486,17 @@ impl ChatSessionModel {
             }
             for item in group {
                 item.turn_id = new_turn;
+                if matches!(item.payload, BlockPayload::ToolGroup { .. })
+                    && let Some(children) = self.collapsed_groups.get_mut(&item.group_id)
+                {
+                    for child in children {
+                        child.turn_id = new_turn;
+                    }
+                }
             }
         }
         self.current_turn_id = new_current_turn_id;
-        self.next_turn_id = self.next_turn_id.max(new_turn + 1);
+        self.next_turn_id = self.next_turn_id.max(new_turn.saturating_add(1));
     }
 
     pub fn upsert_edited_files_for_turn(
@@ -499,10 +516,13 @@ impl ChatSessionModel {
             .rposition(|b| b.kind() == BlockKind::EditedFiles)
         {
             let existing_idx = turn_range.start + rel_idx;
+            if self.items[existing_idx]
+                .as_edited_files()
+                .is_some_and(|existing| existing.is_reverted || existing == &summary)
+            {
+                return Vec::new();
+            }
             if let Some(existing) = self.items[existing_idx].as_edited_files_mut() {
-                if existing.is_reverted || existing == &summary {
-                    return Vec::new();
-                }
                 *existing = summary;
             }
             self.metadata_revision = self.metadata_revision.wrapping_add(1);
@@ -582,6 +602,12 @@ impl ChatSessionModel {
         else {
             return Vec::new();
         };
+        if self.items[idx]
+            .as_edited_files()
+            .is_some_and(|existing| existing == &summary)
+        {
+            return Vec::new();
+        }
         if let Some(existing) = self.items[idx].as_edited_files_mut() {
             *existing = summary;
         }

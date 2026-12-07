@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ pub const AURA_BREATHE_DURATION_MS: u64 = 2400;
 pub const AURA_MAX_FPS: f32 = 12.0;
 const SYNCED_TICK_STEP_US: u64 = 83_333;
 const MIN_COALESCE_WAIT_US: u64 = 12_000;
+const AURA_CACHE_CAPACITY: usize = 16;
 
 const PRIMARY_ROTATE_DURATION_MS: u64 = 3000;
 const SECONDARY_ROTATE_DURATION_MS: u64 = 4700;
@@ -38,9 +40,14 @@ const SECONDARY_CYCLES_PER_LOOP: f32 =
 const BREATHE_CYCLES_PER_LOOP: f32 =
     AURA_COMBINED_CYCLE_MS as f32 / AURA_BREATHE_DURATION_MS as f32;
 
+struct ScheduledWindowTick {
+    tick: u64,
+    views: SmallVec<[EntityId; 4]>,
+}
+
 struct SyncedPulseClock {
     epoch: Instant,
-    scheduled_ticks: HashMap<(WindowId, EntityId), u64>,
+    scheduled_ticks: HashMap<WindowId, ScheduledWindowTick>,
 }
 
 impl gpui::Global for SyncedPulseClock {}
@@ -64,7 +71,7 @@ fn next_synced_pulse_delta(window: &mut Window, cx: &mut App, period: Duration) 
     let elapsed = now.saturating_duration_since(epoch);
     let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
     let period_us = u64::try_from(period.as_micros()).unwrap_or(u64::MAX).max(1);
-    let delta = (elapsed_us % period_us) as f32 / period_us as f32;
+    let delta = ((elapsed_us % period_us) as f64 / period_us as f64) as f32;
 
     let current_tick = elapsed_us / SYNCED_TICK_STEP_US;
     let mut next_tick = current_tick.saturating_add(1);
@@ -79,21 +86,35 @@ fn next_synced_pulse_delta(window: &mut Window, cx: &mut App, period: Duration) 
     }
 
     let view = window.current_view();
-    let key = (window.window_handle().window_id(), view);
+    let window_id = window.window_handle().window_id();
     let should_schedule = cx.update_global::<SyncedPulseClock, _>(|clock, _| {
         if clock.scheduled_ticks.len() > 64 {
-            clock.scheduled_ticks.retain(|_, t| *t >= current_tick);
+            clock
+                .scheduled_ticks
+                .retain(|_, entry| entry.tick >= current_tick);
         }
-        let already = clock
-            .scheduled_ticks
-            .get(&key)
-            .copied()
-            .is_some_and(|t| t >= next_tick);
-        if already {
-            false
-        } else {
-            clock.scheduled_ticks.insert(key, next_tick);
-            true
+        match clock.scheduled_ticks.entry(window_id) {
+            Entry::Occupied(mut entry) => {
+                let scheduled = entry.get_mut();
+                if !scheduled.views.contains(&view) {
+                    scheduled.views.push(view);
+                }
+                if scheduled.tick >= next_tick {
+                    false
+                } else {
+                    scheduled.tick = next_tick;
+                    true
+                }
+            }
+            Entry::Vacant(entry) => {
+                let mut views = SmallVec::new();
+                views.push(view);
+                entry.insert(ScheduledWindowTick {
+                    tick: next_tick,
+                    views,
+                });
+                true
+            }
         }
     });
 
@@ -104,17 +125,24 @@ fn next_synced_pulse_delta(window: &mut Window, cx: &mut App, period: Duration) 
                     .timer(Duration::from_micros(wait_us))
                     .await;
                 let _ = cx.update(|_, cx| {
-                    if cx
-                        .try_global::<SyncedPulseClock>()
-                        .is_some_and(|c| c.scheduled_ticks.get(&key).copied() == Some(next_tick))
-                    {
+                    let views = if cx.try_global::<SyncedPulseClock>().is_some() {
                         cx.update_global::<SyncedPulseClock, _>(|clock, _| {
-                            if clock.scheduled_ticks.get(&key).copied() == Some(next_tick) {
-                                clock.scheduled_ticks.remove(&key);
+                            if let Entry::Occupied(entry) = clock.scheduled_ticks.entry(window_id)
+                                && entry.get().tick == next_tick
+                            {
+                                Some(entry.remove().views)
+                            } else {
+                                None
                             }
-                        });
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(views) = views {
+                        for view in views {
+                            cx.notify(view);
+                        }
                     }
-                    cx.notify(view);
                 });
             })
             .detach();
@@ -306,22 +334,39 @@ fn cached_aura_image(
         static CACHE: RefCell<SmallVec<[(AuraCacheKey, Arc<RenderImage>); 4]>> =
             const { RefCell::new(SmallVec::new_const()) };
     }
-    let op_u8 = (layer_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let safe_opacity = if layer_opacity.is_finite() {
+        layer_opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let op_u8 = (safe_opacity * 255.0).round() as u8;
     let key: AuraCacheKey = (quantize_colors(colors), op_u8, clockwise);
     if let Some(existing) = CACHE.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, img)| img.clone())
+        let mut guard = cache.borrow_mut();
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            let last = guard.len() - 1;
+            if pos != last {
+                guard[pos..].rotate_left(1);
+            }
+            Some(guard[last].1.clone())
+        } else {
+            None
+        }
     }) {
         return existing;
     }
-    let built = build_conic_frames(colors, layer_opacity, clockwise);
+    let built = build_conic_frames(colors, safe_opacity, clockwise);
     CACHE.with(|cache| {
         let mut guard = cache.borrow_mut();
-        if guard.len() >= 16 {
-            guard.clear();
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            let last = guard.len() - 1;
+            if pos != last {
+                guard[pos..].rotate_left(1);
+            }
+            return;
+        }
+        if guard.len() >= AURA_CACHE_CAPACITY {
+            guard.remove(0);
         }
         guard.push((key, built.clone()));
     });
@@ -464,7 +509,7 @@ pub fn render_agent_aura_with_fade(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Context, Render, TestAppContext};
+    use gpui::{Context, Entity, Render, TestAppContext};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -591,6 +636,188 @@ mod tests {
         assert!(
             (11..=13).contains(&delta_notifies),
             "expected ~12 coalesced ticks in 1s, got {delta_notifies}"
+        );
+    }
+
+    #[gpui::test]
+    fn mid_interval_redraw_within_coalesce_window_does_not_duplicate_notify(
+        cx: &mut TestAppContext,
+    ) {
+        struct SinglePulseView;
+        impl Render for SinglePulseView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                synced_pulse_element(
+                    "single-pulse",
+                    div().w(px(10.)).h(px(10.)),
+                    Duration::from_millis(AURA_BREATHE_DURATION_MS),
+                    |el, t| el.opacity(0.4 + 0.6 * t),
+                )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| SinglePulseView);
+        let notifies = Rc::new(Cell::new(0usize));
+        let notifies_ref = Rc::clone(&notifies);
+        let _obs = cx.update(|_, cx| {
+            cx.observe(&view, move |_, _| {
+                notifies_ref.set(notifies_ref.get() + 1);
+            })
+        });
+
+        // Advance to 75 ms (8.333 ms before tick 1 — strictly inside MIN_COALESCE_WAIT_US).
+        cx.executor().advance_clock(Duration::from_millis(75));
+        cx.run_until_parked();
+        assert_eq!(notifies.get(), 0);
+
+        // Trigger a mid-interval redraw; this supersedes tick 1 with tick 2 (166.666 ms).
+        view.update(cx, |_, cx| {
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let win_id = window.window_handle().window_id();
+            let scheduled = cx
+                .global::<SyncedPulseClock>()
+                .scheduled_ticks
+                .get(&win_id)
+                .expect("scheduled window tick");
+            assert_eq!(scheduled.tick, 2);
+        });
+        let baseline = notifies.get();
+
+        // Advance past tick 1 (to 90 ms): superseded timer must NOT notify.
+        cx.executor().advance_clock(Duration::from_millis(15));
+        cx.run_until_parked();
+        assert_eq!(
+            notifies.get(),
+            baseline,
+            "superseded tick-1 timer must not produce a duplicate notify"
+        );
+
+        // Advance past tick 2 (to 170 ms): tick 2 fires exactly once.
+        cx.executor().advance_clock(Duration::from_millis(80));
+        cx.run_until_parked();
+        assert_eq!(notifies.get(), baseline + 1);
+
+        // Tick 2 notified the view and TestAppContext redrew it, scheduling tick 3 (~250 ms).
+        // Within tick 3's window (at 220 ms), no extra stray notify fires.
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(notifies.get(), baseline + 1);
+
+        // Advancing past tick 3 (to 260 ms) fires exactly once more.
+        cx.executor().advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        assert_eq!(notifies.get(), baseline + 2);
+    }
+
+    #[gpui::test]
+    fn multiple_views_in_same_window_share_single_timer_tick(cx: &mut TestAppContext) {
+        struct ChildPulseView {
+            id: &'static str,
+        }
+        impl Render for ChildPulseView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                synced_pulse_element(
+                    self.id,
+                    div().w(px(10.)).h(px(10.)),
+                    Duration::from_millis(AURA_BREATHE_DURATION_MS),
+                    |el, t| el.opacity(0.4 + 0.6 * t),
+                )
+            }
+        }
+
+        struct ParentView {
+            child_a: Entity<ChildPulseView>,
+            child_b: Entity<ChildPulseView>,
+        }
+        impl Render for ParentView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .child(self.child_a.clone())
+                    .child(self.child_b.clone())
+            }
+        }
+
+        let (parent, cx) = cx.add_window_view(|_, cx| ParentView {
+            child_a: cx.new(|_| ChildPulseView { id: "child-a" }),
+            child_b: cx.new(|_| ChildPulseView { id: "child-b" }),
+        });
+        let (child_a, child_b) = cx.update(|_, cx| {
+            let p = parent.read(cx);
+            (p.child_a.clone(), p.child_b.clone())
+        });
+
+        cx.update(|window, cx| {
+            let win_id = window.window_handle().window_id();
+            let clock = cx.global::<SyncedPulseClock>();
+            assert_eq!(clock.scheduled_ticks.len(), 1);
+            let entry = clock
+                .scheduled_ticks
+                .get(&win_id)
+                .expect("scheduled window tick");
+            assert_eq!(entry.views.len(), 2);
+            assert!(entry.views.contains(&child_a.entity_id()));
+            assert!(entry.views.contains(&child_b.entity_id()));
+        });
+
+        let notifies_a = Rc::new(Cell::new(0usize));
+        let notifies_b = Rc::new(Cell::new(0usize));
+        let notifies_a_ref = Rc::clone(&notifies_a);
+        let notifies_b_ref = Rc::clone(&notifies_b);
+        let _obs_a = cx.update(|_, cx| {
+            cx.observe(&child_a, move |_, _| {
+                notifies_a_ref.set(notifies_a_ref.get() + 1);
+            })
+        });
+        let _obs_b = cx.update(|_, cx| {
+            cx.observe(&child_b, move |_, _| {
+                notifies_b_ref.set(notifies_b_ref.get() + 1);
+            })
+        });
+
+        let baseline_a = notifies_a.get();
+        let baseline_b = notifies_b.get();
+        let mut last_a = baseline_a;
+        let mut last_b = baseline_b;
+
+        for _ in 0..1000 {
+            cx.executor().advance_clock(Duration::from_millis(1));
+            cx.run_until_parked();
+            let cur_a = notifies_a.get();
+            let cur_b = notifies_b.get();
+            if cur_a != last_a || cur_b != last_b {
+                assert_eq!(
+                    cur_a - last_a,
+                    cur_b - last_b,
+                    "both views in the same window must wake on the exact same tick"
+                );
+                last_a = cur_a;
+                last_b = cur_b;
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                });
+            }
+        }
+
+        let delta_a = notifies_a.get() - baseline_a;
+        let delta_b = notifies_b.get() - baseline_b;
+        assert_eq!(delta_a, delta_b);
+        assert!(
+            (11..=13).contains(&delta_a),
+            "expected ~12 shared window ticks in 1s, got {delta_a}"
         );
     }
 }

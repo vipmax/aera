@@ -256,13 +256,14 @@ fn test_cached_chat_rows_preserve_selection_bounds_and_invalidate_per_row(cx: &m
         );
     });
 
-    // Theme change bumps style_epoch and rebuilds all cached row slots cleanly.
+    // Theme change bumps style_epoch, remeasures rows uncached on frame 1, and rebuilds cached slots on frame 2.
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             let mut theme = v.theme.clone();
             theme.bg = gpui::rgb(0x101820).into();
             v.set_theme(theme, cx);
         });
+        window.draw(cx).clear(cx);
         window.draw(cx).clear(cx);
         let v = view.read(cx);
         let cache = &v.render_cache.row_cache;
@@ -593,4 +594,109 @@ fn test_scroll_over_composer_image_remove_button_scrolls_chat(cx: &mut TestAppCo
         after < before - px(20.),
         "scroll over composer image remove button must scroll chat list: before={before:?}, after={after:?}"
     );
+}
+
+#[gpui::test]
+fn test_set_tool_mb_theme_remeasures_cached_row_and_session_reset_clears_row_cache(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::{AuthorRole, ChatBlockItem, TextKind, ToolBadge, ToolCallBlock, ToolStatus};
+    use std::sync::Arc;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+    cx.update(aera_multibuffer::init);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+        v.model.items.push(
+            ChatBlockItem::text(1, 1, AuthorRole::User, TextKind::Paragraph, "inspect", None)
+                .with_turn_bounds(true, true),
+        );
+        let mut tool_item = ChatBlockItem::tool_call(
+            2,
+            2,
+            ToolCallBlock {
+                tool_id: "tc-mb-theme".into(),
+                badge: ToolBadge::Read,
+                status: ToolStatus::Completed,
+                title: "Read src/lib.rs".into(),
+                detail: "line 1\nline 2\nline 3\nline 4\nline 5\nline 6".to_string(),
+                diffs: Vec::new(),
+                content_revision: 1,
+            },
+        )
+        .with_turn_bounds(true, false);
+        tool_item.expanded = true;
+        v.model.items.push(tool_item);
+        v.model.items.push(
+            ChatBlockItem::text(
+                3,
+                2,
+                AuthorRole::Agent,
+                TextKind::Paragraph,
+                "after tool",
+                None,
+            )
+            .with_turn_bounds(false, true),
+        );
+        let total = v.model.items.len() + 1;
+        v.list_state =
+            crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Top, px(100.))
+                .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = true;
+        v
+    });
+
+    let height_before = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.render_cache.row_cache.slot_entity_id(2).is_some(),
+            "expanded tool row should be cached before theme change"
+        );
+        v.row_bounds(1).expect("tool row bounds before").size.height
+    });
+
+    // Increasing tool_mb_theme.line_height bumps style_epoch without explicit remeasure_items:
+    // CachedRowContentKey::affects_layout must drop the stale cached height on draw 1.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let mut taller = (*v.render_cache.tool_mb_theme).clone();
+            taller.line_height += 16.0;
+            v.set_tool_mb_theme(Arc::new(taller), cx);
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let r_tool = v.row_bounds(1).expect("tool row bounds after");
+        let r_next = v.row_bounds(2).expect("next row bounds after");
+        assert!(
+            r_tool.size.height > height_before + px(40.),
+            "set_tool_mb_theme must invalidate cached height: before={height_before:?}, after={:?}",
+            r_tool.size.height
+        );
+        assert!(
+            r_next.top() >= r_tool.bottom() - px(0.5),
+            "following row ({r_next:?}) must not overlap resized tool row ({r_tool:?})"
+        );
+    });
+
+    // Repopulate cache on draw 2, then verify clear_for_session_reset clears row_cache too.
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(
+            view.read(cx).render_cache.row_cache.cached_slot_count() >= 3,
+            "row_cache should repopulate on next frame"
+        );
+        view.update(cx, |v, cx| {
+            v.render_cache.clear_for_session_reset(Some(&mut *cx));
+            assert_eq!(
+                v.render_cache.row_cache.cached_slot_count(),
+                0,
+                "clear_for_session_reset must clear row_cache"
+            );
+        });
+    });
 }

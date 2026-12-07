@@ -260,8 +260,9 @@ impl MultiBufferView {
         };
         let sel_range = self.search.selection_range();
         let cursor_pos = self.search.cursor.min(self.search.query.len());
-        let search_focused = self.search_focus_handle.is_focused(window);
-        let blink_visible_cell = Rc::clone(&self.blink_painted_visible);
+        let search_focus_handle = self.search_focus_handle.clone();
+        let search_focused = search_focus_handle.is_focused(window);
+        let view_entity = cx.entity().clone();
         let show_cursor = search_focused && self.cursor_visible;
         let sel_bg = theme.selection_bg;
         let cursor_color = theme.cursor;
@@ -327,17 +328,32 @@ impl MultiBufferView {
                 };
                 let caret_bounds =
                     Bounds::new(point(cx_pos, text_y + px(1.0)), size(px(1.5), px(14.0)));
-                let mask = window.content_mask().bounds;
-                let caret_in_mask = cx_pos >= bounds.origin.x
-                    && cx_pos <= bounds.right()
-                    && caret_bounds.right() > mask.left()
-                    && caret_bounds.left() < mask.right()
-                    && caret_bounds.bottom() > mask.top()
-                    && caret_bounds.top() < mask.bottom();
-                if search_focused && window.is_window_active() {
-                    blink_visible_cell.set(caret_in_mask);
+                let caret_in_input = f32::from(bounds.origin.x).is_finite()
+                    && f32::from(bounds.size.width).is_finite()
+                    && f32::from(bounds.size.height).is_finite()
+                    && bounds.size.width > px(0.0)
+                    && bounds.size.height > px(0.0)
+                    && cx_pos >= bounds.origin.x
+                    && cx_pos <= bounds.right();
+                let caret_in_mask = caret_in_input
+                    && aera_ui::text_input::bounds_visible_in_mask(caret_bounds, window);
+                if search_focus_handle.is_focused(window) && window.is_window_active() {
+                    let (was_visible, has_task) = {
+                        let v = view_entity.read(cx);
+                        let was_visible = v.is_caret_painted_visible();
+                        v.set_blink_visible(caret_in_mask);
+                        (was_visible, v.has_blink_task())
+                    };
+                    if caret_in_mask {
+                        if !was_visible || !has_task {
+                            view_entity
+                                .update(cx, |this, cx| this.resume_blink_from_paint(window, cx));
+                        }
+                    } else if has_task {
+                        view_entity.update(cx, |this, _| this.pause_blink_if_active());
+                    }
                 }
-                if show_cursor && cx_pos >= bounds.origin.x && cx_pos <= bounds.right() {
+                if show_cursor && caret_in_input {
                     window.paint_quad(fill(caret_bounds, cursor_color));
                 }
             },

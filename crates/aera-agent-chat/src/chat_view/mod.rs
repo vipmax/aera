@@ -589,6 +589,7 @@ impl ChatRenderCache {
         self.tool_headers.borrow_mut().clear();
         self.edited_files.borrow_mut().clear();
         self.pressed_tool_row.set(None);
+        self.row_cache.clear();
     }
 }
 
@@ -637,6 +638,7 @@ pub(crate) struct AcpRuntimeState {
     pub(crate) cmd_tx: Option<async_channel::Sender<AcpCommand>>,
     pub(crate) launch_config: Option<AcpLaunchConfig>,
     pub(crate) auth: Option<AcpAuthState>,
+    pub(crate) disconnect_error: Option<String>,
     pub(crate) is_acp: bool,
     pub(crate) is_connecting: bool,
     pub(crate) connecting_tick: u8,
@@ -1070,7 +1072,7 @@ impl ChatView {
     }
 
     #[allow(clippy::needless_pass_by_value)]
-    fn set_tool_mb_theme(
+    pub(crate) fn set_tool_mb_theme(
         &mut self,
         theme: Arc<aera_multibuffer::MultiBufferTheme>,
         cx: &mut Context<Self>,

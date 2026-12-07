@@ -3008,3 +3008,179 @@ fn test_acp_cancel_turn_does_not_bounce_scroll_before_cancelled_chunk(cx: &mut T
         );
     });
 }
+
+#[gpui::test]
+fn test_visible_multibuffer_and_terminal_inline_quotes_keep_caret_blink_across_chat_prepaint(
+    app_cx: &mut TestAppContext,
+) {
+    use crate::quote::{
+        RenderTerminalInlineQuoteSlotFn, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
+    };
+    use aera_multibuffer::{
+        Buffer, DisplayMap, DisplayPoint, Excerpt, FileDiffStatus, MultiBuffer, MultiBufferEvent,
+        MultiBufferTheme, MultiBufferView, Selection,
+    };
+    use gpui::prelude::FluentBuilder as _;
+    use gpui::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+        Window, div,
+    };
+    use std::sync::Arc;
+
+    struct ExternalQuoteSplitHost {
+        mb: Entity<MultiBufferView>,
+        term_slot: Option<RenderTerminalInlineQuoteSlotFn>,
+        chat: Entity<ChatView>,
+    }
+
+    impl Render for ExternalQuoteSplitHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let term_el = self.term_slot.as_ref().map(|render| (render)(window, cx));
+            div()
+                .size_full()
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .w(px(320.))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(div().w_full().h(px(220.)).child(self.mb.clone()))
+                        .when_some(term_el, |d, el| {
+                            d.child(div().w_full().h(px(40.)).child(el))
+                        }),
+                )
+                .child(div().flex_1().h_full().child(self.chat.clone()))
+        }
+    }
+
+    app_cx.update(text_input::bind_keys);
+    app_cx.update(bind_chat_keys);
+    app_cx.update(aera_multibuffer::init);
+
+    let mut mb = MultiBuffer::new();
+    let buf = Buffer::new(
+        "src/editor.rs",
+        vec!["let alpha = 1;".into(), "let beta = 2;".into()],
+        1,
+        0,
+        0,
+    );
+    let buf_id = mb.add_buffer(buf);
+    mb.add_excerpt(Excerpt::new(
+        buf_id,
+        "src/editor.rs",
+        FileDiffStatus::Modified,
+        0..2,
+        None,
+        true,
+    ));
+    let dm = Arc::new(DisplayMap::new(mb));
+    let mb_theme = Arc::new(MultiBufferTheme::default());
+
+    let (host, cx) = app_cx.add_window_view(|window, cx| {
+        let mb_view =
+            cx.new(|cx| MultiBufferView::new(dm, mb_theme, cx).with_inline_quote_enabled(true));
+        let chat = cx.new(|cx| ChatView::new(window, cx));
+        ExternalQuoteSplitHost {
+            mb: mb_view,
+            term_slot: None,
+            chat,
+        }
+    });
+
+    let (mb_view, chat_view) = host.read_with(cx, |h, _| (h.mb.clone(), h.chat.clone()));
+
+    // 1. Open and focus a visible terminal inline quote slot; ChatView prepaint must not pause blink.
+    let term_input = cx.update(|window, cx| {
+        window.activate_window();
+        let req = TerminalInlineQuoteRequest {
+            tab_id: 1,
+            start_block_id: 10,
+            start_line_idx: 1,
+            start_col: 0,
+            end_block_id: 10,
+            end_line_idx: 1,
+            end_col: 12,
+            command: "cargo check".to_string(),
+            working_directory: "/repo".to_string(),
+            selected_text: "warning text".to_string(),
+            context_text: "warning text".to_string(),
+            initial_char: "t".to_string(),
+            line_height: 17.0,
+        };
+        let callbacks = TerminalQuoteCallbacks {
+            set_height: Arc::new(|_, _, _| {}),
+            remove_slot: Arc::new(|_, _| {}),
+            focus_source: Arc::new(|_, _| {}),
+        };
+        let opened = chat_view.update(cx, |c, cx| {
+            c.open_inline_quote_from_terminal(req, callbacks, cx)
+        });
+        host.update(cx, |h, cx| {
+            h.term_slot = Some(opened.render);
+            cx.notify();
+        });
+        window.focus(&opened.focus_handle, cx);
+        chat_view.read(cx).queue.inline_quote_drafts[0]
+            .input
+            .clone()
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        term_input.read_with(cx, |inp, _| inp.has_blink_task()),
+        "visible terminal inline quote must keep caret blink active across chat prepaint"
+    );
+
+    // 2. Open and focus a visible multibuffer inline quote slot; ChatView prepaint must not pause blink.
+    let chat_weak = chat_view.downgrade();
+    cx.update(|window, cx| {
+        cx.subscribe(&mb_view, move |mb_ent, ev: &MultiBufferEvent, cx| {
+            if matches!(ev, MultiBufferEvent::InlineQuoteRequested { .. }) {
+                let _ = chat_weak.update(cx, |chat, cx| {
+                    let _ = chat.open_inline_quote_from_multibuffer_event(&mb_ent, None, ev, cx);
+                });
+            }
+        })
+        .detach();
+        mb_view.update(cx, |mb, cx| {
+            mb.selection = Some(Selection {
+                anchor: DisplayPoint::new(1, 0),
+                head: DisplayPoint::new(1, 10),
+            });
+            window.focus(&mb.focus_handle, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("m");
+    cx.run_until_parked();
+
+    let mb_input = cx.update(|window, cx| {
+        let mb_inp = chat_view
+            .read(cx)
+            .queue
+            .inline_quote_drafts
+            .iter()
+            .find(|d| d.multibuffer.is_some())
+            .expect("multibuffer inline quote draft")
+            .input
+            .clone();
+        let focus = mb_inp.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        mb_inp
+    });
+    cx.run_until_parked();
+    assert!(
+        mb_input.read_with(cx, |inp, _| inp.has_blink_task()),
+        "visible multibuffer inline quote must keep caret blink active across chat prepaint"
+    );
+}

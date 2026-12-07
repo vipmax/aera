@@ -151,8 +151,18 @@ impl Element for TextSegmentElement {
             && window.is_window_active()
             && focus_handle.is_focused(window)
         {
-            self.input.read(cx).blink.set_visible(caret_in_mask);
-            if !caret_in_mask && self.input.read(cx).has_blink_task() {
+            let (was_visible, has_task) = {
+                let inp = self.input.read(cx);
+                let was_visible = inp.blink.is_visible();
+                inp.blink.set_visible(caret_in_mask);
+                (was_visible, inp.has_blink_task())
+            };
+            if caret_in_mask {
+                if !was_visible || !has_task {
+                    self.input
+                        .update(cx, |inp, cx| inp.resume_blink(window, cx));
+                }
+            } else if has_task {
                 self.input.update(cx, |inp, _| inp.pause_blink_if_active());
             }
         }

@@ -18,7 +18,7 @@ use aera_ui::text_input::{
         TextSegmentLayout, TextSegmentLayoutCache, cursor_screen_pos_in_segments,
         index_for_segment_mouse_position,
     },
-    normalize_line_endings, sync_caret_blink,
+    normalize_line_endings, resume_caret_blink, sync_caret_blink,
 };
 use gpui::{
     Anchor, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle,
@@ -503,9 +503,21 @@ impl PromptInput {
     }
 
     pub(crate) fn pause_blink_if_active(&mut self) {
+        self.blink.sync_activity_epoch(self.core.activity_epoch());
         if self.blink.pause() {
             self.core.cursor_visible = true;
         }
+    }
+
+    pub(super) fn resume_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        resume_caret_blink(
+            &mut self.blink,
+            &self.focus_handle,
+            &mut self.core,
+            window,
+            cx,
+            |this| (&mut this.core, &mut this.blink),
+        );
     }
 
     /// Allocation-free check matching `!self.parts().is_empty()`.

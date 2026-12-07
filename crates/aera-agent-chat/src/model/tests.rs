@@ -1612,3 +1612,313 @@ fn restore_items_normalizes_non_monotonic_turn_ids_and_remaps_checkpoints() {
     assert_eq!(model.checkpoint_for_turn(2), Some(&cp_second));
     assert!(model.checkpoint_for_turn(4).is_none());
 }
+
+#[test]
+fn normalize_turn_ids_monotonically_updates_collapsed_groups_and_handles_i32_max() {
+    use agent_client_protocol::v1::schema::{SessionId, ToolCall, ToolCallStatus, ToolKind};
+
+    let sid = SessionId::new("s-norm-group");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("run tool");
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::ToolCall(
+            ToolCall::new("t-norm", "ls")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+    model.finish_acp_turn("end_turn");
+
+    // Prepend an out-of-order turn (like an omitted user image restored before turn 1)
+    // to force `normalize_turn_ids_monotonically` to renumber the Agent turn containing
+    // the collapsed ToolGroup.
+    model.items.insert(
+        0,
+        ChatBlockItem::text(
+            999,
+            10,
+            AuthorRole::User,
+            TextKind::Paragraph,
+            "earlier",
+            None,
+        )
+        .with_turn_bounds(true, true),
+    );
+    model.normalize_turn_ids_monotonically();
+    model.recompute_turn_boundaries();
+    model.rebuild_tool_and_group_indices();
+
+    let group_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("collapsed tool group");
+    let group_turn_id = model.items[group_idx].turn_id;
+    let gid = model.items[group_idx].group_id;
+    assert_eq!(group_turn_id, 3);
+    assert!(
+        model
+            .collapsed_groups
+            .get(&gid)
+            .expect("collapsed children")
+            .iter()
+            .all(|child| child.turn_id == group_turn_id),
+        "collapsed children must have their turn_id renumbered to match header"
+    );
+
+    // Expanding the group must keep `model.items` monotonically ordered by `turn_id`.
+    let _ = model.toggle_expanded(group_idx);
+    assert!(
+        model.items.windows(2).all(|w| w[0].turn_id <= w[1].turn_id),
+        "turn_ids must remain monotonic after expanding renumbered ToolGroup"
+    );
+
+    // Corrupted persisted JSON with `i32::MAX` turn_id must not overflow `next_turn_id`.
+    let max_session = PersistedChatSession {
+        items: vec![
+            ChatBlockItem::text(
+                1,
+                i32::MAX,
+                AuthorRole::User,
+                TextKind::Paragraph,
+                "max",
+                None,
+            )
+            .with_turn_bounds(true, true),
+        ],
+        checkpoints: HashMap::new(),
+    };
+    let json = serde_json::to_string(&max_session).expect("serialize max turn_id");
+    let mut restored = ChatSessionModel::default();
+    let _ = restored.restore_items(&json);
+    assert_eq!(restored.items.len(), 1);
+    assert_eq!(restored.items[0].turn_id, i32::MAX);
+    assert_eq!(restored.next_turn_id, i32::MAX);
+}
+
+#[test]
+fn apply_fs_write_and_noop_edited_files_poll_do_not_bump_unrelated_content_revisions() {
+    use crate::turn_diff::{EditedFileItem, EditedFilesSummary};
+    use agent_client_protocol::v1::schema::{SessionId, ToolCall, ToolCallStatus, ToolKind};
+
+    let sid = SessionId::new("s-rev-probe");
+    let mut model = ChatSessionModel::default();
+    model.begin_user_and_agent_turn("edit two files");
+    let agent_turn_id = model.active_streaming_turn_id().expect("streaming turn");
+
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("t-read", "src/main.rs")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("t-edit-a", "src/alpha.rs")
+                .kind(ToolKind::Edit)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::ToolCall(
+            ToolCall::new("t-edit-b", "src/beta.rs")
+                .kind(ToolKind::Edit)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+
+    // Expand group so tool calls are visible in `self.items` and record their revisions.
+    let group_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("tool group");
+    let _ = model.toggle_expanded(group_idx);
+
+    let read_idx = model
+        .items
+        .iter()
+        .position(|b| b.tool_id() == "t-read")
+        .expect("t-read");
+    let edit_a_idx = model
+        .items
+        .iter()
+        .position(|b| b.tool_id() == "t-edit-a")
+        .expect("t-edit-a");
+    let edit_b_idx = model
+        .items
+        .iter()
+        .position(|b| b.tool_id() == "t-edit-b")
+        .expect("t-edit-b");
+
+    let rev_read_before = model.items[read_idx].content_revision;
+    let rev_a_before = model.items[edit_a_idx].content_revision;
+    let rev_b_before = model.items[edit_b_idx].content_revision;
+
+    // Non-matching fs write must not bump any existing item's content_revision.
+    let ops = model.apply_fs_write(
+        "/repo/src/unmatched.rs",
+        Some("old".to_string()),
+        "new".to_string(),
+    );
+    assert!(ops.is_empty());
+    assert_eq!(model.items[read_idx].content_revision, rev_read_before);
+    assert_eq!(model.items[edit_a_idx].content_revision, rev_a_before);
+    assert_eq!(model.items[edit_b_idx].content_revision, rev_b_before);
+
+    // Matching fs write for `alpha.rs` bumps only `t-edit-a`, not `t-read` or `t-edit-b`.
+    let ops = model.apply_fs_write(
+        "/repo/src/alpha.rs",
+        Some("before".to_string()),
+        "after".to_string(),
+    );
+    assert_eq!(ops.len(), 1);
+    assert_eq!(model.items[read_idx].content_revision, rev_read_before);
+    assert_eq!(model.items[edit_b_idx].content_revision, rev_b_before);
+    assert!(model.items[edit_a_idx].content_revision > rev_a_before);
+
+    // Identical `upsert_edited_files_for_turn` poll must be a complete no-op (no revision bump).
+    let summary = EditedFilesSummary {
+        files: vec![EditedFileItem {
+            path: "src/alpha.rs".to_string(),
+            additions: 1,
+            deletions: 1,
+        }],
+        can_revert: true,
+        ..Default::default()
+    };
+    let _ = model.upsert_edited_files_for_turn(agent_turn_id, summary.clone());
+    let card_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::EditedFiles)
+        .expect("edited files card");
+    let card_rev_before = model.items[card_idx].content_revision;
+    let meta_rev_before = model.metadata_revision;
+
+    let noop_ops = model.upsert_edited_files_for_turn(agent_turn_id, summary);
+    assert!(noop_ops.is_empty());
+    assert_eq!(model.items[card_idx].content_revision, card_rev_before);
+    assert_eq!(model.metadata_revision, meta_rev_before);
+}
+
+#[test]
+fn loading_placeholder_cleanup_preserves_turn_boundaries_across_cancel_and_error() {
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let assert_turn_boundaries = |items: &[ChatBlockItem]| {
+        let len = items.len();
+        for (i, item) in items.iter().enumerate() {
+            let expected_first = i == 0 || items[i - 1].turn_id != item.turn_id;
+            let expected_last = i + 1 == len || items[i + 1].turn_id != item.turn_id;
+            assert_eq!(
+                item.is_first_in_turn, expected_first,
+                "is_first_in_turn mismatch at index {i} (turn {})",
+                item.turn_id
+            );
+            assert_eq!(
+                item.is_last_in_turn, expected_last,
+                "is_last_in_turn mismatch at index {i} (turn {})",
+                item.turn_id
+            );
+        }
+    };
+
+    let apply_ops_len = |mut len: usize, ops: &[ListOp]| -> usize {
+        for op in ops {
+            match op {
+                ListOp::Splice { range, count } => {
+                    assert!(range.start <= range.end && range.end <= len);
+                    len = len - (range.end - range.start) + *count;
+                }
+                ListOp::Remeasure(range) => {
+                    assert!(range.start <= range.end && range.end <= len);
+                }
+                ListOp::Reset(n) => len = *n,
+            }
+        }
+        len
+    };
+
+    // 1. UserMessageChunk arriving after `finish_acp_turn_preserving_loading` must not strand Loading.
+    let sid = SessionId::new("s-cancel-loading");
+    let mut model = ChatSessionModel::default();
+    let (_, init_ops) = model.begin_user_and_agent_turn("first prompt");
+    let mut tracked_len = apply_ops_len(0, &init_ops);
+    assert_eq!(tracked_len, model.items.len());
+    assert!(model.has_loading_placeholder());
+
+    let cancel_ops = model.finish_acp_turn_preserving_loading("Cancelled");
+    tracked_len = apply_ops_len(tracked_len, &cancel_ops);
+    assert_eq!(tracked_len, model.items.len());
+    assert!(model.has_loading_placeholder());
+
+    let user_ops = model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "follow-up prompt",
+        )))),
+    ));
+    tracked_len = apply_ops_len(tracked_len, &user_ops);
+    assert_eq!(tracked_len, model.items.len());
+    assert!(!model.has_loading_placeholder());
+    assert!(
+        !model.items.iter().any(ChatBlockItem::is_loading),
+        "preserved Loading placeholder must be removed when a new turn begins"
+    );
+    assert_turn_boundaries(&model.items);
+
+    // 2. `push_system_error` removes Loading cleanly and keeps ListOps + boundaries consistent.
+    let (_, turn_ops) = model.begin_user_and_agent_turn("failing prompt");
+    tracked_len = apply_ops_len(tracked_len, &turn_ops);
+    assert_eq!(tracked_len, model.items.len());
+    let err_ops = model.push_system_error("boom");
+    tracked_len = apply_ops_len(tracked_len, &err_ops);
+    assert_eq!(tracked_len, model.items.len());
+    assert!(!model.has_loading_placeholder());
+    assert!(!model.items.iter().any(ChatBlockItem::is_loading));
+    assert_turn_boundaries(&model.items);
+
+    // 3. `remove_loading_placeholders` handles Loading in the middle or at the start of a turn.
+    let mut middle_model = ChatSessionModel {
+        items: vec![
+            ChatBlockItem::text(1, 1, AuthorRole::User, TextKind::Paragraph, "u", None)
+                .with_turn_bounds(true, true),
+            ChatBlockItem::text(2, 2, AuthorRole::Agent, TextKind::Paragraph, "a1", None)
+                .with_turn_bounds(true, false),
+            ChatBlockItem::loading(3, 2).with_turn_bounds(false, false),
+            ChatBlockItem::text(4, 2, AuthorRole::Agent, TextKind::Paragraph, "a2", None)
+                .with_turn_bounds(false, true),
+        ],
+        ..Default::default()
+    };
+    let mut ops = Vec::new();
+    let mid_before = middle_model.items.len();
+    assert!(middle_model.remove_loading_placeholders(&mut ops));
+    assert_eq!(apply_ops_len(mid_before, &ops), middle_model.items.len());
+    assert_turn_boundaries(&middle_model.items);
+    assert!(!middle_model.items[1].is_last_in_turn);
+
+    let mut start_model = ChatSessionModel {
+        items: vec![
+            ChatBlockItem::text(1, 1, AuthorRole::User, TextKind::Paragraph, "u", None)
+                .with_turn_bounds(true, true),
+            ChatBlockItem::loading(2, 2).with_turn_bounds(true, false),
+            ChatBlockItem::text(3, 2, AuthorRole::Agent, TextKind::Paragraph, "a2", None)
+                .with_turn_bounds(false, true),
+        ],
+        ..Default::default()
+    };
+    let mut ops = Vec::new();
+    let start_before = start_model.items.len();
+    assert!(start_model.remove_loading_placeholders(&mut ops));
+    assert_eq!(apply_ops_len(start_before, &ops), start_model.items.len());
+    assert_turn_boundaries(&start_model.items);
+    assert!(start_model.items[1].is_first_in_turn);
+    assert!(start_model.items[1].is_last_in_turn);
+}

@@ -28,6 +28,7 @@ pub(super) struct RowGeometry {
 
 pub(super) struct PaintFrameContext<'a> {
     pub bounds: Bounds<Pixels>,
+    pub content_clip_top: Pixels,
     pub line_h: Pixels,
     pub scroll_x_px: Pixels,
     pub selection: Option<Selection>,
@@ -429,16 +430,41 @@ impl MultiBufferElement {
             && sel.head.row == line_idx
         {
             let cursor_x = text_origin_x + text.x_for_index(sel.head.col);
+            let cursor_h = (line_h - px(4.0)).max(px(1.0));
             let cursor_bounds = Bounds::new(
                 point(cursor_x, exact_top + px(2.0)),
-                size(px(2.0), line_h - px(4.0)),
+                size(px(2.0), cursor_h),
             );
             let mask = window.content_mask().bounds;
+            let mask_valid = f32::from(mask.origin.x).is_finite()
+                && f32::from(mask.origin.y).is_finite()
+                && f32::from(mask.size.width).is_finite()
+                && f32::from(mask.size.height).is_finite()
+                && mask.size.width > px(0.0)
+                && mask.size.height > px(0.0);
+            let bounds_valid = f32::from(ctx.bounds.origin.x).is_finite()
+                && f32::from(ctx.bounds.origin.y).is_finite()
+                && f32::from(ctx.bounds.size.width).is_finite()
+                && f32::from(ctx.bounds.size.height).is_finite()
+                && ctx.bounds.size.width > px(0.0)
+                && ctx.bounds.size.height > px(0.0);
+            let cursor_valid = f32::from(cursor_bounds.origin.x).is_finite()
+                && f32::from(cursor_bounds.origin.y).is_finite()
+                && f32::from(cursor_bounds.size.width).is_finite()
+                && f32::from(cursor_bounds.size.height).is_finite()
+                && cursor_bounds.size.width > px(0.0)
+                && cursor_bounds.size.height > px(0.0);
             let clip_left = gutter_edge_x.max(mask.left());
             let clip_right = ctx.bounds.right().min(mask.right());
-            let clip_top = ctx.bounds.top().max(mask.top());
+            let clip_top = ctx.content_clip_top.max(mask.top());
             let clip_bottom = ctx.bounds.bottom().min(mask.bottom());
-            let in_view = cursor_bounds.right() > clip_left
+            let in_view = mask_valid
+                && bounds_valid
+                && cursor_valid
+                && cursor_x >= gutter_edge_x
+                && clip_left < clip_right
+                && clip_top < clip_bottom
+                && cursor_bounds.right() > clip_left
                 && cursor_bounds.left() < clip_right
                 && cursor_bounds.bottom() > clip_top
                 && cursor_bounds.top() < clip_bottom;

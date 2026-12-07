@@ -24,6 +24,17 @@ const OUTPUT_AVATAR_PX: u32 = 256;
 const MIN_ZOOM: f32 = 1.0;
 const MAX_ZOOM: f32 = 3.0;
 
+fn sanitize_avatar_size(size: f32, fallback: f32) -> f32 {
+    let base = if size.is_finite() {
+        size
+    } else if fallback.is_finite() {
+        fallback
+    } else {
+        DEFAULT_AVATAR_SIZE
+    };
+    base.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AvatarPopoverTab {
     UserAvatar,
@@ -63,18 +74,36 @@ impl AvatarEditDraft {
     }
 
     pub fn clamp_offsets(&mut self) {
+        self.zoom = if self.zoom.is_finite() {
+            self.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+        } else {
+            MIN_ZOOM
+        };
         let (scaled_w, scaled_h) = self.scaled_preview_size();
         let max_x = ((scaled_w - CROP_CIRCLE_PX) * 0.5).max(0.0);
         let max_y = ((scaled_h - CROP_CIRCLE_PX) * 0.5).max(0.0);
-        self.offset_x = self.offset_x.clamp(-max_x, max_x);
-        self.offset_y = self.offset_y.clamp(-max_y, max_y);
+        self.offset_x = if self.offset_x.is_finite() {
+            self.offset_x.clamp(-max_x, max_x)
+        } else {
+            0.0
+        };
+        self.offset_y = if self.offset_y.is_finite() {
+            self.offset_y.clamp(-max_y, max_y)
+        } else {
+            0.0
+        };
     }
 
     pub fn scaled_preview_size(&self) -> (f32, f32) {
         let w = self.img_w.max(1) as f32;
         let h = self.img_h.max(1) as f32;
         let base_scale = (CROP_CIRCLE_PX / w).max(CROP_CIRCLE_PX / h);
-        let scale = base_scale * self.zoom;
+        let zoom = if self.zoom.is_finite() {
+            self.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+        } else {
+            MIN_ZOOM
+        };
+        let scale = base_scale * zoom;
         (w * scale, h * scale)
     }
 
@@ -179,11 +208,26 @@ pub fn render_cropped_png(draft: &AvatarEditDraft) -> Result<Vec<u8>, String> {
     let src_w = decoded.width().max(1) as f32;
     let src_h = decoded.height().max(1) as f32;
 
+    let zoom = if draft.zoom.is_finite() {
+        draft.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+    } else {
+        MIN_ZOOM
+    };
+    let offset_x = if draft.offset_x.is_finite() {
+        draft.offset_x
+    } else {
+        0.0
+    };
+    let offset_y = if draft.offset_y.is_finite() {
+        draft.offset_y
+    } else {
+        0.0
+    };
     let base_scale = (CROP_CIRCLE_PX / src_w).max(CROP_CIRCLE_PX / src_h);
-    let scale = base_scale * draft.zoom;
+    let scale = base_scale * zoom;
     let crop_size = (CROP_CIRCLE_PX / scale).min(src_w).min(src_h).max(1.0);
-    let center_x = src_w * 0.5 - draft.offset_x / scale;
-    let center_y = src_h * 0.5 - draft.offset_y / scale;
+    let center_x = src_w * 0.5 - offset_x / scale;
+    let center_y = src_h * 0.5 - offset_y / scale;
 
     let x = (center_x - crop_size * 0.5)
         .clamp(0.0, (src_w - crop_size).max(0.0))
@@ -249,7 +293,7 @@ impl ChatView {
             user_draft,
             selected_agent_id: self.avatars.agent_id.clone(),
             agent_draft,
-            avatar_size: self.avatars.size,
+            avatar_size: sanitize_avatar_size(self.avatars.size, DEFAULT_AVATAR_SIZE),
             show_profile_menu: false,
             dragging_crop_last: None,
             dragging_zoom: false,
@@ -300,7 +344,8 @@ impl ChatView {
     }
 
     pub(crate) fn sync_composer_top_padding(&self, cx: &mut Context<Self>) {
-        let text_top = (self.avatars.size * 0.5 - 10.0).max(0.0).round();
+        let safe_size = sanitize_avatar_size(self.avatars.size, DEFAULT_AVATAR_SIZE);
+        let text_top = (safe_size * 0.5 - 10.0).max(0.0).round();
         let pad = if text_top < 6.0 { Some(text_top) } else { None };
         self.input_state.update(cx, |input, cx| {
             input.set_top_padding(pad, cx);
@@ -308,6 +353,9 @@ impl ChatView {
     }
 
     pub fn set_avatar_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        if !size.is_finite() {
+            return;
+        }
         let next = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
         if (next - self.avatars.size).abs() > f32::EPSILON {
             self.avatars.size = next;
@@ -379,10 +427,7 @@ impl ChatView {
         };
 
         // 1. Save avatar size
-        let size_rounded = pop
-            .avatar_size
-            .round()
-            .clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        let size_rounded = sanitize_avatar_size(pop.avatar_size.round(), self.avatars.size);
         if (size_rounded - self.avatars.size).abs() > f32::EPSILON {
             self.avatars.size = size_rounded;
             self.render_cache.row_cache.clear();
@@ -1126,10 +1171,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
-        let size = pop
-            .avatar_size
-            .round()
-            .clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        let size = sanitize_avatar_size(pop.avatar_size.round(), self.avatars.size);
         let size_frac =
             ((size - MIN_AVATAR_SIZE) / (MAX_AVATAR_SIZE - MIN_AVATAR_SIZE)).clamp(0.0, 1.0);
         let size_bounds_canvas = pop.size_track_bounds.clone();
@@ -1356,5 +1398,37 @@ mod tests {
         let decoded = image::load_from_memory(&png).expect("decode cropped");
         assert_eq!(decoded.width(), OUTPUT_AVATAR_PX);
         assert_eq!(decoded.height(), OUTPUT_AVATAR_PX);
+    }
+
+    #[test]
+    fn sanitize_avatar_size_guards_non_finite_values() {
+        assert_eq!(
+            sanitize_avatar_size(f32::NAN, 40.0).to_bits(),
+            40.0_f32.to_bits()
+        );
+        assert_eq!(
+            sanitize_avatar_size(f32::INFINITY, 40.0).to_bits(),
+            40.0_f32.to_bits()
+        );
+        assert_eq!(
+            sanitize_avatar_size(f32::NEG_INFINITY, 40.0).to_bits(),
+            40.0_f32.to_bits()
+        );
+        assert_eq!(
+            sanitize_avatar_size(f32::NAN, f32::NAN).to_bits(),
+            DEFAULT_AVATAR_SIZE.to_bits()
+        );
+        assert_eq!(
+            sanitize_avatar_size(10.0, 40.0).to_bits(),
+            MIN_AVATAR_SIZE.to_bits()
+        );
+        assert_eq!(
+            sanitize_avatar_size(100.0, 40.0).to_bits(),
+            MAX_AVATAR_SIZE.to_bits()
+        );
+        assert_eq!(
+            sanitize_avatar_size(36.0, 40.0).to_bits(),
+            36.0_f32.to_bits()
+        );
     }
 }

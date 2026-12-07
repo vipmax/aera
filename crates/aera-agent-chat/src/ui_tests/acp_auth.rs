@@ -768,3 +768,162 @@ fn test_acp_closed_cmd_tx_on_send_recovers_streaming_state_and_shows_reconnect(
     });
     assert!(cx.debug_bounds("acp-disconnected-top-banner").is_some());
 }
+
+#[gpui::test]
+fn test_acp_double_cancel_turn_within_600ms_clears_loading_placeholder(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = ChatSessionModel::default();
+        v.acp.is_acp = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("slow request", cx);
+            });
+            v.submit_input(cx);
+            assert!(v.model.is_streaming);
+            assert!(v.model.has_loading_placeholder());
+
+            // First cancel preserves Loading for up to 600ms while waiting for ACP cancelled chunk.
+            v.cancel_turn(cx);
+            assert!(!v.model.is_streaming);
+            assert!(v.model.has_loading_placeholder());
+            assert!(v.acp.cancel_cleanup_task.is_some());
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // Second cancel within 600ms must immediately clear Loading instead of stranding it forever.
+    cx.background_executor
+        .advance_clock(Duration::from_millis(100));
+    cx.update(|window, cx| {
+        view.update(cx, ChatView::cancel_turn);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.model.has_loading_placeholder());
+        assert!(
+            !v.model
+                .items
+                .iter()
+                .any(crate::model::ChatBlockItem::is_loading)
+        );
+        assert!(v.acp.cancel_cleanup_task.is_none());
+    });
+
+    assert!(matches!(
+        cmd_rx.try_recv().ok(),
+        Some(AcpCommand::SendPrompt(_))
+    ));
+    assert!(matches!(cmd_rx.try_recv().ok(), Some(AcpCommand::Cancel)));
+    assert!(matches!(cmd_rx.try_recv().ok(), Some(AcpCommand::Cancel)));
+}
+
+#[gpui::test]
+fn test_acp_resume_session_load_error_populates_banner_without_mutating_items(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::{AuthorRole, ChatBlockItem, TextKind};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let saved_items = serde_json::to_string(&vec![
+        ChatBlockItem::text(
+            1,
+            1,
+            AuthorRole::User,
+            TextKind::Paragraph,
+            "Saved prompt",
+            None,
+        )
+        .with_turn_bounds(true, true),
+        ChatBlockItem::text(
+            2,
+            2,
+            AuthorRole::Agent,
+            TextKind::Paragraph,
+            "Saved response",
+            None,
+        )
+        .with_turn_bounds(true, true),
+    ])
+    .expect("serialize saved items");
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx).with_restored_items("saved-sess", &saved_items);
+        v.acp.is_acp = true;
+        v.acp.is_connecting = true;
+        v.acp.pending_replay_clear = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
+            command: "nonexistent-aera-test-agent".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            resume_session_id: Some("saved-sess".to_string()),
+            system_prompt: None,
+        });
+        v
+    });
+
+    let items_before = cx.update(|_, cx| view.read(cx).model.items.len());
+    assert_eq!(items_before, 2);
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::Error("session/load failed: session expired".to_string()),
+                cx,
+            );
+            assert_eq!(v.model.items.len(), items_before);
+            assert_eq!(v.model.status_text, "Failed to resume session");
+            assert_eq!(
+                v.acp.disconnect_error.as_deref(),
+                Some("session/load failed: session expired")
+            );
+            v.handle_acp_event(AcpEvent::Disconnected, cx);
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert_eq!(
+            v.model.items.len(),
+            items_before,
+            "failed resume must not append error blocks into saved transcript"
+        );
+        assert!(v.acp.is_disconnected());
+        assert_eq!(
+            v.acp.disconnect_error.as_deref(),
+            Some("session/load failed: session expired")
+        );
+    });
+    assert!(cx.debug_bounds("acp-disconnected-top-banner").is_some());
+
+    // Subsequent successful reconnect clears disconnect_error.
+    let (cmd_tx2, _cmd_rx2) = async_channel::unbounded::<AcpCommand>();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.acp.cmd_tx = Some(cmd_tx2);
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: SessionId::new("saved-sess"),
+                    agent_name: Some("Agent".to_string()),
+                    config_options: Vec::new(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).acp.disconnect_error.is_none());
+    });
+}

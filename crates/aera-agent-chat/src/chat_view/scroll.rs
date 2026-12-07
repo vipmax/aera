@@ -246,6 +246,9 @@ impl ChatView {
                 }
             }
             for draft in &self.queue.inline_quote_drafts {
+                if draft.multibuffer.is_some() || draft.terminal.is_some() {
+                    continue;
+                }
                 let draft_visible = self
                     .inline_quote_bounds(draft.id)
                     .is_some_and(|r| r.bottom() > vp.top() && r.top() < vp.bottom());
@@ -292,7 +295,9 @@ impl ChatView {
                                 true
                             }
                         });
-                    self.render_cache.row_cache.prune_missing(&self.model.items);
+                    if old_len > 0 {
+                        self.render_cache.row_cache.prune_missing(&self.model.items);
+                    }
                     self.list_state.splice(range, count);
                 }
                 ListOp::Remeasure(range) => {
