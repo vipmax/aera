@@ -13,7 +13,7 @@ use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, CursorStyle, Entity,
     Focusable as _, FontWeight, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Subscription, WeakEntity, Window, canvas, div, img,
+    SharedString, StatefulInteractiveElement, Subscription, WeakEntity, Window, canvas, div,
     prelude::*, px, svg,
 };
 
@@ -945,16 +945,11 @@ impl AgentPanel {
                     .rounded_full()
                     .overflow_hidden()
                     .bg(theme.surface)
-                    .child(match avatar {
-                        Some(img_src) => img(img_src)
-                            .w(px(avatar_size))
-                            .h(px(avatar_size))
-                            .rounded_full()
-                            .into_any_element(),
-                        None => {
-                            crate::avatar_settings::render_default_agent_avatar(avatar_size, theme)
-                        }
-                    }),
+                    .child(crate::avatar_settings::render_agent_avatar(
+                        avatar,
+                        avatar_size,
+                        theme,
+                    )),
             )
             .child(
                 div()
@@ -1184,7 +1179,9 @@ impl AgentPanel {
         subtitle: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = self.store.read(cx).theme().clone();
+        let store = self.store.read(cx);
+        let theme = store.theme().clone();
+        let avatar = store.agent_avatar("mock");
         div()
             .id(id)
             .w_full()
@@ -1207,8 +1204,8 @@ impl AgentPanel {
                     .overflow_hidden()
                     .flex_shrink_0()
                     .bg(theme.control)
-                    .child(crate::avatar_settings::render_default_agent_avatar(
-                        46., &theme,
+                    .child(crate::avatar_settings::render_agent_avatar(
+                        avatar, 46., &theme,
                     )),
             )
             .child(

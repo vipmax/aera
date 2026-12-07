@@ -1201,3 +1201,475 @@ fn store_does_not_overwrite_saved_session_on_mismatched_acp_session_id(cx: &mut 
     assert_eq!(guard[0].id, "old-sess-id");
     assert_eq!(guard[0].items_json, orig_json);
 }
+
+fn write_test_png(path: &std::path::Path, rgba: [u8; 4]) {
+    let mut img = image::RgbaImage::new(2, 2);
+    for px in img.pixels_mut() {
+        *px = image::Rgba(rgba);
+    }
+    let mut bytes = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut bytes),
+        image::ImageFormat::Png,
+    )
+    .expect("encode test png");
+    std::fs::write(path, bytes).expect("write test png");
+}
+
+#[gpui::test]
+fn preloads_custom_agent_avatars_for_picker_and_updates_live(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    cx.update(crate::init);
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp_dir = std::env::temp_dir().join(format!(
+        "aera-agent-avatar-picker-test-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    let profile_png = temp_dir.join("agent_antigravity-acp-work.png");
+    let mock_png = temp_dir.join("agent_mock.png");
+    let updated_mock_png = temp_dir.join("agent_mock_v2.png");
+    let empty_png = temp_dir.join("empty.png");
+    write_test_png(&profile_png, [220, 80, 120, 255]);
+    write_test_png(&mock_png, [40, 180, 240, 255]);
+    write_test_png(&updated_mock_png, [120, 230, 90, 255]);
+    std::fs::write(&empty_png, b"").expect("write empty file");
+
+    let installed = vec![
+        InstalledAgent {
+            id: "antigravity-acp".to_string(),
+            name: "Google Antigravity".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            provider: String::new(),
+            command: "/nonexistent-acp-bin".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            is_npx: false,
+            profile: None,
+        },
+        InstalledAgent {
+            id: "antigravity-acp-work".to_string(),
+            name: "Google Antigravity".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            provider: String::new(),
+            command: "/nonexistent-acp-bin".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            is_npx: false,
+            profile: Some("work".to_string()),
+        },
+    ];
+
+    let mut initial = BTreeMap::new();
+    initial.insert(
+        "acp_installed_agents".to_string(),
+        serde_json::to_string(&installed).expect("serialize installed"),
+    );
+    initial.insert(
+        "profile:antigravity-acp".to_string(),
+        "antigravity-acp-work".to_string(),
+    );
+    initial.insert(
+        "avatar:agent:antigravity-acp-work:path".to_string(),
+        profile_png.to_string_lossy().into_owned(),
+    );
+    initial.insert(
+        "avatar:agent:mock:path".to_string(),
+        mock_png.to_string_lossy().into_owned(),
+    );
+    initial.insert(
+        "avatar:agent:empty-agent:path".to_string(),
+        empty_png.to_string_lossy().into_owned(),
+    );
+
+    let store = cx.new(|cx| AgentSessionStore::new_with_settings(initial, |_, _| {}, cx));
+    let notify_count = Arc::new(AtomicUsize::new(0));
+    let notify_count_obs = Arc::clone(&notify_count);
+    let _obs = cx.update(|cx| {
+        cx.observe(&store, move |_, _| {
+            notify_count_obs.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    window.run_until_parked();
+
+    // Preloaded custom avatars are cached per-profile (and mock) without poisoning empty files.
+    window.update(|window, cx| {
+        window.refresh();
+        let store_ref = store.read(cx);
+        assert!(store_ref.agent_avatar("antigravity-acp-work").is_some());
+        assert!(store_ref.agent_avatar("antigravity-acp").is_none());
+        assert!(store_ref.agent_avatar("mock").is_some());
+        assert!(store_ref.agent_avatar("empty-agent").is_none());
+    });
+
+    // Launch a mock session, then emit an AvatarSettingsChanged::AgentPath update and reset.
+    let session_id = window.update(|window, cx| {
+        panel.update(cx, |p, cx| p.launch_mock_agent(window, cx));
+        panel.read(cx).active_session_id().expect("mock session")
+    });
+    window.run_until_parked();
+
+    let prev_notifies = notify_count.load(Ordering::Relaxed);
+    let updated_path_str = updated_mock_png.to_string_lossy().into_owned();
+    window.update(|_, cx| {
+        let chat = store
+            .read(cx)
+            .get(session_id)
+            .expect("session")
+            .chat
+            .clone();
+        chat.update(cx, |_, cx| {
+            cx.emit(crate::chat_view::AvatarSettingsChanged::AgentPath {
+                agent_id: "mock".to_string(),
+                path: updated_path_str.clone(),
+            });
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        assert!(
+            notify_count.load(Ordering::Relaxed) > prev_notifies,
+            "updating an agent avatar must notify AgentSessionStore observers"
+        );
+        let store_img = store
+            .read(cx)
+            .agent_avatar("mock")
+            .expect("updated mock avatar in store");
+        let chat = store
+            .read(cx)
+            .get(session_id)
+            .expect("session")
+            .chat
+            .clone();
+        let chat_img = chat
+            .read(cx)
+            .avatars
+            .agent_avatar
+            .clone()
+            .expect("updated mock avatar in chat");
+        assert!(
+            Arc::ptr_eq(&store_img, &chat_img),
+            "store cache and active chat should share the same Arc<Image>"
+        );
+    });
+
+    let before_reset = notify_count.load(Ordering::Relaxed);
+    window.update(|_, cx| {
+        let chat = store
+            .read(cx)
+            .get(session_id)
+            .expect("session")
+            .chat
+            .clone();
+        // Reset back to default avatar.
+        chat.update(cx, |_, cx| {
+            cx.emit(crate::chat_view::AvatarSettingsChanged::AgentPath {
+                agent_id: "mock".to_string(),
+                path: String::new(),
+            });
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|window, cx| {
+        assert!(
+            notify_count.load(Ordering::Relaxed) > before_reset,
+            "resetting an agent avatar must notify AgentSessionStore observers"
+        );
+        assert!(store.read(cx).agent_avatar("mock").is_none());
+        let chat = store
+            .read(cx)
+            .get(session_id)
+            .expect("session")
+            .chat
+            .clone();
+        assert!(chat.read(cx).avatars.agent_avatar.is_none());
+
+        // Switching back to the picker with a custom avatar on an installed profile renders cleanly.
+        panel.update(cx, |p, cx| {
+            p.active_session = None;
+            cx.notify();
+        });
+        window.refresh();
+    });
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+fn all_agents_avatar_applies_globally_allows_overrides_and_resets_cleanly(cx: &mut TestAppContext) {
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::avatar_settings::{ALL_AGENTS_AVATAR_ID, ALL_AGENTS_AVATAR_LABEL};
+
+    cx.update(crate::init);
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp_dir = std::env::temp_dir().join(format!(
+        "aera-all-agents-avatar-test-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    let old_override_png = temp_dir.join("old_override.png");
+    let all_png = temp_dir.join("agent_all.png");
+    let mock_override_png = temp_dir.join("mock_override.png");
+    write_test_png(&old_override_png, [200, 50, 50, 255]);
+    write_test_png(&all_png, [50, 200, 120, 255]);
+    write_test_png(&mock_override_png, [60, 110, 240, 255]);
+
+    let writes = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+    let writes_cb = Arc::clone(&writes);
+
+    let mut initial = BTreeMap::new();
+    initial.insert(
+        "avatar:agent:mock:path".to_string(),
+        old_override_png.to_string_lossy().into_owned(),
+    );
+
+    let store = cx.new(|cx| {
+        AgentSessionStore::new_with_settings(
+            initial,
+            move |k, v| {
+                if let Ok(mut guard) = writes_cb.lock() {
+                    guard.insert(k.to_string(), v.to_string());
+                }
+            },
+            cx,
+        )
+    });
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    window.run_until_parked();
+
+    let session_id = window.update(|window, cx| {
+        panel.update(cx, |p, cx| p.launch_mock_agent(window, cx));
+        panel.read(cx).active_session_id().expect("mock session")
+    });
+    window.run_until_parked();
+
+    // First entry in the Agent Profile dropdown is "All Agents".
+    window.update(|_, cx| {
+        let chat = store
+            .read(cx)
+            .get(session_id)
+            .expect("session")
+            .chat
+            .clone();
+        assert_eq!(
+            chat.read(cx).avatars.available_profiles.first(),
+            Some(&(
+                ALL_AGENTS_AVATAR_ID.to_string(),
+                ALL_AGENTS_AVATAR_LABEL.to_string()
+            ))
+        );
+    });
+
+    // 1. Setting All Agents avatar overwrites previous per-agent override and applies to all agents.
+    let all_path_str = all_png.to_string_lossy().into_owned();
+    window.update(|_, cx| {
+        let chat = store
+            .read(cx)
+            .get(session_id)
+            .expect("session")
+            .chat
+            .clone();
+        chat.update(cx, |_, cx| {
+            cx.emit(crate::chat_view::AvatarSettingsChanged::AgentPath {
+                agent_id: ALL_AGENTS_AVATAR_ID.to_string(),
+                path: all_path_str.clone(),
+            });
+        });
+    });
+    window.run_until_parked();
+
+    let all_img_ptr = window.update(|window, cx| {
+        let store_ref = store.read(cx);
+        let all_img = store_ref
+            .agent_avatar(ALL_AGENTS_AVATAR_ID)
+            .expect("all avatar");
+        let mock_img = store_ref.agent_avatar("mock").expect("mock inherits all");
+        let other_img = store_ref
+            .agent_avatar("any-future-profile")
+            .expect("any profile inherits all");
+        assert!(Arc::ptr_eq(&all_img, &mock_img));
+        assert!(Arc::ptr_eq(&all_img, &other_img));
+
+        let chat = store_ref.get(session_id).expect("session").chat.clone();
+        let chat_img = chat
+            .read(cx)
+            .avatars
+            .agent_avatar
+            .clone()
+            .expect("active chat received all avatar");
+        assert!(Arc::ptr_eq(&all_img, &chat_img));
+
+        // Opening the popover when the chat inherits All Agents selects All Agents by default.
+        chat.update(cx, |v, cx| {
+            v.open_avatar_popover_in_window(
+                crate::avatar_settings::AvatarPopoverTab::AgentAvatar,
+                gpui::point(px(40.), px(40.)),
+                window,
+                cx,
+            );
+        });
+        assert_eq!(
+            chat.read(cx)
+                .avatars
+                .popover
+                .as_ref()
+                .map(|p| p.selected_agent_id.as_str()),
+            Some(ALL_AGENTS_AVATAR_ID)
+        );
+        chat.update(cx, |v, cx| {
+            v.close_avatar_popover_with_window(Some(window), cx);
+        });
+
+        // Newly launched sessions share the cached All Agents Arc<Image> and saved_agent_paths without re-reading disk.
+        let second_id = store.update(cx, |s, cx| s.launch_mock_agent(window, cx));
+        let second_chat = store.read(cx).get(second_id).expect("second").chat.clone();
+        let second_avatars = &second_chat.read(cx).avatars;
+        assert!(Arc::ptr_eq(
+            &all_img,
+            second_avatars.agent_avatar.as_ref().expect("second avatar")
+        ));
+        assert!(Arc::ptr_eq(
+            &chat.read(cx).avatars.saved_agent_paths,
+            &second_avatars.saved_agent_paths
+        ));
+
+        Arc::as_ptr(&all_img) as usize
+    });
+
+    {
+        let guard = writes.lock().expect("writes lock");
+        assert_eq!(
+            guard.get("avatar:agent:*:path").map(String::as_str),
+            Some(all_path_str.as_str())
+        );
+        assert_eq!(
+            guard.get("avatar:agent:mock:path").map(String::as_str),
+            Some("")
+        );
+    }
+
+    // 2. Setting a per-profile override only changes that profile; others keep All Agents.
+    let override_path_str = mock_override_png.to_string_lossy().into_owned();
+    window.update(|_, cx| {
+        let chat = store
+            .read(cx)
+            .get(session_id)
+            .expect("session")
+            .chat
+            .clone();
+        chat.update(cx, |_, cx| {
+            cx.emit(crate::chat_view::AvatarSettingsChanged::AgentPath {
+                agent_id: "mock".to_string(),
+                path: override_path_str.clone(),
+            });
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let store_ref = store.read(cx);
+        let mock_img = store_ref.agent_avatar("mock").expect("mock override");
+        let other_img = store_ref
+            .agent_avatar("other-agent")
+            .expect("other keeps all");
+        assert_ne!(Arc::as_ptr(&mock_img) as usize, all_img_ptr);
+        assert_eq!(Arc::as_ptr(&other_img) as usize, all_img_ptr);
+    });
+
+    // 3. Resetting the per-profile override falls back to the All Agents avatar.
+    window.update(|_, cx| {
+        let chat = store
+            .read(cx)
+            .get(session_id)
+            .expect("session")
+            .chat
+            .clone();
+        chat.update(cx, |_, cx| {
+            cx.emit(crate::chat_view::AvatarSettingsChanged::AgentPath {
+                agent_id: "mock".to_string(),
+                path: String::new(),
+            });
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let store_ref = store.read(cx);
+        let mock_img = store_ref.agent_avatar("mock").expect("falls back to all");
+        assert_eq!(Arc::as_ptr(&mock_img) as usize, all_img_ptr);
+        let chat = store_ref.get(session_id).expect("session").chat.clone();
+        let chat_img = chat
+            .read(cx)
+            .avatars
+            .agent_avatar
+            .clone()
+            .expect("chat falls back to all");
+        assert_eq!(Arc::as_ptr(&chat_img) as usize, all_img_ptr);
+        let second_session = store_ref
+            .sessions()
+            .iter()
+            .find(|s| s.id != session_id)
+            .expect("second session");
+        assert!(Arc::ptr_eq(
+            chat.read(cx)
+                .avatars
+                .agent_avatar_bytes
+                .as_ref()
+                .expect("chat bytes"),
+            second_session
+                .chat
+                .read(cx)
+                .avatars
+                .agent_avatar_bytes
+                .as_ref()
+                .expect("second bytes"),
+        ));
+    });
+
+    // 4. Resetting All Agents clears every agent back to the default vector avatar.
+    window.update(|_, cx| {
+        let chat = store
+            .read(cx)
+            .get(session_id)
+            .expect("session")
+            .chat
+            .clone();
+        chat.update(cx, |_, cx| {
+            cx.emit(crate::chat_view::AvatarSettingsChanged::AgentPath {
+                agent_id: ALL_AGENTS_AVATAR_ID.to_string(),
+                path: String::new(),
+            });
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let store_ref = store.read(cx);
+        assert!(store_ref.agent_avatar(ALL_AGENTS_AVATAR_ID).is_none());
+        assert!(store_ref.agent_avatar("mock").is_none());
+        assert!(store_ref.agent_avatar("other-agent").is_none());
+        for s in store_ref.sessions() {
+            assert!(s.chat.read(cx).avatars.agent_avatar.is_none());
+        }
+    });
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

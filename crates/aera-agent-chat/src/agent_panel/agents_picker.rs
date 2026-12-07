@@ -20,6 +20,7 @@ impl AgentPanel {
         let work_bounds_click = Rc::clone(&work_bounds);
         let store_ref = self.store.read(cx);
         let theme = store_ref.theme().clone();
+        let avatar = store_ref.agent_avatar(&group.selected.id);
         let hover_strong = theme.hover_strong;
         let fg_color = theme.fg;
         let has_worktrees = !store_ref.worktrees().is_empty();
@@ -48,8 +49,8 @@ impl AgentPanel {
                     .overflow_hidden()
                     .flex_shrink_0()
                     .bg(theme.control)
-                    .child(crate::avatar_settings::render_default_agent_avatar(
-                        46., &theme,
+                    .child(crate::avatar_settings::render_agent_avatar(
+                        avatar, 46., &theme,
                     )),
             )
             .child(

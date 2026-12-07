@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -60,9 +61,28 @@ pub(crate) fn render_default_agent_avatar(size_px: f32, theme: &ChatTheme) -> An
         .into_any_element()
 }
 
+pub(crate) fn render_agent_avatar(
+    avatar: Option<Arc<Image>>,
+    size_px: f32,
+    theme: &ChatTheme,
+) -> AnyElement {
+    match avatar {
+        Some(img_src) => img(img_src)
+            .w(px(size_px))
+            .h(px(size_px))
+            .rounded_full()
+            .into_any_element(),
+        None => render_default_agent_avatar(size_px, theme),
+    }
+}
+
 pub const DEFAULT_AVATAR_SIZE: f32 = 46.0;
 pub const MIN_AVATAR_SIZE: f32 = 24.0;
 pub const MAX_AVATAR_SIZE: f32 = 64.0;
+
+/// Sentinel `agent_id` applying one custom avatar across all agents and profiles.
+pub const ALL_AGENTS_AVATAR_ID: &str = "*";
+pub const ALL_AGENTS_AVATAR_LABEL: &str = "All Agents";
 
 const AVATAR_POPOVER_BODY_HEIGHT: f32 = 286.0;
 const CROP_BOX_PX: f32 = 180.0;
@@ -232,19 +252,62 @@ pub fn avatar_file_name(key: &str) -> String {
     format!("{sanitized}.png")
 }
 
+pub(crate) fn agent_avatar_file_name(agent_id: &str) -> String {
+    if agent_id == ALL_AGENTS_AVATAR_ID {
+        "agent_all.png".to_string()
+    } else {
+        avatar_file_name(&format!("agent_{agent_id}"))
+    }
+}
+
+pub(crate) fn resolve_agent_avatar_path<'a>(
+    saved_paths: &'a BTreeMap<String, PathBuf>,
+    agent_id: &str,
+) -> Option<&'a PathBuf> {
+    if agent_id == ALL_AGENTS_AVATAR_ID {
+        saved_paths.get(ALL_AGENTS_AVATAR_ID)
+    } else {
+        saved_paths
+            .get(agent_id)
+            .or_else(|| saved_paths.get(ALL_AGENTS_AVATAR_ID))
+    }
+}
+
+pub(crate) fn image_format_for_path(path: &Path) -> ImageFormat {
+    match path.extension().and_then(|s| s.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") => {
+            ImageFormat::Jpeg
+        }
+        Some(ext) if ext.eq_ignore_ascii_case("webp") => ImageFormat::Webp,
+        _ => ImageFormat::Png,
+    }
+}
+
+pub(crate) fn load_avatar_pair(path: &Path) -> Option<(Arc<Image>, Arc<Vec<u8>>)> {
+    let bytes = fs::read(path).ok().filter(|b| !b.is_empty())?;
+    let img = Arc::new(Image::from_bytes(
+        image_format_for_path(path),
+        bytes.clone(),
+    ));
+    Some((img, Arc::new(bytes)))
+}
+
+pub(crate) fn load_avatar_draft_from_path(path: &Path) -> AvatarEditDraft {
+    fs::read(path)
+        .ok()
+        .filter(|b| !b.is_empty())
+        .map_or_else(AvatarEditDraft::empty_default, AvatarEditDraft::from_bytes)
+}
+
 pub fn load_avatar_image_from_path(path: &Path) -> Option<(Vec<u8>, Arc<Image>)> {
     let bytes = fs::read(path).ok()?;
-    let format = match path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("jpg" | "jpeg") => ImageFormat::Jpeg,
-        Some("webp") => ImageFormat::Webp,
-        _ => ImageFormat::Png,
-    };
-    let img = Arc::new(Image::from_bytes(format, bytes.clone()));
+    if bytes.is_empty() {
+        return None;
+    }
+    let img = Arc::new(Image::from_bytes(
+        image_format_for_path(path),
+        bytes.clone(),
+    ));
     Some((bytes, img))
 }
 
@@ -366,11 +429,24 @@ impl ChatView {
         if let Some(win) = window {
             win.focus(&focus_handle, cx);
         }
+        let initial_selected_agent_id = if !self
+            .avatars
+            .saved_agent_paths
+            .contains_key(&self.avatars.agent_id)
+            && self
+                .avatars
+                .saved_agent_paths
+                .contains_key(ALL_AGENTS_AVATAR_ID)
+        {
+            ALL_AGENTS_AVATAR_ID.to_string()
+        } else {
+            self.avatars.agent_id.clone()
+        };
         self.avatars.popover = Some(AvatarPopoverState {
             anchor,
             active_tab: tab,
             user_draft,
-            selected_agent_id: self.avatars.agent_id.clone(),
+            selected_agent_id: initial_selected_agent_id,
             agent_draft,
             avatar_size: sanitize_avatar_size(self.avatars.size, DEFAULT_AVATAR_SIZE),
             show_profile_menu: false,
@@ -462,6 +538,28 @@ impl ChatView {
             self.avatars.agent_avatar_bytes = None;
             cx.notify();
         }
+    }
+
+    pub(crate) fn apply_custom_user_avatar(
+        &mut self,
+        image: Arc<Image>,
+        bytes: Arc<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.avatars.user_avatar = Some(image);
+        self.avatars.user_avatar_bytes = Some(bytes);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_custom_agent_avatar(
+        &mut self,
+        image: Arc<Image>,
+        bytes: Arc<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.avatars.agent_avatar = Some(image);
+        self.avatars.agent_avatar_bytes = Some(bytes);
+        cx.notify();
     }
 
     pub fn apply_custom_avatars(
@@ -569,24 +667,69 @@ impl ChatView {
 
         // 3. Save agent avatar if modified
         let target_agent_id = pop.selected_agent_id.clone();
+        let is_all_agents = target_agent_id == ALL_AGENTS_AVATAR_ID;
+        let affects_this_chat = is_all_agents || target_agent_id == self.avatars.agent_id;
         if pop.agent_draft.reset_to_default {
-            if target_agent_id == self.avatars.agent_id {
+            if is_all_agents {
+                Arc::make_mut(&mut self.avatars.saved_agent_paths).clear();
+            } else {
+                Arc::make_mut(&mut self.avatars.saved_agent_paths).remove(&target_agent_id);
+            }
+            if affects_this_chat {
                 self.avatars.agent_avatar = None;
                 self.avatars.agent_avatar_bytes = None;
             }
             cx.emit(AvatarSettingsChanged::AgentPath {
-                agent_id: target_agent_id,
+                agent_id: target_agent_id.clone(),
                 path: String::new(),
             });
+            // If no store synchronously applied the cached `All Agents` fallback
+            // (e.g. standalone ChatView), load it asynchronously off the UI thread.
+            if !is_all_agents
+                && target_agent_id == self.avatars.agent_id
+                && self.avatars.agent_avatar.is_none()
+                && let Some(all_path) = self
+                    .avatars
+                    .saved_agent_paths
+                    .get(ALL_AGENTS_AVATAR_ID)
+                    .cloned()
+            {
+                let expected = all_path.clone();
+                let expected_agent_id = target_agent_id;
+                cx.spawn(async move |this, cx| {
+                    let loaded = cx
+                        .background_executor()
+                        .spawn(async move { load_avatar_pair(&all_path) })
+                        .await;
+                    if let Some((img, bytes)) = loaded {
+                        let _ = this.update(cx, |view, cx| {
+                            if view.avatars.agent_id == expected_agent_id
+                                && view.avatars.agent_avatar.is_none()
+                                && resolve_agent_avatar_path(
+                                    &view.avatars.saved_agent_paths,
+                                    &expected_agent_id,
+                                )
+                                .map(PathBuf::as_path)
+                                    == Some(expected.as_path())
+                            {
+                                view.avatars.agent_avatar = Some(img);
+                                view.avatars.agent_avatar_bytes = Some(bytes);
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
         } else if pop.agent_draft.dirty
             && pop.agent_draft.preview_image.is_some()
             && let Ok(png) = render_cropped_png(&pop.agent_draft)
             && let Some(dir) = default_avatars_dir()
         {
             let _ = fs::create_dir_all(&dir);
-            let path = dir.join(avatar_file_name(&format!("agent_{target_agent_id}")));
+            let path = dir.join(agent_avatar_file_name(&target_agent_id));
             if fs::write(&path, &png).is_ok() {
-                if target_agent_id == self.avatars.agent_id {
+                if affects_this_chat {
                     self.avatars.agent_avatar =
                         Some(Arc::new(Image::from_bytes(ImageFormat::Png, png.clone())));
                     self.avatars.agent_avatar_bytes = Some(Arc::new(png));
@@ -873,7 +1016,13 @@ impl ChatView {
             .iter()
             .find(|(id, _)| id == &pop.selected_agent_id)
             .map_or_else(
-                || self.avatars.agent_label.clone(),
+                || {
+                    if pop.selected_agent_id == ALL_AGENTS_AVATAR_ID {
+                        ALL_AGENTS_AVATAR_LABEL.to_string()
+                    } else {
+                        self.avatars.agent_label.clone()
+                    }
+                },
                 |(_, label)| label.clone(),
             );
 
@@ -935,8 +1084,9 @@ impl ChatView {
                         .enumerate()
                         .map(|(ix, (pid, plabel))| {
                             let pid_click = pid.clone();
+                            let is_all_row = pid == ALL_AGENTS_AVATAR_ID;
                             let is_sel = pid == &pop.selected_agent_id;
-                            div()
+                            let item = div()
                                 .id(("avatar-prof-item", ix))
                                 .w_full()
                                 .px(px(8.))
@@ -950,25 +1100,102 @@ impl ChatView {
                                 .hover(|s| s.bg(theme.hover))
                                 .cursor(CursorStyle::PointingHand)
                                 .text_size(px(11.5))
+                                .when(is_all_row, |d| d.font_weight(gpui::FontWeight::MEDIUM))
                                 .text_color(if is_sel { theme.accent } else { theme.fg })
                                 .truncate()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let path =
-                                        this.avatars.saved_agent_paths.get(&pid_click).cloned();
+                                    let keep_draft = this
+                                        .avatars
+                                        .popover
+                                        .as_ref()
+                                        .is_some_and(|p| p.agent_draft.dirty);
+                                    let path = (!keep_draft)
+                                        .then(|| {
+                                            resolve_agent_avatar_path(
+                                                &this.avatars.saved_agent_paths,
+                                                &pid_click,
+                                            )
+                                            .cloned()
+                                        })
+                                        .flatten();
+                                    let in_memory_bytes = (!keep_draft
+                                        && (pid_click == this.avatars.agent_id
+                                            || (pid_click == ALL_AGENTS_AVATAR_ID
+                                                && !this
+                                                    .avatars
+                                                    .saved_agent_paths
+                                                    .contains_key(&this.avatars.agent_id))))
+                                    .then(|| this.avatars.agent_avatar_bytes.clone())
+                                    .flatten();
                                     if let Some(p) = &mut this.avatars.popover {
                                         p.selected_agent_id.clone_from(&pid_click);
                                         p.show_profile_menu = false;
-                                        p.agent_draft = path
-                                            .as_deref()
-                                            .and_then(load_avatar_image_from_path)
-                                            .map_or_else(
-                                                AvatarEditDraft::empty_default,
-                                                |(b, _)| AvatarEditDraft::from_bytes(b),
-                                            );
+                                        if !keep_draft {
+                                            p.agent_draft = AvatarEditDraft::empty_default();
+                                        }
                                         cx.notify();
                                     }
+                                    if !keep_draft {
+                                        if let Some(bytes) = in_memory_bytes {
+                                            let selected_id = pid_click.clone();
+                                            cx.spawn(async move |this, cx| {
+                                                let draft = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        AvatarEditDraft::from_bytes(
+                                                            bytes.as_ref().clone(),
+                                                        )
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |view, cx| {
+                                                    if let Some(p) = &mut view.avatars.popover
+                                                        && p.selected_agent_id == selected_id
+                                                        && !p.agent_draft.dirty
+                                                        && !p.agent_draft.reset_to_default
+                                                    {
+                                                        p.agent_draft = draft;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
+                                        } else if let Some(read_path) = path {
+                                            let selected_id = pid_click.clone();
+                                            cx.spawn(async move |this, cx| {
+                                                let draft = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        load_avatar_draft_from_path(&read_path)
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |view, cx| {
+                                                    if let Some(p) = &mut view.avatars.popover
+                                                        && p.selected_agent_id == selected_id
+                                                        && !p.agent_draft.dirty
+                                                        && !p.agent_draft.reset_to_default
+                                                    {
+                                                        p.agent_draft = draft;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
+                                        }
+                                    }
                                 }))
-                                .child(plabel.clone())
+                                .child(plabel.clone());
+                            if is_all_row && self.avatars.available_profiles.len() > 1 {
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(item)
+                                    .child(div().w_full().h(px(1.)).my(px(2.)).bg(theme.border))
+                                    .into_any_element()
+                            } else {
+                                item.into_any_element()
+                            }
                         })
                         .collect();
                     d.child(

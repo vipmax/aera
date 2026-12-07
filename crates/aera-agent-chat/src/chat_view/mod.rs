@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::avatar_settings::{
-    AvatarPopoverState, DEFAULT_AVATAR_SIZE, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE,
-    load_avatar_image_from_path,
+    AvatarPopoverState, DEFAULT_AVATAR_SIZE, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE, load_avatar_pair,
+    resolve_agent_avatar_path,
 };
 
 /// Custom element renderer for file icons in chat cards.
@@ -502,7 +502,7 @@ pub(crate) struct ChatAvatarState {
     pub(crate) agent_id: String,
     pub(crate) agent_label: String,
     pub(crate) available_profiles: Vec<(String, String)>,
-    pub(crate) saved_agent_paths: BTreeMap<String, PathBuf>,
+    pub(crate) saved_agent_paths: Arc<BTreeMap<String, PathBuf>>,
     pub(crate) popover: Option<AvatarPopoverState>,
 }
 
@@ -795,6 +795,22 @@ impl ChatView {
         self
     }
 
+    pub(crate) fn with_preloaded_avatars(
+        mut self,
+        user_avatar: Option<(Arc<Image>, Arc<Vec<u8>>)>,
+        agent_avatar: Option<(Arc<Image>, Arc<Vec<u8>>)>,
+    ) -> Self {
+        if let Some((img, bytes)) = user_avatar {
+            self.avatars.user_avatar = Some(img);
+            self.avatars.user_avatar_bytes = Some(bytes);
+        }
+        if let Some((img, bytes)) = agent_avatar {
+            self.avatars.agent_avatar = Some(img);
+            self.avatars.agent_avatar_bytes = Some(bytes);
+        }
+        self
+    }
+
     #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
     pub fn with_avatar_settings(
         mut self,
@@ -802,29 +818,67 @@ impl ChatView {
         agent_label: String,
         available_agent_profiles: Vec<(String, String)>,
         saved_user_path: Option<PathBuf>,
-        saved_agent_avatar_paths: BTreeMap<String, PathBuf>,
+        saved_agent_avatar_paths: impl Into<Arc<BTreeMap<String, PathBuf>>>,
         avatar_size: Option<f32>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let saved_agent_avatar_paths = saved_agent_avatar_paths.into();
         self.avatars.agent_id.clone_from(&agent_id);
         self.avatars.agent_label = agent_label;
         self.avatars.available_profiles = available_agent_profiles;
-        self.avatars.saved_agent_paths = saved_agent_avatar_paths.clone();
+        self.avatars.saved_agent_paths = Arc::clone(&saved_agent_avatar_paths);
         if let Some(size) = avatar_size {
             self.avatars.size = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
         }
         self.sync_composer_top_padding(cx);
-        if let Some(path) = saved_user_path
-            && let Some((bytes, img)) = load_avatar_image_from_path(&path)
+        if self.avatars.user_avatar.is_none()
+            && let Some(path) = saved_user_path
         {
-            self.avatars.user_avatar = Some(img);
-            self.avatars.user_avatar_bytes = Some(Arc::new(bytes));
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move { load_avatar_pair(&path) })
+                    .await;
+                if let Some((img, bytes)) = loaded {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.avatars.user_avatar.is_none() {
+                            view.avatars.user_avatar = Some(img);
+                            view.avatars.user_avatar_bytes = Some(bytes);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
         }
-        if let Some(path) = saved_agent_avatar_paths.get(&agent_id)
-            && let Some((bytes, img)) = load_avatar_image_from_path(path)
+        if self.avatars.agent_avatar.is_none()
+            && let Some(path) =
+                resolve_agent_avatar_path(&saved_agent_avatar_paths, &agent_id).cloned()
         {
-            self.avatars.agent_avatar = Some(img);
-            self.avatars.agent_avatar_bytes = Some(Arc::new(bytes));
+            let expected = path.clone();
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move { load_avatar_pair(&path) })
+                    .await;
+                if let Some((img, bytes)) = loaded {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.avatars.agent_avatar.is_none()
+                            && resolve_agent_avatar_path(
+                                &view.avatars.saved_agent_paths,
+                                &view.avatars.agent_id,
+                            )
+                            .map(PathBuf::as_path)
+                                == Some(expected.as_path())
+                        {
+                            view.avatars.agent_avatar = Some(img);
+                            view.avatars.agent_avatar_bytes = Some(bytes);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
         }
         self
     }
@@ -1188,7 +1242,7 @@ impl ChatView {
                 agent_id: "mock".to_string(),
                 agent_label: "Mock Agent".to_string(),
                 available_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],
-                saved_agent_paths: BTreeMap::new(),
+                saved_agent_paths: Arc::new(BTreeMap::new()),
                 popover: None,
             },
             overlays: ChatUiOverlays {

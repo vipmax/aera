@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Window,
+    App, AppContext as _, Context, Entity, EventEmitter, Image, SharedString, Subscription, Window,
 };
 
 use crate::acp_client::{AcpLaunchConfig, AgentSystemPromptConfig};
@@ -206,6 +206,9 @@ pub struct AgentSessionStore {
     installed_agents: Vec<InstalledAgent>,
     selected_profiles: BTreeMap<String, String>,
     settings: BTreeMap<String, String>,
+    saved_agent_paths: Arc<BTreeMap<String, PathBuf>>,
+    user_avatar: Option<(Arc<Image>, Arc<Vec<u8>>)>,
+    agent_avatars: HashMap<String, (Arc<Image>, Arc<Vec<u8>>)>,
     on_save_setting: Option<SaveSettingFn>,
     repo_name: String,
     pub(super) default_cwd: Option<PathBuf>,
@@ -300,7 +303,10 @@ impl AgentSessionStore {
             next_activity_seq: 0,
             installed_agents,
             selected_profiles,
+            saved_agent_paths: Arc::new(Self::build_saved_agent_avatar_paths(&settings)),
             settings,
+            user_avatar: None,
+            agent_avatars: HashMap::new(),
             on_save_setting,
             repo_name: String::new(),
             default_cwd: None,
@@ -326,6 +332,7 @@ impl AgentSessionStore {
             external_image_viewer: false,
             chat_subscriptions: Vec::new(),
         };
+        store.preload_avatars(cx);
         if has_persistence {
             store.sync_registry_icons(cx);
             store.start_periodic_auto_update(cx);
@@ -1022,18 +1029,19 @@ impl AgentSessionStore {
     }
 
     fn available_avatar_profiles(&self) -> Vec<(String, String)> {
-        let mut profiles: Vec<(String, String)> = self
-            .installed_agents
-            .iter()
-            .map(|a| {
-                let label = if a.is_default_profile() {
-                    a.name.clone()
-                } else {
-                    format!("{} ({})", a.name, a.profile_display_name())
-                };
-                (a.id.clone(), label)
-            })
-            .collect();
+        let mut profiles = Vec::with_capacity(self.installed_agents.len() + 2);
+        profiles.push((
+            crate::avatar_settings::ALL_AGENTS_AVATAR_ID.to_string(),
+            crate::avatar_settings::ALL_AGENTS_AVATAR_LABEL.to_string(),
+        ));
+        for a in &self.installed_agents {
+            let label = if a.is_default_profile() {
+                a.name.clone()
+            } else {
+                format!("{} ({})", a.name, a.profile_display_name())
+            };
+            profiles.push((a.id.clone(), label));
+        }
         profiles.push(("mock".to_string(), "Mock Agent".to_string()));
         profiles
     }
@@ -1045,8 +1053,10 @@ impl AgentSessionStore {
             .map(PathBuf::from)
     }
 
-    fn saved_agent_avatar_paths(&self) -> BTreeMap<String, PathBuf> {
-        self.settings
+    fn build_saved_agent_avatar_paths(
+        settings: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, PathBuf> {
+        settings
             .iter()
             .filter_map(|(k, v)| {
                 let agent_id = k.strip_prefix("avatar:agent:")?.strip_suffix(":path")?;
@@ -1057,6 +1067,117 @@ impl AgentSessionStore {
                 }
             })
             .collect()
+    }
+
+    fn agent_avatar_pair(&self, agent_id: &str) -> Option<(Arc<Image>, Arc<Vec<u8>>)> {
+        let pair = if agent_id == crate::avatar_settings::ALL_AGENTS_AVATAR_ID {
+            self.agent_avatars
+                .get(crate::avatar_settings::ALL_AGENTS_AVATAR_ID)
+        } else {
+            self.agent_avatars.get(agent_id).or_else(|| {
+                self.agent_avatars
+                    .get(crate::avatar_settings::ALL_AGENTS_AVATAR_ID)
+            })
+        };
+        pair.map(|(img, bytes)| (Arc::clone(img), Arc::clone(bytes)))
+    }
+
+    /// Returns the cached custom avatar image for `agent_id` (falling back to the `All Agents`
+    /// avatar when no per-profile override is set).
+    pub fn agent_avatar(&self, agent_id: &str) -> Option<Arc<Image>> {
+        self.agent_avatar_pair(agent_id).map(|(img, _)| img)
+    }
+
+    fn clear_per_agent_avatar_overrides(&mut self) {
+        let keys_to_clear: Vec<String> = self
+            .settings
+            .iter()
+            .filter_map(|(k, v)| {
+                let agent_id = k.strip_prefix("avatar:agent:")?.strip_suffix(":path")?;
+                if agent_id != crate::avatar_settings::ALL_AGENTS_AVATAR_ID && !v.is_empty() {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for key in keys_to_clear {
+            self.save_setting(key, String::new());
+        }
+    }
+
+    fn preload_avatars(&self, cx: &mut Context<Self>) {
+        let user_path = self.saved_user_avatar_path();
+        let paths = Arc::clone(&self.saved_agent_paths);
+        if user_path.is_none() && paths.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let (loaded_user, loaded_agents) = cx
+                .background_executor()
+                .spawn(async move {
+                    let user = user_path.as_deref().and_then(|p| {
+                        crate::avatar_settings::load_avatar_pair(p)
+                            .map(|pair| (p.to_path_buf(), pair))
+                    });
+                    let agents: Vec<(String, PathBuf, (Arc<Image>, Arc<Vec<u8>>))> = paths
+                        .iter()
+                        .filter_map(|(agent_id, path)| {
+                            let pair = crate::avatar_settings::load_avatar_pair(path)?;
+                            Some((agent_id.clone(), path.clone(), pair))
+                        })
+                        .collect();
+                    (user, agents)
+                })
+                .await;
+            if loaded_user.is_none() && loaded_agents.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |store, cx| {
+                let mut changed = false;
+                if let Some((expected_user, pair)) = loaded_user
+                    && store.user_avatar.is_none()
+                    && store.saved_user_avatar_path().as_deref() == Some(expected_user.as_path())
+                {
+                    store.user_avatar = Some(pair.clone());
+                    for sess in &store.sessions {
+                        sess.chat.update(cx, |chat, cx| {
+                            if chat.avatars.user_avatar.is_none() {
+                                chat.apply_custom_user_avatar(
+                                    Arc::clone(&pair.0),
+                                    Arc::clone(&pair.1),
+                                    cx,
+                                );
+                            }
+                        });
+                    }
+                    changed = true;
+                }
+                for (agent_id, expected_path, pair) in loaded_agents {
+                    let key = format!("avatar:agent:{agent_id}:path");
+                    if store.settings.get(&key).map(Path::new) == Some(expected_path.as_path()) {
+                        store.agent_avatars.entry(agent_id).or_insert_with(|| {
+                            changed = true;
+                            pair
+                        });
+                    }
+                }
+                if changed {
+                    for sess in &store.sessions {
+                        sess.chat.update(cx, |chat, cx| {
+                            if chat.avatars.agent_avatar.is_none()
+                                && let Some((img, bytes)) =
+                                    store.agent_avatar_pair(&chat.avatars.agent_id)
+                            {
+                                chat.apply_custom_agent_avatar(img, bytes, cx);
+                            }
+                        });
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn saved_avatar_size(&self) -> Option<f32> {
@@ -1084,10 +1205,12 @@ impl AgentSessionStore {
                     sess.chat
                         .update(cx, |chat, cx| chat.set_avatar_size(*size, cx));
                 }
+                cx.notify();
             }
             AvatarSettingsChanged::UserPath(path) => {
                 self.save_setting("avatar:user:path".to_string(), path.clone());
                 if path.is_empty() {
+                    self.user_avatar = None;
                     for sess in &self.sessions {
                         sess.chat.update(cx, ChatView::reset_user_avatar);
                     }
@@ -1097,21 +1220,29 @@ impl AgentSessionStore {
                         let expected = read_path.clone();
                         let loaded = cx
                             .background_executor()
-                            .spawn(async move { std::fs::read(&read_path).ok() })
+                            .spawn(
+                                async move { crate::avatar_settings::load_avatar_pair(&read_path) },
+                            )
                             .await;
                         let _ = this.update(cx, |store, cx| {
                             if store.saved_user_avatar_path().as_deref() != Some(expected.as_path())
                             {
                                 return;
                             }
-                            if let Some(bytes) = loaded {
+                            if let Some((img, shared_bytes)) = loaded {
+                                store.user_avatar =
+                                    Some((Arc::clone(&img), Arc::clone(&shared_bytes)));
                                 for sess in &store.sessions {
-                                    let b = bytes.clone();
                                     sess.chat.update(cx, |chat, cx| {
-                                        chat.apply_custom_avatars(Some(b), None, cx);
+                                        chat.apply_custom_user_avatar(
+                                            Arc::clone(&img),
+                                            Arc::clone(&shared_bytes),
+                                            cx,
+                                        );
                                     });
                                 }
                             } else {
+                                store.user_avatar = None;
                                 for sess in &store.sessions {
                                     sess.chat.update(cx, ChatView::reset_user_avatar);
                                 }
@@ -1122,48 +1253,120 @@ impl AgentSessionStore {
                 }
             }
             AvatarSettingsChanged::AgentPath { agent_id, path } => {
+                let is_all = agent_id == crate::avatar_settings::ALL_AGENTS_AVATAR_ID;
                 self.save_setting(format!("avatar:agent:{agent_id}:path"), path.clone());
-                let new_paths = self.saved_agent_avatar_paths();
+                if is_all {
+                    self.clear_per_agent_avatar_overrides();
+                }
+                self.saved_agent_paths =
+                    Arc::new(Self::build_saved_agent_avatar_paths(&self.settings));
+                let new_paths = Arc::clone(&self.saved_agent_paths);
                 if path.is_empty() {
-                    for sess in &self.sessions {
-                        let paths = new_paths.clone();
-                        sess.chat.update(cx, |chat, cx| {
-                            chat.avatars.saved_agent_paths = paths;
-                            if chat.avatars.agent_id == *agent_id {
+                    if is_all {
+                        self.agent_avatars.clear();
+                        for sess in &self.sessions {
+                            let paths = Arc::clone(&new_paths);
+                            sess.chat.update(cx, |chat, cx| {
+                                chat.avatars.saved_agent_paths = paths;
                                 chat.reset_agent_avatar(cx);
-                            }
-                        });
+                            });
+                        }
+                    } else {
+                        self.agent_avatars.remove(agent_id);
+                        let fallback_pair =
+                            self.agent_avatar_pair(crate::avatar_settings::ALL_AGENTS_AVATAR_ID);
+                        for sess in &self.sessions {
+                            let paths = Arc::clone(&new_paths);
+                            sess.chat.update(cx, |chat, cx| {
+                                chat.avatars.saved_agent_paths = paths;
+                                if chat.avatars.agent_id == *agent_id {
+                                    if let Some((img, bytes)) = &fallback_pair {
+                                        chat.apply_custom_agent_avatar(
+                                            Arc::clone(img),
+                                            Arc::clone(bytes),
+                                            cx,
+                                        );
+                                    } else {
+                                        chat.reset_agent_avatar(cx);
+                                    }
+                                }
+                            });
+                        }
                     }
+                    cx.notify();
                 } else {
                     let agent_id = agent_id.clone();
                     let read_path = PathBuf::from(path);
                     cx.spawn(async move |this, cx| {
                         let expected = read_path.clone();
-                        let loaded = cx
+                        let loaded_pair = cx
                             .background_executor()
-                            .spawn(async move { std::fs::read(&read_path).ok() })
+                            .spawn(
+                                async move { crate::avatar_settings::load_avatar_pair(&read_path) },
+                            )
                             .await;
                         let _ = this.update(cx, |store, cx| {
-                            let latest_paths = store.saved_agent_avatar_paths();
-                            if latest_paths.get(&agent_id).map(PathBuf::as_path)
-                                != Some(expected.as_path())
-                            {
+                            let key = format!("avatar:agent:{agent_id}:path");
+                            if store.settings.get(&key).map(Path::new) != Some(expected.as_path()) {
                                 return;
                             }
-                            for sess in &store.sessions {
-                                let paths = latest_paths.clone();
-                                let loaded_clone = loaded.clone();
-                                sess.chat.update(cx, |chat, cx| {
-                                    chat.avatars.saved_agent_paths = paths;
-                                    if chat.avatars.agent_id == agent_id {
-                                        if let Some(bytes) = loaded_clone {
-                                            chat.apply_custom_avatars(None, Some(bytes), cx);
+                            let latest_paths = Arc::clone(&store.saved_agent_paths);
+                            if is_all {
+                                store.agent_avatars.clear();
+                                if let Some(ref pair) = loaded_pair {
+                                    store.agent_avatars.insert(
+                                        agent_id.clone(),
+                                        (Arc::clone(&pair.0), Arc::clone(&pair.1)),
+                                    );
+                                }
+                                for sess in &store.sessions {
+                                    let paths = Arc::clone(&latest_paths);
+                                    sess.chat.update(cx, |chat, cx| {
+                                        chat.avatars.saved_agent_paths = paths;
+                                        if let Some((img, bytes)) = &loaded_pair {
+                                            chat.apply_custom_agent_avatar(
+                                                Arc::clone(img),
+                                                Arc::clone(bytes),
+                                                cx,
+                                            );
                                         } else {
                                             chat.reset_agent_avatar(cx);
                                         }
-                                    }
+                                    });
+                                }
+                            } else {
+                                if let Some(ref pair) = loaded_pair {
+                                    store.agent_avatars.insert(
+                                        agent_id.clone(),
+                                        (Arc::clone(&pair.0), Arc::clone(&pair.1)),
+                                    );
+                                } else {
+                                    store.agent_avatars.remove(&agent_id);
+                                }
+                                let effective_pair = loaded_pair.or_else(|| {
+                                    store.agent_avatar_pair(
+                                        crate::avatar_settings::ALL_AGENTS_AVATAR_ID,
+                                    )
                                 });
+                                for sess in &store.sessions {
+                                    let paths = Arc::clone(&latest_paths);
+                                    sess.chat.update(cx, |chat, cx| {
+                                        chat.avatars.saved_agent_paths = paths;
+                                        if chat.avatars.agent_id == agent_id {
+                                            if let Some((img, bytes)) = &effective_pair {
+                                                chat.apply_custom_agent_avatar(
+                                                    Arc::clone(img),
+                                                    Arc::clone(bytes),
+                                                    cx,
+                                                );
+                                            } else {
+                                                chat.reset_agent_avatar(cx);
+                                            }
+                                        }
+                                    });
+                                }
                             }
+                            cx.notify();
                         });
                     })
                     .detach();
@@ -1296,7 +1499,9 @@ impl AgentSessionStore {
         let saved_config = self.config_options_for("mock");
         let profiles = self.available_avatar_profiles();
         let user_path = self.saved_user_avatar_path();
-        let agent_paths = self.saved_agent_avatar_paths();
+        let agent_paths = Arc::clone(&self.saved_agent_paths);
+        let preloaded_user = self.user_avatar.clone();
+        let preloaded_agent = self.agent_avatar_pair("mock");
         let avatar_size = self.saved_avatar_size();
         let chat_theme = self.theme.clone();
         let layout_widths = self.layout_widths;
@@ -1315,6 +1520,7 @@ impl AgentSessionStore {
                     self.file_icon_painter.clone(),
                 )
                 .with_saved_config_options(saved_config)
+                .with_preloaded_avatars(preloaded_user, preloaded_agent)
                 .with_avatar_settings(
                     "mock".to_string(),
                     "Mock Agent".to_string(),
@@ -1367,7 +1573,9 @@ impl AgentSessionStore {
         let saved_config = self.config_options_for(&agent.id);
         let profiles = self.available_avatar_profiles();
         let user_path = self.saved_user_avatar_path();
-        let agent_paths = self.saved_agent_avatar_paths();
+        let agent_paths = Arc::clone(&self.saved_agent_paths);
+        let preloaded_user = self.user_avatar.clone();
+        let preloaded_agent = self.agent_avatar_pair(&agent.id);
         let avatar_size = self.saved_avatar_size();
         let chat_theme = self.theme.clone();
         let layout_widths = self.layout_widths;
@@ -1385,6 +1593,7 @@ impl AgentSessionStore {
                     self.file_icon_painter.clone(),
                 )
                 .with_saved_config_options(saved_config)
+                .with_preloaded_avatars(preloaded_user, preloaded_agent)
                 .with_avatar_settings(
                     agent_id_str,
                     agent_label_str,
@@ -1461,7 +1670,13 @@ impl AgentSessionStore {
 
         let profiles = self.available_avatar_profiles();
         let user_path = self.saved_user_avatar_path();
-        let agent_paths = self.saved_agent_avatar_paths();
+        let agent_paths = Arc::clone(&self.saved_agent_paths);
+        let preloaded_user = self.user_avatar.clone();
+        let preloaded_agent = self.agent_avatar_pair(
+            matched_agent
+                .as_ref()
+                .map_or(saved.agent_id.as_str(), |a| a.id.as_str()),
+        );
         let avatar_size = self.saved_avatar_size();
         let saved_config = self.config_options_for(&saved.agent_id);
         let agent_id_for_sub = saved.agent_id.clone();
@@ -1496,6 +1711,7 @@ impl AgentSessionStore {
                         self.file_icon_painter.clone(),
                     )
                     .with_saved_config_options(saved_config)
+                    .with_preloaded_avatars(preloaded_user, preloaded_agent)
                     .with_avatar_settings(
                         agent_id_str,
                         agent_label_str,
@@ -1526,6 +1742,7 @@ impl AgentSessionStore {
                         self.file_icon_painter.clone(),
                     )
                     .with_saved_config_options(saved_config)
+                    .with_preloaded_avatars(preloaded_user, preloaded_agent)
                     .with_avatar_settings(
                         agent_id_str,
                         agent_label_str,
