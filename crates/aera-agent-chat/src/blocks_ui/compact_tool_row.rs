@@ -39,12 +39,9 @@ pub(super) enum CompactToolRowKind {
         badge_bg: Hsla,
         badge_fg: Hsla,
         title_color: Hsla,
-        chevron_color: Hsla,
         added_color: Hsla,
         deleted_color: Hsla,
         hover_bg: Hsla,
-        expanded: bool,
-        has_body: bool,
         has_diffs: bool,
         added_lines: usize,
         deleted_lines: usize,
@@ -130,14 +127,13 @@ impl Element for CompactToolRow {
         let row_hitbox = window.insert_hitbox(inner_bounds, HitboxBehavior::Normal);
 
         let (review_bounds, review_hitbox) = if let CompactToolRowKind::ToolCall {
-            has_body,
             added_lines,
             deleted_lines,
             ..
         } = self.kind
             && (added_lines > 0 || deleted_lines > 0)
         {
-            let rb = self.compute_review_bounds(inner_bounds, has_body);
+            let rb = self.compute_review_bounds(inner_bounds);
             let hb = rb.map(|b| window.insert_hitbox(b, HitboxBehavior::Normal));
             (rb, hb)
         } else {
@@ -169,9 +165,23 @@ impl Element for CompactToolRow {
                 chevron_color,
                 ..
             } => {
+                let title_x = inner_bounds.origin.x + px(2.);
+                let chevron_gap = px(5.);
+                let max_title_w =
+                    (inner_bounds.right() - title_x - chevron_gap - CHEVRON_SIZE).max(px(0.));
+                let painted_w = self.paint_cached_title(
+                    title_x,
+                    inner_bounds.origin.y,
+                    max_title_w,
+                    window,
+                    cx,
+                );
+                let chevron_x = (title_x + painted_w + chevron_gap)
+                    .min(inner_bounds.right() - CHEVRON_SIZE)
+                    .max(title_x);
                 let chevron_bounds = Bounds::new(
                     point(
-                        inner_bounds.origin.x - px(3.),
+                        chevron_x,
                         inner_bounds.origin.y + (self.row_height - CHEVRON_SIZE) * 0.5,
                     ),
                     size(CHEVRON_SIZE, CHEVRON_SIZE),
@@ -185,29 +195,19 @@ impl Element for CompactToolRow {
                     chevron_color,
                     cx,
                 );
-
-                let title_x = inner_bounds.origin.x + px(14.);
-                let avail_w = (inner_bounds.right() - title_x).max(px(0.));
-                self.paint_cached_title(title_x, inner_bounds.origin.y, avail_w, window, cx);
             }
             CompactToolRowKind::ToolCall {
                 badge,
                 badge_bg,
                 badge_fg,
-                chevron_color,
                 hover_bg,
-                expanded,
-                has_body,
                 ..
             } => {
                 self.paint_pill(inner_bounds, badge, badge_bg, badge_fg, window, cx);
 
                 let title_x = inner_bounds.origin.x + px(2.) + PILL_WIDTH + px(8.);
-                let chevron_x = inner_bounds.right() - px(2.) - CHEVRON_SIZE;
                 let title_right = if let Some(rb) = prepaint.review_bounds {
                     rb.origin.x - px(8.)
-                } else if has_body {
-                    chevron_x - px(8.)
                 } else {
                     inner_bounds.right() - px(2.)
                 };
@@ -269,10 +269,6 @@ impl Element for CompactToolRow {
                             );
                         }
                     }
-                }
-
-                if has_body {
-                    self.paint_right_chevron(inner_bounds, expanded, chevron_color, window, cx);
                 }
             }
             CompactToolRowKind::Thought {
@@ -615,11 +611,7 @@ impl CompactToolRow {
         }
     }
 
-    fn compute_review_bounds(
-        &self,
-        inner_bounds: Bounds<Pixels>,
-        has_body: bool,
-    ) -> Option<Bounds<Pixels>> {
+    fn compute_review_bounds(&self, inner_bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
         let headers = self.header_cache.borrow();
         let cached = headers.get(self.item_id)?;
         let content_w = match (&cached.added_shaped, &cached.deleted_shaped) {
@@ -629,11 +621,7 @@ impl CompactToolRow {
             (None, None) => return None,
         };
         let review_w = px(8.) + content_w;
-        let review_right = if has_body {
-            inner_bounds.right() - px(2.) - CHEVRON_SIZE - px(8.)
-        } else {
-            inner_bounds.right() - px(2.)
-        };
+        let review_right = inner_bounds.right() - px(2.);
         let review_left = review_right - review_w;
         if review_left < inner_bounds.origin.x + px(2.) + PILL_WIDTH + px(8.) {
             return None;
@@ -736,16 +724,16 @@ impl CompactToolRow {
         avail_w: Pixels,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Pixels {
         if avail_w <= px(6.) {
-            return;
+            return px(0.);
         }
         let mut headers = self.header_cache.borrow_mut();
         let Some(cached) = headers.get_mut(self.item_id) else {
-            return;
+            return px(0.);
         };
         if cached.title_text.is_empty() {
-            return;
+            return px(0.);
         }
         if cached.full_title.width <= avail_w {
             let _ = cached.full_title.paint(
@@ -756,7 +744,7 @@ impl CompactToolRow {
                 window,
                 cx,
             );
-            return;
+            return cached.full_title.width;
         }
 
         let reuse_truncated = cached
@@ -811,6 +799,9 @@ impl CompactToolRow {
                 window,
                 cx,
             );
+            shaped.width
+        } else {
+            px(0.)
         }
     }
 }

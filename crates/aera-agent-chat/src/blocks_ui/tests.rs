@@ -163,9 +163,8 @@ fn compact_tool_row_click_toggles_expand_and_review_chip_emits_diffs(
     });
 
     // Clicking the `+N -M` review chip (row_div has 18px px + 12px inner pr + 2px hdr px
-    // + 12px chevron + 8px gap = 52px to the right of the chip) must emit ReviewDiffsRequested
-    // without expanding the row.
-    let review_x = row_bounds.right() - px(18. + 12. + 2. + 12. + 8. + 12.);
+    // = 32px to the right of the chip) must emit ReviewDiffsRequested without expanding the row.
+    let review_x = row_bounds.right() - px(18. + 12. + 2. + 12.);
     let review_pt = gpui::point(review_x, row_bounds.center().y);
     cx.simulate_mouse_move(review_pt, None, gpui::Modifiers::default());
     cx.simulate_mouse_down(review_pt, MouseButton::Left, gpui::Modifiers::default());
@@ -306,7 +305,7 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
 
     let mid_pt = gpui::point(row_bounds.center().x, row_bounds.center().y);
     let review_pt = gpui::point(
-        row_bounds.right() - px(18. + 12. + 2. + 12. + 8. + 12.),
+        row_bounds.right() - px(18. + 12. + 2. + 12.),
         row_bounds.center().y,
     );
     let review_pt_inside = gpui::point(review_pt.x + px(2.), review_pt.y);
