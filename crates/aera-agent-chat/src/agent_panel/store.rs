@@ -1088,11 +1088,8 @@ impl AgentSessionStore {
             AvatarSettingsChanged::UserPath(path) => {
                 self.save_setting("avatar:user:path".to_string(), path.clone());
                 if path.is_empty() {
-                    let bytes = ChatView::default_user_avatar_bytes().to_vec();
                     for sess in &self.sessions {
-                        let b = bytes.clone();
-                        sess.chat
-                            .update(cx, |chat, cx| chat.apply_custom_avatars(Some(b), None, cx));
+                        sess.chat.update(cx, ChatView::reset_user_avatar);
                     }
                 } else {
                     let read_path = PathBuf::from(path);
@@ -1107,13 +1104,17 @@ impl AgentSessionStore {
                             {
                                 return;
                             }
-                            let bytes = loaded
-                                .unwrap_or_else(|| ChatView::default_user_avatar_bytes().to_vec());
-                            for sess in &store.sessions {
-                                let b = bytes.clone();
-                                sess.chat.update(cx, |chat, cx| {
-                                    chat.apply_custom_avatars(Some(b), None, cx);
-                                });
+                            if let Some(bytes) = loaded {
+                                for sess in &store.sessions {
+                                    let b = bytes.clone();
+                                    sess.chat.update(cx, |chat, cx| {
+                                        chat.apply_custom_avatars(Some(b), None, cx);
+                                    });
+                                }
+                            } else {
+                                for sess in &store.sessions {
+                                    sess.chat.update(cx, ChatView::reset_user_avatar);
+                                }
                             }
                         });
                     })

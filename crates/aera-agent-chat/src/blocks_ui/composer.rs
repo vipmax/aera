@@ -86,13 +86,17 @@ impl ChatView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .child(
-                                        img(self.avatars.user_avatar.clone())
+                                    .child(match &self.avatars.user_avatar {
+                                        Some(img_src) => img(img_src.clone())
                                             .w(px(16.))
                                             .h(px(16.))
                                             .rounded_full()
-                                            .flex_shrink_0(),
-                                    )
+                                            .flex_shrink_0()
+                                            .into_any_element(),
+                                        None => crate::avatar_settings::render_default_user_avatar(
+                                            16., t,
+                                        ),
+                                    })
                                     .child(
                                         div()
                                             .flex_1()

@@ -7,11 +7,35 @@ use gpui::{
     AnyElement, Bounds, Context, CursorStyle, FocusHandle, Image, ImageFormat, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
     StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, img, prelude::*,
-    px,
+    px, svg,
 };
 use image::imageops::FilterType;
 
 use crate::chat_view::{AvatarSettingsChanged, ChatView};
+use crate::theme::ChatTheme;
+
+/// Minimal theme-tinted vector silhouette used for the user avatar when no custom photo is set.
+pub(crate) const DEFAULT_USER_AVATAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="9.2" r="3.9"/><path d="M4.5 22.5c.45-3.95 3.65-6.7 7.5-6.7s7.05 2.75 7.5 6.7Z"/></svg>"#;
+
+pub(crate) fn render_default_user_avatar(size_px: f32, theme: &ChatTheme) -> AnyElement {
+    div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .rounded_full()
+        .overflow_hidden()
+        .flex_shrink_0()
+        .bg(theme.surface.blend(theme.fg.alpha(0.08)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            svg()
+                .data(DEFAULT_USER_AVATAR_SVG)
+                .size(px(size_px))
+                .text_color(theme.muted),
+        )
+        .into_any_element()
+}
 
 pub const DEFAULT_AVATAR_SIZE: f32 = 46.0;
 pub const MIN_AVATAR_SIZE: f32 = 24.0;
@@ -47,7 +71,7 @@ pub struct AvatarEditDraft {
     pub bytes: Vec<u8>,
     pub img_w: u32,
     pub img_h: u32,
-    pub preview_image: Arc<Image>,
+    pub preview_image: Option<Arc<Image>>,
     pub zoom: f32,
     pub offset_x: f32,
     pub offset_y: f32,
@@ -57,13 +81,31 @@ pub struct AvatarEditDraft {
 }
 
 impl AvatarEditDraft {
+    pub fn empty_default() -> Self {
+        Self {
+            bytes: Vec::new(),
+            img_w: 1,
+            img_h: 1,
+            preview_image: None,
+            zoom: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            flipped: false,
+            dirty: false,
+            reset_to_default: false,
+        }
+    }
+
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        if bytes.is_empty() {
+            return Self::empty_default();
+        }
         let (img_w, img_h, preview_image) = decode_dimensions_and_gpui_image(&bytes);
         Self {
             bytes,
             img_w,
             img_h,
-            preview_image,
+            preview_image: Some(preview_image),
             zoom: 1.0,
             offset_x: 0.0,
             offset_y: 0.0,
@@ -108,6 +150,9 @@ impl AvatarEditDraft {
     }
 
     pub fn toggle_flip(&mut self) {
+        if self.preview_image.is_none() {
+            return;
+        }
         if let Ok(decoded) = image::load_from_memory(&self.bytes) {
             let flipped_img = decoded.fliph();
             let mut out = Vec::new();
@@ -115,7 +160,8 @@ impl AvatarEditDraft {
                 .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
                 .is_ok()
             {
-                self.preview_image = Arc::new(Image::from_bytes(ImageFormat::Png, out.clone()));
+                self.preview_image =
+                    Some(Arc::new(Image::from_bytes(ImageFormat::Png, out.clone())));
                 self.bytes = out;
                 self.flipped = !self.flipped;
                 self.offset_x = -self.offset_x;
@@ -278,8 +324,13 @@ impl ChatView {
     ) {
         self.overlays.config_menu = None;
         self.overlays.selection_menu = None;
-        let user_draft =
-            AvatarEditDraft::from_bytes(self.avatars.user_avatar_bytes.as_ref().clone());
+        let user_draft = self
+            .avatars
+            .user_avatar_bytes
+            .as_ref()
+            .map_or_else(AvatarEditDraft::empty_default, |bytes| {
+                AvatarEditDraft::from_bytes(bytes.as_ref().clone())
+            });
         let agent_draft =
             AvatarEditDraft::from_bytes(self.avatars.agent_avatar_bytes.as_ref().clone());
         let focus_handle = cx.focus_handle();
@@ -369,6 +420,14 @@ impl ChatView {
         cx.notify();
     }
 
+    pub fn reset_user_avatar(&mut self, cx: &mut Context<Self>) {
+        if self.avatars.user_avatar.is_some() || self.avatars.user_avatar_bytes.is_some() {
+            self.avatars.user_avatar = None;
+            self.avatars.user_avatar_bytes = None;
+            cx.notify();
+        }
+    }
+
     pub fn apply_custom_avatars(
         &mut self,
         user_bytes: Option<Vec<u8>>,
@@ -376,8 +435,14 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         if let Some(bytes) = user_bytes {
-            self.avatars.user_avatar = Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()));
-            self.avatars.user_avatar_bytes = Arc::new(bytes);
+            if bytes.is_empty() {
+                self.avatars.user_avatar = None;
+                self.avatars.user_avatar_bytes = None;
+            } else {
+                self.avatars.user_avatar =
+                    Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone())));
+                self.avatars.user_avatar_bytes = Some(Arc::new(bytes));
+            }
         }
         if let Some(bytes) = agent_bytes {
             self.avatars.agent_avatar =
@@ -441,12 +506,11 @@ impl ChatView {
 
         // 2. Save user avatar if modified
         if pop.user_draft.reset_to_default {
-            let default_bytes = Self::default_user_avatar_bytes().to_vec();
-            self.avatars.user_avatar =
-                Arc::new(Image::from_bytes(ImageFormat::Png, default_bytes.clone()));
-            self.avatars.user_avatar_bytes = Arc::new(default_bytes);
+            self.avatars.user_avatar = None;
+            self.avatars.user_avatar_bytes = None;
             cx.emit(AvatarSettingsChanged::UserPath(String::new()));
         } else if pop.user_draft.dirty
+            && pop.user_draft.preview_image.is_some()
             && let Ok(png) = render_cropped_png(&pop.user_draft)
             && let Some(dir) = default_avatars_dir()
         {
@@ -454,8 +518,8 @@ impl ChatView {
             let path = dir.join("user.png");
             if fs::write(&path, &png).is_ok() {
                 self.avatars.user_avatar =
-                    Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
-                self.avatars.user_avatar_bytes = Arc::new(png);
+                    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png.clone())));
+                self.avatars.user_avatar_bytes = Some(Arc::new(png));
                 cx.emit(AvatarSettingsChanged::UserPath(
                     path.to_string_lossy().into_owned(),
                 ));
@@ -607,6 +671,9 @@ impl ChatView {
                             AvatarPopoverTab::AgentAvatar => &mut pop.agent_draft,
                             AvatarPopoverTab::ChatSizes => return,
                         };
+                        if draft.preview_image.is_none() {
+                            return;
+                        }
                         draft.offset_x += dx;
                         draft.offset_y += dy;
                         draft.clamp_offsets();
@@ -624,6 +691,9 @@ impl ChatView {
                                 AvatarPopoverTab::AgentAvatar => &mut pop.agent_draft,
                                 AvatarPopoverTab::ChatSizes => return,
                             };
+                            if draft.preview_image.is_none() {
+                                return;
+                            }
                             draft.zoom = zoom;
                             draft.clamp_offsets();
                             draft.dirty = true;
@@ -911,28 +981,47 @@ impl ChatView {
                     .rounded(px(12.))
                     .overflow_hidden()
                     .bg(theme.control)
-                    .cursor(CursorStyle::OpenHand)
+                    .cursor(if draft.preview_image.is_some() {
+                        CursorStyle::OpenHand
+                    } else {
+                        CursorStyle::Arrow
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, _, _| {
                             if let Some(p) = &mut this.avatars.popover {
-                                p.dragging_crop_last = Some(ev.position);
+                                let has_img = match p.active_tab {
+                                    AvatarPopoverTab::UserAvatar => {
+                                        p.user_draft.preview_image.is_some()
+                                    }
+                                    AvatarPopoverTab::AgentAvatar => {
+                                        p.agent_draft.preview_image.is_some()
+                                    }
+                                    AvatarPopoverTab::ChatSizes => false,
+                                };
+                                if has_img {
+                                    p.dragging_crop_last = Some(ev.position);
+                                }
                             }
                         }),
                     )
-                    .child(
+                    .child(if let Some(preview) = &draft.preview_image {
                         div()
                             .absolute()
                             .left(px(img_left))
                             .top(px(img_top))
                             .w(px(scaled_w))
                             .h(px(scaled_h))
-                            .child(
-                                img(draft.preview_image.clone())
-                                    .w(px(scaled_w))
-                                    .h(px(scaled_h)),
-                            ),
-                    )
+                            .child(img(preview.clone()).w(px(scaled_w)).h(px(scaled_h)))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .absolute()
+                            .left(px((CROP_BOX_PX - CROP_CIRCLE_PX) * 0.5))
+                            .top(px((CROP_BOX_PX - CROP_CIRCLE_PX) * 0.5))
+                            .child(render_default_user_avatar(CROP_CIRCLE_PX, theme))
+                            .into_any_element()
+                    })
                     .child(
                         div()
                             .absolute()
@@ -968,6 +1057,9 @@ impl ChatView {
                                     } else {
                                         &mut p.agent_draft
                                     };
+                                    if d.preview_image.is_none() {
+                                        return;
+                                    }
                                     d.zoom = (d.zoom - 0.15).clamp(MIN_ZOOM, MAX_ZOOM);
                                     d.clamp_offsets();
                                     d.dirty = true;
@@ -1010,6 +1102,10 @@ impl ChatView {
                                             } else {
                                                 &mut p.agent_draft
                                             };
+                                            if d.preview_image.is_none() {
+                                                p.dragging_zoom = false;
+                                                return;
+                                            }
                                             d.zoom = MIN_ZOOM + frac * (MAX_ZOOM - MIN_ZOOM);
                                             d.clamp_offsets();
                                             d.dirty = true;
@@ -1063,6 +1159,9 @@ impl ChatView {
                                     } else {
                                         &mut p.agent_draft
                                     };
+                                    if d.preview_image.is_none() {
+                                        return;
+                                    }
                                     d.zoom = (d.zoom + 0.15).clamp(MIN_ZOOM, MAX_ZOOM);
                                     d.clamp_offsets();
                                     d.dirty = true;
@@ -1143,9 +1242,7 @@ impl ChatView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(p) = &mut this.avatars.popover {
                                     if p.active_tab == AvatarPopoverTab::UserAvatar {
-                                        let mut d = AvatarEditDraft::from_bytes(
-                                            Self::default_user_avatar_bytes().to_vec(),
-                                        );
+                                        let mut d = AvatarEditDraft::empty_default();
                                         d.reset_to_default = true;
                                         p.user_draft = d;
                                     } else {
@@ -1222,10 +1319,16 @@ impl ChatView {
                                             .overflow_hidden()
                                             .flex_shrink_0()
                                             .child(
-                                                img(pop.user_draft.preview_image.clone())
-                                                    .w(px(size))
-                                                    .h(px(size))
-                                                    .rounded_full(),
+                                                if let Some(preview) = &pop.user_draft.preview_image
+                                                {
+                                                    img(preview.clone())
+                                                        .w(px(size))
+                                                        .h(px(size))
+                                                        .rounded_full()
+                                                        .into_any_element()
+                                                } else {
+                                                    render_default_user_avatar(size, theme)
+                                                },
                                             ),
                                     )
                                     .child(
@@ -1247,11 +1350,16 @@ impl ChatView {
                                             .rounded_full()
                                             .overflow_hidden()
                                             .flex_shrink_0()
-                                            .child(
-                                                img(pop.agent_draft.preview_image.clone())
-                                                    .w(px(size))
-                                                    .h(px(size))
-                                                    .rounded_full(),
+                                            .when_some(
+                                                pop.agent_draft.preview_image.clone(),
+                                                |d, preview| {
+                                                    d.child(
+                                                        img(preview)
+                                                            .w(px(size))
+                                                            .h(px(size))
+                                                            .rounded_full(),
+                                                    )
+                                                },
                                             ),
                                     )
                                     .child(
@@ -1384,8 +1492,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_default_user_draft_has_no_embedded_photo_and_flip_is_noop() {
+        let mut draft = AvatarEditDraft::empty_default();
+        assert!(draft.preview_image.is_none());
+        assert_eq!(draft.bytes, [] as [u8; 0]);
+        draft.toggle_flip();
+        assert!(!draft.flipped);
+        assert!(!draft.dirty);
+    }
+
+    #[test]
     fn crop_and_flip_produce_256x256_png() {
-        let mut draft = AvatarEditDraft::from_bytes(ChatView::default_user_avatar_bytes().to_vec());
+        let mut draft =
+            AvatarEditDraft::from_bytes(ChatView::default_agent_avatar_bytes().to_vec());
         draft.zoom = 1.5;
         draft.offset_x = 12.0;
         draft.offset_y = -8.0;

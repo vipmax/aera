@@ -79,7 +79,6 @@ pub fn bind_chat_keys(cx: &mut App) {
 }
 
 const AGENT_AVATAR_PNG: &[u8] = include_bytes!("../../assets/avatar_agent.png");
-const USER_AVATAR_PNG: &[u8] = include_bytes!("../../assets/avatar_user.png");
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StickyAvatarState {
@@ -498,9 +497,9 @@ impl ChatSelectionState {
 
 pub(crate) struct ChatAvatarState {
     pub(crate) agent_avatar: Arc<Image>,
-    pub(crate) user_avatar: Arc<Image>,
+    pub(crate) user_avatar: Option<Arc<Image>>,
     pub(crate) agent_avatar_bytes: Arc<Vec<u8>>,
-    pub(crate) user_avatar_bytes: Arc<Vec<u8>>,
+    pub(crate) user_avatar_bytes: Option<Arc<Vec<u8>>>,
     pub(crate) size: f32,
     pub(crate) agent_id: String,
     pub(crate) agent_label: String,
@@ -798,10 +797,6 @@ impl ChatView {
         self
     }
 
-    pub fn default_user_avatar_bytes() -> &'static [u8] {
-        USER_AVATAR_PNG
-    }
-
     pub fn default_agent_avatar_bytes() -> &'static [u8] {
         AGENT_AVATAR_PNG
     }
@@ -828,8 +823,8 @@ impl ChatView {
         if let Some(path) = saved_user_path
             && let Some((bytes, img)) = load_avatar_image_from_path(&path)
         {
-            self.avatars.user_avatar = img;
-            self.avatars.user_avatar_bytes = Arc::new(bytes);
+            self.avatars.user_avatar = Some(img);
+            self.avatars.user_avatar_bytes = Some(Arc::new(bytes));
         }
         if let Some(path) = saved_agent_avatar_paths.get(&agent_id)
             && let Some((bytes, img)) = load_avatar_image_from_path(path)
@@ -1193,9 +1188,9 @@ impl ChatView {
             },
             avatars: ChatAvatarState {
                 agent_avatar: png_img(AGENT_AVATAR_PNG),
-                user_avatar: png_img(USER_AVATAR_PNG),
+                user_avatar: None,
                 agent_avatar_bytes: Arc::new(AGENT_AVATAR_PNG.to_vec()),
-                user_avatar_bytes: Arc::new(USER_AVATAR_PNG.to_vec()),
+                user_avatar_bytes: None,
                 size: DEFAULT_AVATAR_SIZE,
                 agent_id: "mock".to_string(),
                 agent_label: "Mock Agent".to_string(),

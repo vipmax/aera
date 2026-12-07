@@ -168,9 +168,20 @@ impl ChatView {
             AuthorRole::User => AvatarPopoverTab::UserAvatar,
             AuthorRole::Agent => AvatarPopoverTab::AgentAvatar,
         };
-        let img_src = match role {
-            AuthorRole::User => self.avatars.user_avatar.clone(),
-            AuthorRole::Agent => self.avatars.agent_avatar.clone(),
+        let avatar_content: AnyElement = match role {
+            AuthorRole::User => match &self.avatars.user_avatar {
+                Some(img_src) => img(img_src.clone())
+                    .w(px(av))
+                    .h(px(av))
+                    .rounded_full()
+                    .into_any_element(),
+                None => crate::avatar_settings::render_default_user_avatar(av, &self.theme),
+            },
+            AuthorRole::Agent => img(self.avatars.agent_avatar.clone())
+                .w(px(av))
+                .h(px(av))
+                .rounded_full()
+                .into_any_element(),
         };
         let avatar_circle = div()
             .w(px(av))
@@ -188,7 +199,7 @@ impl ChatView {
                     this.open_avatar_popover_in_window(tab, anchor, window, cx);
                 }),
             )
-            .child(img(img_src).w(px(av)).h(px(av)).rounded_full());
+            .child(avatar_content);
 
         if aura_state != AuraState::Hidden && *role == AuthorRole::Agent {
             div()

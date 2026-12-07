@@ -722,7 +722,11 @@ impl ChatView {
                 prev.turn_id == item.turn_id && prev.kind() == BlockKind::ThematicBreak
             });
         let avatar_ptr = match item.author {
-            AuthorRole::User => std::sync::Arc::as_ptr(&self.avatars.user_avatar) as usize,
+            AuthorRole::User => self
+                .avatars
+                .user_avatar
+                .as_ref()
+                .map_or(0usize, |img| std::sync::Arc::as_ptr(img) as usize),
             AuthorRole::Agent => std::sync::Arc::as_ptr(&self.avatars.agent_avatar) as usize,
         };
         let search_results = self
