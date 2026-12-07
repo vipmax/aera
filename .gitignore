@@ -3,5 +3,6 @@
 /dist
 /.blaze/
 /skills/
+/aera-rust/
 .DS_Store
 .idea/
