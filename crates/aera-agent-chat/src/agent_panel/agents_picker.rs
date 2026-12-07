@@ -48,12 +48,9 @@ impl AgentPanel {
                     .overflow_hidden()
                     .flex_shrink_0()
                     .bg(theme.control)
-                    .child(
-                        img(self.agent_avatar.clone())
-                            .w(px(46.))
-                            .h(px(46.))
-                            .rounded_full(),
-                    ),
+                    .child(crate::avatar_settings::render_default_agent_avatar(
+                        46., &theme,
+                    )),
             )
             .child(
                 div()

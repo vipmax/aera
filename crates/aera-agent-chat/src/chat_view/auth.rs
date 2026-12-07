@@ -314,12 +314,14 @@ impl ChatView {
                             .relative()
                             .w(px(46.))
                             .h(px(46.))
-                            .child(
-                                img(self.avatars.agent_avatar.clone())
+                            .child(match &self.avatars.agent_avatar {
+                                Some(img_src) => img(img_src.clone())
                                     .w(px(44.))
                                     .h(px(44.))
-                                    .rounded_full(),
-                            )
+                                    .rounded_full()
+                                    .into_any_element(),
+                                None => crate::avatar_settings::render_default_agent_avatar(44., t),
+                            })
                             .child(
                                 div()
                                     .absolute()

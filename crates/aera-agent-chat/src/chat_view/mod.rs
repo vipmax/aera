@@ -19,8 +19,8 @@ use agent_client_protocol::v1::schema::{
 use gpui::{
     Anchor, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Entity,
     EntityInputHandler as _, EventEmitter, FocusHandle, Focusable as _, Font, FontWeight, Hsla,
-    Image, ImageFormat, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
-    MouseButton, OngoingScroll, Pixels, Point, ScrollEvent, ScrollHandle, ShapedLine, SharedString,
+    Image, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset, MouseButton,
+    OngoingScroll, Pixels, Point, ScrollEvent, ScrollHandle, ShapedLine, SharedString,
     Subscription, TouchPhase, WeakEntity, Window, WindowControlArea, actions, anchored, deferred,
     div, prelude::*, px, svg,
 };
@@ -77,8 +77,6 @@ pub fn bind_chat_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-g", FindPrev, Some("ChatView")),
     ]);
 }
-
-const AGENT_AVATAR_PNG: &[u8] = include_bytes!("../../assets/avatar_agent.png");
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StickyAvatarState {
@@ -496,9 +494,9 @@ impl ChatSelectionState {
 }
 
 pub(crate) struct ChatAvatarState {
-    pub(crate) agent_avatar: Arc<Image>,
+    pub(crate) agent_avatar: Option<Arc<Image>>,
     pub(crate) user_avatar: Option<Arc<Image>>,
-    pub(crate) agent_avatar_bytes: Arc<Vec<u8>>,
+    pub(crate) agent_avatar_bytes: Option<Arc<Vec<u8>>>,
     pub(crate) user_avatar_bytes: Option<Arc<Vec<u8>>>,
     pub(crate) size: f32,
     pub(crate) agent_id: String,
@@ -797,10 +795,6 @@ impl ChatView {
         self
     }
 
-    pub fn default_agent_avatar_bytes() -> &'static [u8] {
-        AGENT_AVATAR_PNG
-    }
-
     #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
     pub fn with_avatar_settings(
         mut self,
@@ -829,8 +823,8 @@ impl ChatView {
         if let Some(path) = saved_agent_avatar_paths.get(&agent_id)
             && let Some((bytes, img)) = load_avatar_image_from_path(path)
         {
-            self.avatars.agent_avatar = img;
-            self.avatars.agent_avatar_bytes = Arc::new(bytes);
+            self.avatars.agent_avatar = Some(img);
+            self.avatars.agent_avatar_bytes = Some(Arc::new(bytes));
         }
         self
     }
@@ -1140,7 +1134,6 @@ impl ChatView {
             this.render_cache.mermaid.borrow_mut().clear(cx);
         })
         .detach();
-        let png_img = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
         let theme = ChatTheme::global(cx);
         let tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
         let mermaid_theme = crate::blocks_ui::mermaid_theme_from_chat(&theme);
@@ -1187,9 +1180,9 @@ impl ChatView {
                 rendered_inline_quote_bounds: Rc::new(RefCell::new(Vec::new())),
             },
             avatars: ChatAvatarState {
-                agent_avatar: png_img(AGENT_AVATAR_PNG),
+                agent_avatar: None,
                 user_avatar: None,
-                agent_avatar_bytes: Arc::new(AGENT_AVATAR_PNG.to_vec()),
+                agent_avatar_bytes: None,
                 user_avatar_bytes: None,
                 size: DEFAULT_AVATAR_SIZE,
                 agent_id: "mock".to_string(),

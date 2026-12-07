@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, CursorStyle, Entity,
-    Focusable as _, FontWeight, Hsla, Image, ImageFormat, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Subscription, WeakEntity, Window,
-    canvas, div, img, prelude::*, px, svg,
+    Focusable as _, FontWeight, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Subscription, WeakEntity, Window, canvas, div, img,
+    prelude::*, px, svg,
 };
 
 use crate::acp_registry::InstalledAgent;
@@ -23,7 +23,6 @@ use crate::chat_view::ConfigMenuOpened;
 use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 use aera_ui::{SubmitPrompt, TextInput};
 
-pub(super) const AGENT_AVATAR_PNG: &[u8] = include_bytes!("../../assets/avatar_agent.png");
 pub(super) const SEARCH_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>"#;
 pub(super) const REFRESH_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.75h-2.75"/></svg>"#;
 pub(super) const PERSON_CIRCLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="6.2" r="2"/><path d="M4.5 12.6a4.2 4.2 0 0 1 7 0"/></svg>"#;
@@ -173,7 +172,6 @@ pub struct AgentPanel {
     pub(super) work_in_filter: Entity<TextInput>,
     pub(super) work_in_scroll: ScrollHandle,
     selector_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub(super) agent_avatar: Arc<Image>,
     _search_sub: Subscription,
     _sessions_search_sub: Subscription,
     _profile_sub: Subscription,
@@ -290,10 +288,6 @@ impl AgentPanel {
             work_in_filter,
             work_in_scroll: ScrollHandle::new(),
             selector_bounds: Rc::new(Cell::new(Bounds::default())),
-            agent_avatar: Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                AGENT_AVATAR_PNG.to_vec(),
-            )),
             _search_sub: search_sub,
             _sessions_search_sub: sessions_search_sub,
             _profile_sub: profile_sub,
@@ -922,7 +916,7 @@ impl AgentPanel {
     }
 
     pub(super) fn render_avatar_with_status(
-        avatar: Arc<Image>,
+        avatar: Option<Arc<Image>>,
         session_id: usize,
         aura_prefix: &str,
         avatar_size: f32,
@@ -951,12 +945,16 @@ impl AgentPanel {
                     .rounded_full()
                     .overflow_hidden()
                     .bg(theme.surface)
-                    .child(
-                        img(avatar)
+                    .child(match avatar {
+                        Some(img_src) => img(img_src)
                             .w(px(avatar_size))
                             .h(px(avatar_size))
-                            .rounded_full(),
-                    ),
+                            .rounded_full()
+                            .into_any_element(),
+                        None => {
+                            crate::avatar_settings::render_default_agent_avatar(avatar_size, theme)
+                        }
+                    }),
             )
             .child(
                 div()
@@ -1209,12 +1207,9 @@ impl AgentPanel {
                     .overflow_hidden()
                     .flex_shrink_0()
                     .bg(theme.control)
-                    .child(
-                        img(self.agent_avatar.clone())
-                            .w(px(46.))
-                            .h(px(46.))
-                            .rounded_full(),
-                    ),
+                    .child(crate::avatar_settings::render_default_agent_avatar(
+                        46., &theme,
+                    )),
             )
             .child(
                 div()

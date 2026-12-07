@@ -89,7 +89,7 @@ impl AgentPanel {
         let total_saved = all_saved.len();
         let show_all = store_ref.show_all_projects_sessions();
 
-        let mut running_by_pid: HashMap<&str, (usize, Arc<Image>, bool, bool)> =
+        let mut running_by_pid: HashMap<&str, (usize, Option<Arc<Image>>, bool, bool)> =
             HashMap::with_capacity(store_ref.sessions().len());
         for s in store_ref.sessions() {
             if let Some(pid) = s.persistent_id.as_deref() {

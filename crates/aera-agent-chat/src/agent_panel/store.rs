@@ -1125,14 +1125,12 @@ impl AgentSessionStore {
                 self.save_setting(format!("avatar:agent:{agent_id}:path"), path.clone());
                 let new_paths = self.saved_agent_avatar_paths();
                 if path.is_empty() {
-                    let bytes = ChatView::default_agent_avatar_bytes().to_vec();
                     for sess in &self.sessions {
-                        let b = bytes.clone();
                         let paths = new_paths.clone();
                         sess.chat.update(cx, |chat, cx| {
                             chat.avatars.saved_agent_paths = paths;
                             if chat.avatars.agent_id == *agent_id {
-                                chat.apply_custom_avatars(None, Some(b), cx);
+                                chat.reset_agent_avatar(cx);
                             }
                         });
                     }
@@ -1152,15 +1150,17 @@ impl AgentSessionStore {
                             {
                                 return;
                             }
-                            let bytes = loaded
-                                .unwrap_or_else(|| ChatView::default_agent_avatar_bytes().to_vec());
                             for sess in &store.sessions {
-                                let b = bytes.clone();
                                 let paths = latest_paths.clone();
+                                let loaded_clone = loaded.clone();
                                 sess.chat.update(cx, |chat, cx| {
                                     chat.avatars.saved_agent_paths = paths;
                                     if chat.avatars.agent_id == agent_id {
-                                        chat.apply_custom_avatars(None, Some(b), cx);
+                                        if let Some(bytes) = loaded_clone {
+                                            chat.apply_custom_avatars(None, Some(bytes), cx);
+                                        } else {
+                                            chat.reset_agent_avatar(cx);
+                                        }
                                     }
                                 });
                             }

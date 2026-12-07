@@ -727,7 +727,11 @@ impl ChatView {
                 .user_avatar
                 .as_ref()
                 .map_or(0usize, |img| std::sync::Arc::as_ptr(img) as usize),
-            AuthorRole::Agent => std::sync::Arc::as_ptr(&self.avatars.agent_avatar) as usize,
+            AuthorRole::Agent => self
+                .avatars
+                .agent_avatar
+                .as_ref()
+                .map_or(0usize, |img| std::sync::Arc::as_ptr(img) as usize),
         };
         let search_results = self
             .search

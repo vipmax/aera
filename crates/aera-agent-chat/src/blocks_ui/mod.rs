@@ -177,11 +177,14 @@ impl ChatView {
                     .into_any_element(),
                 None => crate::avatar_settings::render_default_user_avatar(av, &self.theme),
             },
-            AuthorRole::Agent => img(self.avatars.agent_avatar.clone())
-                .w(px(av))
-                .h(px(av))
-                .rounded_full()
-                .into_any_element(),
+            AuthorRole::Agent => match &self.avatars.agent_avatar {
+                Some(img_src) => img(img_src.clone())
+                    .w(px(av))
+                    .h(px(av))
+                    .rounded_full()
+                    .into_any_element(),
+                None => crate::avatar_settings::render_default_agent_avatar(av, &self.theme),
+            },
         };
         let avatar_circle = div()
             .w(px(av))
