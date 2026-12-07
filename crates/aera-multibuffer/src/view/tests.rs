@@ -2556,3 +2556,222 @@ fn test_multi_file_expand_from_gutter_and_collapse_preserve_anchor_scroll_x_and_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn test_blink_task_runs_only_while_focused_with_caret_or_search(app_cx: &mut gpui::TestAppContext) {
+    use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    app_cx.update(crate::init);
+
+    let mut mb = MultiBuffer::new();
+    let buf = Buffer::new(
+        "src/demo.rs",
+        vec!["let x = 1;".into(), "let y = 2;".into()],
+        1,
+        0,
+        0,
+    );
+    let buf_id = mb.add_buffer(buf);
+    mb.add_excerpt(Excerpt::new(
+        buf_id,
+        "src/demo.rs",
+        FileDiffStatus::Modified,
+        0..2,
+        None,
+        true,
+    ));
+    let dm = Arc::new(DisplayMap::new_headless(mb));
+    let theme = Arc::new(MultiBufferTheme::default());
+
+    let (view, cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.executor().run_until_parked();
+
+    // No focus and no selection -> zero background blink tasks.
+    view.read_with(cx, |v, _| {
+        assert!(v.blink_task.is_none());
+        assert!(v.cursor_visible);
+    });
+
+    // Focus without selection or open search -> still zero blink tasks.
+    let other_focus = cx.update(|_, cx| cx.focus_handle());
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            window.focus(&v.focus_handle, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.blink_task.is_none());
+    });
+
+    let notify_count = Rc::new(Cell::new(0usize));
+    let notify_count_obs = notify_count.clone();
+    let _sub = cx.update(|_, cx| {
+        cx.observe(&view, move |_, _| {
+            notify_count_obs.set(notify_count_obs.get() + 1);
+        })
+    });
+
+    // Place a caret while focused -> blink task starts and toggles cursor visibility after 530ms.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection = Some(Selection::caret(DisplayPoint::new(1, 0)));
+            v.last_cursor_activity = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("1s ago");
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.blink_task.is_some());
+        assert!(v.cursor_visible);
+    });
+
+    notify_count.set(0);
+    cx.executor().advance_clock(Duration::from_millis(540));
+    cx.executor().run_until_parked();
+    assert_eq!(notify_count.get(), 1);
+    view.read_with(cx, |v, _| {
+        assert!(!v.cursor_visible);
+        assert!(v.blink_task.is_some());
+    });
+
+    // Losing focus stops the blink task immediately and resets cursor visibility to visible.
+    cx.update(|window, cx| {
+        window.focus(&other_focus, cx);
+    });
+    cx.executor().run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.blink_task.is_none());
+        assert!(v.cursor_visible);
+    });
+
+    notify_count.set(0);
+    cx.executor().advance_clock(Duration::from_millis(2000));
+    cx.executor().run_until_parked();
+    assert_eq!(notify_count.get(), 0);
+
+    // Re-focus with caret -> blinks again; deactivating window stops blink immediately.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            window.focus(&v.focus_handle, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| assert!(v.blink_task.is_some()));
+
+    cx.update(|_, cx| {
+        let task = cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+            cx.new(|_| gpui::EmptyView)
+        });
+        cx.spawn(async move |cx| {
+            let other = task.await.expect("second test window");
+            cx.update(|cx| {
+                let _ = other.update(cx, |_, window, _| window.activate_window());
+            });
+        })
+        .detach();
+    });
+    cx.executor().run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.blink_task.is_none());
+        assert!(v.cursor_visible);
+    });
+}
+
+#[gpui::test]
+fn test_offscreen_caret_stops_blink_timer_without_extra_renders(app_cx: &mut gpui::TestAppContext) {
+    use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    app_cx.update(crate::init);
+
+    let mut mb = MultiBuffer::new();
+    let lines: Vec<String> = (0..120).map(|i| format!("let line_{i} = {i};")).collect();
+    let buf = Buffer::new("src/long.rs", lines, 1, 0, 0);
+    let buf_id = mb.add_buffer(buf);
+    mb.add_excerpt(Excerpt::new(
+        buf_id,
+        "src/long.rs",
+        FileDiffStatus::Modified,
+        0..120,
+        None,
+        true,
+    ));
+    let dm = Arc::new(DisplayMap::new_headless(mb));
+    let theme = Arc::new(MultiBufferTheme::default());
+
+    let (view, cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.executor().run_until_parked();
+
+    // Start focused with caret at row 1 (visible) -> blink task runs.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            window.focus(&v.focus_handle, cx);
+            v.selection = Some(Selection::caret(DisplayPoint::new(1, 0)));
+            v.last_cursor_activity = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("1s ago");
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| assert!(v.blink_task.is_some()));
+
+    let notify_count = Rc::new(Cell::new(0usize));
+    let notify_obs = notify_count.clone();
+    let _sub =
+        cx.update(|_, cx| cx.observe(&view, move |_, _| notify_obs.set(notify_obs.get() + 1)));
+
+    // Scroll down so row 1 is well above the viewport -> blink stops with 0 wakeups/renders.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.current_scroll_y = 1400.0;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.blink_task.is_none(),
+            "offscreen caret must pause multibuffer blink task"
+        );
+        assert!(v.cursor_visible);
+    });
+
+    notify_count.set(0);
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.executor().run_until_parked();
+    }
+    assert_eq!(
+        notify_count.get(),
+        0,
+        "offscreen multibuffer caret must fire zero notifications"
+    );
+
+    // Scroll back to top -> caret re-enters viewport and blinks again.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.current_scroll_y = 0.0;
+            v.last_cursor_activity = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("1s ago");
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |v, _| assert!(v.blink_task.is_some()));
+    notify_count.set(0);
+    cx.executor().advance_clock(Duration::from_millis(540));
+    cx.executor().run_until_parked();
+    assert_eq!(notify_count.get(), 1);
+}

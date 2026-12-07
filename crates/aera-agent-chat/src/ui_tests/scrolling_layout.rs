@@ -2650,3 +2650,361 @@ fn test_chat_scrollbar_drag_cancels_when_button_released_off_window_and_ignores_
         );
     });
 }
+
+#[gpui::test]
+fn test_scrolled_off_composer_and_inactive_window_pause_caret_blink(app_cx: &mut TestAppContext) {
+    use crate::model::{AuthorRole, ChatBlockItem, TextKind};
+    use gpui::AppContext as _;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    app_cx.update(text_input::bind_keys);
+    app_cx.update(bind_chat_keys);
+
+    let (view, cx) = app_cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        for i in 0..80 {
+            v.model.items.push(
+                ChatBlockItem::text(
+                    9100 + i,
+                    1,
+                    AuthorRole::Agent,
+                    TextKind::Paragraph,
+                    format!("Row {i}: enough text to overflow the chat list viewport cleanly."),
+                    None,
+                )
+                .with_turn_bounds(i == 0, i == 79),
+            );
+        }
+        v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
+        v
+    });
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        let focus = view.read(cx).input_state.focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    let input = view.read_with(cx, |v, _| v.input_state.clone());
+    assert!(
+        input.read_with(cx, |inp, _| inp.has_blink_task()),
+        "focused visible composer at bottom must start caret blink"
+    );
+
+    let input_notifies = Rc::new(Cell::new(0usize));
+    let obs = Rc::clone(&input_notifies);
+    let _sub = cx.update(|_, cx| {
+        cx.observe(&input, move |_, _| {
+            obs.set(obs.get() + 1);
+        })
+    });
+
+    // Scroll to the top so the composer leaves the viewport completely.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    assert!(
+        !input.read_with(cx, |inp, _| inp.has_blink_task()),
+        "scrolling composer out of view must pause caret blink immediately"
+    );
+    input_notifies.set(0);
+    for _ in 0..4 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        input_notifies.get(),
+        0,
+        "scrolled-off composer must fire zero caret blink notifications"
+    );
+
+    // Scroll back to end -> composer becomes visible again and resumes caret blink.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.scroll_to_end();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        input.read_with(cx, |inp, _| inp.has_blink_task()),
+        "scrolling composer back into view must resume caret blink"
+    );
+
+    // Activating another window pauses caret blink even when composer is visible and focused.
+    cx.update(|_, cx| {
+        let task = cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+            cx.new(|_| gpui::EmptyView)
+        });
+        cx.spawn(async move |cx| {
+            let other = task.await.expect("second test window");
+            cx.update(|cx| {
+                let _ = other.update(cx, |_, window, _| window.activate_window());
+            });
+        })
+        .detach();
+    });
+    cx.run_until_parked();
+    assert!(
+        !input.read_with(cx, |inp, _| inp.has_blink_task()),
+        "inactive window must pause composer caret blink"
+    );
+    input_notifies.set(0);
+    for _ in 0..3 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+    }
+    assert_eq!(input_notifies.get(), 0);
+}
+
+#[gpui::test]
+fn test_clipped_offscreen_text_input_stops_caret_blink(app_cx: &mut gpui::TestAppContext) {
+    use aera_ui::TextInput;
+    use gpui::{
+        AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+        ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+        Window, div, px,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    struct ScrolledInputHost {
+        input: Entity<TextInput>,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for ScrolledInputHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("host-scroll")
+                    .w(px(300.))
+                    .h(px(120.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(div().w_full().h(px(600.)))
+                    .child(self.input.clone()),
+            )
+        }
+    }
+
+    app_cx.update(aera_ui::text_input::bind_keys);
+
+    let (host, cx) = app_cx.add_window_view(|_, cx| {
+        let input = cx.new(|cx| TextInput::new("Filter...", cx));
+        ScrolledInputHost {
+            input,
+            scroll: ScrollHandle::new(),
+        }
+    });
+
+    let input = host.read_with(cx, |h, _| h.input.clone());
+    let scroll = host.read_with(cx, |h, _| h.scroll.clone());
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        let focus = input.focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    cx.run_until_parked();
+
+    // Initially scrolled to top (y=0): 600px spacer pushes TextInput below the 120px viewport.
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        !input.read_with(cx, |inp, _| inp.is_blink_active()),
+        "clipped offscreen TextInput must not keep caret blink active"
+    );
+
+    let notifies = Rc::new(Cell::new(0usize));
+    let obs = Rc::clone(&notifies);
+    let _sub = cx.update(|_, cx| cx.observe(&input, move |_, _| obs.set(obs.get() + 1)));
+    notifies.set(0);
+    for _ in 0..4 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        notifies.get(),
+        0,
+        "clipped offscreen TextInput must fire zero blink notifications"
+    );
+
+    // Scroll down to bottom so TextInput enters the 120px viewport -> blink resumes!
+    cx.update(|window, cx| {
+        scroll.set_offset(gpui::point(px(0.), px(-550.)));
+        host.update(cx, |_, cx| cx.notify());
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        input.read_with(cx, |inp, _| inp.is_blink_active()),
+        "scrolled-into-view TextInput must resume caret blink"
+    );
+    notifies.set(0);
+    cx.background_executor
+        .advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    assert!(notifies.get() >= 1);
+}
+
+#[gpui::test]
+fn test_acp_cancel_turn_does_not_bounce_scroll_before_cancelled_chunk(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, StopReason,
+        TextContent,
+    };
+
+    use crate::acp_client::{AcpCommand, AcpEvent};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.is_acp = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v
+    });
+
+    // Submit prompt on an overflowing bottom-aligned chat so `Loading` sits at tail.
+    let (before_cancel_top, before_cancel_scroll_y, before_cancel_top_y) =
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            view.update(cx, |v, cx| {
+                v.input_state.update(cx, |input, cx| {
+                    input.set_value("hello", cx);
+                });
+                v.submit_input(cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert!(v.model.is_streaming);
+            assert!(v.is_at_bottom());
+            let top = v.list_state.logical_scroll_top();
+            let top_y = v.row_bounds(top.item_ix).map(|b| b.origin.y);
+            (top, v.current_scroll_y(), top_y)
+        });
+    assert!(matches!(
+        cmd_rx.try_recv().ok(),
+        Some(AcpCommand::SendPrompt(_))
+    ));
+
+    // Cancel turn: `is_streaming` drops immediately, but the `Loading` slot stays intact
+    // so the viewport doesn't dip down before ACP delivers the cancellation message.
+    cx.update(|window, cx| {
+        view.update(cx, ChatView::cancel_turn);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.model.is_streaming);
+        assert!(v.model.has_loading_placeholder());
+        assert_eq!(v.list_state.logical_scroll_top(), before_cancel_top);
+        assert_eq!(v.current_scroll_y(), before_cancel_scroll_y);
+        assert_eq!(
+            v.row_bounds(before_cancel_top.item_ix).map(|b| b.origin.y),
+            before_cancel_top_y
+        );
+    });
+    assert!(matches!(cmd_rx.try_recv().ok(), Some(AcpCommand::Cancel)));
+
+    // Trailing cancellation chunk replaces `Loading` in-place via `Remeasure` with zero scroll bounce.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    SessionId::new("test"),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new("The request was cancelled by the client."),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: format!("{:?}", StopReason::Cancelled),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.model.has_loading_placeholder());
+        assert!(
+            !v.model
+                .items
+                .iter()
+                .any(crate::model::ChatBlockItem::is_loading)
+        );
+        assert_eq!(
+            v.model
+                .items
+                .last()
+                .map(crate::model::ChatBlockItem::raw_text),
+            Some("The request was cancelled by the client.")
+        );
+        assert_eq!(v.list_state.logical_scroll_top(), before_cancel_top);
+        assert_eq!(
+            v.row_bounds(before_cancel_top.item_ix).map(|b| b.origin.y),
+            before_cancel_top_y
+        );
+    });
+
+    // If an ACP server never responds to `Cancel`, the safety fallback timer cleans up `Loading`.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("silent server", cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+        view.update(cx, ChatView::cancel_turn);
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).model.has_loading_placeholder());
+    });
+    cx.background_executor
+        .advance_clock(Duration::from_millis(650));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.model.has_loading_placeholder());
+        assert!(
+            !v.model
+                .items
+                .iter()
+                .any(crate::model::ChatBlockItem::is_loading)
+        );
+    });
+}

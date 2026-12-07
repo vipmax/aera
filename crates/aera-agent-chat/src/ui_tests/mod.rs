@@ -5,5 +5,6 @@ mod input_selection;
 mod mermaid;
 mod prompt_input;
 mod queue_permissions;
+mod row_cache;
 mod scrolling_layout;
 mod turn_diff_images;

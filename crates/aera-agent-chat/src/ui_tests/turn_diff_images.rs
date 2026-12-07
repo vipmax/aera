@@ -1580,6 +1580,7 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
 
     let (base_bounds, _follow_row_before) = cx.update(|window, cx| {
         crate::inline_image::clear_recorded_image_bounds();
+        window.refresh();
         window.draw(cx).clear(cx);
         let img_b = crate::inline_image::take_recorded_image_bounds()
             .pop()
@@ -1593,6 +1594,7 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
 
     // 1. Plain ScrollEvent over the image scrolls the chat list and does NOT zoom the image.
     let scroll_top_before = view.read_with(cx, |v, _| v.list_state.logical_scroll_top());
+    crate::inline_image::clear_recorded_image_bounds();
     cx.simulate_event(gpui::ScrollEvent {
         position: base_bounds.center(),
         delta: gpui::ScrollDelta::Lines(gpui::point(0.0, 2.0)),
@@ -1601,7 +1603,6 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         source: gpui::ScrollSource::Pointer,
     });
     cx.update(|window, cx| {
-        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
         let after_plain_scroll = crate::inline_image::take_recorded_image_bounds()
             .pop()
@@ -1629,6 +1630,7 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
 
     let (img_before_zoom, follow_before_zoom) = cx.update(|window, cx| {
         crate::inline_image::clear_recorded_image_bounds();
+        window.refresh();
         window.draw(cx).clear(cx);
         (
             crate::inline_image::take_recorded_image_bounds()
@@ -1639,6 +1641,7 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
     });
 
     // 2. Cmd+Scroll over the image zooms it in place and pushes the following message row down.
+    crate::inline_image::clear_recorded_image_bounds();
     cx.simulate_event(gpui::ScrollEvent {
         position: img_before_zoom.center(),
         delta: gpui::ScrollDelta::Lines(gpui::point(0.0, 3.0)),
@@ -1650,7 +1653,6 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         source: gpui::ScrollSource::Pointer,
     });
     let (img_after_cmd_scroll, follow_after_cmd_scroll) = cx.update(|window, cx| {
-        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
         (
             crate::inline_image::take_recorded_image_bounds()
@@ -1682,6 +1684,7 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
 
     // 3. Trackpad PinchEvent zooms further.
     let zoom_before_pinch = view.read_with(cx, |v, _| v.inline_image_zoom(img_item_id));
+    crate::inline_image::clear_recorded_image_bounds();
     cx.simulate_event(gpui::PinchEvent {
         position: img_after_cmd_scroll.center(),
         delta: 0.25,
@@ -1689,7 +1692,6 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         phase: gpui::TouchPhase::Moved,
     });
     let img_after_pinch = cx.update(|window, cx| {
-        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
         crate::inline_image::take_recorded_image_bounds()
             .pop()
@@ -1703,10 +1705,10 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         img_after_pinch.right() - px(44.),
         img_after_pinch.bottom() - px(17.),
     );
+    crate::inline_image::clear_recorded_image_bounds();
     cx.simulate_click(reset_pt, gpui::Modifiers::default());
     cx.run_until_parked();
     let (img_after_reset, follow_row_after_reset) = cx.update(|window, cx| {
-        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
         (
             crate::inline_image::take_recorded_image_bounds()
@@ -1747,9 +1749,9 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         img_after_reset.bottom() - px(17.),
     );
     cx.simulate_mouse_move(plus_pt, None, gpui::Modifiers::default());
+    crate::inline_image::clear_recorded_image_bounds();
     cx.simulate_click(plus_pt, gpui::Modifiers::default());
     let img_after_plus = cx.update(|window, cx| {
-        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
         crate::inline_image::take_recorded_image_bounds()
             .pop()
@@ -1767,9 +1769,9 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
         img_after_plus.bottom() - px(17.),
     );
     cx.simulate_mouse_move(minus_pt, None, gpui::Modifiers::default());
+    crate::inline_image::clear_recorded_image_bounds();
     cx.simulate_click(minus_pt, gpui::Modifiers::default());
     let img_after_minus = cx.update(|window, cx| {
-        crate::inline_image::clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
         crate::inline_image::take_recorded_image_bounds()
             .pop()
@@ -1971,6 +1973,7 @@ fn test_inline_image_zoom_pill_auto_hides_after_one_second(cx: &mut TestAppConte
 
     let (chat_bounds, prompt_bounds) = cx.update(|window, cx| {
         crate::inline_image::clear_recorded_image_bounds();
+        window.refresh();
         window.draw(cx).clear(cx);
         let bounds = crate::inline_image::take_recorded_image_bounds();
         assert_eq!(

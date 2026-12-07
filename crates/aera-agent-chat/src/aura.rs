@@ -1,13 +1,15 @@
 //! Multi-color glowing aura around the active working agent avatar.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Bounds, Corners, Pixels, RenderImage, SharedString,
-    canvas, div, prelude::*, pulsating_between, px,
+    Animation, AnimationExt as _, AnyElement, App, Bounds, Corners, Element, ElementId, EntityId,
+    GlobalElementId, InspectorElementId, LayoutId, Pixels, RenderImage, SharedString, Window,
+    WindowId, canvas, div, prelude::*, px,
 };
 use image::{Frame, RgbaImage};
 use smallvec::SmallVec;
@@ -18,6 +20,192 @@ const TEX_SIZE: u32 = 96;
 const FRAME_COUNT: usize = 60;
 const PEAK_RADIUS: f32 = 0.56;
 pub const AURA_BREATHE_DURATION_MS: u64 = 2400;
+/// Cap aura redraw cadence to match its 60-frame sprite budget while keeping
+/// CPU and Metal presentation overhead low on 60–120 Hz displays.
+pub const AURA_MAX_FPS: f32 = 12.0;
+const SYNCED_TICK_STEP_US: u64 = 83_333;
+const MIN_COALESCE_WAIT_US: u64 = 12_000;
+
+const PRIMARY_ROTATE_DURATION_MS: u64 = 3000;
+const SECONDARY_ROTATE_DURATION_MS: u64 = 4700;
+/// LCM(3000, 4700, 2400) ms = `564_000` ms (188, 120, and 235 cycles) so all three
+/// aura phases loop seamlessly in a single animation.
+const AURA_COMBINED_CYCLE_MS: u64 = 564_000;
+const PRIMARY_CYCLES_PER_LOOP: f32 =
+    AURA_COMBINED_CYCLE_MS as f32 / PRIMARY_ROTATE_DURATION_MS as f32;
+const SECONDARY_CYCLES_PER_LOOP: f32 =
+    AURA_COMBINED_CYCLE_MS as f32 / SECONDARY_ROTATE_DURATION_MS as f32;
+const BREATHE_CYCLES_PER_LOOP: f32 =
+    AURA_COMBINED_CYCLE_MS as f32 / AURA_BREATHE_DURATION_MS as f32;
+
+struct SyncedPulseClock {
+    epoch: Instant,
+    scheduled_ticks: HashMap<(WindowId, EntityId), u64>,
+}
+
+impl gpui::Global for SyncedPulseClock {}
+
+fn next_synced_pulse_delta(window: &mut Window, cx: &mut App, period: Duration) -> f32 {
+    let now = cx.background_executor().now();
+    let epoch = if let Some(clock) = cx.try_global::<SyncedPulseClock>() {
+        clock.epoch
+    } else {
+        cx.set_global(SyncedPulseClock {
+            epoch: now,
+            scheduled_ticks: HashMap::new(),
+        });
+        now
+    };
+
+    if cx.reduce_motion() {
+        return 0.0;
+    }
+
+    let elapsed = now.saturating_duration_since(epoch);
+    let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    let period_us = u64::try_from(period.as_micros()).unwrap_or(u64::MAX).max(1);
+    let delta = (elapsed_us % period_us) as f32 / period_us as f32;
+
+    let current_tick = elapsed_us / SYNCED_TICK_STEP_US;
+    let mut next_tick = current_tick.saturating_add(1);
+    let mut wait_us = next_tick
+        .saturating_mul(SYNCED_TICK_STEP_US)
+        .saturating_sub(elapsed_us);
+    if wait_us < MIN_COALESCE_WAIT_US {
+        next_tick = next_tick.saturating_add(1);
+        wait_us = next_tick
+            .saturating_mul(SYNCED_TICK_STEP_US)
+            .saturating_sub(elapsed_us);
+    }
+
+    let view = window.current_view();
+    let key = (window.window_handle().window_id(), view);
+    let should_schedule = cx.update_global::<SyncedPulseClock, _>(|clock, _| {
+        if clock.scheduled_ticks.len() > 64 {
+            clock.scheduled_ticks.retain(|_, t| *t >= current_tick);
+        }
+        let already = clock
+            .scheduled_ticks
+            .get(&key)
+            .copied()
+            .is_some_and(|t| t >= next_tick);
+        if already {
+            false
+        } else {
+            clock.scheduled_ticks.insert(key, next_tick);
+            true
+        }
+    });
+
+    if should_schedule {
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_micros(wait_us))
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    if cx
+                        .try_global::<SyncedPulseClock>()
+                        .is_some_and(|c| c.scheduled_ticks.get(&key).copied() == Some(next_tick))
+                    {
+                        cx.update_global::<SyncedPulseClock, _>(|clock, _| {
+                            if clock.scheduled_ticks.get(&key).copied() == Some(next_tick) {
+                                clock.scheduled_ticks.remove(&key);
+                            }
+                        });
+                    }
+                    cx.notify(view);
+                });
+            })
+            .detach();
+    }
+
+    delta
+}
+
+/// Element driving an animation phase-locked to the shared `AURA_MAX_FPS` ticker
+/// so concurrent pulsing/aura indicators coalesce into a single window redraw.
+pub struct SyncedPulseElement<E> {
+    id: ElementId,
+    element: Option<E>,
+    period: Duration,
+    animator: Option<Box<dyn FnOnce(E, f32) -> E + 'static>>,
+}
+
+impl<E> std::fmt::Debug for SyncedPulseElement<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncedPulseElement")
+            .field("id", &self.id)
+            .field("period", &self.period)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E: IntoElement + 'static> Element for SyncedPulseElement<E> {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let delta = next_synced_pulse_delta(window, cx, self.period);
+        let element = self.element.take().expect("should only be called once");
+        let animator = self.animator.take().expect("should only be called once");
+        let mut inner = animator(element, delta).into_any_element();
+        (inner.request_layout(window, cx), inner)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        element: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        element.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        element: &mut Self::RequestLayoutState,
+        (): &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        element.paint(window, cx);
+    }
+}
+
+pub(crate) fn synced_pulse_element<E: IntoElement + 'static>(
+    id: impl Into<ElementId>,
+    element: E,
+    period: Duration,
+    animator: impl FnOnce(E, f32) -> E + 'static,
+) -> SyncedPulseElement<E> {
+    SyncedPulseElement {
+        id: id.into(),
+        element: Some(element),
+        period,
+        animator: Some(Box::new(animator)),
+    }
+}
 
 /// Padding outside the avatar on each side for the glowing aura ring.
 pub fn aura_padding(avatar_size: f32) -> f32 {
@@ -97,7 +285,7 @@ fn build_conic_frames(
     Arc::new(RenderImage::new(frames))
 }
 
-type AuraCacheKey = ([[u8; 3]; 4], bool);
+type AuraCacheKey = ([[u8; 3]; 4], u8, bool);
 
 fn quantize_colors(colors: &[[f32; 3]; 4]) -> [[u8; 3]; 4] {
     colors.map(|c| {
@@ -114,21 +302,29 @@ fn cached_aura_image(
     layer_opacity: f32,
     clockwise: bool,
 ) -> Arc<RenderImage> {
-    static CACHE: OnceLock<Mutex<HashMap<AuraCacheKey, Arc<RenderImage>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (quantize_colors(colors), clockwise);
-    if let Ok(guard) = cache.lock()
-        && let Some(existing) = guard.get(&key)
-    {
-        return existing.clone();
+    thread_local! {
+        static CACHE: RefCell<SmallVec<[(AuraCacheKey, Arc<RenderImage>); 4]>> =
+            const { RefCell::new(SmallVec::new_const()) };
+    }
+    let op_u8 = (layer_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let key: AuraCacheKey = (quantize_colors(colors), op_u8, clockwise);
+    if let Some(existing) = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, img)| img.clone())
+    }) {
+        return existing;
     }
     let built = build_conic_frames(colors, layer_opacity, clockwise);
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() > 16 {
+    CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if guard.len() >= 16 {
             guard.clear();
         }
-        guard.insert(key, built.clone());
-    }
+        guard.push((key, built.clone()));
+    });
     built
 }
 
@@ -141,6 +337,38 @@ fn scaled_bounds(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
         gpui::Point::new(cx - w * 0.5, cy - h * 0.5),
         gpui::size(w, h),
     )
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AuraSample {
+    primary_frame: usize,
+    secondary_frame: usize,
+    scale: f32,
+    alpha: f32,
+}
+
+#[inline]
+fn sample_aura_at(delta: f32) -> AuraSample {
+    let d = if delta.is_finite() { delta } else { 0.0 };
+    let primary_phase = (d * PRIMARY_CYCLES_PER_LOOP).rem_euclid(1.0);
+    let secondary_phase = (d * SECONDARY_CYCLES_PER_LOOP).rem_euclid(1.0);
+    let breathe_phase = (d * BREATHE_CYCLES_PER_LOOP).rem_euclid(1.0);
+
+    let primary_frame = ((primary_phase * FRAME_COUNT as f32).floor() as usize) % FRAME_COUNT;
+    let secondary_frame = ((secondary_phase * FRAME_COUNT as f32).floor() as usize) % FRAME_COUNT;
+
+    // Matches `gpui::pulsating_between(0.0, 1.0)(breathe_phase)`.
+    let s = (breathe_phase * TAU).sin();
+    let t = f32::midpoint(f32::midpoint(s * s * s, s), 1.0);
+    let scale = 0.86 + 0.19 * t;
+    let alpha = 0.56 + 0.44 * t;
+
+    AuraSample {
+        primary_frame,
+        secondary_frame,
+        scale,
+        alpha,
+    }
 }
 
 /// Renders an animated, dual-layer rotating conic aura positioned around an avatar of `avatar_size`.
@@ -160,13 +388,8 @@ pub fn render_agent_aura_with_fade(
     theme: &ChatTheme,
 ) -> AnyElement {
     let prefix = id_prefix.into();
-    let fade_id: SharedString = format!("{prefix}-fadeout").into();
     let pad = aura_padding(avatar_size);
     let aura_size = avatar_size + pad * 2.0;
-
-    let id_primary: SharedString = format!("{prefix}-cw").into();
-    let id_secondary: SharedString = format!("{prefix}-ccw").into();
-    let id_breathe: SharedString = format!("{prefix}-breathe").into();
 
     let primary_colors = theme.aura_primary_colors();
     let secondary_colors = theme.aura_secondary_colors();
@@ -178,22 +401,41 @@ pub fn render_agent_aura_with_fade(
     let primary_img = cached_aura_image(&primary_colors, primary_op, true);
     let secondary_img = cached_aura_image(&secondary_colors, secondary_op, false);
 
-    let primary_layer = div().absolute().inset_0().with_animation(
-        id_primary,
-        Animation::new(Duration::from_millis(3000)).repeat_synced(),
+    let fade_id = fading.then(|| SharedString::from(format!("{prefix}-fadeout")));
+
+    let aura = synced_pulse_element(
+        prefix,
+        div()
+            .absolute()
+            .left(px(-pad))
+            .top(px(-pad))
+            .w(px(aura_size))
+            .h(px(aura_size)),
+        Duration::from_millis(AURA_COMBINED_CYCLE_MS),
         move |el, delta| {
-            let frame = ((delta * FRAME_COUNT as f32).floor() as usize) % FRAME_COUNT;
-            let img = primary_img.clone();
-            el.child(
+            let sample = sample_aura_at(delta);
+            let p_img = primary_img.clone();
+            let s_img = secondary_img.clone();
+            el.opacity(sample.alpha).child(
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, _| {
+                        let b1 = scaled_bounds(bounds, sample.scale);
                         let _ = window.paint_image(
-                            bounds,
-                            bounds,
+                            b1,
+                            b1,
                             Corners::default(),
-                            img.clone(),
-                            frame,
+                            p_img.clone(),
+                            sample.primary_frame,
+                            false,
+                        );
+                        let b2 = scaled_bounds(bounds, sample.scale * 0.98);
+                        let _ = window.paint_image(
+                            b2,
+                            b2,
+                            Corners::default(),
+                            s_img.clone(),
+                            sample.secondary_frame,
                             false,
                         );
                     },
@@ -203,64 +445,152 @@ pub fn render_agent_aura_with_fade(
         },
     );
 
-    let secondary_layer = div().absolute().inset_0().with_animation(
-        id_secondary,
-        Animation::new(Duration::from_millis(4700)).repeat_synced(),
-        move |el, delta| {
-            let frame = ((delta * FRAME_COUNT as f32).floor() as usize) % FRAME_COUNT;
-            let img = secondary_img.clone();
-            el.child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, (), window, _| {
-                        let b = scaled_bounds(bounds, 0.98);
-                        let _ =
-                            window.paint_image(b, b, Corners::default(), img.clone(), frame, false);
-                    },
-                )
-                .size_full(),
-            )
-        },
-    );
-
-    let aura = div()
-        .absolute()
-        .left(px(-pad))
-        .top(px(-pad))
-        .w(px(aura_size))
-        .h(px(aura_size))
-        .child(primary_layer)
-        .child(secondary_layer)
-        .with_animation(
-            id_breathe,
-            Animation::new(Duration::from_millis(AURA_BREATHE_DURATION_MS))
-                .repeat_synced()
-                .with_easing(pulsating_between(0.0, 1.0)),
-            move |el, t| {
-                let scale = 0.86 + 0.19 * t;
-                let alpha = 0.56 + 0.44 * t;
-                let s = aura_size * scale;
-                let offset = (avatar_size - s) * 0.5;
-                el.left(px(offset))
-                    .top(px(offset))
-                    .w(px(s))
-                    .h(px(s))
-                    .opacity(alpha)
-            },
-        );
-
-    if fading {
+    if let Some(fade_id) = fade_id {
         div()
             .absolute()
             .inset_0()
             .child(aura)
             .with_animation(
                 fade_id,
-                Animation::new(Duration::from_millis(450)),
+                Animation::new(Duration::from_millis(450)).with_max_fps(AURA_MAX_FPS),
                 |el, t| el.opacity((1.0 - t).max(0.0)),
             )
             .into_any_element()
     } else {
         aura.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Context, Render, TestAppContext};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn sample_aura_at_bounds_and_seamless_loop() {
+        assert_eq!(AURA_COMBINED_CYCLE_MS % PRIMARY_ROTATE_DURATION_MS, 0);
+        assert_eq!(AURA_COMBINED_CYCLE_MS % SECONDARY_ROTATE_DURATION_MS, 0);
+        assert_eq!(AURA_COMBINED_CYCLE_MS % AURA_BREATHE_DURATION_MS, 0);
+        assert_eq!(PRIMARY_CYCLES_PER_LOOP.fract(), 0.0);
+        assert_eq!(SECONDARY_CYCLES_PER_LOOP.fract(), 0.0);
+        assert_eq!(BREATHE_CYCLES_PER_LOOP.fract(), 0.0);
+
+        let start = sample_aura_at(0.0);
+        let wrap = sample_aura_at(1.0);
+        assert_eq!(start.primary_frame, 0);
+        assert_eq!(start.secondary_frame, 0);
+        assert_eq!(wrap.primary_frame, start.primary_frame);
+        assert_eq!(wrap.secondary_frame, start.secondary_frame);
+        assert!((start.scale - wrap.scale).abs() < 1e-4);
+        assert!((start.alpha - wrap.alpha).abs() < 1e-4);
+
+        for i in 0..=1000 {
+            let d = i as f32 / 1000.0;
+            let s = sample_aura_at(d);
+            assert!(s.primary_frame < FRAME_COUNT);
+            assert!(s.secondary_frame < FRAME_COUNT);
+            assert!((0.86..=1.05).contains(&s.scale));
+            assert!((0.56..=1.0).contains(&s.alpha));
+        }
+
+        let nan_sample = sample_aura_at(f32::NAN);
+        assert_eq!(nan_sample.primary_frame, 0);
+        assert_eq!(nan_sample.secondary_frame, 0);
+        assert!(nan_sample.scale.is_finite());
+        assert!(nan_sample.alpha.is_finite());
+    }
+
+    #[test]
+    fn cached_aura_image_distinguishes_opacity_and_direction() {
+        let colors = [[0.2, 0.4, 0.8]; 4];
+        let a = cached_aura_image(&colors, 0.86, true);
+        let b = cached_aura_image(&colors, 0.86, true);
+        let c = cached_aura_image(&colors, 0.50, true);
+        let d = cached_aura_image(&colors, 0.86, false);
+
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert!(!Arc::ptr_eq(&a, &d));
+    }
+
+    #[gpui::test]
+    fn staggered_synced_pulse_elements_share_single_12fps_tick(cx: &mut TestAppContext) {
+        struct TwoPulsesView {
+            mount_second: bool,
+            renders: Rc<Cell<usize>>,
+        }
+        impl Render for TwoPulsesView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .child(synced_pulse_element(
+                        "pulse-a",
+                        div().w(px(10.)).h(px(10.)),
+                        Duration::from_millis(AURA_BREATHE_DURATION_MS),
+                        |el, t| el.opacity(0.4 + 0.6 * t),
+                    ))
+                    .when(self.mount_second, |d| {
+                        d.child(synced_pulse_element(
+                            "pulse-b",
+                            div().w(px(10.)).h(px(10.)),
+                            Duration::from_millis(AURA_BREATHE_DURATION_MS),
+                            |el, t| el.opacity(0.4 + 0.6 * t),
+                        ))
+                    })
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| TwoPulsesView {
+            mount_second: false,
+            renders: Rc::clone(&renders),
+        });
+        assert!(renders.get() >= 1);
+
+        let notifies = Rc::new(Cell::new(0usize));
+        let notifies_ref = Rc::clone(&notifies);
+        let _obs = cx.update(|_, cx| {
+            cx.observe(&view, move |_, _| {
+                notifies_ref.set(notifies_ref.get() + 1);
+            })
+        });
+
+        // Stagger mounting the second pulse 35 ms into the tick interval.
+        cx.executor().advance_clock(Duration::from_millis(35));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            v.mount_second = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let baseline_notifies = notifies.get();
+        let mut last_notifies = baseline_notifies;
+
+        // Advance 1 full second in 1 ms steps, redrawing only when notified;
+        // both pulses must coalesce to ~12 ticks, never 24.
+        for _ in 0..1000 {
+            cx.executor().advance_clock(Duration::from_millis(1));
+            cx.run_until_parked();
+            let cur = notifies.get();
+            if cur != last_notifies {
+                last_notifies = cur;
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                });
+            }
+        }
+        let delta_notifies = notifies.get() - baseline_notifies;
+        assert!(
+            (11..=13).contains(&delta_notifies),
+            "expected ~12 coalesced ticks in 1s, got {delta_notifies}"
+        );
     }
 }

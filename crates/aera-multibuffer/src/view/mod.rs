@@ -13,10 +13,10 @@ use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, TextAlign, TextRun, Window, actions, canvas, div, fill,
-    point, prelude::*, px, size,
+    StatefulInteractiveElement, Styled, Subscription, TextAlign, TextRun, Window, actions, canvas,
+    div, fill, point, prelude::*, px, size,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -287,8 +287,9 @@ pub struct MultiBufferView {
     pub goal_char_col: Option<usize>,
     pub cursor_visible: bool,
     last_cursor_activity: Instant,
-    #[expect(dead_code, reason = "kept alive to drive cursor blink timer")]
-    blink_task: gpui::Task<()>,
+    blink_task: Option<gpui::Task<()>>,
+    blink_focus_subscriptions: Vec<Subscription>,
+    blink_painted_visible: Rc<Cell<bool>>,
 
     pub search: SearchState,
 
@@ -332,31 +333,6 @@ impl MultiBufferView {
         theme: Arc<MultiBufferTheme>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let blink_task = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(530))
-                    .await;
-                let alive = this
-                    .update(cx, |view, cx| {
-                        if view.selection.is_none() && !view.search.open {
-                            return;
-                        }
-                        if view.last_cursor_activity.elapsed() >= Duration::from_millis(500) {
-                            view.cursor_visible = !view.cursor_visible;
-                            cx.notify();
-                        } else if !view.cursor_visible {
-                            view.cursor_visible = true;
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        });
-
         Self {
             focus_handle: cx.focus_handle(),
             search_focus_handle: cx.focus_handle(),
@@ -386,7 +362,9 @@ impl MultiBufferView {
             goal_char_col: None,
             cursor_visible: true,
             last_cursor_activity: Instant::now(),
-            blink_task,
+            blink_task: None,
+            blink_focus_subscriptions: Vec::new(),
+            blink_painted_visible: Rc::new(Cell::new(false)),
             search: SearchState::default(),
             is_editable: false,
             inline_quote_enabled: false,
@@ -394,6 +372,136 @@ impl MultiBufferView {
             pending_inline_focus: None,
             file_icon_painter: None,
         }
+    }
+
+    pub(crate) fn has_blink_task(&self) -> bool {
+        self.blink_task.is_some()
+    }
+
+    pub(crate) fn set_blink_visible(&self, visible: bool) {
+        self.blink_painted_visible.set(visible);
+    }
+
+    pub(crate) fn pause_blink_if_active(&mut self) {
+        if self.blink_task.take().is_some() {
+            self.cursor_visible = true;
+        }
+        self.blink_painted_visible.set(false);
+    }
+
+    fn should_blink_for_focus(
+        &self,
+        window_active: bool,
+        main_focused: bool,
+        search_focused: bool,
+    ) -> bool {
+        window_active
+            && ((main_focused && self.selection.is_some())
+                || (search_focused && self.search.open && self.search.show_bar))
+    }
+
+    fn ensure_blink_focus_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.blink_focus_subscriptions.is_empty() {
+            return;
+        }
+        let main_focus = self.focus_handle.clone();
+        let search_focus = self.search_focus_handle.clone();
+        self.blink_focus_subscriptions.extend([
+            cx.on_focus(&main_focus, window, |this, window, cx| {
+                this.handle_blink_focus_change(window, cx);
+            }),
+            cx.on_focus_out(&main_focus, window, |this, _, window, cx| {
+                this.handle_blink_focus_change(window, cx);
+            }),
+            cx.on_focus(&search_focus, window, |this, window, cx| {
+                this.handle_blink_focus_change(window, cx);
+            }),
+            cx.on_focus_out(&search_focus, window, |this, _, window, cx| {
+                this.handle_blink_focus_change(window, cx);
+            }),
+            cx.on_focus_lost(window, |this, window, cx| {
+                this.handle_blink_focus_change(window, cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.handle_blink_focus_change(window, cx);
+            }),
+        ]);
+    }
+
+    fn handle_blink_focus_change(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let had_task = self.blink_task.is_some();
+        self.sync_blink_task(window, cx);
+        if had_task || self.blink_task.is_some() {
+            cx.notify();
+        }
+    }
+
+    fn sync_blink_task(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let window_active = window.is_window_active();
+        let main_focused = self.focus_handle.is_focused(window);
+        let search_focused = self.search_focus_handle.is_focused(window);
+        if !self.should_blink_for_focus(window_active, main_focused, search_focused) {
+            if self.blink_task.take().is_some() {
+                self.cursor_visible = true;
+            }
+            self.blink_painted_visible.set(false);
+            return;
+        }
+        if self.blink_task.is_some() {
+            return;
+        }
+        self.blink_painted_visible.set(false);
+        self.cursor_visible = true;
+        let main_focus = self.focus_handle.clone();
+        let search_focus = self.search_focus_handle.clone();
+        let painted_visible = Rc::clone(&self.blink_painted_visible);
+        self.blink_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let (window_active, main_focused, search_focused) = cx
+                    .update(|cx| {
+                        cx.windows().iter().find_map(|w| {
+                            w.update(cx, |_, window, _| {
+                                if !window.is_window_active() {
+                                    return None;
+                                }
+                                let main = main_focus.is_focused(window);
+                                let search = search_focus.is_focused(window);
+                                (main || search).then_some((true, main, search))
+                            })
+                            .ok()
+                            .flatten()
+                        })
+                    })
+                    .unwrap_or((false, false, false));
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if !view.should_blink_for_focus(window_active, main_focused, search_focused)
+                            || !painted_visible.replace(false)
+                        {
+                            view.cursor_visible = true;
+                            view.blink_task = None;
+                            return false;
+                        }
+                        if view.last_cursor_activity.elapsed() >= Duration::from_millis(500) {
+                            view.cursor_visible = !view.cursor_visible;
+                            cx.notify();
+                        } else if !view.cursor_visible {
+                            view.cursor_visible = true;
+                            cx.notify();
+                        } else {
+                            painted_visible.set(true);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
     }
 
     pub fn with_file_icon_painter(mut self, painter: Option<PaintFileIconFn>) -> Self {
@@ -1177,6 +1285,8 @@ impl Render for MultiBufferView {
         if let Some(focus) = self.pending_inline_focus.take() {
             window.focus(&focus, cx);
         }
+        self.ensure_blink_focus_subscriptions(window, cx);
+        self.sync_blink_task(window, cx);
         div()
             .relative()
             .size_full()

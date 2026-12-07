@@ -1,6 +1,6 @@
-use gpui::{Animation, AnimationExt as _, pulsating_between};
+use gpui::pulsating_between;
 
-use crate::aura::AURA_BREATHE_DURATION_MS;
+use crate::aura::{AURA_BREATHE_DURATION_MS, synced_pulse_element};
 
 use super::*;
 
@@ -25,7 +25,9 @@ impl ChatView {
         if main_parts.is_empty() && !has_inline_sendable {
             return;
         }
-        if self.acp.is_acp && self.acp.cmd_tx.is_none() && !self.acp.is_auth_required() {
+        let needs_reconnect =
+            self.acp.is_acp && self.acp.cmd_tx.is_none() && !self.acp.is_auth_required();
+        if needs_reconnect && self.acp.launch_config.is_none() {
             self.show_toast("Agent disconnected", cx);
             return;
         }
@@ -65,7 +67,8 @@ impl ChatView {
             });
         }
 
-        if self.acp.is_connecting
+        if needs_reconnect
+            || self.acp.is_connecting
             || self.acp.is_auth_required()
             || self.model.is_streaming
             || self.turn_diff.finalizing
@@ -73,6 +76,9 @@ impl ChatView {
             || self.queue.pending_permission.is_some()
         {
             self.enqueue_parts(combined_parts, cx);
+            if needs_reconnect {
+                self.retry_connection(cx);
+            }
             return;
         }
 
@@ -150,6 +156,7 @@ impl ChatView {
             return false;
         }
 
+        self.acp.cancel_cleanup_task = None;
         let (seq, ops) = self.model.begin_user_parts_and_agent_turn(&parts);
         let user_turn_id = self.model.last_user_turn_id();
         self.apply_ops(ops);
@@ -218,12 +225,12 @@ impl ChatView {
                             view.turn_diff.active_snapshot = Some((turn_id, dir, snap));
                         }
                         if tx.try_send(AcpCommand::SendPrompt(blocks)).is_err() {
-                            view.show_toast("Failed to send message", cx);
+                            view.handle_failed_prompt_send(Some(turn_id), cx);
                         }
                     });
                 }));
             } else if tx.try_send(AcpCommand::SendPrompt(blocks)).is_err() {
-                self.show_toast("Failed to send message", cx);
+                self.handle_failed_prompt_send(Some(turn_id), cx);
             }
         } else {
             let text_summary: String = parts
@@ -287,6 +294,31 @@ impl ChatView {
             }
         }
         true
+    }
+
+    fn handle_failed_prompt_send(&mut self, prev_turn: Option<i32>, cx: &mut Context<Self>) {
+        self.acp.active_prompt_task = None;
+        let closed = self
+            .acp
+            .cmd_tx
+            .as_ref()
+            .is_some_and(async_channel::Sender::is_closed);
+        if closed {
+            self.acp.cmd_tx = None;
+            self.acp.is_connecting = false;
+        }
+        let ops = self
+            .model
+            .push_system_error("Agent disconnected before prompt could be sent.");
+        self.apply_ops(ops);
+        if closed {
+            self.model.status_text = "Disconnected".to_string();
+        }
+        self.start_aura_fade_if_needed(prev_turn, cx);
+        self.finalize_turn_diff(prev_turn, false, cx);
+        self.sync_input_placeholder(cx);
+        self.show_toast("Failed to send message", cx);
+        cx.notify();
     }
 
     pub fn dispatch_next_queued_if_ready(&mut self, cx: &mut Context<Self>) -> bool {
@@ -712,248 +744,190 @@ impl ChatView {
             px(40.)
         };
 
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .children(
-                self.queue
-                    .queued_prompts
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, item)| {
-                        let item_id = item.id;
-                        let is_next = ix == 0 && !is_paused;
-                        let input_entity = item.input.clone();
-                        let status_label: SharedString = if is_paused {
-                            if ix == 0 {
-                                "Paused".into()
-                            } else {
-                                format!("#{}", ix + 1).into()
-                            }
-                        } else if is_next {
-                            if count == 1 {
-                                "Queued".into()
-                            } else {
-                                "Next".into()
-                            }
+        div().w_full().flex().flex_col().gap(px(10.)).children(
+            self.queue
+                .queued_prompts
+                .iter()
+                .enumerate()
+                .map(|(ix, item)| {
+                    let item_id = item.id;
+                    let is_next = ix == 0 && !is_paused;
+                    let input_entity = item.input.clone();
+                    let status_label: SharedString = if is_paused {
+                        if ix == 0 {
+                            "Paused".into()
                         } else {
                             format!("#{}", ix + 1).into()
-                        };
-                        let status_dot_color = if is_next { t.accent } else { t.dim };
-                        let status_text_color = if is_next { t.accent } else { t.dim };
+                        }
+                    } else if is_next {
+                        if count == 1 {
+                            "Queued".into()
+                        } else {
+                            "Next".into()
+                        }
+                    } else {
+                        format!("#{}", ix + 1).into()
+                    };
+                    let status_dot_color = if is_next { t.accent } else { t.dim };
+                    let status_text_color = if is_next { t.accent } else { t.dim };
 
-                        div()
-                            .id(("queued-item", item_id))
-                            .relative()
-                            .w_full()
-                            .min_h(px(av))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .child(self.render_avatar(&AuthorRole::User, cx)),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .pl(px(composer_pl))
-                                    .pr(px(6.))
-                                    .pt(px(composer_pt))
-                                    .flex()
-                                    .flex_col()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .when_some(text_max_width, |d, w| d.max_w(px(w + 12.0)))
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .id(("queued-input-wrap", item_id))
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .capture_action(cx.listener(
-                                                        |this, _: &ClearSelection, window, cx| {
+                    div()
+                        .id(("queued-item", item_id))
+                        .relative()
+                        .w_full()
+                        .min_h(px(av))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .child(self.render_avatar(&AuthorRole::User, cx)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pl(px(composer_pl))
+                                .pr(px(6.))
+                                .pt(px(composer_pt))
+                                .flex()
+                                .flex_col()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .when_some(text_max_width, |d, w| d.max_w(px(w + 12.0)))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .id(("queued-input-wrap", item_id))
+                                                .w_full()
+                                                .min_w_0()
+                                                .capture_action(cx.listener(
+                                                    |this, _: &ClearSelection, window, cx| {
+                                                        let focus =
+                                                            this.input_state.focus_handle(cx);
+                                                        window.focus(&focus, cx);
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .capture_key_down(cx.listener(
+                                                    |this, ev: &gpui::KeyDownEvent, window, cx| {
+                                                        if ev.keystroke.key == "escape" {
                                                             let focus =
                                                                 this.input_state.focus_handle(cx);
                                                             window.focus(&focus, cx);
                                                             cx.stop_propagation();
                                                             cx.notify();
-                                                        },
-                                                    ))
-                                                    .capture_key_down(cx.listener(
-                                                        |this,
-                                                         ev: &gpui::KeyDownEvent,
-                                                         window,
-                                                         cx| {
-                                                            if ev.keystroke.key == "escape" {
-                                                                let focus = this
-                                                                    .input_state
-                                                                    .focus_handle(cx);
-                                                                window.focus(&focus, cx);
-                                                                cx.stop_propagation();
-                                                                cx.notify();
+                                                        }
+                                                    },
+                                                ))
+                                                .child(input_entity.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .px(px(6.))
+                                                .pt(px(1.))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .min_w(status_col_w)
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.))
+                                                        .child({
+                                                            let dot = div()
+                                                                .w(px(5.))
+                                                                .h(px(5.))
+                                                                .rounded_full()
+                                                                .bg(status_dot_color);
+                                                            if is_next {
+                                                                synced_pulse_element(
+                                                                    ("queued-dot-pulse", item_id),
+                                                                    dot,
+                                                                    Duration::from_millis(
+                                                                        AURA_BREATHE_DURATION_MS,
+                                                                    ),
+                                                                    |el, delta| {
+                                                                        let p = pulsating_between(
+                                                                            0.0, 1.0,
+                                                                        )(
+                                                                            delta
+                                                                        );
+                                                                        el.opacity(0.45 + 0.55 * p)
+                                                                    },
+                                                                )
+                                                                .into_any_element()
+                                                            } else {
+                                                                dot.into_any_element()
                                                             }
-                                                        },
-                                                    ))
-                                                    .child(input_entity.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .px(px(6.))
-                                                    .pt(px(1.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.))
-                                                    .child(
-                                                        div()
-                                                            .min_w(status_col_w)
-                                                            .flex_shrink_0()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(5.))
-                                                            .child({
-                                                                let dot = div()
-                                                                    .w(px(5.))
-                                                                    .h(px(5.))
-                                                                    .rounded_full()
-                                                                    .bg(status_dot_color);
-                                                                if is_next {
-                                                                    dot.with_animation(
-                                                                        ("queued-dot-pulse", item_id),
-                                                                        Animation::new(
-                                                                            Duration::from_millis(
-                                                                                AURA_BREATHE_DURATION_MS,
-                                                                            ),
-                                                                        )
-                                                                        .repeat_synced()
-                                                                        .with_easing(
-                                                                            pulsating_between(
-                                                                                0.0, 1.0,
-                                                                            ),
-                                                                        ),
-                                                                        |el, p| {
-                                                                            el.opacity(
-                                                                                0.45 + 0.55 * p,
-                                                                            )
-                                                                        },
-                                                                    )
-                                                                    .into_any_element()
-                                                                } else {
-                                                                    dot.into_any_element()
-                                                                }
-                                                            })
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.))
-                                                                    .text_color(status_text_color)
-                                                                    .child(status_label),
-                                                            ),
-                                                    )
-                                                    .when(ix > 0, |d| {
-                                                        d.child(
+                                                        })
+                                                        .child(
                                                             div()
-                                                                .id(("queued-up", item_id))
-                                                                .px(px(5.))
-                                                                .py(px(1.))
-                                                                .rounded(px(4.))
-                                                                .text_size(px(11.5))
-                                                                .text_color(t.muted)
-                                                                .cursor_pointer()
-                                                                .hover(move |s| {
-                                                                    s.bg(hover_bg).text_color(fg)
-                                                                })
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            cx.stop_propagation();
-                                                                            this.move_queued_prompt_up(
-                                                                                item_id,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ),
-                                                                )
-                                                                .child("↑"),
-                                                        )
-                                                    })
-                                                    .when(can_dispatch_now, |d| {
-                                                        let input_for_send = input_entity.clone();
-                                                        d.child(
-                                                            div()
-                                                                .id(("queued-send", item_id))
-                                                                .px(px(6.))
-                                                                .py(px(1.))
-                                                                .rounded(px(4.))
-                                                                .bg(t.surface)
-                                                                .border_1()
-                                                                .border_color(t.border)
                                                                 .text_size(px(11.))
-                                                                .text_color(t.muted)
-                                                                .cursor_pointer()
-                                                                .hover(move |s| {
-                                                                    s.bg(hover_bg).text_color(fg)
-                                                                })
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    cx.listener(
-                                                                        move |this,
-                                                                              _,
-                                                                              window,
-                                                                              cx| {
-                                                                            cx.stop_propagation();
-                                                                            if input_for_send
-                                                                                .focus_handle(cx)
-                                                                                .is_focused(window)
-                                                                            {
-                                                                                let focus = this
-                                                                                    .input_state
-                                                                                    .focus_handle(
-                                                                                        cx,
-                                                                                    );
-                                                                                window.focus(
-                                                                                    &focus, cx,
-                                                                                );
-                                                                            }
-                                                                            this.send_queued_prompt_now(
-                                                                                item_id, cx,
-                                                                            );
-                                                                        },
-                                                                    ),
-                                                                )
-                                                                .child("Send"),
-                                                        )
-                                                    })
-                                                    .child({
-                                                        let input_for_rm = input_entity.clone();
+                                                                .text_color(status_text_color)
+                                                                .child(status_label),
+                                                        ),
+                                                )
+                                                .when(ix > 0, |d| {
+                                                    d.child(
                                                         div()
-                                                            .id(("queued-remove", item_id))
+                                                            .id(("queued-up", item_id))
                                                             .px(px(5.))
                                                             .py(px(1.))
                                                             .rounded(px(4.))
-                                                            .text_size(px(12.))
-                                                            .text_color(t.dim)
+                                                            .text_size(px(11.5))
+                                                            .text_color(t.muted)
                                                             .cursor_pointer()
                                                             .hover(move |s| {
-                                                                s.bg(danger_bg)
-                                                                    .text_color(danger_fg)
+                                                                s.bg(hover_bg).text_color(fg)
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.move_queued_prompt_up(
+                                                                            item_id, cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child("↑"),
+                                                    )
+                                                })
+                                                .when(can_dispatch_now, |d| {
+                                                    let input_for_send = input_entity.clone();
+                                                    d.child(
+                                                        div()
+                                                            .id(("queued-send", item_id))
+                                                            .px(px(6.))
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(t.surface)
+                                                            .border_1()
+                                                            .border_color(t.border)
+                                                            .text_size(px(11.))
+                                                            .text_color(t.muted)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.bg(hover_bg).text_color(fg)
                                                             })
                                                             .on_mouse_down(
                                                                 MouseButton::Left,
                                                                 cx.listener(
                                                                     move |this, _, window, cx| {
                                                                         cx.stop_propagation();
-                                                                        if input_for_rm
+                                                                        if input_for_send
                                                                             .focus_handle(cx)
                                                                             .is_focused(window)
                                                                         {
@@ -963,19 +937,55 @@ impl ChatView {
                                                                             window
                                                                                 .focus(&focus, cx);
                                                                         }
-                                                                        this.remove_queued_prompt(
-                                                                            item_id, cx,
-                                                                        );
+                                                                        this.send_queued_prompt_now(
+                                                                                item_id, cx,
+                                                                            );
                                                                     },
                                                                 ),
                                                             )
-                                                            .child("×")
-                                                    }),
-                                            ),
-                                    ),
-                            )
-                    }),
-            )
+                                                            .child("Send"),
+                                                    )
+                                                })
+                                                .child({
+                                                    let input_for_rm = input_entity.clone();
+                                                    div()
+                                                        .id(("queued-remove", item_id))
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .text_size(px(12.))
+                                                        .text_color(t.dim)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| {
+                                                            s.bg(danger_bg).text_color(danger_fg)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if input_for_rm
+                                                                        .focus_handle(cx)
+                                                                        .is_focused(window)
+                                                                    {
+                                                                        let focus = this
+                                                                            .input_state
+                                                                            .focus_handle(cx);
+                                                                        window.focus(&focus, cx);
+                                                                    }
+                                                                    this.remove_queued_prompt(
+                                                                        item_id, cx,
+                                                                    );
+                                                                },
+                                                            ),
+                                                        )
+                                                        .child("×")
+                                                }),
+                                        ),
+                                ),
+                        )
+                }),
+        )
     }
 }
 

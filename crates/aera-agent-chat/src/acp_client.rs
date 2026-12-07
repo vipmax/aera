@@ -369,29 +369,41 @@ async fn establish_session(
     native_system_prompt: Option<SystemPrompt>,
     fallback_prompt: Option<String>,
 ) -> Result<(SessionId, Vec<SessionConfigOption>, Option<String>), EstablishSessionError> {
-    if let Some(ref resume_id) = config.resume_session_id
-        && supports_load
-    {
+    if let Some(ref resume_id) = config.resume_session_id {
+        if !supports_load {
+            return Err(EstablishSessionError::Fatal(
+                agent_client_protocol::Error::new(
+                    ErrorCode::METHOD_NOT_FOUND,
+                    format!("Agent does not support resuming session {resume_id}"),
+                ),
+            ));
+        }
         let mut req =
             LoadSessionRequest::new(SessionId::new(resume_id.clone()), config.cwd.clone());
-        if let Some(sys) = native_system_prompt.clone() {
+        if let Some(sys) = native_system_prompt {
             req = req.system_prompt(sys);
         }
-        match connection.send_request(req).block_task().await {
-            Ok(resp) => {
-                return Ok((
-                    SessionId::new(resume_id.clone()),
-                    resp.config_options
-                        .as_deref()
-                        .map_or_default(convert_acp_config_options),
-                    None,
-                ));
-            }
+        return match connection.send_request(req).block_task().await {
+            Ok(resp) => Ok((
+                SessionId::new(resume_id.clone()),
+                resp.config_options
+                    .as_deref()
+                    .map_or_default(convert_acp_config_options),
+                None,
+            )),
             Err(err) if is_auth_required_error(&err) => {
-                return Err(EstablishSessionError::AuthRequired(format_acp_error(&err)));
+                Err(EstablishSessionError::AuthRequired(format_acp_error(&err)))
             }
-            Err(_) => {}
-        }
+            Err(err) => Err(EstablishSessionError::Fatal(
+                agent_client_protocol::Error::new(
+                    err.code,
+                    format!(
+                        "Failed to resume session {resume_id}: {}",
+                        format_acp_error(&err)
+                    ),
+                ),
+            )),
+        };
     }
 
     let mut new_req = NewSessionRequest::new(config.cwd.clone());
@@ -1309,5 +1321,144 @@ mod tests {
             assert!(res.is_ok(), "unexpected error: {res:?}");
             agent_task.abort();
         });
+    }
+
+    #[test]
+    fn drive_acp_connection_fails_on_resume_error_without_creating_new_session() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        for supports_load in [true, false] {
+            rt.block_on(async {
+                let (client_to_agent, agent_from_client) = tokio::io::duplex(64 * 1024);
+                let (agent_to_client, client_from_agent) = tokio::io::duplex(64 * 1024);
+
+                let (c_read, _c_write) = tokio::io::split(client_from_agent);
+                let (_a_read_unused, c_tx) = tokio::io::split(client_to_agent);
+                let (a_read, _a_write_unused) = tokio::io::split(agent_from_client);
+                let (_a_read2, a_write) = tokio::io::split(agent_to_client);
+
+                let new_called = Arc::new(AtomicBool::new(false));
+                let load_called = Arc::new(AtomicBool::new(false));
+                let new_called_ref = Arc::clone(&new_called);
+                let load_called_ref = Arc::clone(&load_called);
+
+                let agent_task = tokio::spawn(async move {
+                    let mut reader = BufReader::new(a_read).lines();
+                    let mut writer = a_write;
+                    while let Ok(Some(line)) = reader.next_line().await {
+                        let req: serde_json::Value =
+                            serde_json::from_str(&line).expect("valid json");
+                        let id = req.get("id").cloned();
+                        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                        let reply = match method {
+                            "initialize" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": InitializeResponse::new(ProtocolVersion::V1)
+                                    .agent_info(Implementation::new("test-agent", "1.0.0"))
+                                    .agent_capabilities(AgentCapabilities::new().load_session(supports_load))
+                            }),
+                            "session/load" => {
+                                load_called_ref.store(true, Ordering::Relaxed);
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32001,
+                                        "message": "Session not found"
+                                    }
+                                })
+                            }
+                            "session/new" => {
+                                new_called_ref.store(true, Ordering::Relaxed);
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": NewSessionResponse::new(SessionId::new("fresh-unexpected"))
+                                })
+                            }
+                            _ => continue,
+                        };
+                        let mut raw = serde_json::to_string(&reply).expect("serialize reply");
+                        raw.push('\n');
+                        writer.write_all(raw.as_bytes()).await.expect("write reply");
+                        writer.flush().await.expect("flush");
+                    }
+                });
+
+                let (in_tx, in_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+                let (out_tx, mut out_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+
+                tokio::spawn(async move {
+                    let mut reader = c_read;
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+                        if n == 0 || in_tx.unbounded_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    let mut writer = c_tx;
+                    while let Some(chunk) = futures::StreamExt::next(&mut out_rx).await {
+                        if writer.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                        let _ = writer.flush().await;
+                    }
+                });
+
+                let stream = ChannelStream {
+                    rx: in_rx,
+                    tx: out_tx,
+                    buf: Vec::new(),
+                    pos: 0,
+                };
+                let (r, w) = stream.split();
+                let transport = ByteStreams::new(w, r);
+
+                let (_cmd_tx, cmd_rx) = async_channel::unbounded();
+                let (event_tx, event_rx) = async_channel::unbounded();
+                let auth_active = Arc::new(AtomicBool::new(false));
+                let config = AcpLaunchConfig {
+                    command: "test".to_string(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    cwd: PathBuf::from("/tmp"),
+                    resume_session_id: Some("missing-sess".to_string()),
+                    system_prompt: None,
+                };
+
+                let conn_task = tokio::spawn(async move {
+                    Client
+                        .v1()
+                        .name("aera-test")
+                        .connect_with(transport, |connection| async move {
+                            drive_acp_connection(connection, config, cmd_rx, event_tx, auth_active)
+                                .await
+                        })
+                        .await
+                });
+
+                let res = conn_task.await.expect("join conn task");
+                let err = res.expect_err("resume failure must error instead of creating new session");
+                if supports_load {
+                    assert!(load_called.load(Ordering::Relaxed));
+                    assert!(err.message.contains("Failed to resume session missing-sess"));
+                } else {
+                    assert!(!load_called.load(Ordering::Relaxed));
+                    assert!(err.message.contains("does not support resuming session missing-sess"));
+                }
+                assert!(
+                    !new_called.load(Ordering::Relaxed),
+                    "must never fall back to session/new when resume_session_id is set"
+                );
+                assert!(event_rx.try_recv().is_err());
+                agent_task.abort();
+            });
+        }
     }
 }

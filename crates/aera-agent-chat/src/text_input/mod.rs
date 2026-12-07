@@ -13,7 +13,7 @@ pub use aera_ui::text_input::{
     SelectRight, SelectToNextWord, SelectToPrevWord, Submit, SubmitPrompt, Undo, Up,
 };
 use aera_ui::text_input::{
-    TextEditCore, TextSelectionMode,
+    CaretBlinkState, TextEditCore, TextSelectionMode,
     element::{
         TextSegmentLayout, TextSegmentLayoutCache, cursor_screen_pos_in_segments,
         index_for_segment_mouse_position,
@@ -25,8 +25,8 @@ use gpui::{
     EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat,
     InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Task, UTF16Selection, Window, actions,
-    anchored, deferred, div, point, prelude::FluentBuilder as _, px, rgb, size,
+    SharedString, StatefulInteractiveElement, Styled, UTF16Selection, Window, actions, anchored,
+    deferred, div, point, prelude::FluentBuilder as _, px, rgb, size,
 };
 use smallvec::SmallVec;
 
@@ -74,7 +74,7 @@ pub struct PromptInput {
     pub(super) segment_layouts: Vec<TextSegmentLayout>,
     segment_caches: Vec<TextSegmentLayoutCache>,
     zoom_pill: ZoomPillTimer,
-    blink_task: Option<Task<()>>,
+    pub(super) blink: CaretBlinkState,
     next_image_id: u64,
     layout_revision: u64,
     zoom_revision: u64,
@@ -116,7 +116,7 @@ impl PromptInput {
             segment_layouts: Vec::new(),
             segment_caches: Vec::new(),
             zoom_pill: ZoomPillTimer::default(),
-            blink_task: None,
+            blink: CaretBlinkState::default(),
             next_image_id: 1,
             layout_revision: 0,
             zoom_revision: 0,
@@ -496,8 +496,21 @@ impl PromptInput {
         cx.notify();
     }
 
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_blink_task(&self) -> bool {
+        self.blink.is_active()
+    }
+
+    pub(crate) fn pause_blink_if_active(&mut self) {
+        if self.blink.pause() {
+            self.core.cursor_visible = true;
+        }
+    }
+
     /// Allocation-free check matching `!self.parts().is_empty()`.
     #[inline]
+    #[must_use]
     pub fn has_sendable_content(&self) -> bool {
         let content = self.core.content.as_ref();
         if content.is_empty() {
@@ -1466,12 +1479,12 @@ impl EntityInputHandler for PromptInput {
 impl Render for PromptInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_caret_blink(
-            &mut self.blink_task,
+            &mut self.blink,
             &self.focus_handle,
             &mut self.core,
             window,
             cx,
-            |this| (&mut this.core, &mut this.blink_task),
+            |this| (&mut this.core, &mut this.blink),
         );
         if self.context_menu.is_some() && !self.focus_handle.is_focused(window) {
             self.context_menu = None;
@@ -1687,7 +1700,7 @@ impl Render for PromptInput {
                                     .id(("prompt-img-open", img_id))
                                     .absolute()
                                     .inset_0()
-                                    .cursor(CursorStyle::PointingHand)
+                                    .cursor(CursorStyle::Arrow)
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -1733,7 +1746,8 @@ impl Render for PromptInput {
                             .child(
                                 div()
                                     .id(("prompt-img-rm", img_id))
-                                    .occlude()
+                                    .block_mouse_except_scroll()
+                                    .debug_selector(|| "prompt-img-rm".to_string())
                                     .absolute()
                                     .top(px(4.))
                                     .right(px(4.))

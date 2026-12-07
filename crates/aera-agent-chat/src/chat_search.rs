@@ -416,6 +416,7 @@ mod tests {
             badge_labels: Rc::new(RefCell::new(Vec::new())),
             edited_files: RefCell::new(BoundedBlockCache::new()),
             pressed_tool_row: Rc::new(Cell::new(None)),
+            row_cache: crate::chat_view::ChatRowCache::default(),
             empty_highlights: Rc::from([]),
             empty_links: Rc::from([]),
         };

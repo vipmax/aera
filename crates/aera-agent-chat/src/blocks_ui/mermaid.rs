@@ -168,7 +168,14 @@ pub(crate) fn mermaid_theme_from_chat(theme: &ChatTheme) -> MermaidTheme {
 }
 
 pub(crate) fn is_mermaid_code_block(code_blk: &CodeBlock) -> Option<u32> {
-    let scale_pct = parse_mermaid_info(&code_blk.lang)?;
+    let trimmed = code_blk.lang.trim_start();
+    if !trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mermaid"))
+    {
+        return None;
+    }
+    let scale_pct = parse_mermaid_info(trimmed)?;
     is_supported_diagram_type(&code_blk.code).then_some(scale_pct)
 }
 
@@ -876,7 +883,7 @@ impl ChatView {
         let quote_ranges: Vec<Range<usize>> =
             drafts.iter().map(|d| d.selected_range.clone()).collect();
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));
-        let styled = StyledText::new(raw.clone()).with_highlights(base_hl.iter().cloned());
+        let styled = StyledText::new(raw.clone());
         let selectable = SelectableText::new(
             styled,
             item.id,
@@ -886,6 +893,7 @@ impl ChatView {
             sel_range,
             self.selection_state.rendered_texts.clone(),
         )
+        .with_highlights(base_hl)
         .with_quote_ranges(quote_ranges)
         .with_search_results(self.active_search_results());
 

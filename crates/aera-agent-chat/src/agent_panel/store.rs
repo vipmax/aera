@@ -140,6 +140,18 @@ impl AgentSession {
         chat.acp.is_connecting.then_some(chat.acp.connecting_tick)
     }
 
+    fn has_mismatched_acp_session_id(&self, view: &ChatView) -> bool {
+        let Some(persistent_id) = self.persistent_id.as_deref() else {
+            return false;
+        };
+        let chat_sid = view.model.session_id.0.as_ref();
+        self.agent.is_some()
+            && !view.acp.is_connecting
+            && !view.acp.is_auth_required()
+            && !chat_sid.is_empty()
+            && chat_sid != persistent_id
+    }
+
     pub(super) fn display_short_id(&self, cx: &App) -> SharedString {
         let chat = self.chat.read(cx);
         if self.agent.is_some() && !chat.acp.is_connecting {
@@ -599,44 +611,55 @@ impl AgentSessionStore {
         chat: &Entity<ChatView>,
         cx: &mut Context<Self>,
     ) {
-        let (is_streaming, is_connecting, is_auth_required, msg_count, metadata_rev) = {
-            let view = chat.read(cx);
-            (
-                view.model.is_streaming,
-                view.acp.is_connecting,
-                view.acp.is_auth_required(),
-                view.model.non_loading_item_count(),
-                view.model.metadata_revision,
-            )
-        };
-
-        if msg_count == 0 {
-            return;
-        }
-
         let Some(ix) = self.sessions.iter().position(|s| s.id == session_id) else {
             return;
         };
 
-        let needs_acp_sid =
-            self.sessions[ix].agent.is_some() && !is_connecting && !is_auth_required;
-        let acp_sid = needs_acp_sid
-            .then(|| {
-                let view = chat.read(cx);
-                let sid = view.model.session_id.0.as_ref();
-                (!sid.is_empty() && self.sessions[ix].persistent_id.as_deref() != Some(sid))
-                    .then(|| sid.to_string())
-            })
-            .flatten();
+        let (is_streaming, sess_ready_for_sid, sid_mismatch, msg_count, metadata_rev, chat_sid) = {
+            let view = chat.read(cx);
+            let sess = &self.sessions[ix];
+            (
+                view.model.is_streaming,
+                sess.agent.is_some() && !view.acp.is_connecting && !view.acp.is_auth_required(),
+                sess.has_mismatched_acp_session_id(view),
+                view.model.non_loading_item_count(),
+                view.model.metadata_revision,
+                view.model.session_id.0.clone(),
+            )
+        };
+
+        if msg_count == 0 {
+            if sid_mismatch {
+                let sess = &mut self.sessions[ix];
+                let now = unix_now_secs();
+                let prefix: String = chat_sid.chars().take(8).collect();
+                sess.persistent_id = Some(chat_sid.to_string());
+                sess.short_id = SharedString::from(prefix);
+                sess.created_at = now;
+                sess.updated_at = now;
+                sess.last_seen_msg_count = 0;
+                sess.last_persisted_count = 0;
+                sess.last_persisted_revision = 0;
+                cx.notify();
+            }
+            return;
+        }
+
+        if sid_mismatch {
+            // Never reassign an already-bound persistent_id or overwrite DB with another session's items.
+            return;
+        }
 
         let mut activity_bumped = false;
         let needs_persist = {
             let next_seq = self.next_activity_seq.wrapping_add(1);
             let sess = &mut self.sessions[ix];
-            if let Some(sid) = acp_sid {
-                sess.persistent_id = Some(sid);
-            } else if sess.agent.is_none() && sess.persistent_id.is_none() {
-                sess.persistent_id = Some(format!("mock-{}", sess.short_id));
+            if sess.persistent_id.is_none() {
+                if sess_ready_for_sid && !chat_sid.is_empty() {
+                    sess.persistent_id = Some(chat_sid.to_string());
+                } else if sess.agent.is_none() {
+                    sess.persistent_id = Some(format!("mock-{}", sess.short_id));
+                }
             }
             if msg_count != sess.last_seen_msg_count {
                 sess.last_seen_msg_count = msg_count;
@@ -671,6 +694,9 @@ impl AgentSessionStore {
 
         let (title, message_count, prompt_count, items_json, agent_id, metadata_rev) = {
             let view = sess.chat.read(cx);
+            if sess.has_mismatched_acp_session_id(view) {
+                return;
+            }
             let message_count = view
                 .model
                 .items
@@ -746,7 +772,11 @@ impl AgentSessionStore {
         if sess.persistent_id.is_none() {
             return false;
         }
-        let model = &sess.chat.read(cx).model;
+        let view = sess.chat.read(cx);
+        if sess.has_mismatched_acp_session_id(view) {
+            return false;
+        }
+        let model = &view.model;
         let count = model.items.iter().filter(|item| !item.is_loading()).count();
         count > 0
             && (count != sess.last_persisted_count

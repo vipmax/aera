@@ -260,7 +260,9 @@ impl MultiBufferView {
         };
         let sel_range = self.search.selection_range();
         let cursor_pos = self.search.cursor.min(self.search.query.len());
-        let show_cursor = self.search_focus_handle.is_focused(window) && self.cursor_visible;
+        let search_focused = self.search_focus_handle.is_focused(window);
+        let blink_visible_cell = Rc::clone(&self.blink_painted_visible);
+        let show_cursor = search_focused && self.cursor_visible;
         let sel_bg = theme.selection_bg;
         let cursor_color = theme.cursor;
         let font_size = px(theme.font_size);
@@ -318,18 +320,25 @@ impl MultiBufferView {
                     window,
                     cx,
                 );
-                if show_cursor {
-                    let cx_pos = if is_placeholder {
-                        bounds.origin.x
-                    } else {
-                        bounds.origin.x + shaped_for_paint.x_for_index(cursor_pos)
-                    };
-                    if cx_pos >= bounds.origin.x && cx_pos <= bounds.right() {
-                        window.paint_quad(fill(
-                            Bounds::new(point(cx_pos, text_y + px(1.0)), size(px(1.5), px(14.0))),
-                            cursor_color,
-                        ));
-                    }
+                let cx_pos = if is_placeholder {
+                    bounds.origin.x
+                } else {
+                    bounds.origin.x + shaped_for_paint.x_for_index(cursor_pos)
+                };
+                let caret_bounds =
+                    Bounds::new(point(cx_pos, text_y + px(1.0)), size(px(1.5), px(14.0)));
+                let mask = window.content_mask().bounds;
+                let caret_in_mask = cx_pos >= bounds.origin.x
+                    && cx_pos <= bounds.right()
+                    && caret_bounds.right() > mask.left()
+                    && caret_bounds.left() < mask.right()
+                    && caret_bounds.bottom() > mask.top()
+                    && caret_bounds.top() < mask.bottom();
+                if search_focused && window.is_window_active() {
+                    blink_visible_cell.set(caret_in_mask);
+                }
+                if show_cursor && cx_pos >= bounds.origin.x && cx_pos <= bounds.right() {
+                    window.paint_quad(fill(caret_bounds, cursor_color));
                 }
             },
         )

@@ -219,6 +219,42 @@ impl ChatView {
                 blocks.sort_by_key(|b| (b.idx, b.base_offset));
             }
         }
+        let vp = self.list_state.viewport_bounds();
+        if vp.size.height > px(1.) {
+            let composer_ix = self.model.items.len();
+            let composer_visible = self
+                .row_bounds(composer_ix)
+                .is_some_and(|r| r.bottom() > vp.top() && r.top() < vp.bottom());
+            if !composer_visible {
+                if self.input_state.read(cx).has_blink_task() {
+                    self.input_state
+                        .update(cx, |inp, _| inp.pause_blink_if_active());
+                }
+                for queued in &self.queue.queued_prompts {
+                    if queued.input.read(cx).has_blink_task() {
+                        queued
+                            .input
+                            .update(cx, |inp, _| inp.pause_blink_if_active());
+                    }
+                }
+                for draft in &self.queue.inline_quote_drafts {
+                    if draft.composer_input.read(cx).has_blink_task() {
+                        draft
+                            .composer_input
+                            .update(cx, |inp, _| inp.pause_blink_if_active());
+                    }
+                }
+            }
+            for draft in &self.queue.inline_quote_drafts {
+                let draft_visible = self
+                    .inline_quote_bounds(draft.id)
+                    .is_some_and(|r| r.bottom() > vp.top() && r.top() < vp.bottom());
+                if !draft_visible && draft.input.read(cx).has_blink_task() {
+                    draft.input.update(cx, |inp, _| inp.pause_blink_if_active());
+                }
+            }
+        }
+
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
 
@@ -256,6 +292,7 @@ impl ChatView {
                                 true
                             }
                         });
+                    self.render_cache.row_cache.prune_missing(&self.model.items);
                     self.list_state.splice(range, count);
                 }
                 ListOp::Remeasure(range) => {
@@ -280,6 +317,7 @@ impl ChatView {
                     self.render_cache.pending_mermaid_retain.set(true);
                     self.render_cache.tool_headers.borrow_mut().clear();
                     self.render_cache.edited_files.borrow_mut().clear();
+                    self.render_cache.row_cache.clear();
                     self.list_state.reset(count + 1);
                 }
             }
@@ -844,7 +882,13 @@ impl ChatView {
                             .w(px(8.))
                             .h(px(8.))
                             .rounded_full()
-                            .bg(if is_streaming { t.accent } else { t.success }),
+                            .bg(if is_streaming {
+                                t.accent
+                            } else if self.acp.is_disconnected() {
+                                t.danger
+                            } else {
+                                t.success
+                            }),
                     )
                     .child(
                         div()

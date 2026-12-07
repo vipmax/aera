@@ -1,15 +1,15 @@
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, CursorStyle, Focusable,
-    FontWeight, HighlightStyle, Hsla, MouseButton, SharedString, StyledText, div, img, prelude::*,
-    pulsating_between, px, svg,
+    AnyElement, ClipboardItem, Context, CursorStyle, Focusable, FontWeight, HighlightStyle, Hsla,
+    MouseButton, SharedString, StyledText, div, img, prelude::*, pulsating_between, px, svg,
 };
 
-use crate::aura::{AURA_BREATHE_DURATION_MS, render_agent_aura_with_fade};
+use crate::aura::{AURA_BREATHE_DURATION_MS, render_agent_aura_with_fade, synced_pulse_element};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuraState {
@@ -38,8 +38,8 @@ use crate::quote::{
     slice_links_for_segment, slice_range_for_segment,
 };
 use crate::selection::{
-    HighlightRun, ResolvedSelection, SelectableText, SharedHighlights, SharedLinks,
-    clamp_char_boundary,
+    HighlightRun, RenderedTextBlock, ResolvedSelection, SelectableText, SharedHighlights,
+    SharedLinks, clamp_char_boundary,
 };
 use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, COPY_SVG, ChatTheme};
 
@@ -146,6 +146,11 @@ mod tools;
 pub(crate) use mermaid::{MermaidBlockViewState, mermaid_theme_from_chat};
 pub use tools::build_review_display_map;
 
+pub(crate) fn item_uses_mermaid(item: &ChatBlockItem) -> bool {
+    item.as_code()
+        .is_some_and(|cb| cb.fence_closed && mermaid::is_mermaid_code_block(cb).is_some())
+}
+
 impl ChatView {
     pub fn render_avatar(&self, role: &AuthorRole, cx: &mut Context<Self>) -> AnyElement {
         self.render_avatar_with_aura(role, AuraState::Hidden, "avatar-static", cx)
@@ -173,7 +178,7 @@ impl ChatView {
             .rounded_full()
             .overflow_hidden()
             .flex_shrink_0()
-            .cursor(gpui::CursorStyle::PointingHand)
+            .cursor(CursorStyle::Arrow)
             .bg(self.theme.surface)
             .on_mouse_down(
                 MouseButton::Left,
@@ -212,10 +217,39 @@ impl ChatView {
         resolved_sel: Option<ResolvedSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let row_div = self.render_row_body(
+            idx,
+            item,
+            sticky,
+            resolved_sel,
+            true,
+            &self.selection_state.rendered_texts,
+            cx,
+        );
+        TrackRowBounds::new(
+            idx,
+            self.selection_state.rendered_row_bounds.clone(),
+            row_div,
+        )
+        .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_row_body(
+        &self,
+        idx: usize,
+        item: &ChatBlockItem,
+        sticky: &StickyAvatarState,
+        resolved_sel: Option<ResolvedSelection>,
+        allow_inline_avatar: bool,
+        text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let av = self.avatars.size;
         let text_pl = av + 14.0;
         let hide_inline_avatar = sticky.is_sticking && sticky.active_turn_id == Some(item.turn_id);
-        let show_inline_avatar = item.is_first_in_turn && !hide_inline_avatar;
+        let show_inline_avatar =
+            allow_inline_avatar && item.is_first_in_turn && !hide_inline_avatar;
         // Center the first line vertically against the avatar (center at av / 2).
         let text_top = (av * 0.5 - 10.0).max(0.0);
         let item_kind = item.kind();
@@ -269,11 +303,17 @@ impl ChatView {
 
         let body: AnyElement = match item_kind {
             BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
-                self.render_text_block(idx, item, resolved_sel, cx)
+                self.render_text_block_with_registry(idx, item, resolved_sel, text_registry, cx)
             }
-            BlockKind::Quote => self.render_quote_block(idx, item, resolved_sel, cx),
-            BlockKind::Code => self.render_code_block(idx, item, resolved_sel, cx),
-            BlockKind::Table => self.render_table_block(idx, item, resolved_sel, cx),
+            BlockKind::Quote => {
+                self.render_quote_block_with_registry(idx, item, resolved_sel, text_registry, cx)
+            }
+            BlockKind::Code => {
+                self.render_code_block_with_registry(idx, item, resolved_sel, text_registry, cx)
+            }
+            BlockKind::Table => {
+                self.render_table_block_with_registry(idx, item, resolved_sel, text_registry, cx)
+            }
             BlockKind::ToolGroup => self.render_tool_group(idx, item, cx),
             BlockKind::ToolCall => self.render_tool_call(idx, item, cx),
             BlockKind::Thought => self.render_thought(idx, item, cx),
@@ -285,18 +325,23 @@ impl ChatView {
                 .py(px(4.))
                 .child(div().w_full().h(px(1.)).bg(self.theme.border))
                 .into_any_element(),
-            BlockKind::Loading => div()
-                .text_size(px(13.5))
-                .text_color(self.theme.muted)
-                .child("Thinking...")
-                .with_animation(
-                    ("agent-loading-pulse", item.id),
-                    Animation::new(Duration::from_millis(AURA_BREATHE_DURATION_MS))
-                        .repeat_synced()
-                        .with_easing(pulsating_between(0.0, 1.0)),
-                    |el, t| el.opacity(0.35 + 0.60 * t),
-                )
-                .into_any_element(),
+            BlockKind::Loading => synced_pulse_element(
+                ("agent-loading-pulse", item.id),
+                div()
+                    .text_size(px(13.5))
+                    .text_color(self.theme.muted)
+                    .child(if self.acp.cancel_cleanup_task.is_some() {
+                        "Stopping..."
+                    } else {
+                        "Thinking..."
+                    }),
+                Duration::from_millis(AURA_BREATHE_DURATION_MS),
+                |el, delta| {
+                    let t = pulsating_between(0.0, 1.0)(delta);
+                    el.opacity(0.35 + 0.60 * t)
+                },
+            )
+            .into_any_element(),
         };
 
         let active_turn = self.model.active_streaming_turn_id();
@@ -378,12 +423,7 @@ impl ChatView {
                         .flex_col()
                         .child(body),
                 );
-        TrackRowBounds::new(
-            idx,
-            self.selection_state.rendered_row_bounds.clone(),
-            row_div,
-        )
-        .into_any_element()
+        row_div.into_any_element()
     }
 
     fn cached_text_render(
@@ -570,6 +610,7 @@ impl ChatView {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_split_text_body(
         &self,
         idx: usize,
@@ -577,6 +618,7 @@ impl ChatView {
         content: CachedTextRender,
         extra_quote_ranges: Vec<Range<usize>>,
         resolved_sel: Option<ResolvedSelection>,
+        text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let CachedTextRender {
@@ -588,7 +630,7 @@ impl ChatView {
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, plain.len()));
 
         if drafts.is_empty() {
-            let styled = StyledText::new(plain.clone()).with_highlights(base_hl.iter().cloned());
+            let styled = StyledText::new(plain.clone());
             return SelectableText::new(
                 styled,
                 item_id,
@@ -596,8 +638,9 @@ impl ChatView {
                 plain,
                 links,
                 sel_range,
-                self.selection_state.rendered_texts.clone(),
+                Rc::clone(text_registry),
             )
+            .with_highlights(base_hl)
             .with_quote_ranges(extra_quote_ranges)
             .with_search_results(self.active_search_results())
             .into_any_element();
@@ -627,7 +670,7 @@ impl ChatView {
                     slice_range_for_segment(Some(d.selected_range.clone()), &seg_range)
                 }));
 
-                let styled = StyledText::new(seg_plain.clone()).with_highlights(seg_hl);
+                let styled = StyledText::new(seg_plain.clone());
                 let selectable = SelectableText::new(
                     styled,
                     item_id,
@@ -635,8 +678,9 @@ impl ChatView {
                     seg_plain,
                     seg_links,
                     seg_sel,
-                    self.selection_state.rendered_texts.clone(),
+                    Rc::clone(text_registry),
                 )
+                .with_highlights(Rc::from(seg_hl))
                 .with_base_offset(seg_range.start)
                 .with_quote_ranges(seg_quotes)
                 .with_search_results(search_results.clone());
@@ -659,11 +703,12 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_text_block(
+    fn render_text_block_with_registry(
         &self,
         idx: usize,
         item: &ChatBlockItem,
         resolved_sel: Option<ResolvedSelection>,
+        text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_heading = item.kind() == BlockKind::Heading;
@@ -684,8 +729,15 @@ impl ChatView {
             base_color,
             self.theme.fg,
         );
-        let body =
-            self.render_split_text_body(idx, item.id, rendered, Vec::new(), resolved_sel, cx);
+        let body = self.render_split_text_body(
+            idx,
+            item.id,
+            rendered,
+            Vec::new(),
+            resolved_sel,
+            text_registry,
+            cx,
+        );
         div()
             .id(("txt-row", item.id))
             .w_full()
@@ -796,11 +848,12 @@ impl ChatView {
         ))
     }
 
-    fn render_quote_block(
+    fn render_quote_block_with_registry(
         &self,
         idx: usize,
         item: &ChatBlockItem,
         resolved_sel: Option<ResolvedSelection>,
+        text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = &self.theme;
@@ -820,6 +873,7 @@ impl ChatView {
             content,
             extra_quote_ranges,
             resolved_sel,
+            text_registry,
             cx,
         );
 
@@ -855,11 +909,12 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_code_block(
+    fn render_code_block_with_registry(
         &self,
         idx: usize,
         item: &ChatBlockItem,
         resolved_sel: Option<ResolvedSelection>,
+        text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let code_blk = item.as_code();
@@ -896,7 +951,7 @@ impl ChatView {
         let quote_ranges: Vec<Range<usize>> =
             drafts.iter().map(|d| d.selected_range.clone()).collect();
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));
-        let styled = StyledText::new(raw.clone()).with_highlights(base_hl.iter().cloned());
+        let styled = StyledText::new(raw.clone());
         let selectable = SelectableText::new(
             styled,
             item.id,
@@ -904,8 +959,9 @@ impl ChatView {
             raw,
             Rc::clone(&self.render_cache.empty_links),
             sel_range,
-            self.selection_state.rendered_texts.clone(),
+            Rc::clone(text_registry),
         )
+        .with_highlights(base_hl)
         .with_quote_ranges(quote_ranges)
         .with_search_results(self.active_search_results());
 
@@ -992,20 +1048,33 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_table_block(
+    fn render_table_block_with_registry(
         &self,
         idx: usize,
         item: &ChatBlockItem,
         resolved_sel: Option<ResolvedSelection>,
+        text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let allow_incomplete_links = self.model.is_streaming && idx + 1 == self.model.items.len();
         let Some(table) = self.cached_table_render(item, allow_incomplete_links) else {
-            return self.render_text_block(idx, item, resolved_sel, cx);
+            return self.render_text_block_with_registry(
+                idx,
+                item,
+                resolved_sel,
+                text_registry,
+                cx,
+            );
         };
         let col_count = table.alignments.len();
         if col_count == 0 {
-            return self.render_text_block(idx, item, resolved_sel, cx);
+            return self.render_text_block_with_registry(
+                idx,
+                item,
+                resolved_sel,
+                text_registry,
+                cx,
+            );
         }
 
         let t = &self.theme;
@@ -1034,8 +1103,7 @@ impl ChatView {
                     })
                     .collect();
 
-                let styled = StyledText::new(cell.plain.clone())
-                    .with_highlights(cell.highlights.iter().cloned());
+                let styled = StyledText::new(cell.plain.clone());
                 let selectable = SelectableText::new(
                     styled,
                     item.id,
@@ -1043,8 +1111,9 @@ impl ChatView {
                     cell.plain.clone(),
                     Rc::clone(&cell.links),
                     cell_sel,
-                    self.selection_state.rendered_texts.clone(),
+                    Rc::clone(text_registry),
                 )
+                .with_highlights(Rc::clone(&cell.highlights))
                 .with_base_offset(cell.base_offset)
                 .with_quote_ranges(cell_quotes)
                 .with_search_results(search_results.clone());

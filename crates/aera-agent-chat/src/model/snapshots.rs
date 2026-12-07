@@ -56,15 +56,14 @@ impl ChatSessionModel {
                 if markdown.trim().is_empty() && raw_is_empty {
                     return false;
                 }
+                item.bump_content_revision();
             }
             true
         });
         let mut max_id = 0u64;
-        let mut max_turn = 0i32;
         let mut max_group = 0i32;
         for item in &mut session.items {
             max_id = max_id.max(item.id);
-            max_turn = max_turn.max(item.turn_id);
             max_group = max_group.max(item.group_id);
             match &mut item.payload {
                 BlockPayload::Image(img) => {
@@ -103,9 +102,10 @@ impl ChatSessionModel {
         }
         self.items = session.items;
         self.checkpoints = session.checkpoints;
+        self.next_turn_id = 1;
+        self.normalize_turn_ids_monotonically();
         self.recompute_turn_boundaries();
         self.next_item_id = max_id + 1;
-        self.next_turn_id = max_turn + 1;
         self.next_group_id = max_group + 1;
         self.next_thought_seq = self
             .items
@@ -160,6 +160,7 @@ impl ChatSessionModel {
                         && !diffs.is_empty()
                     {
                         tool.diffs.clone_from(diffs);
+                        tool.bump_revision();
                     }
                     ix += 1;
                 }
@@ -174,6 +175,7 @@ impl ChatSessionModel {
                                     && !diffs.is_empty()
                                 {
                                     tool.diffs.clone_from(diffs);
+                                    tool.bump_revision();
                                 }
                                 ix += 1;
                             }
@@ -358,8 +360,8 @@ impl ChatSessionModel {
             }
         }
 
-        // Build list of insertions `(insert_idx, turn_id, images)` and apply from back to front.
-        let mut insertions: Vec<(usize, i32, Vec<ChatBlockItem>)> = Vec::new();
+        // Build list of insertions `(insert_idx, orig_ix, turn_id, images)` and apply from back to front.
+        let mut insertions: Vec<(usize, usize, i32, Vec<ChatBlockItem>)> = Vec::new();
         for (s_ix, saved) in saved_turns.iter().enumerate() {
             if saved.images.is_empty() {
                 continue;
@@ -384,7 +386,7 @@ impl ChatSessionModel {
                 } else {
                     target.end_idx
                 };
-                insertions.push((insert_idx, target.turn_id, saved.images.clone()));
+                insertions.push((insert_idx, s_ix, target.turn_id, saved.images.clone()));
             } else {
                 // Image-only turn omitted by ACP replay: insert right before the next matched user turn,
                 // or at index 0 if before all turns, or after the previous matched user turn's reply.
@@ -402,7 +404,7 @@ impl ChatSessionModel {
                 };
                 let turn_id = self.next_turn_id;
                 self.next_turn_id += 1;
-                insertions.push((insert_idx, turn_id, saved.images.clone()));
+                insertions.push((insert_idx, s_ix, turn_id, saved.images.clone()));
             }
         }
 
@@ -410,9 +412,10 @@ impl ChatSessionModel {
             return;
         }
 
-        // Stable sort descending by `insert_idx` so splicing back-to-front preserves indices.
-        insertions.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (insert_idx, turn_id, mut imgs) in insertions {
+        // Sort descending by `(insert_idx, orig_ix)` so splicing back-to-front preserves both
+        // existing indices and chronological order among multiple omitted turns sharing `insert_idx`.
+        insertions.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+        for (insert_idx, _orig_ix, turn_id, mut imgs) in insertions {
             for img_item in &mut imgs {
                 img_item.id = self.alloc_id();
                 img_item.turn_id = turn_id;
@@ -431,8 +434,52 @@ impl ChatSessionModel {
             self.items.splice(insert_idx..insert_idx, imgs);
         }
 
+        self.normalize_turn_ids_monotonically();
         self.recompute_turn_boundaries();
         self.rebuild_tool_and_group_indices();
+    }
+
+    pub(super) fn normalize_turn_ids_monotonically(&mut self) {
+        if self.items.is_empty() {
+            self.current_turn_id = 0;
+            self.next_turn_id = 1;
+            return;
+        }
+        let already_monotonic = self.items[0].turn_id > 0
+            && self
+                .items
+                .windows(2)
+                .all(|w| w[0].turn_id > 0 && w[0].turn_id <= w[1].turn_id);
+        if already_monotonic {
+            let max_turn = self.items.last().map_or(0, |b| b.turn_id);
+            self.next_turn_id = self.next_turn_id.max(max_turn + 1);
+            return;
+        }
+
+        let mut old_checkpoints = std::mem::take(&mut self.checkpoints);
+        let mut new_turn = 0i32;
+        let mut new_current_turn_id = self.current_turn_id;
+        for (group_ix, group) in self
+            .items
+            .chunk_by_mut(|a, b| a.turn_id == b.turn_id)
+            .enumerate()
+        {
+            new_turn = i32::try_from(group_ix + 1).unwrap_or(i32::MAX);
+            let old_turn = group[0].turn_id;
+            if self.current_turn_id != 0 && self.current_turn_id == old_turn {
+                new_current_turn_id = new_turn;
+            }
+            if group[0].author == AuthorRole::User
+                && let Some(cp) = old_checkpoints.remove(&old_turn)
+            {
+                self.checkpoints.insert(new_turn, cp);
+            }
+            for item in group {
+                item.turn_id = new_turn;
+            }
+        }
+        self.current_turn_id = new_current_turn_id;
+        self.next_turn_id = self.next_turn_id.max(new_turn + 1);
     }
 
     pub fn upsert_edited_files_for_turn(
@@ -667,19 +714,27 @@ impl ChatSessionModel {
         self.checkpoints.get(&turn_id)
     }
 
+    fn user_turn_start_index(&self, turn_id: i32) -> Option<usize> {
+        let idx = self.items.partition_point(|b| b.turn_id < turn_id);
+        self.items
+            .get(idx)
+            .filter(|b| b.turn_id == turn_id && b.author == AuthorRole::User)
+            .map(|_| idx)
+            .or_else(|| {
+                self.items
+                    .iter()
+                    .position(|b| b.turn_id == turn_id && b.author == AuthorRole::User)
+            })
+    }
+
     pub fn set_checkpoint_for_turn(
         &mut self,
         turn_id: i32,
         checkpoint: crate::turn_diff::TurnCheckpoint,
     ) -> Vec<ListOp> {
-        let idx = self.items.partition_point(|b| b.turn_id < turn_id);
-        if self
-            .items
-            .get(idx)
-            .is_none_or(|b| b.turn_id != turn_id || b.author != AuthorRole::User)
-        {
+        let Some(idx) = self.user_turn_start_index(turn_id) else {
             return Vec::new();
-        }
+        };
         self.checkpoints.insert(turn_id, checkpoint);
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
         vec![ListOp::Remeasure(idx..idx + 1)]
@@ -690,19 +745,16 @@ impl ChatSessionModel {
         user_turn_id: i32,
         reverted: bool,
     ) -> Vec<ListOp> {
-        let user_idx = self.items.partition_point(|b| b.turn_id < user_turn_id);
-        if self
-            .items
-            .get(user_idx)
-            .is_none_or(|b| b.turn_id != user_turn_id || b.author != AuthorRole::User)
-        {
+        let Some(user_idx) = self.user_turn_start_index(user_turn_id) else {
             return Vec::new();
-        }
+        };
         let mut ops = Vec::new();
         let mut changed = false;
         for (idx, item) in self.items.iter_mut().enumerate().skip(user_idx + 1) {
-            if let Some(summary) = item.as_edited_files_mut()
-                && summary.checkpoint_reverted != reverted
+            if item
+                .as_edited_files()
+                .is_some_and(|summary| summary.checkpoint_reverted != reverted)
+                && let Some(summary) = item.as_edited_files_mut()
             {
                 summary.checkpoint_reverted = reverted;
                 ops.push(ListOp::Remeasure(idx..idx + 1));

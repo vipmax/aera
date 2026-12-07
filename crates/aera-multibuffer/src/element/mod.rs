@@ -569,6 +569,16 @@ impl Element for MultiBufferElement {
 
         if total_lines == 0 {
             window.paint_quad(fill(bounds, self.theme.bg_editor));
+            let (is_focused, has_task) = {
+                let v = self.view.read(cx);
+                (v.focus_handle.is_focused(window), v.has_blink_task())
+            };
+            if is_focused && window.is_window_active() {
+                self.view.read(cx).set_blink_visible(false);
+                if has_task {
+                    self.view.update(cx, |this, _| this.pause_blink_if_active());
+                }
+            }
             return;
         }
 
@@ -635,6 +645,7 @@ impl Element for MultiBufferElement {
             quote_highlights: &quote_highlights,
             file_icon_painter: file_icon_painter.as_ref(),
             code_font: &code_font,
+            caret_painted_visible: std::cell::Cell::new(false),
         };
 
         let mut cache_ref = self.cache.borrow_mut();
@@ -725,6 +736,14 @@ impl Element for MultiBufferElement {
                 window,
                 cx,
             );
+        }
+
+        if is_focused && window.is_window_active() {
+            let caret_visible = frame_ctx.caret_painted_visible.get();
+            self.view.read(cx).set_blink_visible(caret_visible);
+            if !caret_visible && self.view.read(cx).has_blink_task() {
+                self.view.update(cx, |this, _| this.pause_blink_if_active());
+            }
         }
 
         cache_ref.visible_rows = visible_rows;

@@ -1501,3 +1501,114 @@ fn search_tool_call_handles_arrays_nested_objects_and_content_preview_fallback()
     assert_eq!(title_of("sw-grep"), "ToolBadge (aera)");
     assert_eq!(title_of("sw-empty"), "Desktop GUI apps");
 }
+
+#[test]
+fn restore_user_images_preserves_order_and_monotonic_turn_ids_for_omitted_leading_images() {
+    use crate::inline_image::InlineImage;
+    use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
+
+    let png = tiny_png_bytes();
+    let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
+    let sid = SessionId::new("s-img-order");
+
+    let mut model = ChatSessionModel::default();
+    model.begin_user_parts_and_agent_turn(&[PromptPart::Image(InlineImage {
+        id: 1,
+        bytes: png.clone().into(),
+        mime_type: "image/png".into(),
+        width: 4,
+        height: 2,
+        gpui_image: gpui_img.clone(),
+        zoom: 1.2,
+    })]);
+    model.finish_acp_turn("end_turn");
+
+    model.begin_user_parts_and_agent_turn(&[PromptPart::Image(InlineImage {
+        id: 2,
+        bytes: png.clone().into(),
+        mime_type: "image/png".into(),
+        width: 4,
+        height: 2,
+        gpui_image: gpui_img,
+        zoom: 1.8,
+    })]);
+    model.finish_acp_turn("end_turn");
+
+    model.begin_user_parts_and_agent_turn(&[PromptPart::Text("final text prompt".to_string())]);
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "final reply",
+        )))),
+    ));
+    model.finish_acp_turn("end_turn");
+
+    let snapshot = model.user_images_snapshot();
+    let _ = model.clear_for_replay();
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "final text prompt",
+        )))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "final reply",
+        )))),
+    ));
+    model.restore_user_images(&snapshot);
+
+    let zooms: Vec<Option<f32>> = model
+        .items
+        .iter()
+        .filter_map(|b| b.as_image().map(|img| img.zoom))
+        .collect();
+    assert_eq!(zooms, vec![Some(1.2), Some(1.8)]);
+    let turn_ids: Vec<i32> = model.items.iter().map(|b| b.turn_id).collect();
+    assert_eq!(turn_ids, vec![1, 2, 3, 4]);
+    assert_eq!(model.next_turn_id, 5);
+}
+
+#[test]
+fn restore_items_normalizes_non_monotonic_turn_ids_and_remaps_checkpoints() {
+    use crate::turn_diff::TurnCheckpoint;
+
+    let mut checkpoints = HashMap::new();
+    let cp_first = TurnCheckpoint {
+        snapshot: serde_json::json!({ "base_commit_hash": "hash-first" }),
+        undo_restore_snapshot: None,
+    };
+    let cp_second = TurnCheckpoint {
+        snapshot: serde_json::json!({ "base_commit_hash": "hash-second" }),
+        undo_restore_snapshot: None,
+    };
+    checkpoints.insert(4, cp_first.clone());
+    checkpoints.insert(3, cp_second.clone());
+
+    let corrupted_session = PersistedChatSession {
+        items: vec![
+            ChatBlockItem::text(1, 4, AuthorRole::User, TextKind::Paragraph, "img1", None)
+                .with_turn_bounds(true, true),
+            ChatBlockItem::text(2, 3, AuthorRole::User, TextKind::Paragraph, "img2", None)
+                .with_turn_bounds(true, true),
+            ChatBlockItem::text(3, 1, AuthorRole::User, TextKind::Paragraph, "hello", None)
+                .with_turn_bounds(true, true),
+            ChatBlockItem::text(4, 2, AuthorRole::Agent, TextKind::Paragraph, "world", None)
+                .with_turn_bounds(true, true),
+        ],
+        checkpoints,
+    };
+    let corrupted_payload =
+        serde_json::to_string(&corrupted_session).expect("serialize corrupted payload");
+
+    let mut model = ChatSessionModel::default();
+    let _ = model.restore_items(&corrupted_payload);
+
+    let turn_ids: Vec<i32> = model.items.iter().map(|b| b.turn_id).collect();
+    assert_eq!(turn_ids, vec![1, 2, 3, 4]);
+    assert_eq!(model.next_turn_id, 5);
+    assert_eq!(model.checkpoint_for_turn(1), Some(&cp_first));
+    assert_eq!(model.checkpoint_for_turn(2), Some(&cp_second));
+    assert!(model.checkpoint_for_turn(4).is_none());
+}

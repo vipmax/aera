@@ -12,7 +12,7 @@ impl ChatView {
             ChatViewInit {
                 model,
                 list_alignment: ListAlignment::Top,
-                placeholder: "Queue a follow-up… (Enter)",
+                placeholder: "Ask anything…",
                 show_titlebar: false,
                 working_dir,
                 acp: AcpRuntimeState {
@@ -26,6 +26,8 @@ impl ChatView {
                     replay_buffer: Vec::new(),
                     active_prompt_task: None,
                     mock_stream_task: None,
+                    cancel_cleanup_seq: 0,
+                    cancel_cleanup_task: None,
                     tasks: Vec::new(),
                 },
             },
@@ -48,6 +50,7 @@ impl ChatView {
         self.acp.is_connecting = true;
         self.acp.connecting_tick = 0;
         self.acp.pending_replay_clear = config.resume_session_id.is_some();
+        self.acp.replay_buffer.clear();
         self.model.status_text = "Connecting…".to_string();
 
         let bg_task = cx
@@ -173,6 +176,47 @@ impl ChatView {
         cx.notify();
     }
 
+    fn reset_state_on_session_change(&mut self, cx: &mut Context<Self>) {
+        self.render_cache.clear_for_session_reset(Some(&mut *cx));
+        self.overlays.zoom_pill.clear();
+        self.selection_state.clear();
+        self.turn_diff.reset();
+        self.queue.inline_quote_drafts.retain_mut(|d| {
+            if d.item_id == u64::MAX {
+                return true;
+            }
+            let has_content = d.input.read(cx).has_sendable_content()
+                || d.composer_input.read(cx).has_sendable_content();
+            if !has_content {
+                return false;
+            }
+            d.item_id = u64::MAX;
+            if let Some(ref mut mb) = d.multibuffer {
+                mb.detached = true;
+                mb.item_id = None;
+            }
+            true
+        });
+        if self
+            .scroll
+            .pending_reveal_inline_quote
+            .is_some_and(|(item_id, _)| item_id != u64::MAX)
+        {
+            self.scroll.pending_reveal_inline_quote = None;
+        }
+        let _ = self.model.clear_for_replay();
+        for notif in std::mem::take(&mut self.acp.replay_buffer) {
+            let _ = self.model.apply_acp_notification(notif);
+        }
+        let count = self.model.items.len();
+        self.apply_ops(vec![ListOp::Reset(count)]);
+        self.drain_pending_snapshot_ops(cx);
+        self.scroll_to_end();
+        if self.scroll.is_top_aligned {
+            self.scroll.pending_reveal_composer = true;
+        }
+    }
+
     fn drain_pending_snapshot_ops(&mut self, cx: &mut Context<Self>) {
         let pending = self.model.take_pending_snapshot_ops();
         for op in pending {
@@ -219,6 +263,7 @@ impl ChatView {
             } => {
                 self.acp.is_connecting = false;
                 self.acp.pending_replay_clear = false;
+                self.acp.replay_buffer.clear();
                 self.model.status_text = "Authentication required".to_string();
                 let pending = self
                     .acp
@@ -278,6 +323,11 @@ impl ChatView {
                 self.acp.is_connecting = false;
                 self.acp.auth = None;
                 self.acp.pending_replay_clear = false;
+                if let Some(cfg) = self.acp.launch_config.as_mut() {
+                    cfg.resume_session_id = Some(session_id.0.to_string());
+                }
+                let prev_sid = self.model.session_id.0.as_ref();
+                let session_changed = !prev_sid.is_empty() && prev_sid != session_id.0.as_ref();
                 self.model.session_id = session_id;
                 self.model.config_options = config_options;
                 let overrides: Vec<(String, String)> = self
@@ -306,7 +356,9 @@ impl ChatView {
                 }
                 let label = agent_name.unwrap_or_else(|| "ACP".to_string());
                 self.model.status_text = format!("Connected · {label}");
-                if !self.acp.replay_buffer.is_empty() {
+                if session_changed {
+                    self.reset_state_on_session_change(cx);
+                } else if !self.acp.replay_buffer.is_empty() {
                     let has_replayed_history = self.acp.replay_buffer.iter().any(|n| {
                         matches!(
                             n.update,
@@ -498,6 +550,9 @@ impl ChatView {
                 );
                 let ops = self.model.apply_acp_notification(notif);
                 self.apply_ops(ops);
+                if !self.model.has_loading_placeholder() {
+                    self.acp.cancel_cleanup_task = None;
+                }
                 self.drain_pending_snapshot_ops(cx);
                 if is_tool_event {
                     self.schedule_live_turn_diff(cx);
@@ -541,15 +596,20 @@ impl ChatView {
                 self.model.config_options = opts;
             }
             AcpEvent::TurnFinished { stop_reason } => {
+                self.acp.cancel_cleanup_task = None;
                 let prev_turn = self.model.active_streaming_turn_id();
-                let notify_on_idle = !stop_reason.eq_ignore_ascii_case("cancelled");
+                let is_cancelled = stop_reason.eq_ignore_ascii_case("cancelled");
+                let notify_on_idle = !is_cancelled;
+                let drain_queue = !is_cancelled;
                 let ops = self.model.finish_acp_turn(format!("Ready · {stop_reason}"));
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
-                self.finalize_turn_diff_with_attention(prev_turn, true, notify_on_idle, cx);
+                self.finalize_turn_diff_with_attention(prev_turn, drain_queue, notify_on_idle, cx);
                 self.sync_input_placeholder(cx);
             }
             AcpEvent::Error(err) => {
+                self.acp.pending_replay_clear = false;
+                self.acp.replay_buffer.clear();
                 if let Some(auth) = self.acp.auth.as_mut() {
                     self.acp.is_connecting = false;
                     auth.is_authenticating = false;
@@ -563,12 +623,22 @@ impl ChatView {
                 }
                 let prev_turn = self.model.active_streaming_turn_id();
                 self.acp.is_connecting = false;
+                self.acp.active_prompt_task = None;
+                self.acp.cancel_cleanup_task = None;
                 let ops = self.model.push_system_error(&err);
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
                 self.finalize_turn_diff(prev_turn, false, cx);
+                let had_perm = if let Some(perm) = self.queue.pending_permission.take() {
+                    let _ = perm.reply.try_send(None);
+                    true
+                } else {
+                    false
+                };
                 self.sync_input_placeholder(cx);
-                if !self.queue.queued_prompts.is_empty() {
+                if had_perm {
+                    self.remeasure_permission_rows();
+                } else if !self.queue.queued_prompts.is_empty() {
                     self.remeasure_composer_row();
                 }
                 cx.emit(AgentAttentionRequested {
@@ -579,6 +649,8 @@ impl ChatView {
             AcpEvent::Disconnected => {
                 let had_tx = self.acp.cmd_tx.take().is_some();
                 self.acp.is_connecting = false;
+                self.acp.pending_replay_clear = false;
+                self.acp.replay_buffer.clear();
                 if let Some(auth) = self.acp.auth.as_mut() {
                     let was_authenticating = auth.is_authenticating;
                     auth.is_authenticating = false;
@@ -597,6 +669,7 @@ impl ChatView {
                     cx.notify();
                     return;
                 }
+                self.acp.cancel_cleanup_task = None;
                 let prev_turn = self.model.active_streaming_turn_id();
                 let ops = self.model.finish_acp_turn("Disconnected");
                 self.apply_ops(ops);
@@ -626,16 +699,28 @@ impl ChatView {
         } else {
             false
         };
-        if let Some(tx) = &self.acp.cmd_tx {
-            let _ = tx.try_send(AcpCommand::Cancel);
-        }
-        self.acp.mock_stream_task.take();
+        let cancel_sent = self
+            .acp
+            .cmd_tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(AcpCommand::Cancel).is_ok());
+        let was_mock = self.acp.mock_stream_task.take().is_some();
         self.acp.active_prompt_task.take();
+        self.acp.cancel_cleanup_task = None;
         let was_streaming = self.model.is_streaming;
         if was_streaming {
             let prev_turn = self.model.active_streaming_turn_id();
-            let ops = self.model.finish_acp_turn("Cancelled");
+            let preserve_loading =
+                self.acp.is_acp && cancel_sent && !was_mock && self.model.has_loading_placeholder();
+            let ops = if preserve_loading {
+                self.model.finish_acp_turn_preserving_loading("Cancelled")
+            } else {
+                self.model.finish_acp_turn("Cancelled")
+            };
             self.apply_ops(ops);
+            if preserve_loading && self.model.has_loading_placeholder() {
+                self.schedule_cancel_loading_cleanup(cx);
+            }
             self.start_aura_fade_if_needed(prev_turn, cx);
             self.finalize_turn_diff(prev_turn, false, cx);
         }
@@ -658,25 +743,33 @@ impl ChatView {
         self.acp.launch_config = None;
         self.acp.mock_stream_task = None;
         self.acp.active_prompt_task = None;
-        self.turn_diff.turn_diff_task = None;
-        self.turn_diff.live_diff_task = None;
-        self.turn_diff.active_snapshot = None;
-        self.turn_diff.live_in_flight = false;
-        self.turn_diff.live_pending = false;
-        self.turn_diff.finalizing = false;
-        self.turn_diff.generation = self.turn_diff.generation.wrapping_add(1);
+        self.acp.cancel_cleanup_task = None;
+        self.turn_diff.reset();
         self.queue.pending_permission = None;
         self.queue.queued_prompts.clear();
         self.queue.inline_quote_drafts.clear();
         self.scroll.restore_tail_on_inline_quote_dismiss = false;
-        self.render_cache.tool_multibuffers.borrow_mut().clear();
-        self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
-        self.render_cache.table_scrolls.borrow_mut().clear();
-        self.render_cache.mermaid_states.borrow_mut().clear();
-        self.render_cache.pending_mermaid_retain.set(false);
-        self.render_cache.tool_headers.borrow_mut().clear();
-        self.render_cache.edited_files.borrow_mut().clear();
-        self.render_cache.pressed_tool_row.set(None);
+        self.render_cache.clear_for_session_reset(None);
         self.acp.tasks.clear();
+    }
+
+    fn schedule_cancel_loading_cleanup(&mut self, cx: &mut Context<Self>) {
+        self.acp.cancel_cleanup_seq = self.acp.cancel_cleanup_seq.wrapping_add(1);
+        let seq = self.acp.cancel_cleanup_seq;
+        self.acp.cancel_cleanup_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.acp.cancel_cleanup_seq == seq {
+                    this.acp.cancel_cleanup_task = None;
+                    let ops = this.model.clear_loading_placeholders();
+                    if !ops.is_empty() {
+                        this.apply_ops(ops);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
     }
 }

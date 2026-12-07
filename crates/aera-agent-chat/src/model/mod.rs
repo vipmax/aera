@@ -294,6 +294,8 @@ pub struct ChatBlockItem {
     pub is_last_in_turn: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expanded: bool,
+    #[serde(skip)]
+    pub content_revision: u32,
     pub payload: BlockPayload,
 }
 
@@ -310,8 +312,14 @@ impl ChatBlockItem {
             is_first_in_turn: false,
             is_last_in_turn: true,
             expanded: false,
+            content_revision: 0,
             payload,
         }
+    }
+
+    #[inline]
+    pub fn bump_content_revision(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
     }
 
     #[must_use]
@@ -445,6 +453,7 @@ impl ChatBlockItem {
     pub fn with_fence_closed(mut self, closed: bool) -> Self {
         if let BlockPayload::Code(code) = &mut self.payload {
             code.fence_closed = closed;
+            self.content_revision = self.content_revision.wrapping_add(1);
         }
         self
     }
@@ -528,7 +537,10 @@ impl ChatBlockItem {
     #[must_use]
     pub fn as_code_mut(&mut self) -> Option<&mut CodeBlock> {
         match &mut self.payload {
-            BlockPayload::Code(code) => Some(code),
+            BlockPayload::Code(code) => {
+                self.content_revision = self.content_revision.wrapping_add(1);
+                Some(code)
+            }
             _ => None,
         }
     }
@@ -536,7 +548,10 @@ impl ChatBlockItem {
     #[must_use]
     pub fn as_tool_group_title_mut(&mut self) -> Option<&mut Box<str>> {
         match &mut self.payload {
-            BlockPayload::ToolGroup { title } => Some(title),
+            BlockPayload::ToolGroup { title } => {
+                self.content_revision = self.content_revision.wrapping_add(1);
+                Some(title)
+            }
             _ => None,
         }
     }
@@ -552,7 +567,10 @@ impl ChatBlockItem {
     #[must_use]
     pub fn as_tool_call_mut(&mut self) -> Option<&mut ToolCallBlock> {
         match &mut self.payload {
-            BlockPayload::ToolCall(tool) => Some(tool),
+            BlockPayload::ToolCall(tool) => {
+                self.content_revision = self.content_revision.wrapping_add(1);
+                Some(tool)
+            }
             _ => None,
         }
     }
@@ -576,7 +594,10 @@ impl ChatBlockItem {
     #[must_use]
     pub fn as_plan_mut(&mut self) -> Option<&mut PlanBlock> {
         match &mut self.payload {
-            BlockPayload::Plan(plan) => Some(plan),
+            BlockPayload::Plan(plan) => {
+                self.content_revision = self.content_revision.wrapping_add(1);
+                Some(plan)
+            }
             _ => None,
         }
     }
@@ -592,7 +613,10 @@ impl ChatBlockItem {
     #[must_use]
     pub fn as_image_mut(&mut self) -> Option<&mut ImageBlock> {
         match &mut self.payload {
-            BlockPayload::Image(img) => Some(img),
+            BlockPayload::Image(img) => {
+                self.content_revision = self.content_revision.wrapping_add(1);
+                Some(img)
+            }
             _ => None,
         }
     }
@@ -608,7 +632,10 @@ impl ChatBlockItem {
     #[must_use]
     pub fn as_edited_files_mut(&mut self) -> Option<&mut crate::turn_diff::EditedFilesSummary> {
         match &mut self.payload {
-            BlockPayload::EditedFiles(summary) => Some(summary),
+            BlockPayload::EditedFiles(summary) => {
+                self.content_revision = self.content_revision.wrapping_add(1);
+                Some(summary)
+            }
             _ => None,
         }
     }
@@ -1034,6 +1061,26 @@ impl ChatSessionModel {
         for block in split_markdown_blocks(&format!("**Error:** {message}")) {
             let item = self.make_text_block(AuthorRole::Agent, block);
             self.push_block(item, &mut ops);
+        }
+        let mut removed_loading = false;
+        while let Some(loading_idx) = self.items.iter().rposition(ChatBlockItem::is_loading) {
+            let removed_turn = self.items[loading_idx].turn_id;
+            self.items.remove(loading_idx);
+            removed_loading = true;
+            ops.push(ListOp::Splice {
+                range: loading_idx..loading_idx + 1,
+                count: 0,
+            });
+            if loading_idx > 0
+                && loading_idx <= self.items.len()
+                && self.items[loading_idx - 1].turn_id == removed_turn
+            {
+                self.items[loading_idx - 1].is_last_in_turn = true;
+                ops.push(ListOp::Remeasure((loading_idx - 1)..loading_idx));
+            }
+        }
+        if removed_loading {
+            self.rebuild_tool_and_group_indices();
         }
         self.is_streaming = false;
         self.status_text = format!("Error: {message}");

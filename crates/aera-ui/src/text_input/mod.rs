@@ -5,8 +5,10 @@ pub mod element;
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -14,7 +16,8 @@ use gpui::{
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Global, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, SharedString,
-    Styled as _, Task, UTF16Selection, Window, actions, div, point, px, rgb, rgba, size,
+    Styled as _, Subscription, Task, UTF16Selection, Window, actions, div, point, px, rgb, rgba,
+    size,
 };
 
 use self::element::{
@@ -837,45 +840,91 @@ impl<E: Clone> TextEditCore<E> {
     }
 }
 
-/// Keeps the 530ms caret-blink timer running only while `focus_handle` is focused.
+/// Per-input caret blink task and visibility state shared with [`sync_caret_blink`].
+#[derive(Default)]
+pub struct CaretBlinkState {
+    task: Option<Task<()>>,
+    activation_sub: Option<Subscription>,
+    painted_visible: Rc<Cell<bool>>,
+}
+
+impl std::fmt::Debug for CaretBlinkState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaretBlinkState")
+            .field("active", &self.task.is_some())
+            .field("painted_visible", &self.painted_visible.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CaretBlinkState {
+    /// Returns `true` when the background caret-blink timer is currently running.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// Cancels any active caret-blink timer, returning `true` if one was running.
+    pub fn pause(&mut self) -> bool {
+        self.task.take().is_some()
+    }
+
+    /// Records whether the input's caret is visibly painted within the active content mask.
+    pub fn set_visible(&self, visible: bool) {
+        self.painted_visible.set(visible);
+    }
+}
+
+/// Keeps the 530ms caret-blink timer running only while `focus_handle` is focused,
+/// its window is active, and the caret remains visible within the viewport mask.
 ///
-/// Unfocused or hidden inputs keep `blink_task` as `None`, incurring zero background timers
-/// and zero idle `cx.notify()` calls.
+/// Unfocused, inactive-window, or scrolled-off inputs drop the timer (`task == None`),
+/// incurring zero background wakeups and zero idle `cx.notify()` calls.
 pub fn sync_caret_blink<V: 'static, E: Clone + 'static>(
-    blink_task: &mut Option<Task<()>>,
+    blink: &mut CaretBlinkState,
     focus_handle: &FocusHandle,
     core: &mut TextEditCore<E>,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<V>,
-    get_state: fn(&mut V) -> (&mut TextEditCore<E>, &mut Option<Task<()>>),
+    get_state: fn(&mut V) -> (&mut TextEditCore<E>, &mut CaretBlinkState),
 ) {
-    if !focus_handle.is_focused(window) {
-        if blink_task.take().is_some() {
+    if blink.activation_sub.is_none() {
+        blink.activation_sub = Some(cx.observe_window_activation(window, |_, _, cx| {
+            cx.notify();
+        }));
+    }
+    if !window.is_window_active() || !focus_handle.is_focused(window) {
+        if blink.task.take().is_some() {
             core.cursor_visible = true;
         }
+        blink.painted_visible.set(false);
         return;
     }
-    if blink_task.is_some() {
+    if blink.task.is_some() {
         return;
     }
+    blink.painted_visible.set(false);
     core.reset_cursor_blink();
     let mut last_seen_epoch = core.activity_epoch;
     let focus = focus_handle.clone();
-    *blink_task = Some(cx.spawn(async move |this, cx| {
+    let painted_visible = Rc::clone(&blink.painted_visible);
+    blink.task = Some(cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor().timer(CARET_BLINK_INTERVAL).await;
-            let is_focused = cx.update(|cx| {
+            let is_focused_active = cx.update(|cx| {
                 cx.windows().iter().any(|w| {
-                    w.update(cx, |_, window, _| focus.is_focused(window))
-                        .unwrap_or(false)
+                    w.update(cx, |_, window, _| {
+                        window.is_window_active() && focus.is_focused(window)
+                    })
+                    .unwrap_or(false)
                 })
             });
             let keep_going = this
                 .update(cx, |view, cx| {
-                    let (core, task_slot) = get_state(view);
-                    if !is_focused {
+                    let (core, blink_state) = get_state(view);
+                    if !is_focused_active || !painted_visible.replace(false) {
                         core.cursor_visible = true;
-                        *task_slot = None;
+                        blink_state.task = None;
                         return false;
                     }
                     if core.activity_epoch == last_seen_epoch {
@@ -884,6 +933,7 @@ pub fn sync_caret_blink<V: 'static, E: Clone + 'static>(
                     } else {
                         last_seen_epoch = core.activity_epoch;
                         core.cursor_visible = true;
+                        painted_visible.set(true);
                     }
                     true
                 })
@@ -901,7 +951,7 @@ pub struct TextInput {
     core: TextEditCore,
     segment_layout: Option<TextSegmentLayout>,
     shape_cache: TextSegmentLayoutCache,
-    blink_task: Option<Task<()>>,
+    blink: CaretBlinkState,
     /// `NaN` represents `None` (saves 4 bytes over `Option<f32>`).
     top_padding: f32,
     compact: bool,
@@ -932,7 +982,7 @@ impl TextInput {
             core: TextEditCore::new(placeholder),
             segment_layout: None,
             shape_cache: TextSegmentLayoutCache::default(),
-            blink_task: None,
+            blink: CaretBlinkState::default(),
             top_padding: f32::NAN,
             compact: false,
         }
@@ -951,6 +1001,13 @@ impl TextInput {
             self.top_padding = next;
             cx.notify();
         }
+    }
+
+    /// Returns `true` when the caret-blink timer is actively running.
+    #[inline]
+    #[must_use]
+    pub fn is_blink_active(&self) -> bool {
+        self.blink.is_active()
     }
 
     /// Returns the current text content.
@@ -1521,7 +1578,7 @@ impl Element for PlainTextElement {
             let inp = self.input.read(cx);
             (inp.focus_handle.clone(), inp.core.cursor_visible)
         };
-        paint_text_segment(
+        let caret_visible = paint_text_segment(
             &self.input,
             &focus_handle,
             cursor_visible,
@@ -1531,18 +1588,31 @@ impl Element for PlainTextElement {
             window,
             cx,
         );
+        if let Some(caret_in_mask) = caret_visible
+            && window.is_window_active()
+            && focus_handle.is_focused(window)
+        {
+            self.input.read(cx).blink.set_visible(caret_in_mask);
+            if !caret_in_mask && self.input.read(cx).blink.is_active() {
+                self.input.update(cx, |inp, _| {
+                    if inp.blink.pause() {
+                        inp.core.cursor_visible = true;
+                    }
+                });
+            }
+        }
     }
 }
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_caret_blink(
-            &mut self.blink_task,
+            &mut self.blink,
             &self.focus_handle,
             &mut self.core,
             window,
             cx,
-            |this| (&mut this.core, &mut this.blink_task),
+            |this| (&mut this.core, &mut this.blink),
         );
         let top_pad = if self.top_padding.is_finite() {
             self.top_padding

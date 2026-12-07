@@ -308,7 +308,15 @@ impl ChatView {
     }
 
     pub fn set_avatar_size(&mut self, size: f32, cx: &mut Context<Self>) {
-        self.avatars.size = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        let next = size.clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
+        if (next - self.avatars.size).abs() > f32::EPSILON {
+            self.avatars.size = next;
+            self.render_cache.row_cache.clear();
+            self.list_state
+                .remeasure_items(0..self.list_state.item_count());
+        } else {
+            self.avatars.size = next;
+        }
         self.sync_composer_top_padding(cx);
         cx.notify();
     }
@@ -375,7 +383,14 @@ impl ChatView {
             .avatar_size
             .round()
             .clamp(MIN_AVATAR_SIZE, MAX_AVATAR_SIZE);
-        self.avatars.size = size_rounded;
+        if (size_rounded - self.avatars.size).abs() > f32::EPSILON {
+            self.avatars.size = size_rounded;
+            self.render_cache.row_cache.clear();
+            self.list_state
+                .remeasure_items(0..self.list_state.item_count());
+        } else {
+            self.avatars.size = size_rounded;
+        }
         self.sync_composer_top_padding(cx);
         cx.emit(AvatarSettingsChanged::Size(size_rounded));
 

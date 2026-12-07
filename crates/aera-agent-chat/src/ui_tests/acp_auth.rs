@@ -355,3 +355,416 @@ fn test_acp_auth_pending_method_dispatches_on_reconnect(cx: &mut TestAppContext)
         Ok(AcpCommand::Authenticate { ref method_id }) if method_id == "oauth-personal"
     ));
 }
+
+#[gpui::test]
+fn test_acp_connected_with_different_session_id_isolates_and_clears_previous_session(
+    cx: &mut TestAppContext,
+) {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let saved_items = serde_json::to_string(&[
+        crate::model::ChatBlockItem::text(
+            1,
+            1,
+            crate::model::AuthorRole::User,
+            crate::model::TextKind::Paragraph,
+            "Old session prompt",
+            None,
+        )
+        .with_turn_bounds(true, true),
+        crate::model::ChatBlockItem::text(
+            2,
+            2,
+            crate::model::AuthorRole::Agent,
+            crate::model::TextKind::Paragraph,
+            "Old session reply",
+            None,
+        )
+        .with_turn_bounds(true, true),
+    ])
+    .expect("serialize saved items");
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx).with_restored_items("old-sess", &saved_items);
+        v.acp.is_acp = true;
+        v.acp.is_connecting = true;
+        v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
+            command: "test".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            resume_session_id: Some("old-sess".to_string()),
+            system_prompt: None,
+        });
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let old_item_id = v.model.items[1].id;
+            v.render_cache
+                .pressed_tool_row
+                .set(Some((old_item_id, true)));
+            // Create two attached inline quote drafts: one empty, one with text.
+            let len = crate::selection::plain_text_for_item(&v.model.items[1])
+                .expect("plain text")
+                .len();
+            v.selection_state.selection = Some(crate::selection::ChatSelection {
+                anchor: crate::selection::TextAnchor {
+                    item_id: old_item_id,
+                    offset: 0,
+                },
+                focus: crate::selection::TextAnchor {
+                    item_id: old_item_id,
+                    offset: len,
+                },
+            });
+            v.open_inline_quote_from_selection(window, cx);
+            v.queue.inline_quote_drafts[0]
+                .input
+                .update(cx, |inp, cx| inp.insert_text_at_cursor("keep my draft", cx));
+            v.selection_state.selection = Some(crate::selection::ChatSelection {
+                anchor: crate::selection::TextAnchor {
+                    item_id: old_item_id,
+                    offset: 0,
+                },
+                focus: crate::selection::TextAnchor {
+                    item_id: old_item_id,
+                    offset: 3,
+                },
+            });
+            v.open_inline_quote_from_selection(window, cx);
+            assert_eq!(v.queue.inline_quote_drafts.len(), 2);
+
+            let new_sid = SessionId::new("new-sess");
+            v.acp.replay_buffer.push(SessionNotification::new(
+                new_sid.clone(),
+                SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("Brand new prompt"),
+                ))),
+            ));
+            v.acp.replay_buffer.push(SessionNotification::new(
+                new_sid.clone(),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("Brand new reply"),
+                ))),
+            ));
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: new_sid,
+                    agent_name: Some("Agent".to_string()),
+                    config_options: Vec::new(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.model.session_id.0.as_ref(), "new-sess");
+        assert_eq!(
+            v.acp
+                .launch_config
+                .as_ref()
+                .and_then(|c| c.resume_session_id.as_deref()),
+            Some("new-sess")
+        );
+        let texts: Vec<&str> = v
+            .model
+            .items
+            .iter()
+            .map(crate::model::ChatBlockItem::raw_text)
+            .collect();
+        assert_eq!(texts, vec!["Brand new prompt", "Brand new reply"]);
+        assert!(v.render_cache.pressed_tool_row.get().is_none());
+        // Empty attached draft dropped; non-empty draft detached safely instead of attaching to new session's item.
+        assert_eq!(v.queue.inline_quote_drafts.len(), 1);
+        assert_eq!(v.queue.inline_quote_drafts[0].item_id, u64::MAX);
+    });
+}
+
+#[gpui::test]
+fn test_acp_disconnected_shows_reconnect_banner_and_retries_on_click(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = ChatSessionModel::default();
+        v.acp.is_acp = true;
+        v.acp.is_connecting = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
+            command: "nonexistent-aera-test-agent".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            resume_session_id: None,
+            system_prompt: None,
+        });
+        v
+    });
+
+    // Simulate initial connection failure (e.g. Wi-Fi off during session setup).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::Error("ACP connection error: network unreachable".to_string()),
+                cx,
+            );
+            v.handle_acp_event(AcpEvent::Disconnected, cx);
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.acp.is_disconnected());
+        assert!(!v.acp.is_connecting);
+        assert!(v.acp.cmd_tx.is_none());
+        assert_eq!(v.model.status_text, "Disconnected");
+    });
+
+    assert!(cx.debug_bounds("acp-disconnected-top-banner").is_some());
+    let reconnect_bounds = cx
+        .debug_bounds("acp-reconnect-btn")
+        .expect("reconnect button bounds");
+    let items_before = cx.update(|_, cx| view.read(cx).model.items.len());
+
+    // Clicking Reconnect invokes `retry_connection` -> `spawn_acp_connection` (which fails on the
+    // nonexistent test binary and transitions cleanly back to disconnected with a new error item).
+    cx.simulate_click(reconnect_bounds.center(), Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.model.items.len() > items_before);
+        assert!(v.acp.is_disconnected());
+        assert!(!v.acp.is_connecting);
+    });
+    assert!(cx.debug_bounds("acp-disconnected-top-banner").is_some());
+}
+
+#[gpui::test]
+fn test_acp_disconnected_submit_enqueues_and_reconnects_then_dispatches(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = ChatSessionModel::default();
+        v.acp.is_acp = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
+            command: "nonexistent-aera-test-agent".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            resume_session_id: None,
+            system_prompt: None,
+        });
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::Error("ACP connection error: SSL EOF".to_string()),
+                cx,
+            );
+            v.handle_acp_event(AcpEvent::Disconnected, cx);
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("check the diff please", cx);
+            });
+            assert!(
+                v.can_send(cx),
+                "send should remain enabled when launch_config allows reconnecting"
+            );
+            v.submit_input(cx);
+            assert!(v.acp.is_connecting);
+            assert_eq!(v.queue.queued_prompts.len(), 1);
+            assert!(v.input_state.read(cx).parts().is_empty());
+
+            // Swap in a controlled channel before simulating successful reconnect.
+            v.acp.tasks.clear();
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    let (cmd_tx2, cmd_rx2) = async_channel::unbounded::<AcpCommand>();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.acp.cmd_tx = Some(cmd_tx2);
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: SessionId::new("reconnected-sess"),
+                    agent_name: Some("Google Antigravity".to_string()),
+                    config_options: Vec::new(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.acp.is_connecting);
+        assert!(!v.acp.is_disconnected());
+        assert!(v.queue.queued_prompts.is_empty());
+        assert_eq!(v.model.session_id.0.as_ref(), "reconnected-sess");
+    });
+
+    assert!(matches!(cmd_rx2.try_recv(), Ok(AcpCommand::SendPrompt(_))));
+}
+
+#[gpui::test]
+fn test_acp_disconnected_without_launch_config_shows_toast_and_keeps_input(
+    cx: &mut TestAppContext,
+) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = ChatSessionModel::default();
+        v.acp.is_acp = true;
+        v.acp.cmd_tx = None;
+        v.acp.launch_config = None;
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("hello", cx);
+            });
+            assert!(!v.can_send(cx));
+            v.submit_input(cx);
+            assert_eq!(v.overlays.toast.as_deref(), Some("Agent disconnected"));
+            assert!(v.queue.queued_prompts.is_empty());
+            assert!(!v.input_state.read(cx).parts().is_empty());
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("acp-disconnected-top-banner").is_none());
+}
+
+#[gpui::test]
+fn test_acp_error_clears_pending_permission_and_loading_placeholder(cx: &mut TestAppContext) {
+    use crate::acp_client::{PermissionKind, PermissionOptionChoice};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = ChatSessionModel::default();
+        v.acp.is_acp = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v
+    });
+
+    let (perm_tx, perm_rx) = async_channel::bounded(1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("run tool", cx);
+            });
+            v.submit_input(cx);
+            assert!(
+                v.model
+                    .items
+                    .iter()
+                    .any(crate::model::ChatBlockItem::is_loading)
+            );
+            v.handle_acp_event(
+                AcpEvent::PermissionPrompt {
+                    title: "Run tool?".to_string(),
+                    tool_kind: None,
+                    detail: None,
+                    options: vec![PermissionOptionChoice {
+                        option_id: "allow".to_string(),
+                        name: "Allow".to_string(),
+                        kind: PermissionKind::AllowOnce,
+                    }],
+                    reply: perm_tx,
+                },
+                cx,
+            );
+            assert!(v.queue.pending_permission.is_some());
+
+            // Simulate prompt failing mid-turn while permission card is still open.
+            v.handle_acp_event(AcpEvent::Error("Prompt error: timeout".to_string()), cx);
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.model.is_streaming);
+        assert!(v.queue.pending_permission.is_none());
+        assert!(
+            !v.model
+                .items
+                .iter()
+                .any(crate::model::ChatBlockItem::is_loading)
+        );
+        assert!(
+            v.model
+                .items
+                .iter()
+                .any(|item| item.raw_text().contains("Prompt error: timeout"))
+        );
+    });
+    assert_eq!(perm_rx.try_recv(), Ok(None));
+}
+
+#[gpui::test]
+fn test_acp_closed_cmd_tx_on_send_recovers_streaming_state_and_shows_reconnect(
+    cx: &mut TestAppContext,
+) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    drop(cmd_rx);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = ChatSessionModel::default();
+        v.acp.is_acp = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
+            command: "nonexistent-aera-test-agent".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            resume_session_id: None,
+            system_prompt: None,
+        });
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("hello into dead pipe", cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.model.is_streaming);
+        assert!(v.acp.cmd_tx.is_none());
+        assert!(v.acp.is_disconnected());
+        assert!(
+            !v.model
+                .items
+                .iter()
+                .any(crate::model::ChatBlockItem::is_loading)
+        );
+        assert_eq!(v.model.status_text, "Disconnected");
+    });
+    assert!(cx.debug_bounds("acp-disconnected-top-banner").is_some());
+}

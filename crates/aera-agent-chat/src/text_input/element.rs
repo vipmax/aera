@@ -137,7 +137,7 @@ impl Element for TextSegmentElement {
             let inp = self.input.read(cx);
             (inp.focus_handle.clone(), inp.core.cursor_visible)
         };
-        paint_text_segment(
+        let caret_visible = paint_text_segment(
             &self.input,
             &focus_handle,
             cursor_visible,
@@ -147,5 +147,14 @@ impl Element for TextSegmentElement {
             window,
             cx,
         );
+        if let Some(caret_in_mask) = caret_visible
+            && window.is_window_active()
+            && focus_handle.is_focused(window)
+        {
+            self.input.read(cx).blink.set_visible(caret_in_mask);
+            if !caret_in_mask && self.input.read(cx).has_blink_task() {
+                self.input.update(cx, |inp, _| inp.pause_blink_if_active());
+            }
+        }
     }
 }

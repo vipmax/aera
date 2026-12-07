@@ -1,0 +1,804 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, Bounds, Context, Element, ElementId, Entity, GlobalElementId,
+    InspectorElementId, LayoutId, Pixels, Render, SharedString, StyleRefinement, Styled as _,
+    WeakEntity, Window, div, prelude::*, px,
+};
+
+use crate::blocks_ui::{AuraState, item_uses_mermaid};
+use crate::chat_list::ChatListItemMetrics;
+use crate::chat_search::ChatSearchResults;
+use crate::chat_view::{ChatView, StickyAvatarState};
+use crate::model::{AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ToolStatus};
+use crate::selection::{RenderedTextBlock, ResolvedSelection};
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+const MAX_CACHED_ROW_SLOTS: usize = 128;
+
+#[derive(Default)]
+struct U64FastHasher(u64);
+
+impl Hasher for U64FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(FNV_PRIME) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, val: u64) {
+        self.0 = val.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type RowSlotMap = HashMap<u64, CachedRowSlot, BuildHasherDefault<U64FastHasher>>;
+type LiveIdSet = HashSet<u64, BuildHasherDefault<U64FastHasher>>;
+
+#[inline]
+fn mix_u64(hash: &mut u64, val: u64) {
+    *hash ^= val;
+    *hash = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
+}
+
+#[inline]
+fn hash_u64(hash: &mut u64, val: u64) {
+    mix_u64(hash, val);
+}
+
+#[inline]
+fn hash_usize(hash: &mut u64, val: usize) {
+    mix_u64(hash, val as u64);
+}
+
+#[inline]
+fn hash_str_identity(hash: &mut u64, s: &str) {
+    mix_u64(hash, s.as_ptr() as usize as u64);
+    mix_u64(hash, s.len() as u64);
+}
+
+#[inline]
+fn hash_bool(hash: &mut u64, val: bool) {
+    mix_u64(hash, u64::from(val));
+}
+
+pub(crate) fn item_render_fingerprint(item: &ChatBlockItem) -> u64 {
+    let mut h = FNV_OFFSET_BASIS;
+    hash_u64(&mut h, item.id);
+    hash_u64(&mut h, i64::from(item.turn_id) as u64);
+    hash_u64(&mut h, i64::from(item.group_id) as u64);
+    hash_u64(&mut h, u64::from(item.content_revision));
+    let flags = u64::from(item.author == AuthorRole::Agent)
+        | (u64::from(item.is_first_in_turn) << 1)
+        | (u64::from(item.is_last_in_turn) << 2)
+        | (u64::from(item.expanded) << 3);
+    hash_u64(&mut h, flags);
+
+    match &item.payload {
+        BlockPayload::Text {
+            kind,
+            markdown,
+            raw_override,
+        } => {
+            hash_u64(&mut h, 1);
+            hash_u64(&mut h, *kind as u64);
+            hash_str_identity(&mut h, markdown);
+            if let Some(raw) = raw_override {
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, raw);
+            } else {
+                hash_bool(&mut h, false);
+            }
+        }
+        BlockPayload::Code(cb) => {
+            hash_u64(&mut h, 2);
+            hash_bool(&mut h, cb.fence_closed);
+            hash_str_identity(&mut h, &cb.lang);
+            hash_str_identity(&mut h, &cb.code);
+        }
+        BlockPayload::ToolGroup { title } => {
+            hash_u64(&mut h, 3);
+            hash_str_identity(&mut h, title);
+        }
+        BlockPayload::ToolCall(tc) => {
+            hash_u64(&mut h, 4);
+            hash_str_identity(&mut h, &tc.tool_id);
+            hash_u64(&mut h, tc.badge as u64);
+            hash_u64(&mut h, tc.status as u64);
+            hash_str_identity(&mut h, &tc.title);
+            hash_u64(&mut h, tc.content_revision);
+            hash_str_identity(&mut h, &tc.detail);
+            hash_usize(&mut h, tc.diffs.as_ptr() as usize);
+            hash_usize(&mut h, tc.diffs.len());
+        }
+        BlockPayload::Thought(th) => {
+            hash_u64(&mut h, 5);
+            hash_str_identity(&mut h, &th.title);
+            hash_str_identity(&mut h, &th.detail);
+        }
+        BlockPayload::Plan(pl) => {
+            hash_u64(&mut h, 6);
+            hash_u64(&mut h, pl.status as u64);
+            hash_usize(&mut h, pl.lines.as_ptr() as usize);
+            hash_usize(&mut h, pl.lines.len());
+        }
+        BlockPayload::Image(img) => {
+            hash_u64(&mut h, 7);
+            if let Some((w, ht)) = img.size {
+                hash_bool(&mut h, true);
+                hash_u64(&mut h, u64::from(w));
+                hash_u64(&mut h, u64::from(ht));
+            } else {
+                hash_bool(&mut h, false);
+            }
+            hash_u64(&mut h, u64::from(img.zoom.map_or(u32::MAX, f32::to_bits)));
+            hash_usize(
+                &mut h,
+                img.image
+                    .as_ref()
+                    .map_or(0, |arc| std::sync::Arc::as_ptr(arc) as usize),
+            );
+        }
+        BlockPayload::EditedFiles(ef) => {
+            hash_u64(&mut h, 8);
+            hash_usize(&mut h, ef.files.as_ptr() as usize);
+            hash_usize(&mut h, ef.files.len());
+            hash_bool(&mut h, ef.is_reverted);
+            hash_bool(&mut h, ef.checkpoint_reverted);
+            hash_bool(&mut h, ef.can_undo_or_redo());
+        }
+        BlockPayload::ThematicBreak => {
+            hash_u64(&mut h, 9);
+        }
+        BlockPayload::Loading => {
+            hash_u64(&mut h, 10);
+        }
+    }
+
+    h
+}
+
+pub(crate) fn search_matches_fingerprint(
+    search_results: Option<&ChatSearchResults>,
+    idx: usize,
+) -> u64 {
+    let Some(res) = search_results else {
+        return 0;
+    };
+    let start = res.matches.partition_point(|m| m.item_idx < idx);
+    let mut h = FNV_OFFSET_BASIS;
+    let mut count = 0usize;
+    for (offset, m) in res.matches[start..].iter().enumerate() {
+        if m.item_idx != idx {
+            break;
+        }
+        count += 1;
+        hash_usize(&mut h, m.start_col);
+        hash_usize(&mut h, m.end_col);
+        hash_bool(&mut h, res.current == Some(start + offset));
+    }
+    if count == 0 { 0 } else { h }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowSelectionKey {
+    is_start: bool,
+    is_end: bool,
+    start_offset: usize,
+    end_offset: usize,
+}
+
+fn row_selection_key(
+    resolved_sel: Option<ResolvedSelection>,
+    idx: usize,
+) -> Option<RowSelectionKey> {
+    let sel = resolved_sel?;
+    if idx < sel.start_ix || idx > sel.end_ix {
+        return None;
+    }
+    Some(RowSelectionKey {
+        is_start: idx == sel.start_ix,
+        is_end: idx == sel.end_ix,
+        start_offset: if idx == sel.start_ix {
+            sel.start_offset
+        } else {
+            0
+        },
+        end_offset: if idx == sel.end_ix {
+            sel.end_offset
+        } else {
+            usize::MAX
+        },
+    })
+}
+
+/// Captures every non-geometric dependency of a row's rendered subtree.
+/// Width, height, and origin are checked by GPUI's `ViewElementCacheKey::bounds`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedRowContentKey {
+    idx: usize,
+    style_epoch: u64,
+    avatar_size_bits: u32,
+    avatar_ptr: usize,
+    item_fp: u64,
+    prev_is_thematic_break: bool,
+    allow_inline_avatar: bool,
+    hide_inline_avatar: bool,
+    next_is_same_turn: bool,
+    next_is_tool: bool,
+    followed_by_permission: bool,
+    has_turn_diff_backend: bool,
+    has_user_checkpoint: bool,
+    is_live_streaming: bool,
+    is_reverting: bool,
+    allow_incomplete_links: bool,
+    selection: Option<RowSelectionKey>,
+    search_fp: u64,
+}
+
+impl CachedRowContentKey {
+    fn affects_layout(&self, other: &Self) -> bool {
+        self.idx != other.idx
+            || self.avatar_size_bits != other.avatar_size_bits
+            || self.item_fp != other.item_fp
+            || self.prev_is_thematic_break != other.prev_is_thematic_break
+            || self.next_is_same_turn != other.next_is_same_turn
+            || self.next_is_tool != other.next_is_tool
+            || self.followed_by_permission != other.followed_by_permission
+            || self.has_turn_diff_backend != other.has_turn_diff_backend
+            || self.has_user_checkpoint != other.has_user_checkpoint
+            || self.is_live_streaming != other.is_live_streaming
+            || self.is_reverting != other.is_reverting
+            || self.allow_incomplete_links != other.allow_incomplete_links
+    }
+}
+
+#[derive(Clone)]
+struct CachedRowSnapshot {
+    idx: usize,
+    item_id: u64,
+    sticky: StickyAvatarState,
+    resolved_sel: Option<ResolvedSelection>,
+    allow_inline_avatar: bool,
+    local_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
+    #[cfg(test)]
+    render_count: Rc<Cell<usize>>,
+}
+
+struct CachedRowSlot {
+    entity: Entity<CachedChatRowView>,
+    key: CachedRowContentKey,
+    local_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
+    last_used: Cell<u64>,
+    #[cfg(test)]
+    render_count: Rc<Cell<usize>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ChatRowCache {
+    slots: RefCell<RowSlotMap>,
+    style_epoch: Cell<u64>,
+    clock: Cell<u64>,
+}
+
+impl std::fmt::Debug for ChatRowCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatRowCache")
+            .field("cached_rows", &self.slots.borrow().len())
+            .field("style_epoch", &self.style_epoch.get())
+            .field("clock", &self.clock.get())
+            .finish()
+    }
+}
+
+impl ChatRowCache {
+    pub(crate) fn clear(&self) {
+        self.slots.borrow_mut().clear();
+        self.clock.set(0);
+    }
+
+    pub(crate) fn remove(&self, item_id: u64) {
+        self.slots.borrow_mut().remove(&item_id);
+    }
+
+    pub(crate) fn bump_style_epoch(&self) {
+        self.style_epoch.set(self.style_epoch.get().wrapping_add(1));
+    }
+
+    #[inline]
+    fn tick(&self) -> u64 {
+        let next = self.clock.get().wrapping_add(1);
+        self.clock.set(next);
+        next
+    }
+
+    fn insert_bounded(&self, item_id: u64, slot: CachedRowSlot) {
+        let mut slots = self.slots.borrow_mut();
+        if !slots.contains_key(&item_id) && slots.len() >= MAX_CACHED_ROW_SLOTS {
+            let drop_count = slots.len().saturating_sub(MAX_CACHED_ROW_SLOTS * 3 / 4);
+            if drop_count > 0 {
+                let mut ages: Vec<(u64, u64)> = slots
+                    .iter()
+                    .map(|(&id, entry)| (entry.last_used.get(), id))
+                    .collect();
+                if drop_count < ages.len() {
+                    ages.select_nth_unstable_by_key(drop_count - 1, |&(age, _)| age);
+                }
+                for &(_, id) in &ages[..drop_count.min(ages.len())] {
+                    slots.remove(&id);
+                }
+            }
+        }
+        slots.insert(item_id, slot);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_entity_id(&self, item_id: u64) -> Option<gpui::EntityId> {
+        self.slots
+            .borrow()
+            .get(&item_id)
+            .map(|slot| slot.entity.entity_id())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_render_count(&self, item_id: u64) -> Option<usize> {
+        self.slots
+            .borrow()
+            .get(&item_id)
+            .map(|slot| slot.render_count.get())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_slot_count(&self) -> usize {
+        self.slots.borrow().len()
+    }
+
+    pub(crate) fn prune_missing(&self, items: &[ChatBlockItem]) {
+        let mut slots = self.slots.borrow_mut();
+        if slots.len() <= items.len().saturating_add(32) {
+            return;
+        }
+        let live_ids: LiveIdSet = items.iter().map(|b| b.id).collect();
+        slots.retain(|id, _| live_ids.contains(id));
+    }
+}
+
+pub(crate) struct CachedChatRowView {
+    chat_view: WeakEntity<ChatView>,
+    snapshot: CachedRowSnapshot,
+}
+
+impl Render for CachedChatRowView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.snapshot
+            .render_count
+            .set(self.snapshot.render_count.get() + 1);
+        let Some(chat_view) = self.chat_view.upgrade() else {
+            return div().into_any_element();
+        };
+        let snap = &self.snapshot;
+        let inner = chat_view.update(cx, |this, chat_cx| {
+            let resolved_idx = this
+                .model
+                .items
+                .get(snap.idx)
+                .is_some_and(|b| b.id == snap.item_id)
+                .then_some(snap.idx)
+                .or_else(|| this.model.items.iter().position(|b| b.id == snap.item_id));
+            let Some(idx) = resolved_idx else {
+                return div().into_any_element();
+            };
+            let Some(item) = this.model.items.get(idx) else {
+                return div().into_any_element();
+            };
+            this.render_row_body(
+                idx,
+                item,
+                &snap.sticky,
+                snap.resolved_sel,
+                snap.allow_inline_avatar,
+                &snap.local_texts,
+                chat_cx,
+            )
+        });
+        ClearLocalTextsOnPrepaint {
+            local_texts: Rc::clone(&snap.local_texts),
+            inner,
+        }
+        .into_any_element()
+    }
+}
+
+struct ClearLocalTextsOnPrepaint {
+    local_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
+    inner: AnyElement,
+}
+
+impl Element for ClearLocalTextsOnPrepaint {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.inner.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.local_texts.borrow_mut().clear();
+        self.inner.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut Self::RequestLayoutState,
+        (): &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.paint(window, cx);
+    }
+}
+
+struct CachedRowTextReplay {
+    local_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
+    target_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
+    inner: AnyElement,
+}
+
+impl Element for CachedRowTextReplay {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.inner.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.prepaint(window, cx);
+        let cached = self.local_texts.borrow();
+        if !cached.is_empty() {
+            self.target_texts
+                .borrow_mut()
+                .extend(cached.iter().cloned());
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut Self::RequestLayoutState,
+        (): &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.paint(window, cx);
+    }
+}
+
+impl ChatView {
+    fn is_row_cacheable(&self, item: &ChatBlockItem) -> bool {
+        let kind = item.kind();
+        if kind == BlockKind::Loading {
+            return false;
+        }
+        if kind == BlockKind::ToolGroup && self.model.is_tool_group_active(item.group_id) {
+            return false;
+        }
+        if item
+            .as_tool_call()
+            .is_some_and(|tc| tc.status == ToolStatus::InProgress)
+        {
+            return false;
+        }
+        if item_uses_mermaid(item) {
+            return false;
+        }
+        if kind == BlockKind::Image && self.inline_image_zoom_pill_visible(item.id) {
+            return false;
+        }
+        if !self.queue.inline_quote_drafts.is_empty()
+            && self
+                .queue
+                .inline_quote_drafts
+                .iter()
+                .any(|d| d.multibuffer.is_none() && d.terminal.is_none() && d.item_id == item.id)
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn render_list_row_with_metrics(
+        &self,
+        metrics: ChatListItemMetrics,
+        sticky: &StickyAvatarState,
+        resolved_sel: Option<ResolvedSelection>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if metrics.index == self.model.items.len() {
+            return self.render_composer_row(cx);
+        }
+        let Some(item) = self.model.items.get(metrics.index) else {
+            return div().into_any_element();
+        };
+        if !self.is_row_cacheable(item) {
+            self.render_cache.row_cache.remove(item.id);
+            return self.render_row(metrics.index, item, sticky, resolved_sel, cx);
+        }
+        let Some(measured_h) = metrics.measured_height else {
+            self.render_cache.row_cache.remove(item.id);
+            return self.render_row(metrics.index, item, sticky, resolved_sel, cx);
+        };
+
+        let idx = metrics.index;
+        let hide_inline_avatar = sticky.is_sticking && sticky.active_turn_id == Some(item.turn_id);
+        let show_inline_avatar = item.is_first_in_turn && !hide_inline_avatar;
+        let active_turn = self.model.active_streaming_turn_id();
+        let aura_state = if item.author == AuthorRole::Agent && active_turn == Some(item.turn_id) {
+            AuraState::Active
+        } else if item.author == AuthorRole::Agent
+            && self.overlays.fading_aura_turn == Some(item.turn_id)
+        {
+            AuraState::Fading
+        } else {
+            AuraState::Hidden
+        };
+        let has_live_inline_aura = show_inline_avatar && aura_state != AuraState::Hidden;
+        let allow_inline_avatar = !has_live_inline_aura;
+
+        let next_item = self.model.items.get(idx + 1);
+        let next_is_same_turn = next_item.is_some_and(|next| next.turn_id == item.turn_id);
+        let next_is_tool = next_is_same_turn
+            && next_item.is_some_and(|next| {
+                matches!(next.kind(), BlockKind::ToolCall | BlockKind::ToolGroup)
+            });
+        let followed_by_permission = next_item.is_none()
+            && self.queue.pending_permission.is_some()
+            && item.author == AuthorRole::Agent;
+        let has_turn_diff_backend = self.turn_diff.backend.is_some();
+        let has_user_checkpoint = item.author == AuthorRole::User
+            && has_turn_diff_backend
+            && self.model.checkpoint_for_turn(item.turn_id).is_some();
+        let prev_is_thematic_break = idx > 0
+            && self.model.items.get(idx - 1).is_some_and(|prev| {
+                prev.turn_id == item.turn_id && prev.kind() == BlockKind::ThematicBreak
+            });
+        let avatar_ptr = match item.author {
+            AuthorRole::User => std::sync::Arc::as_ptr(&self.avatars.user_avatar) as usize,
+            AuthorRole::Agent => std::sync::Arc::as_ptr(&self.avatars.agent_avatar) as usize,
+        };
+        let search_results = self
+            .search
+            .open
+            .then_some(self.search.results.as_ref())
+            .flatten();
+        let search_fp = search_matches_fingerprint(search_results, idx);
+        let new_key = CachedRowContentKey {
+            idx,
+            style_epoch: self.render_cache.row_cache.style_epoch.get(),
+            avatar_size_bits: self.avatars.size.to_bits(),
+            avatar_ptr,
+            item_fp: item_render_fingerprint(item),
+            prev_is_thematic_break,
+            allow_inline_avatar,
+            hide_inline_avatar,
+            next_is_same_turn,
+            next_is_tool,
+            followed_by_permission,
+            has_turn_diff_backend,
+            has_user_checkpoint,
+            is_live_streaming: active_turn == Some(item.turn_id),
+            is_reverting: self.turn_diff.reverting_item_ids.contains(&item.id),
+            allow_incomplete_links: self.model.is_streaming && idx + 1 == self.model.items.len(),
+            selection: row_selection_key(resolved_sel, idx),
+            search_fp,
+        };
+
+        let item_id = item.id;
+        let (cached_hit, layout_changed) = {
+            let slots = self.render_cache.row_cache.slots.borrow();
+            match slots.get(&item_id) {
+                Some(slot) if slot.key == new_key => {
+                    slot.last_used.set(self.render_cache.row_cache.tick());
+                    (
+                        Some((slot.entity.clone(), Rc::clone(&slot.local_texts))),
+                        false,
+                    )
+                }
+                Some(slot) if slot.key.affects_layout(&new_key) => (None, true),
+                _ => (None, false),
+            }
+        };
+        if layout_changed {
+            self.render_cache.row_cache.remove(item_id);
+            return self.render_row(metrics.index, item, sticky, resolved_sel, cx);
+        }
+
+        let (entity, local_texts) = if let Some(hit) = cached_hit {
+            hit
+        } else {
+            let local_texts = Rc::new(RefCell::new(Vec::new()));
+            #[cfg(test)]
+            let render_count = Rc::new(Cell::new(0));
+            let snapshot = CachedRowSnapshot {
+                idx,
+                item_id,
+                sticky: sticky.clone(),
+                resolved_sel,
+                allow_inline_avatar,
+                local_texts: Rc::clone(&local_texts),
+                #[cfg(test)]
+                render_count: Rc::clone(&render_count),
+            };
+            let chat_weak = cx.weak_entity();
+            let entity = cx.new(|_| CachedChatRowView {
+                chat_view: chat_weak,
+                snapshot,
+            });
+            let tick = self.render_cache.row_cache.tick();
+            self.render_cache.row_cache.insert_bounded(
+                item_id,
+                CachedRowSlot {
+                    entity: entity.clone(),
+                    key: new_key,
+                    local_texts: Rc::clone(&local_texts),
+                    last_used: Cell::new(tick),
+                    #[cfg(test)]
+                    render_count,
+                },
+            );
+            (entity, local_texts)
+        };
+
+        let inner_view = entity
+            .cached(StyleRefinement::default().w(metrics.width).h(measured_h))
+            .into_any_element();
+
+        let replayed = CachedRowTextReplay {
+            local_texts,
+            target_texts: Rc::clone(&self.selection_state.rendered_texts),
+            inner: inner_view,
+        }
+        .into_any_element();
+
+        let row_body =
+            if has_live_inline_aura {
+                let row_top_pad = if idx == 0 { 14.0 } else { 0.0 };
+                let aura_id = SharedString::from(format!("chat-inline-aura-{}", item.turn_id));
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .child(replayed)
+                    .child(
+                        div().absolute().left(px(18.)).top(px(row_top_pad)).child(
+                            self.render_avatar_with_aura(&item.author, aura_state, aura_id, cx),
+                        ),
+                    )
+                    .into_any_element()
+            } else {
+                replayed
+            };
+
+        crate::chat_view::TrackRowBounds::new(
+            idx,
+            self.selection_state.rendered_row_bounds.clone(),
+            row_body,
+        )
+        .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CodeBlock, TextKind, ThoughtBlock, ToolBadge, ToolCallBlock};
+
+    #[test]
+    fn item_fingerprint_detects_block_mutations() {
+        let mut item =
+            ChatBlockItem::text(1, 1, AuthorRole::Agent, TextKind::Paragraph, "hello", None);
+        let fp1 = item_render_fingerprint(&item);
+        item.expanded = true;
+        let fp2 = item_render_fingerprint(&item);
+        assert_ne!(fp1, fp2);
+
+        item.payload = BlockPayload::Code(Box::new(CodeBlock {
+            code: "let x = 1;".to_string(),
+            lang: "rust".into(),
+            fence_closed: true,
+        }));
+        let fp3 = item_render_fingerprint(&item);
+        assert_ne!(fp2, fp3);
+
+        item.payload = BlockPayload::ToolCall(Box::new(ToolCallBlock {
+            tool_id: "t1".into(),
+            badge: ToolBadge::Read,
+            status: ToolStatus::Completed,
+            title: "Read Cargo.toml".into(),
+            detail: "ok".to_string(),
+            diffs: Vec::new(),
+            content_revision: 1,
+        }));
+        let fp4 = item_render_fingerprint(&item);
+        if let BlockPayload::ToolCall(tc) = &mut item.payload {
+            tc.bump_revision();
+        }
+        let fp5 = item_render_fingerprint(&item);
+        assert_ne!(fp4, fp5);
+
+        item.payload = BlockPayload::Thought(Box::new(ThoughtBlock {
+            title: "Thinking".into(),
+            detail: "step".into(),
+        }));
+        let fp6 = item_render_fingerprint(&item);
+        assert_ne!(fp5, fp6);
+
+        let mut code_item = ChatBlockItem::code(2, 1, AuthorRole::Agent, "rust", "fn a() {}");
+        let cfp1 = item_render_fingerprint(&code_item);
+        if let Some(cb) = code_item.as_code_mut() {
+            cb.code.push_str("\nfn b() {}");
+        }
+        let cfp2 = item_render_fingerprint(&code_item);
+        assert_ne!(cfp1, cfp2);
+    }
+}

@@ -53,7 +53,7 @@ fn main() {
             window.focus(&view.read(cx).input_focus_handle(cx), cx);
             view
         })
-        .expect("failed to open GPUI window");
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

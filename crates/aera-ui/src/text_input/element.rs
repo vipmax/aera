@@ -663,7 +663,23 @@ pub fn prepaint_text_segment(
     }
 }
 
+/// Returns `true` when `bounds` has non-zero area intersecting the active content mask.
+#[must_use]
+pub fn bounds_visible_in_mask(bounds: Bounds<Pixels>, window: &Window) -> bool {
+    let mask = window.content_mask().bounds;
+    bounds.size.width > px(0.)
+        && bounds.size.height > px(0.)
+        && bounds.right() > mask.left()
+        && bounds.left() < mask.right()
+        && bounds.bottom() > mask.top()
+        && bounds.top() < mask.bottom()
+}
+
 /// Paints a prepared text segment, optionally registering the GPUI IME [`ElementInputHandler`].
+///
+/// Returns `Some(true)` when this segment owns the caret and its quad intersects the active
+/// window content mask, `Some(false)` when this segment's caret is clipped/offscreen, or
+/// `None` when the caret belongs to a different segment.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_text_segment<V: EntityInputHandler + 'static>(
     entity: &Entity<V>,
@@ -674,7 +690,7 @@ pub fn paint_text_segment<V: EntityInputHandler + 'static>(
     prepaint: &mut PrepaintTextSegment,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Option<bool> {
     if register_input_handler {
         window.handle_input(
             focus_handle,
@@ -699,12 +715,19 @@ pub fn paint_text_segment<V: EntityInputHandler + 'static>(
         cur_y += line.size(line_height).height.max(line_height);
     }
 
+    let caret_visible_in_mask = prepaint
+        .cursor
+        .as_ref()
+        .map(|cursor| bounds_visible_in_mask(cursor.bounds, window));
+
     if focus_handle.is_focused(window)
         && cursor_visible
         && let Some(cursor) = prepaint.cursor.take()
     {
         window.paint_quad(cursor);
     }
+
+    caret_visible_in_mask
 }
 
 /// Hit-tests `pos` across cached segment layouts and returns the nearest UTF-8 byte offset.

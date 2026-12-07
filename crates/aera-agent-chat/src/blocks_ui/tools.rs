@@ -76,17 +76,16 @@ impl ChatView {
             },
         };
         if is_active {
-            div()
-                .w_full()
-                .child(row)
-                .with_animation(
-                    ("tool-group-pulse", item.id),
-                    Animation::new(Duration::from_millis(AURA_BREATHE_DURATION_MS))
-                        .repeat_synced()
-                        .with_easing(pulsating_between(0.0, 1.0)),
-                    |el, t| el.opacity(0.35 + 0.60 * t),
-                )
-                .into_any_element()
+            synced_pulse_element(
+                ("tool-group-pulse", item.id),
+                div().w_full().child(row),
+                Duration::from_millis(AURA_BREATHE_DURATION_MS),
+                |el, delta| {
+                    let t = pulsating_between(0.0, 1.0)(delta);
+                    el.opacity(0.35 + 0.60 * t)
+                },
+            )
+            .into_any_element()
         } else {
             row.into_any_element()
         }
@@ -293,7 +292,6 @@ impl ChatView {
         let card_bg = t.bg.blend(t.accent.alpha(0.06));
         let btn_bg = t.bg.blend(t.fg.alpha(0.06));
         let btn_hover = t.bg.blend(t.fg.alpha(0.12));
-        let row_hover = t.fg.alpha(0.05);
         let divider_bg = t.fg.alpha(0.08);
 
         let fg_added: Hsla = self.render_cache.tool_mb_theme.fg_added.into();
@@ -480,8 +478,6 @@ impl ChatView {
                         .px(px(8.))
                         .py(px(4.))
                         .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(row_hover))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -695,7 +691,7 @@ impl ChatView {
                     .id(("chat-img-open", item_id))
                     .absolute()
                     .inset_0()
-                    .cursor(CursorStyle::PointingHand)
+                    .cursor(CursorStyle::Arrow)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_image_viewer(

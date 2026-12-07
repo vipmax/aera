@@ -1221,6 +1221,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
         v.acp.is_acp = true;
         v.acp.is_connecting = true;
         v.acp.pending_replay_clear = true;
+        v.model.session_id = SessionId::new("resumed-1");
         v.model.items.clear();
         v.model.items.push(
             ChatBlockItem::text(

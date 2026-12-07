@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use gpui::{
     App, Bounds, ContentMask, Font, Pixels, SharedString, TextAlign, TextRun, Window, fill, point,
     px, size,
@@ -39,6 +41,7 @@ pub(super) struct PaintFrameContext<'a> {
     pub quote_highlights: &'a [QuoteHighlightRange],
     pub file_icon_painter: Option<&'a PaintFileIconFn>,
     pub code_font: &'a Font,
+    pub caret_painted_visible: Cell<bool>,
 }
 
 impl MultiBufferElement {
@@ -422,16 +425,27 @@ impl MultiBufferElement {
             cx,
         );
         if ctx.is_focused
-            && ctx.cursor_visible
             && let Some(sel) = ctx.selection
             && sel.head.row == line_idx
         {
             let cursor_x = text_origin_x + text.x_for_index(sel.head.col);
-            if cursor_x >= gutter_edge_x {
-                let cursor_bounds = Bounds::new(
-                    point(cursor_x, exact_top + px(2.0)),
-                    size(px(2.0), line_h - px(4.0)),
-                );
+            let cursor_bounds = Bounds::new(
+                point(cursor_x, exact_top + px(2.0)),
+                size(px(2.0), line_h - px(4.0)),
+            );
+            let mask = window.content_mask().bounds;
+            let clip_left = gutter_edge_x.max(mask.left());
+            let clip_right = ctx.bounds.right().min(mask.right());
+            let clip_top = ctx.bounds.top().max(mask.top());
+            let clip_bottom = ctx.bounds.bottom().min(mask.bottom());
+            let in_view = cursor_bounds.right() > clip_left
+                && cursor_bounds.left() < clip_right
+                && cursor_bounds.bottom() > clip_top
+                && cursor_bounds.top() < clip_bottom;
+            if in_view {
+                ctx.caret_painted_visible.set(true);
+            }
+            if ctx.cursor_visible && cursor_x >= gutter_edge_x {
                 window.paint_quad(fill(cursor_bounds, theme.cursor));
             }
         }

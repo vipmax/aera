@@ -902,10 +902,14 @@ fn caret_blink_and_subsequent_typing_do_not_cascade_notifications(cx: &mut TestA
         )
     });
 
-    // Draw once with input focused so the focus-gated blink timer is active.
+    // Activate window and draw once with input focused so the blink timer is active.
     cx.update(|window, cx| {
+        window.activate_window();
         let focus = input.focus_handle(cx);
         window.focus(&focus, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
         window.draw(cx).clear(cx);
     });
     cx.run_until_parked();
@@ -1069,4 +1073,131 @@ fn per_chat_bell_defaults_off_and_toggles_independently_before_send_button(
         }
         window.draw(cx).clear(cx);
     });
+}
+
+#[gpui::test]
+fn store_does_not_overwrite_saved_session_on_mismatched_acp_session_id(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpEvent;
+    use crate::acp_registry::InstalledAgent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    cx.update(crate::init);
+
+    let mut orig_model = crate::model::ChatSessionModel::default();
+    let _ = orig_model.begin_user_and_agent_turn("original user prompt");
+    let _ = orig_model.finish_acp_turn("end_turn");
+    let orig_json = orig_model.serialize_items();
+    let orig_count = orig_model.non_loading_item_count();
+
+    let saved_store = Arc::new(Mutex::new(vec![SavedAgentSession {
+        id: "old-sess-id".to_string(),
+        agent_id: "test-acp".to_string(),
+        agent_name: "Test ACP".to_string(),
+        profile: String::new(),
+        cwd: "/tmp".to_string(),
+        title: "original user prompt".to_string(),
+        message_count: orig_count,
+        prompt_count: 1,
+        items_json: orig_json.clone(),
+        created_at: 1000,
+        updated_at: 1000,
+    }]));
+    let save_calls = Arc::new(AtomicUsize::new(0));
+    let saved_for_load = Arc::clone(&saved_store);
+    let saved_for_items = Arc::clone(&saved_store);
+    let saved_for_save = Arc::clone(&saved_store);
+    let save_calls_ref = Arc::clone(&save_calls);
+    let saved_for_delete = Arc::clone(&saved_store);
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.push_installed_agent_for_test(InstalledAgent {
+            id: "test-acp".to_string(),
+            name: "Test ACP".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            provider: String::new(),
+            command: "/nonexistent-acp-bin".to_string(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            is_npx: false,
+            profile: None,
+        });
+        s.set_session_persistence(
+            SessionPersistenceCallbacks {
+                load: Arc::new(move |_| saved_for_load.lock().expect("load").clone()),
+                load_items: Arc::new(move |id| {
+                    saved_for_items
+                        .lock()
+                        .expect("load_items")
+                        .iter()
+                        .find(|x| x.id == id)
+                        .map(|x| x.items_json.clone())
+                }),
+                search_snippets: Arc::new(move |_, _| Vec::new()),
+                save: Arc::new(move |rec| {
+                    save_calls_ref.fetch_add(1, Ordering::Relaxed);
+                    let mut guard = saved_for_save.lock().expect("save");
+                    guard.retain(|x| x.id != rec.id);
+                    guard.push(rec.clone());
+                }),
+                delete: Arc::new(move |id| {
+                    saved_for_delete
+                        .lock()
+                        .expect("delete")
+                        .retain(|x| x.id != id);
+                }),
+            },
+            cx,
+        );
+        s
+    });
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let (restored_id, chat) = window.update(|window, cx| {
+        let saved = store.read(cx).saved_sessions()[0].clone();
+        let id = store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx));
+        let chat = store.read(cx).get(id).expect("restored").chat.clone();
+        (id, chat)
+    });
+
+    // Simulate an unexpected Connected event with a different session_id while msg_count > 0.
+    window.update(|_, cx| {
+        chat.update(cx, |view, cx| {
+            let new_sid = SessionId::new("new-sess-id");
+            view.acp.replay_buffer.push(SessionNotification::new(
+                new_sid.clone(),
+                SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("tampered prompt"),
+                ))),
+            ));
+            view.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: new_sid,
+                    agent_name: Some("Test ACP".to_string()),
+                    config_options: Vec::new(),
+                },
+                cx,
+            );
+        });
+    });
+
+    window.update(|_, cx| {
+        store.update(cx, |s, cx| {
+            s.persist_session_by_id(restored_id, cx);
+            s.persist_pending_sessions(cx);
+        });
+        panel.update(cx, |p, cx| p.close_session(restored_id, cx));
+    });
+    cx.run_until_parked();
+
+    assert_eq!(save_calls.load(Ordering::Relaxed), 0);
+    let guard = saved_store.lock().expect("check store");
+    assert_eq!(guard.len(), 1);
+    assert_eq!(guard[0].id, "old-sess-id");
+    assert_eq!(guard[0].items_json, orig_json);
 }

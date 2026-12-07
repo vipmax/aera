@@ -31,7 +31,7 @@ use crate::acp_client::{
 };
 use crate::acp_mock;
 use crate::blocks_ui::AuraState;
-use crate::chat_list::{ChatListState, chat_list};
+use crate::chat_list::{ChatListState, chat_list_with_metrics};
 use crate::chat_search::{
     ChatSearchMatch, ChatSearchResults, ChatSearchState, recompute_matches_incremental_with_cache,
 };
@@ -486,6 +486,16 @@ pub(crate) struct ChatSelectionState {
     pub(crate) rendered_inline_quote_bounds: QuoteBoundsRegistry,
 }
 
+impl ChatSelectionState {
+    pub(crate) fn clear(&mut self) {
+        self.selection = None;
+        self.resolved_index_hint.set(None);
+        self.is_selecting = false;
+        self.drag_pos = None;
+        self.hovered_link = None;
+    }
+}
+
 pub(crate) struct ChatAvatarState {
     pub(crate) agent_avatar: Arc<Image>,
     pub(crate) user_avatar: Arc<Image>,
@@ -542,6 +552,7 @@ pub(crate) struct ChatRenderCache {
     pub(crate) badge_labels: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
     pub(crate) edited_files: RefCell<BoundedBlockCache<CachedEditedFilesCard>>,
     pub(crate) pressed_tool_row: Rc<Cell<Option<(u64, bool)>>>,
+    pub(crate) row_cache: ChatRowCache,
     pub(crate) empty_highlights: SharedHighlights,
     pub(crate) empty_links: SharedLinks,
 }
@@ -562,6 +573,23 @@ impl ChatRenderCache {
             Rc::from(links)
         }
     }
+
+    pub(crate) fn clear_for_session_reset(&self, cx: Option<&mut App>) {
+        self.tool_multibuffers.borrow_mut().clear();
+        self.tool_multibuffer_subs.borrow_mut().clear();
+        self.text.borrow_mut().clear();
+        self.code.borrow_mut().clear();
+        self.table.borrow_mut().clear();
+        self.table_scrolls.borrow_mut().clear();
+        if let Some(cx) = cx {
+            self.mermaid.borrow_mut().clear(cx);
+        }
+        self.mermaid_states.borrow_mut().clear();
+        self.pending_mermaid_retain.set(false);
+        self.tool_headers.borrow_mut().clear();
+        self.edited_files.borrow_mut().clear();
+        self.pressed_tool_row.set(None);
+    }
 }
 
 pub(crate) struct ChatTurnDiffState {
@@ -578,6 +606,20 @@ pub(crate) struct ChatTurnDiffState {
     pub(crate) restoring_checkpoint_turns: HashSet<i32>,
     pub(crate) turn_diff_task: Option<gpui::Task<()>>,
     pub(crate) live_diff_task: Option<gpui::Task<()>>,
+}
+
+impl ChatTurnDiffState {
+    pub(crate) fn reset(&mut self) {
+        self.turn_diff_task = None;
+        self.live_diff_task = None;
+        self.active_snapshot = None;
+        self.live_in_flight = false;
+        self.live_pending = false;
+        self.finalizing = false;
+        self.reverting_item_ids.clear();
+        self.restoring_checkpoint_turns.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -602,6 +644,8 @@ pub(crate) struct AcpRuntimeState {
     pub(crate) replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
     pub(crate) active_prompt_task: Option<gpui::Task<()>>,
     pub(crate) mock_stream_task: Option<gpui::Task<()>>,
+    pub(crate) cancel_cleanup_seq: u64,
+    pub(crate) cancel_cleanup_task: Option<gpui::Task<()>>,
     pub(crate) tasks: Vec<gpui::Task<()>>,
 }
 
@@ -612,6 +656,14 @@ impl AcpRuntimeState {
 
     pub(crate) fn is_authenticating(&self) -> bool {
         self.auth.as_ref().is_some_and(|a| a.is_authenticating)
+    }
+
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.is_acp
+            && self.cmd_tx.is_none()
+            && !self.is_connecting
+            && !self.is_auth_required()
+            && self.launch_config.is_some()
     }
 }
 
@@ -679,6 +731,8 @@ mod auth;
 mod inline_quotes;
 mod popovers;
 mod queue;
+mod row_cache;
+pub(crate) use row_cache::ChatRowCache;
 mod scroll;
 mod search;
 mod tracking;
@@ -697,7 +751,7 @@ impl ChatView {
         !self.model.is_streaming
             && !self.turn_diff.finalizing
             && !self.acp.is_auth_required()
-            && (!self.acp.is_acp || self.acp.cmd_tx.is_some())
+            && (!self.acp.is_acp || self.acp.cmd_tx.is_some() || self.acp.launch_config.is_some())
             && (self.input_state.read(cx).has_sendable_content()
                 || self.has_sendable_inline_quotes(cx))
     }
@@ -705,13 +759,8 @@ impl ChatView {
     fn sync_input_placeholder(&self, cx: &mut Context<Self>) {
         let placeholder = if self.acp.is_auth_required() {
             "Sign in to continue…"
-        } else if self.model.is_streaming
-            || self.turn_diff.finalizing
-            || self.acp.is_connecting
-            || self.acp.pending_replay_clear
-            || self.queue.pending_permission.is_some()
-        {
-            "Queue a follow-up… (Enter)"
+        } else if self.acp.is_disconnected() {
+            "Agent disconnected — send a message to reconnect…"
         } else {
             "Ask anything…"
         };
@@ -811,6 +860,7 @@ impl ChatView {
         }
         self.turn_diff.file_icon_renderer = renderer;
         self.turn_diff.file_icon_painter = painter;
+        self.render_cache.row_cache.bump_style_epoch();
         cx.notify();
     }
 
@@ -825,6 +875,7 @@ impl ChatView {
             return;
         }
         self.layout_widths = normalized;
+        self.render_cache.row_cache.bump_style_epoch();
         self.list_state
             .remeasure_items(0..self.list_state.item_count());
         cx.notify();
@@ -1004,6 +1055,7 @@ impl ChatView {
         self.render_cache.table.borrow_mut().clear();
         self.render_cache.tool_headers.borrow_mut().clear();
         self.render_cache.badge_labels.borrow_mut().clear();
+        self.render_cache.row_cache.bump_style_epoch();
         self.input_state.update(cx, |_, cx| cx.notify());
         self.search.input.update(cx, |_, cx| cx.notify());
         for draft in &self.queue.inline_quote_drafts {
@@ -1034,6 +1086,7 @@ impl ChatView {
         for view in views {
             view.update(cx, |v, cx| v.set_theme(theme.clone(), cx));
         }
+        self.render_cache.row_cache.bump_style_epoch();
         cx.notify();
     }
 
@@ -1180,6 +1233,7 @@ impl ChatView {
                 badge_labels: Rc::new(RefCell::new(Vec::new())),
                 edited_files: RefCell::new(BoundedBlockCache::new()),
                 pressed_tool_row: Rc::new(Cell::new(None)),
+                row_cache: ChatRowCache::default(),
                 empty_highlights: Rc::from([]),
                 empty_links: Rc::from([]),
             },
@@ -1290,17 +1344,12 @@ impl Render for ChatView {
 
         let entity = cx.entity().clone();
         let sticky_for_list = sticky.clone();
-        let chat_list = chat_list(self.list_state.clone(), move |idx, _window, cx| {
-            entity.update(cx, |this, cx| {
-                if idx == this.model.items.len() {
-                    this.render_composer_row(cx)
-                } else if let Some(item) = this.model.items.get(idx) {
-                    this.render_row(idx, item, &sticky_for_list, resolved_sel, cx)
-                } else {
-                    div().into_any_element()
-                }
-            })
-        });
+        let chat_list =
+            chat_list_with_metrics(self.list_state.clone(), move |metrics, _window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.render_list_row_with_metrics(metrics, &sticky_for_list, resolved_sel, cx)
+                })
+            });
 
         let sticky_aura_state = if sticky.is_sticking && sticky.active_role == AuthorRole::Agent {
             if self.model.active_streaming_turn_id().is_some()
@@ -1340,14 +1389,18 @@ impl Render for ChatView {
                 .as_ref()
                 .map(|auth| self.render_auth_empty_state(auth, cx))
         };
-        let auth_banner_el = if has_messages_or_queue {
+        let top_banner_el = if has_messages_or_queue {
             self.acp
                 .auth
                 .as_ref()
                 .map(|auth| self.render_auth_top_banner(auth, cx))
         } else {
             None
-        };
+        }
+        .or_else(|| {
+            (auth_empty_el.is_none() && self.acp.is_disconnected())
+                .then(|| self.render_disconnected_top_banner(cx))
+        });
         let toast_overlay = self.overlays.toast.clone().map(|msg| {
             div()
                 .absolute()
@@ -1561,7 +1614,7 @@ impl Render for ChatView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .when_some(auth_banner_el, gpui::ParentElement::child)
+                    .when_some(top_banner_el, gpui::ParentElement::child)
                     .child(viewport_body),
             )
             .when_some(self.overlays.image_viewer.as_ref(), |d, viewer| {

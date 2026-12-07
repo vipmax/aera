@@ -1,0 +1,596 @@
+use crate::acp_client::AcpEvent;
+use crate::chat_view::{ChatView, bind_chat_keys};
+use crate::model::{BlockKind, ImageBlock, ListOp};
+use crate::selection::{ChatSelection, TextAnchor};
+use crate::text_input;
+use agent_client_protocol::v1::schema::{
+    ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent, ToolCall,
+    ToolCallStatus, ToolKind,
+};
+use gpui::{TestAppContext, px};
+
+#[gpui::test]
+fn test_cached_chat_rows_preserve_selection_bounds_and_invalidate_per_row(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+        v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
+            .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    let (user_id, group_id, text_id, code_id, active_group_id) = cx.update(|window, cx| {
+        let ids = view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("hello cache", cx);
+            });
+            v.submit_input(cx);
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::ToolCall(
+                        ToolCall::new("tc-1", "read src/lib.rs")
+                            .kind(ToolKind::Read)
+                            .status(ToolCallStatus::Completed),
+                    ),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(
+                            "alpha beta gamma delta\n\n```rust\nfn cached_fn() {}\n```",
+                        ),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+
+            // Second turn has an active (pulsing) collapsed tool group at the tail.
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("second prompt", cx);
+            });
+            v.submit_input(cx);
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::ToolCall(
+                        ToolCall::new("tc-live", "running check")
+                            .kind(ToolKind::Execute)
+                            .status(ToolCallStatus::InProgress),
+                    ),
+                )),
+                cx,
+            );
+
+            let items = &v.model.items;
+            let user_id = items[0].id;
+            let group_id = items
+                .iter()
+                .find(|b| b.kind() == BlockKind::ToolGroup)
+                .expect("completed tool group")
+                .id;
+            let text_id = items
+                .iter()
+                .find(|b| b.kind() == BlockKind::Text)
+                .expect("paragraph block")
+                .id;
+            let code_id = items
+                .iter()
+                .find(|b| b.kind() == BlockKind::Code)
+                .expect("code block")
+                .id;
+            let active_group_id = items
+                .iter()
+                .rev()
+                .find(|b| b.kind() == BlockKind::ToolGroup)
+                .expect("active tool group")
+                .id;
+            (user_id, group_id, text_id, code_id, active_group_id)
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        ids
+    });
+
+    // Verify completed rows are cached while active ToolGroup is left uncached,
+    // and rendered_texts + rendered_row_bounds are populated via replay.
+    let (
+        text_entity_1,
+        code_entity_1,
+        group_entity_1,
+        text_renders_1,
+        code_renders_1,
+        group_renders_1,
+        texts_before,
+        bounds_before,
+    ) = cx.update(|window, cx| {
+        view.update(cx, |_, cx| cx.notify());
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let cache = &v.render_cache.row_cache;
+        assert!(cache.slot_entity_id(user_id).is_some());
+        assert!(cache.slot_entity_id(group_id).is_some());
+        let text_ent = cache.slot_entity_id(text_id).expect("cached text row");
+        let code_ent = cache.slot_entity_id(code_id).expect("cached code row");
+        let group_ent = cache.slot_entity_id(group_id).expect("cached group row");
+        let text_renders = cache.slot_render_count(text_id).expect("text render count");
+        let code_renders = cache.slot_render_count(code_id).expect("code render count");
+        let group_renders = cache
+            .slot_render_count(group_id)
+            .expect("group render count");
+        assert_eq!(text_renders, 1, "expected initial cached text render once");
+        assert_eq!(code_renders, 1, "expected initial cached code render once");
+        assert_eq!(
+            group_renders, 1,
+            "expected initial cached group render once"
+        );
+        assert!(
+            cache.slot_entity_id(active_group_id).is_none(),
+            "active ToolGroup must remain uncached while pulsing"
+        );
+        let texts_cnt = v.selection_state.rendered_texts.borrow().len();
+        let bounds_cnt = v.selection_state.rendered_row_bounds.borrow().len();
+        assert!(texts_cnt >= 3, "expected replayed texts, got {texts_cnt}");
+        assert!(
+            bounds_cnt >= 5,
+            "expected tracked row bounds, got {bounds_cnt}"
+        );
+        (
+            text_ent,
+            code_ent,
+            group_ent,
+            text_renders,
+            code_renders,
+            group_renders,
+            texts_cnt,
+            bounds_cnt,
+        )
+    });
+
+    // Redrawing unchanged rows (like on an aura/pulse frame) must keep identical slot entities,
+    // actually hit GPUI reuse_prepaint/reuse_paint (render_count stays unchanged),
+    // and still replay the exact same rendered_texts + rendered_row_bounds.
+    cx.update(|window, cx| {
+        view.update(cx, |_, cx| cx.notify());
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let cache = &v.render_cache.row_cache;
+        assert_eq!(cache.slot_entity_id(text_id), Some(text_entity_1));
+        assert_eq!(cache.slot_entity_id(code_id), Some(code_entity_1));
+        assert_eq!(cache.slot_entity_id(group_id), Some(group_entity_1));
+        assert_eq!(
+            cache.slot_render_count(text_id),
+            Some(text_renders_1),
+            "cached text row must hit GPUI reuse_prepaint without re-rendering"
+        );
+        assert_eq!(
+            cache.slot_render_count(code_id),
+            Some(code_renders_1),
+            "cached code row must hit GPUI reuse_prepaint without re-rendering"
+        );
+        assert_eq!(
+            cache.slot_render_count(group_id),
+            Some(group_renders_1),
+            "cached group row must hit GPUI reuse_prepaint without re-rendering"
+        );
+        assert_eq!(
+            v.selection_state.rendered_texts.borrow().len(),
+            texts_before
+        );
+        assert_eq!(
+            v.selection_state.rendered_row_bounds.borrow().len(),
+            bounds_before
+        );
+    });
+
+    // Mutating selection on text_id invalidates ONLY text_id's cached row entity in the same frame.
+    let text_entity_2 = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection_state.selection = Some(ChatSelection {
+                anchor: TextAnchor {
+                    item_id: text_id,
+                    offset: 0,
+                },
+                focus: TextAnchor {
+                    item_id: text_id,
+                    offset: 5,
+                },
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let cache = &v.render_cache.row_cache;
+        let text_ent_after = cache.slot_entity_id(text_id).expect("text row slot");
+        assert_ne!(
+            text_ent_after, text_entity_1,
+            "selection change must replace text row entity cleanly in same frame"
+        );
+        assert_eq!(cache.slot_render_count(text_id), Some(1));
+        assert_eq!(
+            cache.slot_entity_id(code_id),
+            Some(code_entity_1),
+            "untouched code row must stay cached"
+        );
+        assert_eq!(
+            cache.slot_render_count(code_id),
+            Some(code_renders_1),
+            "untouched code row must still hit reuse_prepaint while sibling invalidates"
+        );
+        text_ent_after
+    });
+
+    // Expanding completed ToolGroup updates row count and bounds cleanly.
+    let group_ix = view.read_with(cx, |v, _| {
+        v.model
+            .items
+            .iter()
+            .position(|b| b.id == group_id)
+            .expect("group index")
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.selection_state.rendered_row_bounds.borrow().len() > bounds_before,
+            "expanding tool group should expose inner tool call row bounds"
+        );
+    });
+
+    // Theme change bumps style_epoch and rebuilds all cached row slots cleanly.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let mut theme = v.theme.clone();
+            theme.bg = gpui::rgb(0x101820).into();
+            v.set_theme(theme, cx);
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let cache = &v.render_cache.row_cache;
+        assert_ne!(cache.slot_entity_id(text_id), Some(text_entity_2));
+        assert_ne!(cache.slot_entity_id(code_id), Some(code_entity_1));
+        assert!(cache.cached_slot_count() >= 4);
+    });
+
+    // Reset clears cached slots completely.
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.model.items.clear();
+            v.apply_ops(vec![ListOp::Reset(0)]);
+            assert_eq!(v.render_cache.row_cache.cached_slot_count(), 0);
+        });
+    });
+}
+
+#[gpui::test]
+fn test_avatar_resize_remeasures_cached_row_heights_without_overlap(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+        v.model.begin_user_and_agent_turn("hi");
+        let sid = v.model.session_id.clone();
+        v.model.apply_acp_notification(SessionNotification::new(
+            sid,
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("ok"),
+            ))),
+        ));
+        v.model.finish_acp_turn("end_turn");
+        let total = v.model.items.len() + 1;
+        v.list_state =
+            crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Top, px(100.))
+                .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = true;
+        v.set_avatar_size(24.0, cx);
+        v
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let r0 = v.row_bounds(0).expect("row 0 bounds at 24px");
+        let r1 = v.row_bounds(1).expect("row 1 bounds at 24px");
+        assert!(
+            (f32::from(r0.size.height) - 54.0).abs() <= 2.0,
+            "expected ~54px height at 24px avatar, got {:?}",
+            r0.size.height
+        );
+        assert!(r1.top() >= r0.bottom() - px(0.5));
+        assert!(
+            v.render_cache
+                .row_cache
+                .slot_entity_id(v.model.items[0].id)
+                .is_some()
+        );
+    });
+
+    // Resize avatar 24 -> 64 via set_avatar_size: single redraw must reach >= 94px with no overlap.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.set_avatar_size(64.0, cx));
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let r0 = v.row_bounds(0).expect("row 0 bounds at 64px");
+        let r1 = v.row_bounds(1).expect("row 1 bounds at 64px");
+        assert!(
+            f32::from(r0.size.height) >= 93.0,
+            "expected >=94px height after avatar resize to 64px, got {:?}",
+            r0.size.height
+        );
+        assert!(
+            r1.top() >= r0.bottom() - px(0.5),
+            "row 1 ({r1:?}) must not overlap row 0 ({r0:?})",
+        );
+    });
+
+    // Draw once more to populate cache at 64px, then change avatars.size WITHOUT remeasure_items:
+    // row_cache itself must detect layout-key mismatch and avoid pinning stale 94px height.
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        view.update(cx, |v, cx| {
+            v.avatars.size = 24.0;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let r0 = v.row_bounds(0).expect("row 0 bounds back at 24px");
+        let r1 = v.row_bounds(1).expect("row 1 bounds back at 24px");
+        assert!(
+            f32::from(r0.size.height) <= 58.0,
+            "row_cache must drop stale height on layout-key change, got {:?}",
+            r0.size.height
+        );
+        assert!(r1.top() >= r0.bottom() - px(0.5));
+    });
+}
+
+#[gpui::test]
+fn test_bottom_aligned_expand_and_scroll_over_image_zoom_pill(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let mut png1 = Vec::new();
+    image::RgbaImage::from_pixel(662, 160, image::Rgba([40, 40, 40, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png1),
+            image::ImageFormat::Png,
+        )
+        .expect("encode png1");
+    let gpui_img1 = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png1));
+
+    let mut png2 = Vec::new();
+    image::RgbaImage::from_pixel(1550, 784, image::Rgba([60, 60, 60, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png2),
+            image::ImageFormat::Png,
+        )
+        .expect("encode png2");
+    let gpui_img2 = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png2));
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+
+        let b0 = crate::model::ChatBlockItem::image(
+            100,
+            1,
+            crate::model::AuthorRole::User,
+            ImageBlock {
+                image: Some(gpui_img1),
+                size: Some((662, 160)),
+                data: None,
+                zoom: None,
+            },
+        )
+        .with_turn_bounds(true, true);
+        let b1 = crate::model::ChatBlockItem::image(
+            101,
+            2,
+            crate::model::AuthorRole::User,
+            ImageBlock {
+                image: Some(gpui_img2),
+                size: Some((1550, 784)),
+                data: None,
+                zoom: None,
+            },
+        )
+        .with_turn_bounds(true, true);
+        v.model.items.push(b0);
+        v.model.items.push(b1);
+
+        v.model.begin_user_and_agent_turn("check cursor");
+        let sid = v.model.session_id.clone();
+        for i in 0..52 {
+            v.model.apply_acp_notification(SessionNotification::new(
+                sid.clone(),
+                SessionUpdate::ToolCall(
+                    ToolCall::new(format!("tc-{i}"), format!("rg -n tool_{i} crates/ src/"))
+                        .kind(ToolKind::Execute)
+                        .status(ToolCallStatus::Completed),
+                ),
+            ));
+        }
+        v.model.apply_acp_notification(SessionNotification::new(
+            sid,
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("Done.\n\n- item 1\n- item 2\n- item 3"),
+            ))),
+        ));
+        v.model.finish_acp_turn("end_turn");
+
+        let total = v.model.items.len() + 1;
+        v.list_state =
+            crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Bottom, px(100.))
+                .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = false;
+        v
+    });
+
+    // Start pinned at bottom (`ListAlignment::Bottom`), expand tool group, then scroll up so the
+    // inline image is visible (like scrolling up to inspect a screenshot above an expanded tool list).
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let group_ix = view
+            .read(cx)
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind() == BlockKind::ToolGroup)
+            .expect("group");
+        crate::inline_image::clear_recorded_image_bounds();
+        view.update(cx, |v, cx| {
+            v.toggle_expanded(group_ix, cx);
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 1,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let img_bounds = crate::inline_image::take_recorded_image_bounds();
+    let zoom_pill_target = img_bounds
+        .last()
+        .expect("visible inline image bounds")
+        .bottom_right()
+        - gpui::point(px(16.), px(14.));
+
+    // 1. Plain ScrollEvent over the inline image zoom pill corner must STILL scroll the chat list!
+    let before_pill_scroll = view.read_with(cx, |v, _| v.current_scroll_y());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: zoom_pill_target,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-80.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let after_pill_scroll = view.read_with(cx, |v, _| v.current_scroll_y());
+    assert!(
+        after_pill_scroll > before_pill_scroll + px(20.),
+        "plain scroll over zoom pill must scroll chat list: before={before_pill_scroll:?}, after={after_pill_scroll:?}"
+    );
+
+    // 2. Trackpad gesture sequence (`Started` -> multi `Moved` -> `Ended`) scrolls all the way to bottom.
+    let vp = view.read_with(cx, |v, _| v.list_state.viewport_bounds());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: vp.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(0.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Started,
+        source: gpui::ScrollSource::Pointer,
+    });
+    for _ in 0..12 {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: vp.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-120.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    cx.simulate_event(gpui::ScrollEvent {
+        position: vp.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(0.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Ended,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    assert!(
+        view.read_with(cx, |v, _| v.is_at_bottom()),
+        "trackpad scroll after bottom-aligned tool expansion must reach bottom"
+    );
+}
+
+#[gpui::test]
+fn test_scroll_over_composer_image_remove_button_scrolls_chat(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(120, 120, image::Rgba([80, 140, 200, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+        v.model.begin_user_and_agent_turn("scroll test");
+        let sid = v.model.session_id.clone();
+        for i in 0..80 {
+            v.model.apply_acp_notification(SessionNotification::new(
+                sid.clone(),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(format!("Paragraph line {i}\n\n")),
+                ))),
+            ));
+        }
+        v.model.finish_acp_turn("end_turn");
+
+        v.input_state.update(cx, |inp, cx| {
+            inp.insert_image_bytes(png, "image/png", gpui::ImageFormat::Png, window, cx);
+        });
+
+        let total = v.model.items.len() + 1;
+        v.list_state =
+            crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Bottom, px(100.))
+                .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = false;
+        v
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let rm_bounds = cx
+        .debug_bounds("prompt-img-rm")
+        .expect("composer image remove button bounds");
+    let before = view.read_with(cx, |v, _| v.current_scroll_y());
+    assert!(
+        before > px(0.),
+        "chat should overflow at bottom before testing scroll over prompt-img-rm: before={before:?}"
+    );
+    cx.simulate_event(gpui::ScrollEvent {
+        position: rm_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(120.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let after = view.read_with(cx, |v, _| v.current_scroll_y());
+    assert!(
+        after < before - px(20.),
+        "scroll over composer image remove button must scroll chat list: before={before:?}, after={after:?}"
+    );
+}

@@ -10,13 +10,22 @@ use gpui::{
     TouchPhase, Window, point, px, relative, size,
 };
 
-type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
+/// Layout metadata passed to [`chat_list_with_metrics`] row builders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChatListItemMetrics {
+    pub index: usize,
+    pub width: Pixels,
+    pub measured_height: Option<Pixels>,
+}
+
+type RenderItemFn = dyn FnMut(ChatListItemMetrics, &mut Window, &mut App) -> AnyElement + 'static;
 type ScrollHandler = dyn FnMut(&ListScrollEvent, &mut Window, &mut App) + 'static;
 
-/// Construct a virtualized chat list element backed by [`ChatListState`].
-pub fn chat_list(
+/// Construct a virtualized chat list element that exposes previously measured row
+/// dimensions to the row builder so static rows can use view caching.
+pub fn chat_list_with_metrics(
     state: ChatListState,
-    render_item: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+    render_item: impl FnMut(ChatListItemMetrics, &mut Window, &mut App) -> AnyElement + 'static,
 ) -> ChatList {
     ChatList {
         state,
@@ -570,7 +579,15 @@ impl StateInner {
             return self.items[ix].height;
         }
         let avail = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
-        let mut el = render_item(ix, window, cx);
+        let mut el = render_item(
+            ChatListItemMetrics {
+                index: ix,
+                width,
+                measured_height: None,
+            },
+            window,
+            cx,
+        );
         let height = el.layout_as_root(avail, window, cx).height;
         self.set_measured_height(ix, height);
         height
@@ -600,7 +617,16 @@ impl StateInner {
             let height = if visible_h >= bounds.size.height && self.items[ix].measured {
                 self.items[ix].height
             } else {
-                let mut el = render_item(ix, window, cx);
+                let measured_height = self.items[ix].measured.then_some(self.items[ix].height);
+                let mut el = render_item(
+                    ChatListItemMetrics {
+                        index: ix,
+                        width: bounds.size.width,
+                        measured_height,
+                    },
+                    window,
+                    cx,
+                );
                 let h = el.layout_as_root(avail, window, cx).height;
                 if ix == scroll_top.item_ix && self.pending_anchor_clamp {
                     self.pending_anchor_clamp = false;
@@ -620,7 +646,18 @@ impl StateInner {
         if rendered_h - scroll_top.offset_in_item < bounds.size.height {
             while rendered_h < bounds.size.height && cursor_ix > 0 {
                 cursor_ix -= 1;
-                let mut el = render_item(cursor_ix, window, cx);
+                let measured_height = self.items[cursor_ix]
+                    .measured
+                    .then_some(self.items[cursor_ix].height);
+                let mut el = render_item(
+                    ChatListItemMetrics {
+                        index: cursor_ix,
+                        width: bounds.size.width,
+                        measured_height,
+                    },
+                    window,
+                    cx,
+                );
                 let h = el.layout_as_root(avail, window, cx).height;
                 rendered_h += h;
                 self.set_measured_height(cursor_ix, h);

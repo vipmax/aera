@@ -1,8 +1,12 @@
-use gpui::{Animation, AnimationExt as _, img, pulsating_between};
+use gpui::{img, pulsating_between};
 
-use crate::aura::AURA_BREATHE_DURATION_MS;
+use crate::aura::{AURA_BREATHE_DURATION_MS, synced_pulse_element};
 
-use super::*;
+use super::{
+    AcpAuthState, AnyElement, ChatView, ClipboardItem, Context, Duration, FluentBuilder,
+    FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px, svg,
+};
 
 const LOCK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>"#;
 const PERSON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="6.2" r="1.9"/><path d="M4.7 12.4a3.9 3.9 0 0 1 6.6 0"/></svg>"#;
@@ -46,18 +50,15 @@ impl ChatView {
             .unwrap_or(self.avatars.agent_label.as_str());
 
         let body = if auth.is_authenticating {
-            let dot = div()
-                .w(px(7.))
-                .h(px(7.))
-                .rounded_full()
-                .bg(t.accent)
-                .with_animation(
-                    "acp-auth-waiting-pulse",
-                    Animation::new(Duration::from_millis(AURA_BREATHE_DURATION_MS))
-                        .repeat_synced()
-                        .with_easing(pulsating_between(0.0, 1.0)),
-                    |el, p| el.opacity(0.4 + 0.6 * p),
-                );
+            let dot = synced_pulse_element(
+                "acp-auth-waiting-pulse",
+                div().w(px(7.)).h(px(7.)).rounded_full().bg(t.accent),
+                Duration::from_millis(AURA_BREATHE_DURATION_MS),
+                |el, delta| {
+                    let p = pulsating_between(0.0, 1.0)(delta);
+                    el.opacity(0.4 + 0.6 * p)
+                },
+            );
 
             let url_actions = auth.auth_url.as_ref().map(|url| {
                 let open_url = url.clone();
@@ -564,6 +565,85 @@ impl ChatView {
                     ),
             )
             .child(actions)
+            .into_any_element()
+    }
+
+    pub(crate) fn render_disconnected_top_banner(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme;
+        let accent_hover = t.accent_hover;
+
+        div()
+            .id("acp-disconnected-top-banner")
+            .debug_selector(|| "acp-disconnected-top-banner".to_string())
+            .w_full()
+            .px(px(14.))
+            .py(px(9.))
+            .bg(t.surface)
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(
+                        svg()
+                            .data(ALERT_SVG)
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .text_color(t.danger),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.fg)
+                                    .child("Agent disconnected"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.muted)
+                                    .truncate()
+                                    .child(
+                                        "Connection lost. Reconnect or send a message to retry.",
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("acp-reconnect-btn")
+                    .debug_selector(|| "acp-reconnect-btn".to_string())
+                    .flex_shrink_0()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(t.accent)
+                    .hover(move |s| s.bg(accent_hover))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.accent_fg)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.retry_connection(cx);
+                    }))
+                    .child("Reconnect"),
+            )
             .into_any_element()
     }
 }

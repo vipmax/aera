@@ -230,7 +230,7 @@ fn main() {
             window.focus(&view.focus_handle(cx), cx);
             view
         })
-        .expect("failed to open the aera window");
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

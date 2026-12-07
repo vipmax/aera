@@ -245,7 +245,7 @@ pub(crate) fn render_inline_image_zoom_pill(
 
     let pill = div()
         .id((id_prefix, target_id))
-        .occlude()
+        .block_mouse_except_scroll()
         .absolute()
         .bottom(px(6.))
         .right(px(6.))

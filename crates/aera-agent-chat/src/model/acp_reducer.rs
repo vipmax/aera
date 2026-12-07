@@ -174,6 +174,7 @@ impl ChatSessionModel {
         self.stream_seq += 1;
         let seq = self.stream_seq;
         let mut ops = Vec::new();
+        self.remove_loading_placeholders(&mut ops);
         self.begin_turn(AuthorRole::User);
 
         for part in parts {
@@ -433,13 +434,20 @@ impl ChatSessionModel {
         }
     }
 
-    pub fn finish_acp_turn(&mut self, status_text: impl Into<String>) -> Vec<ListOp> {
-        let mut ops = Vec::new();
-        self.finish_active_thought(&mut ops);
+    #[must_use]
+    pub fn has_loading_placeholder(&self) -> bool {
+        self.loading_placeholder_idx
+            .and_then(|idx| self.items.get(idx))
+            .is_some_and(ChatBlockItem::is_loading)
+    }
+
+    pub fn remove_loading_placeholders(&mut self, ops: &mut Vec<ListOp>) -> bool {
         self.loading_placeholder_idx = None;
+        let mut removed = false;
         while let Some(loading_idx) = self.items.iter().rposition(ChatBlockItem::is_loading) {
             let removed_turn = self.items[loading_idx].turn_id;
             self.items.remove(loading_idx);
+            removed = true;
             ops.push(ListOp::Splice {
                 range: loading_idx..loading_idx + 1,
                 count: 0,
@@ -452,14 +460,53 @@ impl ChatSessionModel {
                 ops.push(ListOp::Remeasure((loading_idx - 1)..loading_idx));
             }
         }
-        self.rebuild_tool_and_group_indices();
+        if removed {
+            self.rebuild_tool_and_group_indices();
+        }
+        removed
+    }
+
+    pub fn clear_loading_placeholders(&mut self) -> Vec<ListOp> {
+        let mut ops = Vec::new();
+        self.remove_loading_placeholders(&mut ops);
+        ops
+    }
+
+    pub fn finish_acp_turn(&mut self, status_text: impl Into<String>) -> Vec<ListOp> {
+        self.finish_acp_turn_inner(status_text, false)
+    }
+
+    /// Ends the active streaming state while optionally keeping an unreplaced
+    /// `BlockPayload::Loading` row in place so an imminent trailing cancellation
+    /// chunk can replace it in-place (`Remeasure`) without a two-step scroll bounce.
+    pub fn finish_acp_turn_preserving_loading(
+        &mut self,
+        status_text: impl Into<String>,
+    ) -> Vec<ListOp> {
+        self.finish_acp_turn_inner(status_text, true)
+    }
+
+    fn finish_acp_turn_inner(
+        &mut self,
+        status_text: impl Into<String>,
+        preserve_loading: bool,
+    ) -> Vec<ListOp> {
+        let mut ops = Vec::new();
+        self.finish_active_thought(&mut ops);
+        if !preserve_loading {
+            self.remove_loading_placeholders(&mut ops);
+        }
         self.is_streaming = false;
         self.status_text = status_text.into();
-        self.reset_turn_streaming_state();
+        self.reset_turn_streaming_state_inner(preserve_loading);
         ops
     }
 
     pub(super) fn reset_turn_streaming_state(&mut self) {
+        self.reset_turn_streaming_state_inner(false);
+    }
+
+    fn reset_turn_streaming_state_inner(&mut self, preserve_loading: bool) {
         self.reset_active_message_state();
         self.active_thought_id = None;
         self.active_thought_msg_key = None;
@@ -467,7 +514,9 @@ impl ChatSessionModel {
         self.active_thought_title_locked = false;
         self.active_thought_group_id = None;
         self.active_plan_idx = None;
-        self.loading_placeholder_idx = None;
+        if !preserve_loading {
+            self.loading_placeholder_idx = None;
+        }
         self.clear_active_tool_group();
     }
 
@@ -966,6 +1015,7 @@ impl ChatSessionModel {
                                 );
                                 item.is_first_in_turn = is_first;
                                 item.is_last_in_turn = new_is_last;
+                                item.content_revision = existing.content_revision.wrapping_add(1);
                                 *existing = item;
                                 ops.push(ListOp::Remeasure(idx..idx + 1));
                             }

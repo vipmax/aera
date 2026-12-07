@@ -536,7 +536,12 @@ impl AeraApp {
                                     },
                                     cx,
                                 ))
-                                .body(preview.view.clone());
+                                .body(
+                                    preview
+                                        .view
+                                        .clone()
+                                        .cached(gpui::StyleRefinement::default().size_full()),
+                                );
                         }
                     }
                     super::EditorMode::Code => {
@@ -641,7 +646,11 @@ impl AeraApp {
                     .title("")
                     .hide_icon(true)
                     .header_extra(header_extra)
-                    .body(terminal_panel.clone());
+                    .body(
+                        terminal_panel
+                            .clone()
+                            .cached(gpui::StyleRefinement::default().size_full()),
+                    );
             } else if state.content == Some(PanelContent::Settings) {
                 panel = panel
                     .title("SETTINGS")
@@ -682,7 +691,7 @@ impl AeraApp {
         div()
             .relative()
             .size_full()
-            .child(view)
+            .child(view.cached(gpui::StyleRefinement::default().size_full()))
             .when(is_empty, |d| {
                 d.child(self.render_editor_empty_state(panel_id, icon, message, cx))
             })

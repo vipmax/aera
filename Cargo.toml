@@ -8,8 +8,8 @@ rust-version = "1.98"
 
 [workspace.dependencies]
 # Pinned to an exact revision so builds are reproducible across all crates.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "d31d1074a07b7bbaa43a52fef7847a00dd491baf" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d31d1074a07b7bbaa43a52fef7847a00dd491baf", features = [
+gpui = { git = "https://github.com/zed-industries/zed", rev = "344bcda06a42124147911e689684d48a8853ef6b" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "344bcda06a42124147911e689684d48a8853ef6b", features = [
     "runtime_shaders",
     "font-kit",
 ] }
