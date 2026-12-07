@@ -3184,3 +3184,172 @@ fn test_visible_multibuffer_and_terminal_inline_quotes_keep_caret_blink_across_c
         "visible multibuffer inline quote must keep caret blink active across chat prepaint"
     );
 }
+
+#[gpui::test]
+fn test_sticky_avatar_skips_short_turns_and_respects_custom_avatar_size_push_gap(
+    cx: &mut TestAppContext,
+) {
+    use std::fmt::Write as _;
+
+    use crate::acp_client::AcpEvent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        let op = v.model.clear_for_replay();
+        v.apply_ops(vec![op]);
+        v.set_avatar_size(56.0, cx);
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+
+            // Turn 1 (short 1-line user prompt): must NOT stick when scrolled near the top.
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("давай", cx);
+            });
+            v.submit_input(cx);
+            let mut long_reply = String::new();
+            for i in 1..=60 {
+                if !long_reply.is_empty() {
+                    long_reply.push_str("\n\n");
+                }
+                let _ = write!(
+                    long_reply,
+                    "Paragraph {i}: verifying sticky avatar push gap and tall turn stickiness."
+                );
+            }
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(long_reply),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+
+            // Turn 2 (short 1-line user prompt followed by tall reply to test push gap).
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("посмотри еще", cx);
+            });
+            v.submit_input(cx);
+            let mut tail_reply = String::new();
+            for i in 1..=45 {
+                if !tail_reply.is_empty() {
+                    tail_reply.push_str("\n\n");
+                }
+                let _ = write!(tail_reply, "Tail paragraph {i}: enough height to scroll past Turn 2.");
+            }
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(tail_reply),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+
+        // Scroll to the very top, then step down across Turn 0 (the 1-line user message).
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+
+        let short_turn_id = view.read(cx).model.items[0].turn_id;
+        let tall_turn_ix = view
+            .read(cx)
+            .model
+            .next_turn_start_index(short_turn_id)
+            .expect("tall turn after short prompt");
+        let tall_turn_id = view.read(cx).model.items[tall_turn_ix].turn_id;
+        let next_user_ix = view
+            .read(cx)
+            .model
+            .next_turn_start_index(tall_turn_id)
+            .expect("next user turn after tall turn");
+
+        for _ in 0..35 {
+            let sticky = view.read(cx).compute_sticky_avatar();
+            if sticky.active_turn_id == Some(short_turn_id) {
+                assert!(
+                    !sticky.is_sticking,
+                    "short 1-line turn must not engage sticky avatar"
+                );
+            }
+            view.update(cx, |v, cx| {
+                v.list_state.scroll_by(px(3.));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        }
+
+        // Now scroll into the middle of the tall agent turn -> sticky MUST activate.
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to(ListOffset {
+                item_ix: tall_turn_ix + 2,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        let mid_sticky = view.read(cx).compute_sticky_avatar();
+        assert!(mid_sticky.is_sticking);
+        assert_eq!(mid_sticky.active_turn_id, Some(tall_turn_id));
+
+        // Step down until the next user turn approaches and pushes the 56px sticky avatar upward;
+        // verify the gap between sticky bottom (sticky_y + 56px) and next_rel_y is always >= 16px.
+        let mut saw_push = false;
+        for _ in 0..380 {
+            let sticky = view.read(cx).compute_sticky_avatar();
+            if sticky.active_turn_id == Some(tall_turn_id) && sticky.is_sticking {
+                let vp = view.read(cx).list_state.viewport_bounds();
+                if let Some(next_b) = view.read(cx).row_bounds(next_user_ix) {
+                    let next_rel_y = next_b.origin.y - vp.origin.y;
+                    let sticky_bottom = sticky.sticky_y + px(56.);
+                    assert!(
+                        next_rel_y - sticky_bottom >= px(15.9),
+                        "expected >=16px push gap for 56px avatar, got next_rel_y={next_rel_y:?}, sticky_bottom={sticky_bottom:?}"
+                    );
+                    if sticky.sticky_y < px(8.) {
+                        saw_push = true;
+                    }
+                }
+            }
+            view.update(cx, |v, cx| {
+                v.list_state.scroll_by(px(5.));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        }
+        assert!(saw_push, "expected tall turn sticky avatar to be pushed upward");
+    });
+}

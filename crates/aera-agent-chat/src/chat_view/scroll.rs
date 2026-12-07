@@ -558,8 +558,17 @@ impl ChatView {
         let item_count = self.model.items.len();
         let list_count = item_count + 1;
         let sticky_top = px(8.);
-        let avatar_size = px(42.);
-        let push_gap = px(10.);
+        let av = if self.avatars.size.is_finite() {
+            self.avatars.size.clamp(
+                crate::avatar_settings::MIN_AVATAR_SIZE,
+                crate::avatar_settings::MAX_AVATAR_SIZE,
+            )
+        } else {
+            crate::avatar_settings::DEFAULT_AVATAR_SIZE
+        };
+        let avatar_size = px(av);
+        let push_gap = px(16.);
+        let min_sticky_span = avatar_size + push_gap + px(24.);
 
         if item_count == 0 {
             return StickyAvatarState {
@@ -642,12 +651,34 @@ impl ChatView {
         let turn_id = active_item.turn_id;
         let role = active_item.author;
 
+        // Include the bottom composer row (`item_count`) so the last turn's sticky avatar
+        // gets pushed upward cleanly when the composer avatar approaches from below.
+        let next_ix = self
+            .model
+            .next_turn_start_index(turn_id)
+            .unwrap_or(item_count);
+        let next_bounds = self.row_bounds(next_ix);
+
         let is_sticking = if let Some(first_ix) = self.model.turn_first_index(turn_id) {
-            if first_ix < active_ix {
-                true
-            } else if let Some(b) = self.row_bounds(first_ix) {
-                let extra_top = if first_ix == 0 { px(14.) } else { px(0.) };
-                (b.origin.y - vp.origin.y) + extra_top < sticky_top
+            let extra_top = if first_ix == 0 { px(14.) } else { px(0.) };
+            if let Some(b) = self.row_bounds(first_ix) {
+                let inline_y = (b.origin.y - vp.origin.y) + extra_top;
+                let long_enough = if let Some(next_b) = next_bounds {
+                    (next_b.origin.y - b.origin.y) - extra_top >= min_sticky_span
+                } else if first_ix + 1 == next_ix {
+                    b.size.height - extra_top >= min_sticky_span
+                } else {
+                    true
+                };
+                long_enough && (first_ix < active_ix || inline_y < sticky_top)
+            } else if first_ix < active_ix {
+                let short_tail_from_no_stick = self.scroll.last_render_sticky.active_turn_id
+                    == Some(turn_id)
+                    && !self.scroll.last_render_sticky.is_sticking
+                    && next_bounds.is_some_and(|next_b| {
+                        (next_b.origin.y - vp.origin.y) <= sticky_top + px(24.)
+                    });
+                !short_tail_from_no_stick
             } else {
                 false
             }
@@ -665,13 +696,7 @@ impl ChatView {
         }
 
         let mut sticky_y = sticky_top;
-        // Include the bottom composer row (`item_count`) so the last turn's sticky avatar
-        // gets pushed upward cleanly when the composer avatar approaches from below.
-        let next_ix = self
-            .model
-            .next_turn_start_index(turn_id)
-            .unwrap_or(item_count);
-        if let Some(next_bounds) = self.row_bounds(next_ix) {
+        if let Some(next_bounds) = next_bounds {
             let next_rel_y = next_bounds.origin.y - vp.origin.y;
             sticky_y = sticky_top.min(next_rel_y - avatar_size - push_gap);
         }
