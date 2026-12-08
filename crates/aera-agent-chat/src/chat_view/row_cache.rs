@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::blocks_ui::{AuraState, item_uses_mermaid};
-use crate::chat_list::ChatListItemMetrics;
+use crate::chat_list::{ChatListItemMetrics, scroll_perf};
 use crate::chat_search::ChatSearchResults;
 use crate::chat_view::{ChatView, StickyAvatarState};
 use crate::model::{AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ToolStatus};
@@ -404,6 +404,7 @@ pub(crate) struct CachedChatRowView {
 
 impl Render for CachedChatRowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        scroll_perf::inc_gpui_view_render();
         #[cfg(test)]
         self.snapshot
             .render_count
@@ -538,6 +539,7 @@ impl Element for CachedRowTextReplay {
         self.inner.prepaint(window, cx);
         let cached = self.local_texts.borrow();
         if !cached.is_empty() {
+            scroll_perf::add_replayed_texts(cached.len());
             self.target_texts
                 .borrow_mut()
                 .extend(cached.iter().cloned());
@@ -680,6 +682,7 @@ impl ChatView {
         let allow_inline_avatar = !has_live_inline_aura;
 
         if !self.is_row_cacheable(item) {
+            scroll_perf::inc_slot_uncached();
             self.render_cache.row_cache.remove(item.id);
             return self.render_uncached_row(
                 idx,
@@ -692,6 +695,7 @@ impl ChatView {
             );
         }
         let Some(measured_h) = metrics.measured_height else {
+            scroll_perf::inc_slot_uncached();
             self.render_cache.row_cache.remove(item.id);
             return self.render_uncached_row(
                 idx,
@@ -776,6 +780,7 @@ impl ChatView {
             }
         };
         if layout_changed {
+            scroll_perf::inc_slot_uncached();
             self.render_cache.row_cache.remove(item_id);
             return self.render_uncached_row(
                 idx,
@@ -789,8 +794,10 @@ impl ChatView {
         }
 
         let (entity, local_texts) = if let Some(hit) = cached_hit {
+            scroll_perf::inc_slot_hit();
             hit
         } else {
+            scroll_perf::inc_slot_miss();
             let local_texts = Rc::new(RefCell::new(Vec::new()));
             #[cfg(test)]
             let render_count = Rc::new(Cell::new(0));

@@ -1,13 +1,43 @@
 use super::*;
 
 impl AeraApp {
+    pub(super) fn apply_branch_metadata(
+        &mut self,
+        meta: GitBranchMetadata,
+        cx: &mut Context<Self>,
+    ) {
+        self.branch_popover.metadata = meta;
+        self.sync_agent_store_worktrees(cx);
+    }
+
     pub(super) fn sync_agent_store_worktrees(&self, cx: &mut Context<Self>) {
-        let repo_name = self.current_project_name();
-        let default_cwd = self.repo_root.clone().or_else(|| self.project_path.clone());
-        let worktrees: Vec<WorktreeOption> = self
-            .branch_popover
-            .metadata
-            .worktrees
+        let repo_name = self.current_project_name_cow();
+        let default_cwd = self.repo_root.as_deref().or(self.project_path.as_deref());
+        let meta_worktrees = &self.branch_popover.metadata.worktrees;
+
+        {
+            let store = self.agent_store.read(cx);
+            let worktrees_match = store.worktrees().len() == meta_worktrees.len()
+                && store.worktrees().iter().zip(meta_worktrees).all(|(a, b)| {
+                    a.is_main == b.is_main && a.branch == b.branch && a.path == b.path
+                });
+            let work_in_needs_update = match store.work_in_target() {
+                Some(aera_agent_chat::WorkInTarget::Existing(p)) => {
+                    !meta_worktrees.iter().any(|w| w.path == *p) && default_cwd != Some(p.as_path())
+                }
+                None => default_cwd.is_some(),
+                Some(aera_agent_chat::WorkInTarget::NewWorktree) => false,
+            };
+            if worktrees_match
+                && !work_in_needs_update
+                && store.repo_name() == repo_name.as_ref()
+                && store.default_cwd() == default_cwd
+            {
+                return;
+            }
+        }
+
+        let worktrees: Vec<WorktreeOption> = meta_worktrees
             .iter()
             .map(|w| WorktreeOption {
                 path: w.path.clone(),
@@ -15,6 +45,8 @@ impl AeraApp {
                 is_main: w.is_main,
             })
             .collect();
+        let default_cwd = default_cwd.map(Path::to_path_buf);
+        let repo_name = repo_name.into_owned();
         self.agent_store.update(cx, |store, cx| {
             store.set_project_worktrees(repo_name, default_cwd, worktrees, cx);
         });
@@ -51,7 +83,7 @@ impl AeraApp {
                         if app.repo_generation != generation {
                             return;
                         }
-                        app.branch_popover.metadata = meta;
+                        app.apply_branch_metadata(meta, cx);
                         cx.notify();
                     });
                 })
@@ -143,8 +175,7 @@ impl AeraApp {
                 if app.repo_generation != generation {
                     return;
                 }
-                app.branch_popover.metadata = meta;
-                app.sync_agent_store_worktrees(cx);
+                app.apply_branch_metadata(meta, cx);
                 app.apply_repo_snapshot(snapshot, cx);
             });
         })
@@ -272,7 +303,7 @@ impl AeraApp {
                                 .spawn(async move { crate::git::load_branch_metadata(&cur_clone) })
                                 .await;
                             let _ = this.update(cx, |app, cx| {
-                                app.branch_popover.metadata = meta;
+                                app.apply_branch_metadata(meta, cx);
                                 cx.notify();
                             });
                         })

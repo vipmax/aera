@@ -24,7 +24,7 @@ fn groups_nine_shell_calls_and_collapses_cleanly() {
     let group_idx = model
         .items
         .iter()
-        .position(|b| b.kind() == BlockKind::ToolGroup && b.tool_title() == "worked (9 shells)")
+        .position(|b| b.kind() == BlockKind::ToolGroup && b.tool_title() == "Worked (9 shells)")
         .expect("worked (9 shells) group should exist");
     assert!(model.items[group_idx].is_first_in_turn);
     assert!(!model.items[group_idx].expanded);
@@ -229,7 +229,7 @@ fn tool_group_title_pluralizes_categories_by_count() {
         .to_string();
     assert_eq!(
         group_title,
-        "worked (1 read, 1 shell, 1 edit, 1 search, 1 think, 1 fetch, 1 tool)"
+        "Worked (1 read, 1 shell, 1 edit, 1 search, 1 think, 1 fetch, 1 tool)"
     );
 
     push_tool(&mut model, "r2", ToolKind::Read);
@@ -249,7 +249,7 @@ fn tool_group_title_pluralizes_categories_by_count() {
         .to_string();
     assert_eq!(
         group_title,
-        "worked (2 reads, 2 shells, 2 edits, 2 searches, 2 thinks, 2 fetches, 2 tools)"
+        "Worked (2 reads, 2 shells, 2 edits, 2 searches, 2 thinks, 2 fetches, 2 tools)"
     );
 }
 
@@ -281,7 +281,7 @@ fn thought_chunks_group_inside_worked_and_stream_across_expand_collapse() {
         .position(|b| b.kind() == BlockKind::ToolGroup)
         .expect("tool group created for thought");
     let gid = model.items[group_idx].group_id;
-    assert_eq!(model.items[group_idx].tool_title(), "worked (1 think)");
+    assert_eq!(model.items[group_idx].tool_title(), "Worked (1 think)");
     assert!(model.is_tool_group_active(gid));
 
     // Expand group while thought is still streaming, then stream more chunks.
@@ -328,7 +328,7 @@ fn thought_chunks_group_inside_worked_and_stream_across_expand_collapse() {
     );
     assert_eq!(
         model.items[group_idx].tool_title(),
-        "worked (1 think, 1 search)"
+        "Worked (1 think, 1 search)"
     );
     assert!(model.turn_has_tool_calls(turn_id));
 
@@ -1249,7 +1249,7 @@ fn whitespace_agent_message_chunks_do_not_split_tool_group_or_thought() {
     assert_eq!(group_count, 1);
     assert_eq!(
         model.items[group_idx].tool_title(),
-        "worked (1 think, 1 search, 1 read)"
+        "Worked (1 think, 1 search, 1 read)"
     );
     assert!(model.is_tool_group_active(gid));
 
@@ -1275,7 +1275,7 @@ fn whitespace_agent_message_chunks_do_not_split_tool_group_or_thought() {
     ));
     assert_eq!(
         model.items[group_idx].tool_title(),
-        "worked (2 thinks, 1 search, 1 read)"
+        "Worked (2 thinks, 1 search, 1 read)"
     );
 
     // Non-whitespace AgentMessageChunk closes the active group and renders normally.

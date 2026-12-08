@@ -25,7 +25,7 @@ fn test_gpui_chat_renders_scrolls_and_toggles_group(cx: &mut TestAppContext) {
             .model
             .items
             .iter()
-            .position(|b| b.kind() == BlockKind::ToolGroup && b.tool_title() == "worked (9 shells)")
+            .position(|b| b.kind() == BlockKind::ToolGroup && b.tool_title() == "Worked (9 shells)")
             .expect("worked (9 shells) exists");
 
         view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
@@ -361,7 +361,7 @@ fn test_sticky_avatar_survives_toggle_expanded_at_bottom(cx: &mut TestAppContext
             .model
             .items
             .iter()
-            .rposition(|b| b.kind() == BlockKind::ToolGroup && b.tool_title() == "worked (1 think)")
+            .rposition(|b| b.kind() == BlockKind::ToolGroup && b.tool_title() == "Worked (1 think)")
             .expect("expected a ToolGroup containing the thought near the bottom")
     });
 

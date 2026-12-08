@@ -565,8 +565,7 @@ impl AeraApp {
                     if app.repo_generation != 0 {
                         return;
                     }
-                    app.branch_popover.metadata = meta;
-                    app.sync_agent_store_worktrees(cx);
+                    app.apply_branch_metadata(meta, cx);
                     app.apply_repo_snapshot(snapshot, cx);
                 });
             })

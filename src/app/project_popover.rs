@@ -1,13 +1,17 @@
 use super::*;
 
 impl AeraApp {
-    pub(super) fn current_project_name(&self) -> String {
+    pub(super) fn current_project_name_cow(&self) -> std::borrow::Cow<'_, str> {
         self.project_path
             .as_deref()
             .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_string())
+            .map(|n| n.to_string_lossy())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Open Project".to_string())
+            .unwrap_or(std::borrow::Cow::Borrowed("Open Project"))
+    }
+
+    pub(super) fn current_project_name(&self) -> String {
+        self.current_project_name_cow().into_owned()
     }
 
     pub(super) fn toggle_project_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -165,8 +169,7 @@ impl AeraApp {
                     if app.repo_generation != generation {
                         return;
                     }
-                    app.branch_popover.metadata = meta;
-                    app.sync_agent_store_worktrees(cx);
+                    app.apply_branch_metadata(meta, cx);
                     app.apply_repo_snapshot(snapshot, cx);
                 });
             })
@@ -174,8 +177,7 @@ impl AeraApp {
 
             self.load_history_commits(true, cx);
         } else {
-            self.branch_popover.metadata = GitBranchMetadata::default();
-            self.sync_agent_store_worktrees(cx);
+            self.apply_branch_metadata(GitBranchMetadata::default(), cx);
         }
 
         let watch_root = new_repo_root.unwrap_or(resolved);

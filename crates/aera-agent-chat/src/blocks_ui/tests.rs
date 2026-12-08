@@ -18,16 +18,36 @@ fn single_line_header_collapses_newlines_and_whitespace() {
 #[test]
 fn tool_group_title_switches_between_working_and_worked() {
     assert_eq!(
+        tool_group_display_title("Worked (1 shell, 2 reads)", true),
+        "Working (1 shell, 2 reads)"
+    );
+    assert!(matches!(
+        tool_group_display_title("Working (1 shell, 2 reads)", true),
+        Cow::Borrowed("Working (1 shell, 2 reads)")
+    ));
+    assert!(matches!(
+        tool_group_display_title("Worked (1 shell, 2 reads)", false),
+        Cow::Borrowed("Worked (1 shell, 2 reads)")
+    ));
+    assert_eq!(
         tool_group_display_title("worked (1 shell, 2 reads)", true),
-        "working (1 shell, 2 reads)"
+        "Working (1 shell, 2 reads)"
+    );
+    assert_eq!(
+        tool_group_display_title("working (1 shell, 2 reads)", true),
+        "Working (1 shell, 2 reads)"
     );
     assert_eq!(
         tool_group_display_title("worked (1 shell, 2 reads)", false),
-        "worked (1 shell, 2 reads)"
+        "Worked (1 shell, 2 reads)"
+    );
+    assert_eq!(
+        tool_group_display_title("Working (9 shells)", false),
+        "Worked (9 shells)"
     );
     assert_eq!(
         tool_group_display_title("working (9 shells)", false),
-        "worked (9 shells)"
+        "Worked (9 shells)"
     );
 }
 

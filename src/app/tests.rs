@@ -2817,3 +2817,117 @@ fn dragging_divider_rapidly_across_occluded_empty_editor_resizes_and_releases(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn git_state_changed_and_reload_repo_sync_agent_store_branch_label(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, RepoWatchEvent, init};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-branch-sync-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let canonical_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+
+    let run_git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&canonical_dir)
+                .status()
+                .expect("run git")
+                .success(),
+            "git {args:?} failed"
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(canonical_dir.join("README.md"), "# Test\n").expect("write readme");
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "initial"]);
+    run_git(&["checkout", "-b", "perf/render-cache-and-acp-fixes"]);
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(canonical_dir.clone(), window, cx);
+        app.repo_root = Some(canonical_dir.clone());
+        let meta = crate::git::load_branch_metadata(&canonical_dir);
+        app.apply_branch_metadata(meta, cx);
+        app
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        app.read_with(cx, |app, cx| app
+            .agent_store
+            .read(cx)
+            .work_in_label()
+            .into_owned()),
+        "perf/render-cache-and-acp-fixes"
+    );
+
+    // Observe agent_store notifications to ensure identical syncs don't cause spurious notify.
+    let notify_count = std::sync::Arc::new(AtomicUsize::new(0));
+    let notify_count_obs = notify_count.clone();
+    let _obs = app.update(cx, |app, cx| {
+        cx.observe(&app.agent_store, move |_, _, _| {
+            notify_count_obs.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+
+    // Re-syncing unchanged metadata must be a zero-notify no-op.
+    app.update(cx, |app, cx| {
+        app.sync_agent_store_worktrees(cx);
+    });
+    assert_eq!(notify_count.load(Ordering::Relaxed), 0);
+
+    // Switch branch in git and emit RepoWatchEvent::GitStateChanged.
+    run_git(&["checkout", "main"]);
+    app.update(cx, |app, cx| {
+        app.handle_repo_watch_event(RepoWatchEvent::GitStateChanged, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        app.read_with(cx, |app, _| app
+            .branch_popover
+            .metadata
+            .current_branch
+            .clone()),
+        "main"
+    );
+    assert_eq!(
+        app.read_with(cx, |app, cx| app
+            .agent_store
+            .read(cx)
+            .work_in_label()
+            .into_owned()),
+        "main"
+    );
+    assert_eq!(notify_count.load(Ordering::Relaxed), 1);
+
+    // Switch to another branch and trigger reload_repo directly.
+    run_git(&["checkout", "-b", "feature/sync-test"]);
+    app.update(cx, |app, cx| {
+        app.reload_repo(cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        app.read_with(cx, |app, cx| app
+            .agent_store
+            .read(cx)
+            .work_in_label()
+            .into_owned()),
+        "feature/sync-test"
+    );
+    assert_eq!(notify_count.load(Ordering::Relaxed), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

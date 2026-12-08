@@ -1103,12 +1103,17 @@ impl ChatSessionModel {
     }
 
     fn format_group_title(&self) -> String {
-        let parts: Vec<String> = self
-            .active_group_counts
-            .iter()
-            .map(|(cat, count)| format!("{count} {}", pluralize_group_category(cat, *count)))
-            .collect();
-        format!("worked ({})", parts.join(", "))
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(16 + self.active_group_counts.len() * 12);
+        out.push_str("Worked (");
+        for (ix, (cat, count)) in self.active_group_counts.iter().enumerate() {
+            if ix > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{count} {}", pluralize_group_category(cat, *count));
+        }
+        out.push(')');
+        out
     }
 
     fn make_image_block(&mut self, role: AuthorRole, data: &str, mime_type: &str) -> ChatBlockItem {

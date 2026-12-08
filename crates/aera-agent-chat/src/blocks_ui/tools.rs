@@ -610,18 +610,36 @@ pub(super) fn single_line_header(raw: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+fn prefixed_group_title(prefix: &str, rest: &str) -> Cow<'static, str> {
+    let mut out = String::with_capacity(prefix.len() + rest.len());
+    out.push_str(prefix);
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 pub(super) fn tool_group_display_title(tool_title: &str, is_active: bool) -> Cow<'_, str> {
     if is_active {
-        if let Some(rest) = tool_title.strip_prefix("worked ") {
-            return Cow::Owned(format!("working {rest}"));
+        if let Some(rest) = tool_title
+            .strip_prefix("Worked ")
+            .or_else(|| tool_title.strip_prefix("worked "))
+            .or_else(|| tool_title.strip_prefix("working "))
+        {
+            return prefixed_group_title("Working ", rest);
         }
-        if tool_title == "worked" {
-            return Cow::Borrowed("working");
+        if matches!(tool_title, "Worked" | "worked" | "working") {
+            return Cow::Borrowed("Working");
         }
-    } else if let Some(rest) = tool_title.strip_prefix("working ") {
-        return Cow::Owned(format!("worked {rest}"));
-    } else if tool_title == "working" {
-        return Cow::Borrowed("worked");
+    } else {
+        if let Some(rest) = tool_title
+            .strip_prefix("Working ")
+            .or_else(|| tool_title.strip_prefix("working "))
+            .or_else(|| tool_title.strip_prefix("worked "))
+        {
+            return prefixed_group_title("Worked ", rest);
+        }
+        if matches!(tool_title, "Working" | "working" | "worked") {
+            return Cow::Borrowed("Worked");
+        }
     }
     Cow::Borrowed(tool_title)
 }

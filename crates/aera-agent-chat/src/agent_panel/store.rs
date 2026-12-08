@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -810,17 +811,26 @@ impl AgentSessionStore {
         cx: &mut Context<Self>,
     ) {
         let cwd_changed = self.default_cwd != default_cwd;
+        let work_in_needs_update = match &self.work_in {
+            Some(WorkInTarget::Existing(p)) => {
+                !worktrees.iter().any(|w| &w.path == p)
+                    && default_cwd.as_deref() != Some(p.as_path())
+            }
+            None => default_cwd.is_some(),
+            Some(WorkInTarget::NewWorktree) => false,
+        };
+        if !cwd_changed
+            && !work_in_needs_update
+            && self.repo_name == repo_name
+            && self.worktrees == worktrees
+        {
+            return;
+        }
         self.repo_name = repo_name;
         self.default_cwd.clone_from(&default_cwd);
         self.worktrees = worktrees;
-        if let Some(WorkInTarget::Existing(ref p)) = self.work_in
-            && !self.worktrees.iter().any(|w| &w.path == p)
-        {
+        if work_in_needs_update {
             self.work_in = default_cwd.map(WorkInTarget::Existing);
-        } else if self.work_in.is_none()
-            && let Some(cwd) = default_cwd
-        {
-            self.work_in = Some(WorkInTarget::Existing(cwd));
         }
         if cwd_changed {
             self.reload_saved_sessions(cx);
@@ -873,29 +883,33 @@ impl AgentSessionStore {
         &self.repo_name
     }
 
-    pub fn work_in_label(&self) -> String {
+    pub fn default_cwd(&self) -> Option<&Path> {
+        self.default_cwd.as_deref()
+    }
+
+    pub fn work_in_label(&self) -> Cow<'_, str> {
         match &self.work_in {
-            Some(WorkInTarget::NewWorktree) => "New worktree".to_string(),
+            Some(WorkInTarget::NewWorktree) => Cow::Borrowed("New worktree"),
             Some(WorkInTarget::Existing(p)) => self
                 .worktrees
                 .iter()
                 .find(|w| w.path == *p)
-                .map(|w| w.branch.clone())
+                .map(|w| Cow::Borrowed(w.branch.as_str()))
                 .or_else(|| {
                     p.file_name()
-                        .map(|n| n.to_string_lossy().to_string())
+                        .map(|n| n.to_string_lossy())
                         .filter(|s| !s.is_empty())
                 })
-                .unwrap_or_else(|| "HEAD".to_string()),
+                .unwrap_or(Cow::Borrowed("HEAD")),
             None => self.worktrees.first().map_or_else(
                 || {
                     if self.repo_name.is_empty() {
-                        "current".to_string()
+                        Cow::Borrowed("current")
                     } else {
-                        self.repo_name.clone()
+                        Cow::Borrowed(self.repo_name.as_str())
                     }
                 },
-                |w| w.branch.clone(),
+                |w| Cow::Borrowed(w.branch.as_str()),
             ),
         }
     }

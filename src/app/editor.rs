@@ -23,7 +23,7 @@ impl AeraApp {
                 if app.repo_generation != generation {
                     return;
                 }
-                app.branch_popover.metadata = meta;
+                app.apply_branch_metadata(meta, cx);
                 app.apply_repo_snapshot(snapshot, cx);
             });
         })
@@ -431,7 +431,7 @@ impl AeraApp {
                         if app.repo_generation != generation {
                             return;
                         }
-                        app.branch_popover.metadata = meta;
+                        app.apply_branch_metadata(meta, cx);
                         app.apply_repo_snapshot(snapshot, cx);
                     });
                 })

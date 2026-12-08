@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Element, EntityId,
@@ -9,6 +10,129 @@ use gpui::{
     ListOffset, ListScrollEvent, OngoingScroll, Overflow, Pixels, Point, ScrollEvent, Style,
     TouchPhase, Window, point, px, relative, size,
 };
+
+pub(crate) mod scroll_perf {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+    static TAFFY_ON_MEASURED: AtomicUsize = AtomicUsize::new(0);
+    static TAFFY_UNMEASURED: AtomicUsize = AtomicUsize::new(0);
+    static SLOT_HITS: AtomicUsize = AtomicUsize::new(0);
+    static SLOT_MISSES: AtomicUsize = AtomicUsize::new(0);
+    static SLOT_UNCACHED: AtomicUsize = AtomicUsize::new(0);
+    static GPUI_VIEW_RENDERS: AtomicUsize = AtomicUsize::new(0);
+    static REPLAYED_TEXTS: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline]
+    pub(crate) fn enabled() -> bool {
+        *ENABLED.get_or_init(|| std::env::var_os("AERA_SCROLL_PERF_LOG").is_some())
+    }
+
+    #[inline]
+    pub(crate) fn reset_prepaint_counters() {
+        if !enabled() {
+            return;
+        }
+        TAFFY_ON_MEASURED.store(0, Ordering::Relaxed);
+        TAFFY_UNMEASURED.store(0, Ordering::Relaxed);
+        SLOT_HITS.store(0, Ordering::Relaxed);
+        SLOT_MISSES.store(0, Ordering::Relaxed);
+        SLOT_UNCACHED.store(0, Ordering::Relaxed);
+        GPUI_VIEW_RENDERS.store(0, Ordering::Relaxed);
+        REPLAYED_TEXTS.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn inc_taffy_on_measured() {
+        if enabled() {
+            TAFFY_ON_MEASURED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inc_taffy_unmeasured() {
+        if enabled() {
+            TAFFY_UNMEASURED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inc_slot_hit() {
+        if enabled() {
+            SLOT_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inc_slot_miss() {
+        if enabled() {
+            SLOT_MISSES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inc_slot_uncached() {
+        if enabled() {
+            SLOT_UNCACHED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inc_gpui_view_render() {
+        if enabled() {
+            GPUI_VIEW_RENDERS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_replayed_texts(n: usize) {
+        if enabled() && n > 0 {
+            REPLAYED_TEXTS.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct PrepaintMetrics {
+        pub(crate) layout_us: u64,
+        pub(crate) prepaint_us: u64,
+        pub(crate) visible_items: usize,
+        pub(crate) taffy_on_measured: usize,
+        pub(crate) taffy_unmeasured: usize,
+        pub(crate) slot_hits: usize,
+        pub(crate) slot_misses: usize,
+        pub(crate) slot_uncached: usize,
+        pub(crate) gpui_view_renders: usize,
+        pub(crate) replayed_texts: usize,
+    }
+
+    pub(crate) fn snapshot_prepaint(
+        layout_us: u64,
+        prepaint_us: u64,
+        visible_items: usize,
+    ) -> PrepaintMetrics {
+        if !enabled() {
+            return PrepaintMetrics::default();
+        }
+        PrepaintMetrics {
+            layout_us,
+            prepaint_us,
+            visible_items,
+            taffy_on_measured: TAFFY_ON_MEASURED.load(Ordering::Relaxed),
+            taffy_unmeasured: TAFFY_UNMEASURED.load(Ordering::Relaxed),
+            slot_hits: SLOT_HITS.load(Ordering::Relaxed),
+            slot_misses: SLOT_MISSES.load(Ordering::Relaxed),
+            slot_uncached: SLOT_UNCACHED.load(Ordering::Relaxed),
+            gpui_view_renders: GPUI_VIEW_RENDERS.load(Ordering::Relaxed),
+            replayed_texts: REPLAYED_TEXTS.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn next_frame_seq() -> u64 {
+        FRAME_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
 
 /// Layout metadata passed to [`chat_list_with_metrics`] row builders.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,6 +197,7 @@ struct StateInner {
     dirty_from: Option<usize>,
     default_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
+    last_logged_scroll_top: Option<ListOffset>,
     scroll_anchor: Option<ListOffset>,
     pending_anchor_clamp: bool,
     pending_reveal: Option<usize>,
@@ -97,6 +222,7 @@ struct LayoutResponse {
 pub struct ChatListPrepaintState {
     hitbox: Hitbox,
     layout: LayoutResponse,
+    perf: scroll_perf::PrepaintMetrics,
 }
 
 impl std::fmt::Debug for ChatListPrepaintState {
@@ -117,6 +243,7 @@ impl ChatListState {
                 dirty_from: Some(0),
                 default_height: px(0.),
                 last_bounds: None,
+                last_logged_scroll_top: None,
                 scroll_anchor: None,
                 pending_anchor_clamp: false,
                 pending_reveal: None,
@@ -627,6 +754,11 @@ impl StateInner {
                     window,
                     cx,
                 );
+                if measured_height.is_some() {
+                    scroll_perf::inc_taffy_on_measured();
+                } else {
+                    scroll_perf::inc_taffy_unmeasured();
+                }
                 let h = el.layout_as_root(avail, window, cx).height;
                 if ix == scroll_top.item_ix && self.pending_anchor_clamp {
                     self.pending_anchor_clamp = false;
@@ -658,6 +790,11 @@ impl StateInner {
                     window,
                     cx,
                 );
+                if measured_height.is_some() {
+                    scroll_perf::inc_taffy_on_measured();
+                } else {
+                    scroll_perf::inc_taffy_unmeasured();
+                }
                 let h = el.layout_as_root(avail, window, cx).height;
                 rendered_h += h;
                 self.set_measured_height(cursor_ix, h);
@@ -737,6 +874,10 @@ impl Element for ChatList {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let perf_enabled = scroll_perf::enabled();
+        scroll_perf::reset_prepaint_counters();
+        let t_layout_start = perf_enabled.then(Instant::now);
+
         let mut s = self.state.0.borrow_mut();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
@@ -825,6 +966,10 @@ impl Element for ChatList {
                 layout = s.layout_items(bounds, &mut self.render_item, window, cx);
             }
         }
+        drop(s);
+
+        let layout_us = t_layout_start.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let t_prepaint_start = perf_enabled.then(Instant::now);
 
         if bounds.size.height > px(0.) {
             let mut origin = bounds.origin;
@@ -839,7 +984,14 @@ impl Element for ChatList {
             layout.items.clear();
         }
 
-        ChatListPrepaintState { hitbox, layout }
+        let prepaint_us = t_prepaint_start.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let perf = scroll_perf::snapshot_prepaint(layout_us, prepaint_us, layout.items.len());
+
+        ChatListPrepaintState {
+            hitbox,
+            layout,
+            perf,
+        }
     }
 
     fn paint(
@@ -887,11 +1039,59 @@ impl Element for ChatList {
             }
         });
 
+        let perf_enabled = scroll_perf::enabled();
+        let t_paint_start = perf_enabled.then(Instant::now);
+
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (_, el, _) in &mut prepaint.layout.items {
                 el.paint(window, cx);
             }
         });
+
+        if perf_enabled {
+            let paint_us = t_paint_start.map_or(0, |t| t.elapsed().as_micros() as u64);
+            let p = prepaint.perf;
+            let total_us = p.layout_us + p.prepaint_us + paint_us;
+            let scrolled = {
+                let mut s = self.state.0.borrow_mut();
+                let prev = s.last_logged_scroll_top;
+                let moved = prev.is_some_and(|p_off| {
+                    p_off.item_ix != scroll_top.item_ix
+                        || (p_off.offset_in_item - scroll_top.offset_in_item).abs() > px(0.01)
+                });
+                s.last_logged_scroll_top = Some(scroll_top);
+                moved
+            };
+            if scrolled || p.gpui_view_renders > 0 || total_us >= 1500 {
+                let frame = scroll_perf::next_frame_seq();
+                let tag = if scrolled && p.slot_hits > 0 && p.gpui_view_renders > 0 {
+                    " [CACHE_MISS_ON_SCROLL]"
+                } else {
+                    ""
+                };
+                eprintln!(
+                    "[AERA_SCROLL_PERF] f={frame} scrolled={scrolled} top=({}, {:.1}px) vis={} | \
+                     layout={}us prepaint={}us paint={}us (total={}us) | \
+                     taffy_on_measured={} taffy_unmeasured={} | \
+                     row_cache(hit={} miss={} uncached={}) | \
+                     gpui_cached_view_renders={} replayed_texts={}{tag}",
+                    scroll_top.item_ix,
+                    f32::from(scroll_top.offset_in_item),
+                    p.visible_items,
+                    p.layout_us,
+                    p.prepaint_us,
+                    paint_us,
+                    total_us,
+                    p.taffy_on_measured,
+                    p.taffy_unmeasured,
+                    p.slot_hits,
+                    p.slot_misses,
+                    p.slot_uncached,
+                    p.gpui_view_renders,
+                    p.replayed_texts,
+                );
+            }
+        }
     }
 }
 
