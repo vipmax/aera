@@ -274,6 +274,7 @@ impl ChatView {
                     ),
             );
         TrackRowBounds::new(
+            u64::MAX,
             row_idx,
             self.selection_state.rendered_row_bounds.clone(),
             composer_div,

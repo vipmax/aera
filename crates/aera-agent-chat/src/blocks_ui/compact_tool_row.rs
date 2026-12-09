@@ -1,13 +1,12 @@
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    App, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element, ElementId,
-    Entity, Font, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    LayoutId, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ShapedLine, SharedString, Style, TextAlign, TextRun, TransformationMatrix, Window, point, px,
-    quad, relative, size, transparent_black,
+    App, BorderStyle, Bounds, Corners, Edges, Element, ElementId, Entity, Font, FontWeight,
+    GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point, ShapedLine, SharedString,
+    Style, TextRun, TransformationMatrix, Window, point, px, quad, relative, size,
+    transparent_black,
 };
 
 use super::tools::{
@@ -45,6 +44,7 @@ pub(super) enum CompactToolRowKind {
         has_diffs: bool,
         added_lines: usize,
         deleted_lines: usize,
+        hovered_review: bool,
     },
     Thought {
         badge_bg: Hsla,
@@ -64,14 +64,11 @@ pub(super) struct CompactToolRow {
     pub(super) row_height: Pixels,
     pub(super) header_cache: Rc<RefCell<BoundedBlockCache<CachedToolHeader>>>,
     pub(super) badge_cache: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
-    pub(super) pressed_row: Rc<Cell<Option<(u64, bool)>>>,
     pub(super) kind: CompactToolRowKind,
 }
 
 pub(super) struct CompactToolRowPrepaint {
     inner_bounds: Bounds<Pixels>,
-    row_hitbox: Hitbox,
-    review_hitbox: Option<Hitbox>,
     review_bounds: Option<Bounds<Pixels>>,
 }
 
@@ -124,26 +121,25 @@ impl Element for CompactToolRow {
         self.ensure_header_cached(window, cx);
         self.ensure_badge_cached(window);
 
-        let row_hitbox = window.insert_hitbox(inner_bounds, HitboxBehavior::Normal);
-
-        let (review_bounds, review_hitbox) = if let CompactToolRowKind::ToolCall {
+        let review_bounds = if let CompactToolRowKind::ToolCall {
             added_lines,
             deleted_lines,
             ..
         } = self.kind
             && (added_lines > 0 || deleted_lines > 0)
         {
-            let rb = self.compute_review_bounds(inner_bounds);
-            let hb = rb.map(|b| window.insert_hitbox(b, HitboxBehavior::Normal));
-            (rb, hb)
+            compute_review_chip_bounds(
+                inner_bounds,
+                self.row_height,
+                self.item_id,
+                &self.header_cache,
+            )
         } else {
-            (None, None)
+            None
         };
 
         CompactToolRowPrepaint {
             inner_bounds,
-            row_hitbox,
-            review_hitbox,
             review_bounds,
         }
     }
@@ -201,6 +197,7 @@ impl Element for CompactToolRow {
                 badge_bg,
                 badge_fg,
                 hover_bg,
+                hovered_review,
                 ..
             } => {
                 self.paint_pill(inner_bounds, badge, badge_bg, badge_fg, window, cx);
@@ -214,12 +211,8 @@ impl Element for CompactToolRow {
                 let avail_w = (title_right - title_x).max(px(0.));
                 self.paint_cached_title(title_x, inner_bounds.origin.y, avail_w, window, cx);
 
-                if let (Some(rb), Some(hb)) =
-                    (prepaint.review_bounds, prepaint.review_hitbox.as_ref())
-                {
-                    window.set_cursor_style(CursorStyle::PointingHand, hb);
-                    let was_hovered = hb.is_hovered(window);
-                    if was_hovered {
+                if let Some(rb) = prepaint.review_bounds {
+                    if hovered_review {
                         window.paint_quad(quad(
                             rb,
                             Corners::all(px(4.)),
@@ -229,41 +222,26 @@ impl Element for CompactToolRow {
                             BorderStyle::default(),
                         ));
                     }
-                    let review_hb_move = hb.clone();
-                    window.on_mouse_event(move |_ev: &MouseMoveEvent, phase, window, _cx| {
-                        if phase == DispatchPhase::Bubble
-                            && review_hb_move.is_hovered(window) != was_hovered
-                        {
-                            window.refresh();
-                        }
-                    });
-                    if was_hovered {
-                        window.on_mouse_event(move |_ev: &MouseExitEvent, phase, window, _cx| {
-                            if phase == DispatchPhase::Bubble {
-                                window.refresh();
-                            }
-                        });
-                    }
                     let headers = self.header_cache.borrow();
                     if let Some(cached) = headers.get(self.item_id) {
                         let mut cur_x = rb.origin.x + px(4.);
                         if let Some(ref added) = cached.added_shaped {
-                            let _ = added.paint(
+                            paint_single_color_line(
+                                added,
                                 point(cur_x, rb.origin.y),
                                 rb.size.height,
-                                TextAlign::Left,
-                                None,
+                                cached.added_color,
                                 window,
                                 cx,
                             );
                             cur_x += added.width + px(6.);
                         }
                         if let Some(ref deleted) = cached.deleted_shaped {
-                            let _ = deleted.paint(
+                            paint_single_color_line(
+                                deleted,
                                 point(cur_x, rb.origin.y),
                                 rb.size.height,
-                                TextAlign::Left,
-                                None,
+                                cached.deleted_color,
                                 window,
                                 cx,
                             );
@@ -302,66 +280,6 @@ impl Element for CompactToolRow {
                 }
             }
         }
-
-        let item_id = self.item_id;
-        let idx = self.idx;
-        let row_hb_down = prepaint.row_hitbox.clone();
-        let review_hb_down = prepaint.review_hitbox.clone();
-        let pressed_down = Rc::clone(&self.pressed_row);
-
-        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
-                return;
-            }
-            if review_hb_down
-                .as_ref()
-                .is_some_and(|hb| hb.is_hovered(window))
-            {
-                pressed_down.set(Some((item_id, true)));
-                cx.stop_propagation();
-            } else if row_hb_down.is_hovered(window) {
-                pressed_down.set(Some((item_id, false)));
-                cx.stop_propagation();
-            }
-        });
-
-        let row_hb_up = prepaint.row_hitbox.clone();
-        let review_hb_up = prepaint.review_hitbox.clone();
-        let pressed_up = Rc::clone(&self.pressed_row);
-        let view_up = self.chat_view.clone();
-
-        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
-                return;
-            }
-            let Some((pressed_id, is_review)) = pressed_up.get() else {
-                return;
-            };
-            if pressed_id != item_id {
-                return;
-            }
-            pressed_up.set(None);
-            if is_review {
-                if review_hb_up
-                    .as_ref()
-                    .is_some_and(|hb| hb.is_hovered(window))
-                {
-                    cx.stop_propagation();
-                    view_up.update(cx, |this, cx| {
-                        this.request_review_diffs_for_item(item_id, cx);
-                    });
-                }
-            } else if row_hb_up.is_hovered(window)
-                && !review_hb_up
-                    .as_ref()
-                    .is_some_and(|hb| hb.is_hovered(window))
-            {
-                cx.stop_propagation();
-                view_up.update(cx, |this, cx| {
-                    this.toggle_expanded_by_id(item_id, idx, cx);
-                });
-            }
-        });
     }
 }
 
@@ -610,29 +528,39 @@ impl CompactToolRow {
             }
         }
     }
+}
 
-    fn compute_review_bounds(&self, inner_bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
-        let headers = self.header_cache.borrow();
-        let cached = headers.get(self.item_id)?;
-        let content_w = match (&cached.added_shaped, &cached.deleted_shaped) {
-            (Some(a), Some(d)) => a.width + px(6.) + d.width,
-            (Some(a), None) => a.width,
-            (None, Some(d)) => d.width,
-            (None, None) => return None,
-        };
-        let review_w = px(8.) + content_w;
-        let review_right = inner_bounds.right() - px(2.);
-        let review_left = review_right - review_w;
-        if review_left < inner_bounds.origin.x + px(2.) + PILL_WIDTH + px(8.) {
-            return None;
-        }
-        let review_y = inner_bounds.origin.y + (self.row_height - REVIEW_CHIP_HEIGHT) * 0.5;
-        Some(Bounds::new(
-            point(review_left, review_y),
-            size(review_w, REVIEW_CHIP_HEIGHT),
-        ))
+pub(crate) fn compute_review_chip_bounds(
+    inner_bounds: Bounds<Pixels>,
+    row_height: Pixels,
+    item_id: u64,
+    header_cache: &RefCell<BoundedBlockCache<CachedToolHeader>>,
+) -> Option<Bounds<Pixels>> {
+    let headers = header_cache.borrow();
+    let cached = headers.peek(item_id)?;
+    if cached.added_lines == 0 && cached.deleted_lines == 0 {
+        return None;
     }
+    let content_w = match (&cached.added_shaped, &cached.deleted_shaped) {
+        (Some(a), Some(d)) => a.width + px(6.) + d.width,
+        (Some(a), None) => a.width,
+        (None, Some(d)) => d.width,
+        (None, None) => return None,
+    };
+    let review_w = px(8.) + content_w;
+    let review_right = inner_bounds.right() - px(2.);
+    let review_left = review_right - review_w;
+    if review_left < inner_bounds.origin.x + px(2.) + PILL_WIDTH + px(8.) {
+        return None;
+    }
+    let review_y = inner_bounds.origin.y + (row_height - REVIEW_CHIP_HEIGHT) * 0.5;
+    Some(Bounds::new(
+        point(review_left, review_y),
+        size(review_w, REVIEW_CHIP_HEIGHT),
+    ))
+}
 
+impl CompactToolRow {
     fn paint_pill(
         &self,
         inner_bounds: Bounds<Pixels>,
@@ -680,11 +608,11 @@ impl CompactToolRow {
             let text_area_x = pill_bounds.origin.x + px(6.) + PILL_ICON_SIZE + px(4.);
             let text_area_w = PILL_WIDTH - px(6.) - PILL_ICON_SIZE - px(4.) - px(6.);
             let label_x = text_area_x + ((text_area_w - shaped.width) * 0.5).max(px(0.));
-            let _ = shaped.paint(
+            paint_single_color_line(
+                shaped,
                 point(label_x, pill_bounds.origin.y),
                 PILL_HEIGHT,
-                TextAlign::Left,
-                None,
+                badge_fg,
                 window,
                 cx,
             );
@@ -723,7 +651,7 @@ impl CompactToolRow {
         row_y: Pixels,
         avail_w: Pixels,
         window: &mut Window,
-        cx: &mut App,
+        cx: &App,
     ) -> Pixels {
         if avail_w <= px(6.) {
             return px(0.);
@@ -736,11 +664,11 @@ impl CompactToolRow {
             return px(0.);
         }
         if cached.full_title.width <= avail_w {
-            let _ = cached.full_title.paint(
+            paint_single_color_line(
+                &cached.full_title,
                 point(title_x, row_y),
                 self.row_height,
-                TextAlign::Left,
-                None,
+                cached.title_color,
                 window,
                 cx,
             );
@@ -791,17 +719,63 @@ impl CompactToolRow {
         }
 
         if let Some((_, ref shaped)) = cached.truncated_title {
-            let _ = shaped.paint(
+            paint_single_color_line(
+                shaped,
                 point(title_x, row_y),
                 self.row_height,
-                TextAlign::Left,
-                None,
+                cached.title_color,
                 window,
                 cx,
             );
             shaped.width
         } else {
             px(0.)
+        }
+    }
+}
+
+/// Paint a single-color, unwrapped `ShapedLine` directly as glyphs without
+/// allocating a GPUI `window.paint_layer(...)` per fragment.
+fn paint_single_color_line(
+    line: &ShapedLine,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    color: Hsla,
+    window: &mut Window,
+    cx: &App,
+) {
+    if line.runs.is_empty() || line_height <= px(0.) {
+        return;
+    }
+    let mask = window.content_mask().bounds;
+    if origin.y + line_height <= mask.top() || origin.y >= mask.bottom() || origin.x >= mask.right()
+    {
+        return;
+    }
+    let padding_top = (line_height - line.ascent - line.descent) * 0.5;
+    let baseline_offset = point(px(0.), padding_top + line.ascent);
+    let text_system = cx.text_system();
+
+    for run in &line.runs {
+        let max_glyph_size = text_system.bounding_box(run.font_id, line.font_size).size;
+        if origin.y + max_glyph_size.height.max(line_height) <= mask.top()
+            || origin.y >= mask.bottom()
+        {
+            continue;
+        }
+        for glyph in &run.glyphs {
+            let glyph_origin = point(origin.x + glyph.position.x, origin.y);
+            if glyph_origin.x + max_glyph_size.width <= mask.left()
+                || glyph_origin.x >= mask.right()
+            {
+                continue;
+            }
+            let pos = glyph_origin + baseline_offset + point(px(0.), glyph.position.y);
+            let _ = if glyph.is_emoji {
+                window.paint_emoji(pos, run.font_id, glyph.id, line.font_size)
+            } else {
+                window.paint_glyph(pos, run.font_id, glyph.id, line.font_size, color)
+            };
         }
     }
 }

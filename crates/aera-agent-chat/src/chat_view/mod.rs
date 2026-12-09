@@ -51,7 +51,7 @@ use crate::quote::{
     terminal_source_label,
 };
 use crate::selection::{
-    ChatSelection, HighlightRun, RenderedTextBlock, SharedHighlights, SharedLinks,
+    ChatSelection, HighlightRun, RenderedTextBlock, ShapedTextCache, SharedHighlights, SharedLinks,
     clamp_char_boundary, plain_text_for_item,
 };
 use crate::text_input::{
@@ -549,6 +549,8 @@ pub(crate) struct ChatRenderCache {
     pub(crate) badge_labels: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
     pub(crate) edited_files: RefCell<BoundedBlockCache<CachedEditedFilesCard>>,
     pub(crate) pressed_tool_row: Rc<Cell<Option<(u64, bool)>>>,
+    pub(crate) hovered_review_item: Cell<Option<u64>>,
+    pub(crate) shaped_texts: Rc<RefCell<ShapedTextCache>>,
     pub(crate) row_cache: ChatRowCache,
     pub(crate) empty_highlights: SharedHighlights,
     pub(crate) empty_links: SharedLinks,
@@ -586,6 +588,8 @@ impl ChatRenderCache {
         self.tool_headers.borrow_mut().clear();
         self.edited_files.borrow_mut().clear();
         self.pressed_tool_row.set(None);
+        self.hovered_review_item.set(None);
+        self.shaped_texts.borrow_mut().clear();
         self.row_cache.clear();
     }
 }
@@ -701,6 +705,8 @@ pub struct ChatView {
     pub(crate) turn_diff: ChatTurnDiffState,
     pub(crate) acp: AcpRuntimeState,
     pub(crate) queue: ComposerQueueState,
+    #[cfg(test)]
+    pub(crate) render_count: Cell<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1100,6 +1106,7 @@ impl ChatView {
         self.render_cache.table.borrow_mut().clear();
         self.render_cache.tool_headers.borrow_mut().clear();
         self.render_cache.badge_labels.borrow_mut().clear();
+        self.render_cache.shaped_texts.borrow_mut().clear();
         self.render_cache.row_cache.bump_style_epoch();
         self.input_state.update(cx, |_, cx| cx.notify());
         self.search.input.update(cx, |_, cx| cx.notify());
@@ -1277,6 +1284,8 @@ impl ChatView {
                 badge_labels: Rc::new(RefCell::new(Vec::new())),
                 edited_files: RefCell::new(BoundedBlockCache::new()),
                 pressed_tool_row: Rc::new(Cell::new(None)),
+                hovered_review_item: Cell::new(None),
+                shaped_texts: Rc::new(RefCell::new(ShapedTextCache::new())),
                 row_cache: ChatRowCache::default(),
                 empty_highlights: Rc::from([]),
                 empty_links: Rc::from([]),
@@ -1304,6 +1313,8 @@ impl ChatView {
                 inline_quote_drafts: Vec::new(),
                 next_inline_quote_id: 1,
             },
+            #[cfg(test)]
+            render_count: Cell::new(0),
             _subscriptions: vec![sub_submit, sub_img, sub_input, sub_search],
         }
     }
@@ -1342,6 +1353,8 @@ impl ChatView {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.render_count.set(self.render_count.get() + 1);
         let restore_from_queued = self
             .scroll
             .pending_restore_focus_from
@@ -1485,27 +1498,48 @@ impl Render for ChatView {
                 .child({
                     let weak_move = cx.weak_entity();
                     let weak_up = cx.weak_entity();
+                    let weak_exit = cx.weak_entity();
                     PrepaintReset::new(
                         self.selection_state.rendered_texts.clone(),
                         self.selection_state.rendered_row_bounds.clone(),
                         self.selection_state.rendered_inline_quote_bounds.clone(),
-                        move |ev, _, cx| {
-                            let _ = weak_move
-                                .update(cx, |this, cx| this.handle_global_mouse_move(ev, cx));
+                        move |ev, window, cx| {
+                            let _ = weak_move.update(cx, |this, cx| {
+                                this.handle_global_mouse_move(ev, window, cx);
+                            });
                         },
                         move |ev, _, cx| {
                             let pos = ev.position;
                             let _ =
                                 weak_up.update(cx, |this, cx| this.handle_global_mouse_up(pos, cx));
                         },
+                        move |_, _, cx| {
+                            let _ = weak_exit.update(cx, |this, cx| {
+                                this.handle_global_mouse_exit(cx);
+                            });
+                        },
                     )
                 })
                 .child(chat_list)
                 .child({
                     let weak_sync = cx.weak_entity();
-                    PostListSync::new(move |_, cx| {
-                        let _ = weak_sync.update(cx, ChatView::sync_after_list_prepaint);
-                    })
+                    let weak_down = cx.weak_entity();
+                    let weak_tool_up = cx.weak_entity();
+                    PostListSync::new(
+                        move |_, cx| {
+                            let _ = weak_sync.update(cx, ChatView::sync_after_list_prepaint);
+                        },
+                        move |ev, window, cx| {
+                            let _ = weak_down.update(cx, |this, cx| {
+                                this.handle_tool_row_mouse_down(ev, window, cx);
+                            });
+                        },
+                        move |ev, window, cx| {
+                            let _ = weak_tool_up.update(cx, |this, cx| {
+                                this.handle_tool_row_mouse_up(ev, window, cx);
+                            });
+                        },
+                    )
                 })
                 .child({
                     let list_state = self.list_state.clone();
@@ -1649,7 +1683,8 @@ impl Render for ChatView {
                     )
                     .when(
                         !self.selection_state.is_selecting
-                            && self.selection_state.hovered_link.is_some(),
+                            && (self.selection_state.hovered_link.is_some()
+                                || self.render_cache.hovered_review_item.get().is_some()),
                         |d| d.cursor(CursorStyle::PointingHand),
                     )
                     .flex()

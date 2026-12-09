@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::blocks_ui::{AuraState, item_uses_mermaid};
-use crate::chat_list::{ChatListItemMetrics, scroll_perf};
+use crate::chat_list::ChatListItemMetrics;
 use crate::chat_search::ChatSearchResults;
 use crate::chat_view::{ChatView, StickyAvatarState};
 use crate::model::{AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ToolStatus};
@@ -69,6 +69,102 @@ fn hash_str_identity(hash: &mut u64, s: &str) {
 #[inline]
 fn hash_bool(hash: &mut u64, val: bool) {
     mix_u64(hash, u64::from(val));
+}
+
+#[inline]
+fn hash_str_bytes(hash: &mut u64, s: &str) {
+    mix_u64(hash, s.len() as u64);
+    for chunk in s.as_bytes().chunks(8) {
+        let mut buf = [0u8; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        mix_u64(hash, u64::from_le_bytes(buf));
+    }
+}
+
+pub(crate) fn item_replay_signature(item: &ChatBlockItem) -> u64 {
+    let mut h = FNV_OFFSET_BASIS;
+    let flags = u64::from(item.author == AuthorRole::Agent)
+        | (u64::from(item.is_first_in_turn) << 1)
+        | (u64::from(item.is_last_in_turn) << 2)
+        | (u64::from(item.expanded) << 3);
+    hash_u64(&mut h, flags);
+    match &item.payload {
+        BlockPayload::Text {
+            kind,
+            markdown,
+            raw_override,
+        } => {
+            hash_u64(&mut h, 1);
+            hash_u64(&mut h, *kind as u64);
+            hash_str_bytes(&mut h, markdown);
+            if let Some(raw) = raw_override {
+                hash_bool(&mut h, true);
+                hash_str_bytes(&mut h, raw);
+            } else {
+                hash_bool(&mut h, false);
+            }
+        }
+        BlockPayload::Code(cb) => {
+            hash_u64(&mut h, 2);
+            hash_bool(&mut h, cb.fence_closed);
+            hash_str_bytes(&mut h, &cb.lang);
+            hash_str_bytes(&mut h, &cb.code);
+        }
+        BlockPayload::ToolGroup { title } => {
+            hash_u64(&mut h, 3);
+            hash_str_bytes(&mut h, title);
+        }
+        BlockPayload::ToolCall(tc) => {
+            hash_u64(&mut h, 4);
+            hash_str_bytes(&mut h, &tc.tool_id);
+            hash_u64(&mut h, tc.badge as u64);
+            hash_u64(&mut h, tc.status as u64);
+            hash_str_bytes(&mut h, &tc.title);
+            hash_str_bytes(&mut h, &tc.detail);
+            hash_usize(&mut h, tc.diffs.len());
+        }
+        BlockPayload::Thought(th) => {
+            hash_u64(&mut h, 5);
+            hash_str_bytes(&mut h, &th.title);
+            hash_str_bytes(&mut h, &th.detail);
+        }
+        BlockPayload::Plan(pl) => {
+            hash_u64(&mut h, 6);
+            hash_u64(&mut h, pl.status as u64);
+            hash_usize(&mut h, pl.lines.len());
+            for l in &pl.lines {
+                hash_bool(&mut h, l.done);
+                hash_bool(&mut h, l.in_progress);
+                hash_str_bytes(&mut h, &l.text);
+            }
+        }
+        BlockPayload::Image(img) => {
+            hash_u64(&mut h, 7);
+            if let Some((w, ht)) = img.size {
+                hash_bool(&mut h, true);
+                hash_u64(&mut h, u64::from(w));
+                hash_u64(&mut h, u64::from(ht));
+            } else {
+                hash_bool(&mut h, false);
+            }
+            hash_u64(&mut h, u64::from(img.zoom.map_or(u32::MAX, f32::to_bits)));
+        }
+        BlockPayload::EditedFiles(ef) => {
+            hash_u64(&mut h, 8);
+            hash_usize(&mut h, ef.files.len());
+            hash_bool(&mut h, ef.is_reverted);
+            hash_bool(&mut h, ef.checkpoint_reverted);
+            hash_bool(&mut h, ef.can_undo_or_redo());
+            for f in &ef.files {
+                hash_str_bytes(&mut h, &f.path);
+                hash_u64(&mut h, f.additions as u64);
+                hash_u64(&mut h, f.deletions as u64);
+            }
+        }
+        BlockPayload::ThematicBreak => hash_u64(&mut h, 9),
+        BlockPayload::Loading => hash_u64(&mut h, 10),
+    }
+    h
 }
 
 pub(crate) fn item_render_fingerprint(item: &ChatBlockItem) -> u64 {
@@ -243,6 +339,7 @@ pub(crate) struct CachedRowContentKey {
     allow_incomplete_links: bool,
     selection: Option<RowSelectionKey>,
     search_fp: u64,
+    hovered_review: bool,
 }
 
 impl CachedRowContentKey {
@@ -404,7 +501,7 @@ pub(crate) struct CachedChatRowView {
 
 impl Render for CachedChatRowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        scroll_perf::inc_gpui_view_render();
+        self.snapshot.local_texts.borrow_mut().clear();
         #[cfg(test)]
         self.snapshot
             .render_count
@@ -539,7 +636,6 @@ impl Element for CachedRowTextReplay {
         self.inner.prepaint(window, cx);
         let cached = self.local_texts.borrow();
         if !cached.is_empty() {
-            scroll_perf::add_replayed_texts(cached.len());
             self.target_texts
                 .borrow_mut()
                 .extend(cached.iter().cloned());
@@ -617,6 +713,7 @@ impl ChatView {
             )
             .into_any_element();
         crate::chat_view::TrackRowBounds::new(
+            item.id,
             idx,
             self.selection_state.rendered_row_bounds.clone(),
             row_body,
@@ -682,7 +779,6 @@ impl ChatView {
         let allow_inline_avatar = !has_live_inline_aura;
 
         if !self.is_row_cacheable(item) {
-            scroll_perf::inc_slot_uncached();
             self.render_cache.row_cache.remove(item.id);
             return self.render_uncached_row(
                 idx,
@@ -695,7 +791,6 @@ impl ChatView {
             );
         }
         let Some(measured_h) = metrics.measured_height else {
-            scroll_perf::inc_slot_uncached();
             self.render_cache.row_cache.remove(item.id);
             return self.render_uncached_row(
                 idx,
@@ -762,9 +857,31 @@ impl ChatView {
             allow_incomplete_links: self.model.is_streaming && idx + 1 == self.model.items.len(),
             selection: row_selection_key(resolved_sel, idx),
             search_fp,
+            hovered_review: self.render_cache.hovered_review_item.get() == Some(item.id),
         };
 
         let item_id = item.id;
+        if metrics.is_scrolling {
+            let drop_stale = self
+                .render_cache
+                .row_cache
+                .slots
+                .borrow()
+                .get(&item_id)
+                .is_some_and(|slot| slot.key != new_key);
+            if drop_stale {
+                self.render_cache.row_cache.remove(item_id);
+            }
+            return self.render_uncached_row(
+                idx,
+                item,
+                sticky,
+                resolved_sel,
+                has_live_inline_aura,
+                aura_state,
+                cx,
+            );
+        }
         let (cached_hit, layout_changed) = {
             let slots = self.render_cache.row_cache.slots.borrow();
             match slots.get(&item_id) {
@@ -780,7 +897,6 @@ impl ChatView {
             }
         };
         if layout_changed {
-            scroll_perf::inc_slot_uncached();
             self.render_cache.row_cache.remove(item_id);
             return self.render_uncached_row(
                 idx,
@@ -794,10 +910,8 @@ impl ChatView {
         }
 
         let (entity, local_texts) = if let Some(hit) = cached_hit {
-            scroll_perf::inc_slot_hit();
             hit
         } else {
-            scroll_perf::inc_slot_miss();
             let local_texts = Rc::new(RefCell::new(Vec::new()));
             #[cfg(test)]
             let render_count = Rc::new(Cell::new(0));
@@ -847,6 +961,7 @@ impl ChatView {
             self.wrap_row_with_live_aura(idx, item, aura_state, replayed, cx)
         } else {
             crate::chat_view::TrackRowBounds::new(
+                item.id,
                 idx,
                 self.selection_state.rendered_row_bounds.clone(),
                 replayed,

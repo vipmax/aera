@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Element, EntityId,
@@ -11,128 +11,28 @@ use gpui::{
     TouchPhase, Window, point, px, relative, size,
 };
 
-pub(crate) mod scroll_perf {
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
-    static TAFFY_ON_MEASURED: AtomicUsize = AtomicUsize::new(0);
-    static TAFFY_UNMEASURED: AtomicUsize = AtomicUsize::new(0);
-    static SLOT_HITS: AtomicUsize = AtomicUsize::new(0);
-    static SLOT_MISSES: AtomicUsize = AtomicUsize::new(0);
-    static SLOT_UNCACHED: AtomicUsize = AtomicUsize::new(0);
-    static GPUI_VIEW_RENDERS: AtomicUsize = AtomicUsize::new(0);
-    static REPLAYED_TEXTS: AtomicUsize = AtomicUsize::new(0);
-
-    #[inline]
-    pub(crate) fn enabled() -> bool {
-        *ENABLED.get_or_init(|| std::env::var_os("AERA_SCROLL_PERF_LOG").is_some())
-    }
-
-    #[inline]
-    pub(crate) fn reset_prepaint_counters() {
-        if !enabled() {
-            return;
-        }
-        TAFFY_ON_MEASURED.store(0, Ordering::Relaxed);
-        TAFFY_UNMEASURED.store(0, Ordering::Relaxed);
-        SLOT_HITS.store(0, Ordering::Relaxed);
-        SLOT_MISSES.store(0, Ordering::Relaxed);
-        SLOT_UNCACHED.store(0, Ordering::Relaxed);
-        GPUI_VIEW_RENDERS.store(0, Ordering::Relaxed);
-        REPLAYED_TEXTS.store(0, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn inc_taffy_on_measured() {
-        if enabled() {
-            TAFFY_ON_MEASURED.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn inc_taffy_unmeasured() {
-        if enabled() {
-            TAFFY_UNMEASURED.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn inc_slot_hit() {
-        if enabled() {
-            SLOT_HITS.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn inc_slot_miss() {
-        if enabled() {
-            SLOT_MISSES.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn inc_slot_uncached() {
-        if enabled() {
-            SLOT_UNCACHED.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn inc_gpui_view_render() {
-        if enabled() {
-            GPUI_VIEW_RENDERS.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn add_replayed_texts(n: usize) {
-        if enabled() && n > 0 {
-            REPLAYED_TEXTS.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Default)]
-    pub(crate) struct PrepaintMetrics {
-        pub(crate) layout_us: u64,
-        pub(crate) prepaint_us: u64,
-        pub(crate) visible_items: usize,
-        pub(crate) taffy_on_measured: usize,
-        pub(crate) taffy_unmeasured: usize,
-        pub(crate) slot_hits: usize,
-        pub(crate) slot_misses: usize,
-        pub(crate) slot_uncached: usize,
-        pub(crate) gpui_view_renders: usize,
-        pub(crate) replayed_texts: usize,
-    }
-
-    pub(crate) fn snapshot_prepaint(
-        layout_us: u64,
-        prepaint_us: u64,
-        visible_items: usize,
-    ) -> PrepaintMetrics {
-        if !enabled() {
-            return PrepaintMetrics::default();
-        }
-        PrepaintMetrics {
-            layout_us,
-            prepaint_us,
-            visible_items,
-            taffy_on_measured: TAFFY_ON_MEASURED.load(Ordering::Relaxed),
-            taffy_unmeasured: TAFFY_UNMEASURED.load(Ordering::Relaxed),
-            slot_hits: SLOT_HITS.load(Ordering::Relaxed),
-            slot_misses: SLOT_MISSES.load(Ordering::Relaxed),
-            slot_uncached: SLOT_UNCACHED.load(Ordering::Relaxed),
-            gpui_view_renders: GPUI_VIEW_RENDERS.load(Ordering::Relaxed),
-            replayed_texts: REPLAYED_TEXTS.load(Ordering::Relaxed),
-        }
-    }
-
-    pub(crate) fn next_frame_seq() -> u64 {
-        FRAME_SEQ.fetch_add(1, Ordering::Relaxed) + 1
-    }
-}
+const INTERACTIVE_SCROLL_COOLDOWN: Duration = Duration::from_millis(90);
+const SCROLL_KEEP_ALIVE_WINDOW: Duration = Duration::from_millis(65);
+const FRAME_DT_120HZ_SECS: f32 = 1.0 / 120.0;
+const SPARSE_GESTURE_GAP_MAX: Duration = Duration::from_millis(120);
+// Trackpad `Started` flicks frequently begin at 7-15px; buffer up to 24px so
+// frame 2 never freezes at 0px on a missed tick, while synthetic >=40px test jumps
+// stay Immediate.
+const SMOOTH_TAIL_MAX_DELTA_PX: f32 = 24.0;
+const SMOOTH_SUBPIXEL_BUFFER_DELTA_PX: f32 = 2.5;
+const SMOOTH_MIN_SUBPIXEL_WINDOW_SECS: f32 = FRAME_DT_120HZ_SECS * 2.2;
+const SMOOTH_COALESCED_GAP_SECS: f32 = 0.014;
+const SMOOTH_COALESCED_MIN_WINDOW_SECS: f32 = FRAME_DT_120HZ_SECS * 2.2;
+const SMOOTH_TRAILING_MIN_WINDOW_SECS: f32 = FRAME_DT_120HZ_SECS * 2.2;
+const SMOOTH_TAIL_BASE_MULT: f32 = 1.50;
+const SMOOTH_TAIL_EXTRA_MULT: f32 = 0.95;
+const SMOOTH_MAX_WINDOW_SECS: f32 = 0.042;
+const SMOOTH_TAIL_MAX_WINDOW_SECS: f32 = 0.075;
+const SMOOTH_ENDED_MAX_WINDOW_SECS: f32 = 0.028;
+const SMOOTH_ENDED_SLOW_TAIL_WINDOW_SECS: f32 = 0.068;
+const SMOOTH_ENDED_SLOW_TAIL_MAX_PX: f32 = 1.5;
+const SMOOTH_SLOW_TAIL_MIN_GAP_SECS: f32 = 0.025;
+const SMOOTH_MOUSE_WHEEL_WINDOW_SECS: f32 = 0.045;
 
 /// Layout metadata passed to [`chat_list_with_metrics`] row builders.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -140,6 +40,7 @@ pub struct ChatListItemMetrics {
     pub index: usize,
     pub width: Pixels,
     pub measured_height: Option<Pixels>,
+    pub is_scrolling: bool,
 }
 
 type RenderItemFn = dyn FnMut(ChatListItemMetrics, &mut Window, &mut App) -> AnyElement + 'static;
@@ -183,10 +84,23 @@ impl std::fmt::Debug for ChatListState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollHandling {
+    NoDelta,
+    SmoothQueued,
+    Immediate,
+}
+
 #[derive(Clone, Copy)]
 struct PendingItemAnchor {
     item_ix: usize,
     offset_in_item: Pixels,
+    viewport_y: Pixels,
+}
+
+#[derive(Clone, Copy)]
+struct PendingUpwardAnchor {
+    item_ix: usize,
     viewport_y: Pixels,
 }
 
@@ -197,11 +111,26 @@ struct StateInner {
     dirty_from: Option<usize>,
     default_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
-    last_logged_scroll_top: Option<ListOffset>,
+    last_hitbox: Option<Hitbox>,
+    last_prepaint_anchor: Option<ListOffset>,
+    last_prepaint_vp: Option<Bounds<Pixels>>,
+    last_prepaint_item_count: Option<usize>,
+    last_prepaint_total_height: Option<Pixels>,
+    #[cfg(test)]
+    last_step_dy: f32,
+    scroll_dirty: bool,
+    interactive_scroll_until: Option<Instant>,
+    pending_smooth_delta_y: f32,
+    smooth_remaining_secs: f32,
+    smooth_ema_gap_secs: f32,
+    smooth_last_frame: Option<Instant>,
+    last_wheel_event_at: Option<Instant>,
+    scroll_keep_alive_until: Option<Instant>,
     scroll_anchor: Option<ListOffset>,
     pending_anchor_clamp: bool,
     pending_reveal: Option<usize>,
     pending_item_anchor: Option<PendingItemAnchor>,
+    pending_upward_anchor: Option<PendingUpwardAnchor>,
     alignment: ListAlignment,
     overdraw: Pixels,
     ongoing_scroll: OngoingScroll,
@@ -214,6 +143,18 @@ struct RowHeight {
     measured: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct SavedScrollGesture {
+    interactive_scroll_until: Option<Instant>,
+    pending_smooth_delta_y: f32,
+    smooth_remaining_secs: f32,
+    smooth_ema_gap_secs: f32,
+    smooth_last_frame: Option<Instant>,
+    last_wheel_event_at: Option<Instant>,
+    scroll_keep_alive_until: Option<Instant>,
+    ongoing_scroll: OngoingScroll,
+}
+
 struct LayoutResponse {
     scroll_top: ListOffset,
     items: VecDeque<(usize, AnyElement, Pixels)>,
@@ -222,7 +163,6 @@ struct LayoutResponse {
 pub struct ChatListPrepaintState {
     hitbox: Hitbox,
     layout: LayoutResponse,
-    perf: scroll_perf::PrepaintMetrics,
 }
 
 impl std::fmt::Debug for ChatListPrepaintState {
@@ -243,11 +183,26 @@ impl ChatListState {
                 dirty_from: Some(0),
                 default_height: px(0.),
                 last_bounds: None,
-                last_logged_scroll_top: None,
+                last_hitbox: None,
+                last_prepaint_anchor: None,
+                last_prepaint_vp: None,
+                last_prepaint_item_count: None,
+                last_prepaint_total_height: None,
+                #[cfg(test)]
+                last_step_dy: 0.0,
+                scroll_dirty: false,
+                interactive_scroll_until: None,
+                pending_smooth_delta_y: 0.0,
+                smooth_remaining_secs: 0.0,
+                smooth_ema_gap_secs: FRAME_DT_120HZ_SECS,
+                smooth_last_frame: None,
+                last_wheel_event_at: None,
+                scroll_keep_alive_until: None,
                 scroll_anchor: None,
                 pending_anchor_clamp: false,
                 pending_reveal: None,
                 pending_item_anchor: None,
+                pending_upward_anchor: None,
                 alignment,
                 overdraw,
                 ongoing_scroll: OngoingScroll::default(),
@@ -292,6 +247,8 @@ impl ChatListState {
             s.pending_anchor_clamp = false;
             s.pending_reveal = None;
             s.pending_item_anchor = None;
+            s.pending_upward_anchor = None;
+            s.clear_smooth_scroll();
         }
     }
 
@@ -328,6 +285,7 @@ impl ChatListState {
             s.pending_anchor_clamp = false;
             s.pending_reveal = None;
             s.pending_item_anchor = None;
+            s.pending_upward_anchor = None;
             return true;
         }
         if s.alignment == ListAlignment::Bottom
@@ -343,13 +301,98 @@ impl ChatListState {
         false
     }
 
+    pub(crate) fn has_active_scroll_gesture(&self) -> bool {
+        let s = self.0.borrow();
+        let now = Instant::now();
+        s.pending_smooth_delta_y.abs() > 0.005
+            || s.scroll_keep_alive_until.is_some_and(|u| now < u)
+            || s.interactive_scroll_until.is_some_and(|u| now < u)
+    }
+
+    pub(crate) fn snapshot_replay_state(
+        &self,
+    ) -> (
+        Vec<(Pixels, bool)>,
+        Option<Bounds<Pixels>>,
+        SavedScrollGesture,
+    ) {
+        let s = self.0.borrow();
+        let heights = s.items.iter().map(|r| (r.height, r.measured)).collect();
+        let gesture = SavedScrollGesture {
+            interactive_scroll_until: s.interactive_scroll_until,
+            pending_smooth_delta_y: s.pending_smooth_delta_y,
+            smooth_remaining_secs: s.smooth_remaining_secs,
+            smooth_ema_gap_secs: s.smooth_ema_gap_secs,
+            smooth_last_frame: s.smooth_last_frame,
+            last_wheel_event_at: s.last_wheel_event_at,
+            scroll_keep_alive_until: s.scroll_keep_alive_until,
+            ongoing_scroll: s.ongoing_scroll,
+        };
+        (heights, s.last_bounds, gesture)
+    }
+
+    pub(crate) fn restore_replay_state(
+        &self,
+        scroll_top: Option<ListOffset>,
+        matched_heights: &[(Pixels, bool)],
+        prev_bounds: Option<Bounds<Pixels>>,
+        gesture: Option<SavedScrollGesture>,
+    ) {
+        let mut s = self.0.borrow_mut();
+        if s.last_bounds.is_none() {
+            s.last_bounds = prev_bounds;
+        }
+        let limit = matched_heights.len().min(s.items.len());
+        for (ix, &(height, measured)) in matched_heights[..limit].iter().enumerate() {
+            if measured {
+                s.set_measured_height(ix, height);
+            }
+        }
+        if let Some(mut top) = scroll_top {
+            if top.item_ix > s.items.len() {
+                top.item_ix = s.items.len();
+                top.offset_in_item = px(0.);
+            }
+            s.set_anchor(Some(top));
+        }
+        if let Some(g) = gesture {
+            s.interactive_scroll_until = g.interactive_scroll_until;
+            s.pending_smooth_delta_y = g.pending_smooth_delta_y;
+            s.smooth_remaining_secs = g.smooth_remaining_secs;
+            s.smooth_ema_gap_secs = g.smooth_ema_gap_secs;
+            s.smooth_last_frame = g.smooth_last_frame;
+            s.last_wheel_event_at = g.last_wheel_event_at;
+            s.scroll_keep_alive_until = g.scroll_keep_alive_until;
+            s.ongoing_scroll = g.ongoing_scroll;
+
+            if g.pending_smooth_delta_y.abs() > 0.005 {
+                s.scroll_dirty = true;
+            }
+        }
+    }
+
     pub fn reset(&self, element_count: usize) {
         let old_count = {
             let mut s = self.0.borrow_mut();
             s.scroll_anchor = None;
+            s.last_hitbox = None;
+            s.last_prepaint_anchor = None;
+            s.last_prepaint_vp = None;
+            s.last_prepaint_item_count = None;
+            s.last_prepaint_total_height = None;
+            #[cfg(test)]
+            {
+                s.last_step_dy = 0.0;
+            }
+            s.scroll_dirty = false;
+            s.interactive_scroll_until = None;
+            s.clear_smooth_scroll();
+            s.last_wheel_event_at = None;
+            s.scroll_keep_alive_until = None;
             s.pending_anchor_clamp = false;
             s.pending_reveal = None;
             s.pending_item_anchor = None;
+            s.pending_upward_anchor = None;
             s.ongoing_scroll = OngoingScroll::default();
             s.items.len()
         };
@@ -364,6 +407,7 @@ impl ChatListState {
     ) {
         let mut s = self.0.borrow_mut();
         if item_ix < s.items.len() {
+            s.pending_upward_anchor = None;
             s.pending_item_anchor = Some(PendingItemAnchor {
                 item_ix,
                 offset_in_item,
@@ -430,6 +474,13 @@ impl ChatListState {
                 a.item_ix = a.item_ix - (end - start) + count;
             }
         }
+        if let Some(a) = s.pending_upward_anchor.as_mut() {
+            if (start..end).contains(&a.item_ix) {
+                s.pending_upward_anchor = None;
+            } else if end <= a.item_ix {
+                a.item_ix = a.item_ix - (end - start) + count;
+            }
+        }
         if let Some(ix) = s.pending_reveal {
             if (start..end).contains(&ix) {
                 s.pending_reveal = Some(start);
@@ -455,6 +506,7 @@ impl ChatListState {
             return;
         }
         let mut s = self.0.borrow_mut();
+        s.clear_smooth_scroll();
         s.pending_reveal = None;
         s.pending_item_anchor = None;
         if s.last_bounds.is_some() {
@@ -464,8 +516,27 @@ impl ChatListState {
                 let cur = s.logical_scroll_top();
                 s.height_before(cur.item_ix) + cur.offset_in_item
             };
-            s.scroll_to_y(cur_y + distance);
+            if distance < px(0.) && s.unmeasured_count > 0 {
+                if let Some(anchor) = s.pending_upward_anchor.as_mut() {
+                    anchor.viewport_y -= distance;
+                } else {
+                    let (cur_ix, cur_off) = s.index_for_y(cur_y, true);
+                    if cur_ix > 0 || cur_off > px(0.) {
+                        s.pending_upward_anchor = Some(PendingUpwardAnchor {
+                            item_ix: cur_ix,
+                            viewport_y: -cur_off - distance,
+                        });
+                    }
+                }
+            } else {
+                s.pending_upward_anchor = None;
+            }
+            let moved = s.scroll_to_y(cur_y + distance);
+            if moved || s.pending_upward_anchor.is_some() {
+                s.scroll_dirty = true;
+            }
         } else {
+            s.pending_upward_anchor = None;
             let cur = s.logical_scroll_top();
             let y = (s.height_before(cur.item_ix) + cur.offset_in_item + distance).max(px(0.));
             let (item_ix, offset_in_item) = s.index_for_y(y, true);
@@ -477,7 +548,9 @@ impl ChatListState {
     }
 
     pub fn scroll_to(&self, scroll_top: ListOffset) {
-        self.0.borrow_mut().set_anchor(Some(scroll_top));
+        let mut s = self.0.borrow_mut();
+        s.clear_smooth_scroll();
+        s.set_anchor(Some(scroll_top));
     }
 
     pub fn scroll_to_reveal_item(&self, ix: usize) {
@@ -503,10 +576,14 @@ impl ChatListState {
 
     pub fn set_offset_from_scrollbar(&self, pt: Point<Pixels>) {
         let mut s = self.0.borrow_mut();
+        s.clear_smooth_scroll();
         if s.last_bounds.is_some() {
             s.pending_reveal = None;
             s.pending_item_anchor = None;
-            s.scroll_to_y(-pt.y);
+            s.pending_upward_anchor = None;
+            if s.scroll_to_y(-pt.y) {
+                s.scroll_dirty = true;
+            }
         }
     }
 
@@ -525,6 +602,23 @@ impl ChatListState {
 
     pub fn viewport_bounds(&self) -> Bounds<Pixels> {
         self.1.get()
+    }
+
+    pub fn is_viewport_hovered(&self, window: &Window) -> bool {
+        self.0
+            .borrow()
+            .last_hitbox
+            .as_ref()
+            .is_some_and(|hb| hb.is_hovered(window))
+    }
+
+    pub fn has_hitbox(&self) -> bool {
+        self.0.borrow().last_hitbox.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_interactive_scroll_cooldown_for_test(&self) {
+        self.0.borrow_mut().interactive_scroll_until = None;
     }
 }
 
@@ -607,10 +701,25 @@ impl StateInner {
         })
     }
 
+    fn anchors_differ(a: Option<ListOffset>, b: Option<ListOffset>) -> bool {
+        match (a, b) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.item_ix != b.item_ix || (a.offset_in_item - b.offset_in_item).abs() > px(0.01)
+            }
+            _ => true,
+        }
+    }
+
     fn set_anchor(&mut self, pos: Option<ListOffset>) {
+        let changed = Self::anchors_differ(self.scroll_anchor, pos);
         self.pending_reveal = None;
         self.pending_item_anchor = None;
+        self.pending_upward_anchor = None;
         self.pending_anchor_clamp = false;
+        if changed {
+            self.scroll_dirty = true;
+        }
         self.scroll_anchor = pos;
     }
 
@@ -618,6 +727,7 @@ impl StateInner {
         if ix >= self.items.len() {
             return;
         }
+        let prev_anchor = self.scroll_anchor;
         let mut top = self.logical_scroll_top();
         let vp_h = self.last_bounds.map_or(px(0.), |b| b.size.height);
         if ix <= top.item_ix {
@@ -639,12 +749,17 @@ impl StateInner {
         self.scroll_anchor = Some(top);
         self.pending_anchor_clamp = false;
         self.pending_item_anchor = None;
+        self.pending_upward_anchor = None;
+        if Self::anchors_differ(prev_anchor, self.scroll_anchor) {
+            self.scroll_dirty = true;
+        }
         if set_pending {
             self.pending_reveal = Some(ix);
         }
     }
 
-    fn scroll_to_y(&mut self, target_y: Pixels) {
+    fn scroll_to_y(&mut self, target_y: Pixels) -> bool {
+        let prev_anchor = self.scroll_anchor;
         let max_y = self.max_scroll_offset();
         let clamped = target_y.max(px(0.)).min(max_y);
         if self.alignment == ListAlignment::Bottom && clamped == max_y {
@@ -657,6 +772,283 @@ impl StateInner {
             });
         }
         self.pending_anchor_clamp = false;
+        Self::anchors_differ(prev_anchor, self.scroll_anchor)
+    }
+
+    fn apply_scroll_delta(
+        &mut self,
+        scroll_top: &ListOffset,
+        delta_y: Pixels,
+        now: Instant,
+    ) -> Pixels {
+        self.pending_reveal = None;
+        self.pending_item_anchor = None;
+        let mut moved = false;
+        if delta_y > px(0.)
+            && self.unmeasured_count > 0
+            && (scroll_top.item_ix > 0 || scroll_top.offset_in_item > px(0.))
+        {
+            if let Some(anchor) = self.pending_upward_anchor.as_mut() {
+                anchor.viewport_y += delta_y;
+            } else {
+                self.pending_upward_anchor = Some(PendingUpwardAnchor {
+                    item_ix: scroll_top.item_ix,
+                    viewport_y: -scroll_top.offset_in_item + delta_y,
+                });
+            }
+            moved = true;
+        } else {
+            self.pending_upward_anchor = None;
+        }
+        let cur_y = self.height_before(scroll_top.item_ix) + scroll_top.offset_in_item;
+        moved |= self.scroll_to_y(cur_y - delta_y);
+        if moved {
+            self.scroll_dirty = true;
+            self.interactive_scroll_until = Some(now + INTERACTIVE_SCROLL_COOLDOWN);
+        }
+        cur_y
+    }
+
+    fn clear_smooth_scroll(&mut self) {
+        self.pending_smooth_delta_y = 0.0;
+        self.smooth_remaining_secs = 0.0;
+        self.smooth_ema_gap_secs = FRAME_DT_120HZ_SECS;
+        self.smooth_last_frame = None;
+    }
+
+    fn clamp_smooth_ended(&mut self) {
+        if self.pending_smooth_delta_y.abs() <= 0.005 {
+            return;
+        }
+        let cap = if self.pending_smooth_delta_y.abs() <= SMOOTH_ENDED_SLOW_TAIL_MAX_PX
+            && self.smooth_ema_gap_secs >= SMOOTH_SLOW_TAIL_MIN_GAP_SECS
+        {
+            SMOOTH_ENDED_SLOW_TAIL_WINDOW_SECS
+        } else {
+            SMOOTH_ENDED_MAX_WINDOW_SECS
+        };
+        self.smooth_remaining_secs = self.smooth_remaining_secs.min(cap);
+    }
+
+    fn process_scroll_input(
+        &mut self,
+        dy: f32,
+        precise: bool,
+        touch_phase: TouchPhase,
+        now: Instant,
+    ) -> ScrollHandling {
+        let is_started = matches!(touch_phase, TouchPhase::Started);
+        let is_ended = matches!(touch_phase, TouchPhase::Ended | TouchPhase::Cancelled);
+        if is_started {
+            self.scroll_keep_alive_until = Some(now + SCROLL_KEEP_ALIVE_WINDOW);
+            self.smooth_ema_gap_secs = FRAME_DT_120HZ_SECS;
+            self.last_wheel_event_at = Some(now);
+            if dy == 0.0 || !dy.is_finite() {
+                self.clear_smooth_scroll();
+            } else if self.pending_smooth_delta_y.abs() > 0.005 {
+                self.smooth_remaining_secs = self
+                    .smooth_remaining_secs
+                    .min(SMOOTH_MIN_SUBPIXEL_WINDOW_SECS);
+            }
+        } else if is_ended {
+            self.scroll_keep_alive_until = None;
+            self.clamp_smooth_ended();
+        }
+
+        if !dy.is_finite() || dy == 0.0 {
+            return ScrollHandling::NoDelta;
+        }
+
+        let event_gap = if is_started {
+            None
+        } else {
+            self.last_wheel_event_at.map(|t| now.duration_since(t))
+        };
+        self.last_wheel_event_at = Some(now);
+        if !is_ended {
+            self.scroll_keep_alive_until = Some(now + SCROLL_KEEP_ALIVE_WINDOW);
+        }
+
+        let sparse_pause = event_gap.is_some_and(|g| g > SPARSE_GESTURE_GAP_MAX);
+        let gap_secs = event_gap.map_or(0.0, |g| g.as_secs_f32());
+        if let Some(gap) = event_gap {
+            if sparse_pause {
+                self.smooth_ema_gap_secs = FRAME_DT_120HZ_SECS;
+            } else if gap >= Duration::from_millis(3) {
+                let alpha = if gap_secs > self.smooth_ema_gap_secs {
+                    0.55
+                } else {
+                    0.35
+                };
+                self.smooth_ema_gap_secs += (gap_secs - self.smooth_ema_gap_secs) * alpha;
+            }
+        }
+
+        let treat_as_start = is_started || sparse_pause || event_gap.is_none();
+        // Keep all continuous trackpad ticks (`!treat_as_start`, including fast
+        // momentum) in buffered pacing with a ~1.2-frame lookahead so a missed
+        // 8.33ms tick followed by a coalesced 16.7ms 2x delta never produces a
+        // 0px freeze frame + 2x teleport jump.
+        let smooth_tail_tick = !precise || !treat_as_start || dy.abs() <= SMOOTH_TAIL_MAX_DELTA_PX;
+
+        if smooth_tail_tick {
+            let target_window = if !precise {
+                SMOOTH_MOUSE_WHEEL_WINDOW_SECS
+            } else if treat_as_start {
+                SMOOTH_MIN_SUBPIXEL_WINDOW_SECS
+            } else if dy.abs() <= SMOOTH_SUBPIXEL_BUFFER_DELTA_PX {
+                let eff_gap = if gap_secs >= SMOOTH_COALESCED_GAP_SECS {
+                    self.smooth_ema_gap_secs.max(gap_secs)
+                } else {
+                    self.smooth_ema_gap_secs
+                };
+                if eff_gap >= SMOOTH_COALESCED_GAP_SECS {
+                    let prev_same_dir = if self.pending_smooth_delta_y * dy > 0.0 {
+                        self.pending_smooth_delta_y
+                    } else {
+                        0.0
+                    };
+                    let pending_after = (prev_same_dir + dy).abs();
+                    let buf_ratio = (pending_after / dy.abs().max(0.5) - 1.0).clamp(0.0, 1.0);
+                    let mult = SMOOTH_TAIL_BASE_MULT + SMOOTH_TAIL_EXTRA_MULT * buf_ratio;
+                    (eff_gap * mult)
+                        .clamp(SMOOTH_MIN_SUBPIXEL_WINDOW_SECS, SMOOTH_TAIL_MAX_WINDOW_SECS)
+                } else {
+                    self.smooth_ema_gap_secs
+                        .max(SMOOTH_MIN_SUBPIXEL_WINDOW_SECS)
+                }
+            } else if gap_secs >= SMOOTH_COALESCED_GAP_SECS {
+                (gap_secs * 1.05).clamp(SMOOTH_COALESCED_MIN_WINDOW_SECS, SMOOTH_MAX_WINDOW_SECS)
+            } else {
+                self.smooth_ema_gap_secs
+                    .clamp(SMOOTH_TRAILING_MIN_WINDOW_SECS, SMOOTH_MAX_WINDOW_SECS)
+            };
+
+            self.queue_smooth_scroll(dy, target_window);
+            if is_started {
+                self.smooth_remaining_secs = self.smooth_remaining_secs.min(target_window);
+            }
+            if is_ended {
+                self.clamp_smooth_ended();
+            }
+            self.interactive_scroll_until = Some(now + INTERACTIVE_SCROLL_COOLDOWN);
+            ScrollHandling::SmoothQueued
+        } else {
+            if self.pending_smooth_delta_y * dy < 0.0 {
+                self.pending_smooth_delta_y = 0.0;
+                self.smooth_remaining_secs = 0.0;
+                self.smooth_last_frame = None;
+            }
+            self.interactive_scroll_until = Some(now + INTERACTIVE_SCROLL_COOLDOWN);
+            ScrollHandling::Immediate
+        }
+    }
+
+    fn queue_smooth_scroll(&mut self, dy: f32, target_window_secs: f32) {
+        if !dy.is_finite() || dy == 0.0 {
+            return;
+        }
+        if self.pending_smooth_delta_y * dy < 0.0 {
+            self.pending_smooth_delta_y = 0.0;
+            self.smooth_remaining_secs = 0.0;
+            self.smooth_last_frame = None;
+        }
+        self.pending_smooth_delta_y += dy;
+        self.smooth_remaining_secs = self.smooth_remaining_secs.max(target_window_secs);
+    }
+
+    fn step_smooth_scroll(&mut self, now: Instant) -> bool {
+        #[cfg(test)]
+        {
+            self.last_step_dy = 0.0;
+        }
+        if !self.pending_smooth_delta_y.is_finite() || self.pending_smooth_delta_y.abs() <= 0.005 {
+            self.pending_smooth_delta_y = 0.0;
+            self.smooth_remaining_secs = 0.0;
+            self.smooth_last_frame = None;
+            return false;
+        }
+        let dt = self
+            .smooth_last_frame
+            .map_or(FRAME_DT_120HZ_SECS, |t| now.duration_since(t).as_secs_f32())
+            .clamp(0.001, 0.033);
+        self.smooth_last_frame = Some(now);
+
+        let keep_alive_active = self
+            .scroll_keep_alive_until
+            .is_some_and(|until| now < until);
+        let multi_frame_stalled = dt > FRAME_DT_120HZ_SECS * 1.35;
+        let remaining = self.pending_smooth_delta_y;
+        let drain_all = remaining.abs() <= 0.05
+            || (self.smooth_remaining_secs <= dt * 1.05
+                && !(multi_frame_stalled && keep_alive_active && remaining.abs() > 2.0));
+        let step = if drain_all {
+            self.pending_smooth_delta_y = 0.0;
+            self.smooth_remaining_secs = 0.0;
+            self.smooth_last_frame = None;
+            remaining
+        } else {
+            let frac = if multi_frame_stalled {
+                let single_step_frac = (FRAME_DT_120HZ_SECS
+                    / self.smooth_remaining_secs.max(FRAME_DT_120HZ_SECS))
+                .clamp(0.0, 0.85);
+                let steps = dt / FRAME_DT_120HZ_SECS;
+                (1.0 - (1.0 - single_step_frac).powf(steps)).clamp(0.0, 0.92)
+            } else {
+                (dt / self.smooth_remaining_secs).clamp(0.0, 1.0)
+            };
+            let s = remaining * frac;
+            let next = remaining - s;
+            if next.abs() <= 0.005 {
+                self.pending_smooth_delta_y = 0.0;
+                self.smooth_remaining_secs = 0.0;
+                self.smooth_last_frame = None;
+                remaining
+            } else {
+                self.pending_smooth_delta_y = next;
+                let rem_dec = if multi_frame_stalled && keep_alive_active {
+                    FRAME_DT_120HZ_SECS
+                } else {
+                    dt
+                };
+                let min_rem = if multi_frame_stalled && keep_alive_active {
+                    FRAME_DT_120HZ_SECS
+                } else {
+                    0.0
+                };
+                self.smooth_remaining_secs = (self.smooth_remaining_secs - rem_dec).max(min_rem);
+                s
+            }
+        };
+
+        #[cfg(test)]
+        {
+            self.last_step_dy = step;
+        }
+        let scroll_top = if self.scroll_anchor.is_none() && self.alignment == ListAlignment::Bottom
+        {
+            let max_y = self.max_scroll_offset();
+            let (item_ix, offset_in_item) = self.index_for_y(max_y, true);
+            ListOffset {
+                item_ix,
+                offset_in_item,
+            }
+        } else {
+            self.logical_scroll_top()
+        };
+        let cur_y = self.apply_scroll_delta(&scroll_top, px(step), now);
+        let hit_top =
+            step > 0.0 && cur_y - px(step) <= px(0.) && self.pending_upward_anchor.is_none();
+        let hit_bottom = step < 0.0
+            && self.last_bounds.is_some()
+            && cur_y - px(step) >= self.max_scroll_offset();
+        if hit_top || hit_bottom {
+            self.pending_smooth_delta_y = 0.0;
+            self.smooth_remaining_secs = 0.0;
+            self.smooth_last_frame = None;
+            return false;
+        }
+        self.pending_smooth_delta_y.abs() > 0.005
     }
 
     fn scroll(
@@ -671,10 +1063,7 @@ impl StateInner {
         if delta.y == px(0.) {
             return;
         }
-        self.pending_reveal = None;
-        self.pending_item_anchor = None;
-        let cur_y = self.height_before(scroll_top.item_ix) + scroll_top.offset_in_item;
-        self.scroll_to_y(cur_y - delta.y);
+        let cur_y = self.apply_scroll_delta(scroll_top, delta.y, Instant::now());
 
         let count = self.items.len();
         let (end_ix, _) = self.index_for_y(cur_y + height, false);
@@ -698,6 +1087,7 @@ impl StateInner {
         &mut self,
         ix: usize,
         width: Pixels,
+        is_scrolling: bool,
         render_item: &mut RenderItemFn,
         window: &mut Window,
         cx: &mut App,
@@ -711,6 +1101,7 @@ impl StateInner {
                 index: ix,
                 width,
                 measured_height: None,
+                is_scrolling,
             },
             window,
             cx,
@@ -723,6 +1114,7 @@ impl StateInner {
     fn layout_items(
         &mut self,
         bounds: Bounds<Pixels>,
+        is_scrolling: bool,
         render_item: &mut RenderItemFn,
         window: &mut Window,
         cx: &mut App,
@@ -750,15 +1142,11 @@ impl StateInner {
                         index: ix,
                         width: bounds.size.width,
                         measured_height,
+                        is_scrolling,
                     },
                     window,
                     cx,
                 );
-                if measured_height.is_some() {
-                    scroll_perf::inc_taffy_on_measured();
-                } else {
-                    scroll_perf::inc_taffy_unmeasured();
-                }
                 let h = el.layout_as_root(avail, window, cx).height;
                 if ix == scroll_top.item_ix && self.pending_anchor_clamp {
                     self.pending_anchor_clamp = false;
@@ -786,15 +1174,11 @@ impl StateInner {
                         index: cursor_ix,
                         width: bounds.size.width,
                         measured_height,
+                        is_scrolling,
                     },
                     window,
                     cx,
                 );
-                if measured_height.is_some() {
-                    scroll_perf::inc_taffy_on_measured();
-                } else {
-                    scroll_perf::inc_taffy_unmeasured();
-                }
                 let h = el.layout_as_root(avail, window, cx).height;
                 rendered_h += h;
                 self.set_measured_height(cursor_ix, h);
@@ -827,7 +1211,14 @@ impl StateInner {
         let mut overdraw_ix = cursor_ix;
         while leading < self.overdraw && overdraw_ix > 0 {
             overdraw_ix -= 1;
-            leading += self.measure_height(overdraw_ix, bounds.size.width, render_item, window, cx);
+            leading += self.measure_height(
+                overdraw_ix,
+                bounds.size.width,
+                is_scrolling,
+                render_item,
+                window,
+                cx,
+            );
         }
 
         LayoutResponse { scroll_top, items }
@@ -874,12 +1265,26 @@ impl Element for ChatList {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let perf_enabled = scroll_perf::enabled();
-        scroll_perf::reset_prepaint_counters();
-        let t_layout_start = perf_enabled.then(Instant::now);
-
         let mut s = self.state.0.borrow_mut();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+
+        let now = Instant::now();
+        let smooth_continues = s.step_smooth_scroll(now);
+        let keep_alive =
+            smooth_continues || s.scroll_keep_alive_until.is_some_and(|until| now < until);
+        if keep_alive {
+            window.request_animation_frame();
+        }
+
+        let scroll_mutated = std::mem::take(&mut s.scroll_dirty);
+        let in_interactive_cooldown = s.interactive_scroll_until.is_some_and(|until| {
+            if Instant::now() < until {
+                true
+            } else {
+                s.interactive_scroll_until = None;
+                false
+            }
+        });
 
         if s.last_bounds
             .is_none_or(|prev| prev.size.width != bounds.size.width)
@@ -899,6 +1304,7 @@ impl Element for ChatList {
             s.measure_height(
                 anchor.item_ix,
                 bounds.size.width,
+                false,
                 &mut self.render_item,
                 window,
                 cx,
@@ -908,12 +1314,61 @@ impl Element for ChatList {
             s.scroll_to_y(target_y);
         }
 
+        if let Some(anchor) = s.pending_upward_anchor.take()
+            && anchor.item_ix <= s.items.len()
+            && anchor.viewport_y > px(0.)
+            && bounds.size.height > px(1.)
+        {
+            if anchor.item_ix < s.items.len() && !s.items[anchor.item_ix].measured {
+                s.measure_height(
+                    anchor.item_ix,
+                    bounds.size.width,
+                    true,
+                    &mut self.render_item,
+                    window,
+                    cx,
+                );
+            }
+            let mut cur = anchor.item_ix;
+            let mut acc = px(0.);
+            while acc < anchor.viewport_y && cur > 0 {
+                cur -= 1;
+                acc += s.measure_height(
+                    cur,
+                    bounds.size.width,
+                    true,
+                    &mut self.render_item,
+                    window,
+                    cx,
+                );
+            }
+            if acc >= anchor.viewport_y {
+                s.scroll_anchor = Some(ListOffset {
+                    item_ix: cur,
+                    offset_in_item: acc - anchor.viewport_y,
+                });
+            } else {
+                s.scroll_anchor = Some(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+            }
+            s.pending_anchor_clamp = false;
+        }
+
         let reveal_ix = s.pending_reveal.take();
         if let Some(ix) = reveal_ix
             && ix < s.items.len()
         {
             if !s.items[ix].measured {
-                s.measure_height(ix, bounds.size.width, &mut self.render_item, window, cx);
+                s.measure_height(
+                    ix,
+                    bounds.size.width,
+                    true,
+                    &mut self.render_item,
+                    window,
+                    cx,
+                );
             }
             let top = s.logical_scroll_top();
             if ix > top.item_ix && bounds.size.height > px(1.) {
@@ -921,14 +1376,30 @@ impl Element for ChatList {
                 let mut cur = ix;
                 while acc < bounds.size.height && cur > 0 {
                     cur -= 1;
-                    acc +=
-                        s.measure_height(cur, bounds.size.width, &mut self.render_item, window, cx);
+                    acc += s.measure_height(
+                        cur,
+                        bounds.size.width,
+                        true,
+                        &mut self.render_item,
+                        window,
+                        cx,
+                    );
                 }
             }
             s.reveal_item(ix, false);
         }
 
-        let mut layout = s.layout_items(bounds, &mut self.render_item, window, cx);
+        let item_count = s.items.len();
+        let cur_total_h = s.height_before(item_count);
+        let is_scrolling = in_interactive_cooldown
+            || (s.last_prepaint_vp.is_some()
+                && (scroll_mutated
+                    || StateInner::anchors_differ(s.last_prepaint_anchor, s.scroll_anchor)
+                    || s.last_prepaint_vp != Some(bounds)
+                    || s.last_prepaint_item_count != Some(item_count)
+                    || s.last_prepaint_total_height != Some(cur_total_h)));
+
+        let mut layout = s.layout_items(bounds, is_scrolling, &mut self.render_item, window, cx);
 
         if let Some(ix) = reveal_ix
             && ix < s.items.len()
@@ -956,6 +1427,7 @@ impl Element for ChatList {
                         acc += s.measure_height(
                             cur,
                             bounds.size.width,
+                            is_scrolling,
                             &mut self.render_item,
                             window,
                             cx,
@@ -963,35 +1435,31 @@ impl Element for ChatList {
                     }
                 }
                 s.reveal_item(ix, false);
-                layout = s.layout_items(bounds, &mut self.render_item, window, cx);
+                layout = s.layout_items(bounds, is_scrolling, &mut self.render_item, window, cx);
             }
         }
+        s.last_prepaint_anchor = s.scroll_anchor;
+        s.last_prepaint_vp = Some(bounds);
+        let post_item_count = s.items.len();
+        s.last_prepaint_item_count = Some(post_item_count);
+        s.last_prepaint_total_height = Some(s.height_before(post_item_count));
+        s.last_hitbox = Some(hitbox.clone());
         drop(s);
-
-        let layout_us = t_layout_start.map_or(0, |t| t.elapsed().as_micros() as u64);
-        let t_prepaint_start = perf_enabled.then(Instant::now);
 
         if bounds.size.height > px(0.) {
             let mut origin = bounds.origin;
             origin.y -= layout.scroll_top.offset_in_item;
-            for (_, el, h) in &mut layout.items {
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                for (_, el, h) in &mut layout.items {
                     el.prepaint_at(origin, window, cx);
-                });
-                origin.y += *h;
-            }
+                    origin.y += *h;
+                }
+            });
         } else {
             layout.items.clear();
         }
 
-        let prepaint_us = t_prepaint_start.map_or(0, |t| t.elapsed().as_micros() as u64);
-        let perf = scroll_perf::snapshot_prepaint(layout_us, prepaint_us, layout.items.len());
-
-        ChatListPrepaintState {
-            hitbox,
-            layout,
-            perf,
-        }
+        ChatListPrepaintState { hitbox, layout }
     }
 
     fn paint(
@@ -1014,84 +1482,48 @@ impl Element for ChatList {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 let mut event_delta = event.delta.pixel_delta(px(20.));
                 let mut s = list_state.0.borrow_mut();
-                if event.delta.precise() {
+                let now = Instant::now();
+                let is_ended =
+                    matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled);
+                let precise = event.delta.precise();
+
+                if precise {
                     s.ongoing_scroll.filter(&mut event_delta, event.touch_phase);
-                    if matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled)
-                        && event_delta.x.abs() > event_delta.y.abs()
-                    {
+                    if is_ended && event_delta.x.abs() > event_delta.y.abs() {
                         event_delta.y = px(0.);
                     }
                 } else if event_delta.x.abs() > event_delta.y.abs() {
                     event_delta.y = px(0.);
                 }
-                if event_delta.y == px(0.) {
-                    return;
+
+                let dy = f32::from(event_delta.y);
+                let handling = s.process_scroll_input(dy, precise, event.touch_phase, now);
+
+                match handling {
+                    ScrollHandling::NoDelta => {}
+                    ScrollHandling::SmoothQueued => {
+                        cx.notify(current_view);
+                    }
+                    ScrollHandling::Immediate => {
+                        accumulated_y += event_delta.y;
+                        s.scroll(
+                            &scroll_top,
+                            height,
+                            point(px(0.), accumulated_y),
+                            current_view,
+                            window,
+                            cx,
+                        );
+                    }
                 }
-                accumulated_y += event_delta.y;
-                s.scroll(
-                    &scroll_top,
-                    height,
-                    point(px(0.), accumulated_y),
-                    current_view,
-                    window,
-                    cx,
-                );
             }
         });
-
-        let perf_enabled = scroll_perf::enabled();
-        let t_paint_start = perf_enabled.then(Instant::now);
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (_, el, _) in &mut prepaint.layout.items {
                 el.paint(window, cx);
             }
         });
-
-        if perf_enabled {
-            let paint_us = t_paint_start.map_or(0, |t| t.elapsed().as_micros() as u64);
-            let p = prepaint.perf;
-            let total_us = p.layout_us + p.prepaint_us + paint_us;
-            let scrolled = {
-                let mut s = self.state.0.borrow_mut();
-                let prev = s.last_logged_scroll_top;
-                let moved = prev.is_some_and(|p_off| {
-                    p_off.item_ix != scroll_top.item_ix
-                        || (p_off.offset_in_item - scroll_top.offset_in_item).abs() > px(0.01)
-                });
-                s.last_logged_scroll_top = Some(scroll_top);
-                moved
-            };
-            if scrolled || p.gpui_view_renders > 0 || total_us >= 1500 {
-                let frame = scroll_perf::next_frame_seq();
-                let tag = if scrolled && p.slot_hits > 0 && p.gpui_view_renders > 0 {
-                    " [CACHE_MISS_ON_SCROLL]"
-                } else {
-                    ""
-                };
-                eprintln!(
-                    "[AERA_SCROLL_PERF] f={frame} scrolled={scrolled} top=({}, {:.1}px) vis={} | \
-                     layout={}us prepaint={}us paint={}us (total={}us) | \
-                     taffy_on_measured={} taffy_unmeasured={} | \
-                     row_cache(hit={} miss={} uncached={}) | \
-                     gpui_cached_view_renders={} replayed_texts={}{tag}",
-                    scroll_top.item_ix,
-                    f32::from(scroll_top.offset_in_item),
-                    p.visible_items,
-                    p.layout_us,
-                    p.prepaint_us,
-                    paint_us,
-                    total_us,
-                    p.taffy_on_measured,
-                    p.taffy_unmeasured,
-                    p.slot_hits,
-                    p.slot_misses,
-                    p.slot_uncached,
-                    p.gpui_view_renders,
-                    p.replayed_texts,
-                );
-            }
-        }
     }
 }
 
@@ -1218,5 +1650,563 @@ mod tests {
         state.set_alignment(ListAlignment::Bottom);
         assert_eq!(state.alignment(), ListAlignment::Bottom);
         assert!(state.0.borrow().items.iter().all(|r| r.measured));
+    }
+
+    #[test]
+    fn upward_scroll_by_with_unmeasured_rows_records_exact_anchor() {
+        let state = ChatListState::new(6, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(48.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(100.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            s.set_measured_height(4, px(50.));
+            s.set_measured_height(5, px(60.));
+        }
+        // Viewport top at (item 4, 10px): item 4 top is at -10px in viewport.
+        state.scroll_to(ListOffset {
+            item_ix: 4,
+            offset_in_item: px(10.),
+        });
+        // Scrolling up by 30px across unmeasured items 0..4 records anchor at item 4 -> +20px.
+        state.scroll_by(px(-30.));
+        {
+            let s = state.0.borrow();
+            let anchor = s
+                .pending_upward_anchor
+                .expect("upward scroll with unmeasured items must record anchor");
+            assert_eq!(anchor.item_ix, 4);
+            assert_eq!(anchor.viewport_y, px(20.));
+        }
+        // Cumulative upward scroll before prepaint accumulates cleanly.
+        state.scroll_by(px(-25.));
+        {
+            let s = state.0.borrow();
+            let anchor = s.pending_upward_anchor.expect("cumulative upward anchor");
+            assert_eq!(anchor.item_ix, 4);
+            assert_eq!(anchor.viewport_y, px(45.));
+        }
+    }
+
+    #[test]
+    fn smooth_scroll_conserves_distance_without_drift() {
+        let state = ChatListState::new(10, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(100.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(200.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            for ix in 0..10 {
+                s.set_measured_height(ix, px(100.));
+            }
+        }
+
+        // Start at y = 500px and queue a 36px upward tail delta.
+        state.scroll_to(ListOffset {
+            item_ix: 5,
+            offset_in_item: px(0.),
+        });
+
+        let mut now = Instant::now();
+        {
+            let mut s = state.0.borrow_mut();
+            s.queue_smooth_scroll(36.0, 0.032);
+            while s.step_smooth_scroll(now) {
+                now += Duration::from_micros(8_333);
+            }
+            assert_eq!(s.pending_smooth_delta_y, 0.0);
+            assert_eq!(s.smooth_remaining_secs, 0.0);
+            assert!(s.smooth_last_frame.is_none());
+        }
+
+        let top = state.logical_scroll_top();
+        let end_y = {
+            let mut s = state.0.borrow_mut();
+            s.height_before(top.item_ix) + top.offset_in_item
+        };
+        assert!((f32::from(end_y) - 464.0).abs() < 0.01, "end_y={end_y:?}");
+    }
+
+    #[test]
+    fn smooth_scroll_stops_at_bounds_and_clears_on_explicit_scroll() {
+        let state = ChatListState::new(5, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(100.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(200.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            for ix in 0..5 {
+                s.set_measured_height(ix, px(100.));
+            }
+        }
+
+        // At bottom (max_scroll = 300px), downward tail stops on first step.
+        {
+            let mut s = state.0.borrow_mut();
+            s.queue_smooth_scroll(-24.0, 0.032);
+            let continues = s.step_smooth_scroll(Instant::now());
+            assert!(!continues);
+            assert_eq!(s.pending_smooth_delta_y, 0.0);
+            assert_eq!(s.smooth_remaining_secs, 0.0);
+        }
+
+        // Explicit scroll_by, scroll_to, set_offset_from_scrollbar, and reset clear pending tail.
+        for clear_fn in [
+            Box::new(|st: &ChatListState| st.scroll_by(px(-10.))) as Box<dyn Fn(&ChatListState)>,
+            Box::new(|st: &ChatListState| {
+                st.scroll_to(ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(0.),
+                });
+            }),
+            Box::new(|st: &ChatListState| st.set_offset_from_scrollbar(point(px(0.), px(-50.)))),
+            Box::new(|st: &ChatListState| st.reset(5)),
+        ] {
+            {
+                let mut s = state.0.borrow_mut();
+                s.queue_smooth_scroll(15.0, 0.025);
+                s.smooth_last_frame = Some(Instant::now());
+            }
+            clear_fn(&state);
+            let s = state.0.borrow();
+            assert_eq!(s.pending_smooth_delta_y, 0.0);
+            assert_eq!(s.smooth_remaining_secs, 0.0);
+            assert!(s.smooth_last_frame.is_none());
+        }
+    }
+
+    #[test]
+    fn smooth_scroll_upward_accumulates_pending_upward_anchor() {
+        let state = ChatListState::new(6, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(48.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(100.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            s.set_measured_height(4, px(50.));
+            s.set_measured_height(5, px(60.));
+        }
+        state.scroll_to(ListOffset {
+            item_ix: 4,
+            offset_in_item: px(10.),
+        });
+
+        let mut now = Instant::now();
+        {
+            let mut s = state.0.borrow_mut();
+            s.queue_smooth_scroll(20.0, 0.025);
+            while s.step_smooth_scroll(now) {
+                now += Duration::from_micros(8_333);
+            }
+            let anchor = s
+                .pending_upward_anchor
+                .expect("upward smooth scroll across unmeasured rows must keep anchor");
+            assert_eq!(anchor.item_ix, 4);
+            assert!((f32::from(anchor.viewport_y) - 10.0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn smooth_scroll_60hz_momentum_paces_uniformly_at_120hz() {
+        let state = ChatListState::new(10, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(100.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(200.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            for ix in 0..10 {
+                s.set_measured_height(ix, px(100.));
+            }
+        }
+        state.scroll_to(ListOffset {
+            item_ix: 5,
+            offset_in_item: px(0.),
+        });
+
+        let mut now = Instant::now();
+        let frame_dt = Duration::from_micros(8_333);
+        let window_60hz = 1.0 / 60.0;
+        let mut steps = Vec::new();
+        {
+            let mut s = state.0.borrow_mut();
+            for tick in 0..12 {
+                if tick % 2 == 0 {
+                    s.queue_smooth_scroll(2.0, window_60hz);
+                }
+                s.step_smooth_scroll(now);
+                steps.push(s.last_step_dy);
+                now += frame_dt;
+            }
+            while s.step_smooth_scroll(now) {
+                steps.push(s.last_step_dy);
+                now += frame_dt;
+            }
+        }
+
+        // Steady-state 60Hz ticks of +2px should pace ~1.0px per 120Hz frame without sawtooth.
+        for &step in &steps[2..12] {
+            assert!(
+                (step - 1.0).abs() < 0.12,
+                "expected near-uniform 1.0px step at 120Hz, got {step:.4} in {steps:?}"
+            );
+        }
+        let total: f32 = steps.iter().sum();
+        assert!((total - 12.0).abs() < 0.01, "total={total}");
+    }
+
+    #[test]
+    fn smooth_scroll_widening_tail_avoids_zero_freeze_and_ended_surge() {
+        let state = ChatListState::new(10, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(100.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(200.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            for ix in 0..10 {
+                s.set_measured_height(ix, px(100.));
+            }
+        }
+        state.scroll_to(ListOffset {
+            item_ix: 5,
+            offset_in_item: px(0.),
+        });
+
+        // Replay the exact deceleration tail from macOS:
+        // 6x 16.7ms dy=1 -> 3x 33.3ms dy=1 -> 1x 66.7ms dy=1 + Ended(dy=0).
+        let frame_dt = Duration::from_micros(8_333);
+        let mut now = Instant::now();
+        let mut steps = Vec::new();
+        {
+            let mut s = state.0.borrow_mut();
+            let schedule_frames = [
+                (0, true, 1.0, TouchPhase::Moved),
+                (2, true, 1.0, TouchPhase::Moved),
+                (4, true, 1.0, TouchPhase::Moved),
+                (6, true, 1.0, TouchPhase::Moved),
+                (8, true, 1.0, TouchPhase::Moved),
+                (10, true, 1.0, TouchPhase::Moved),
+                (14, true, 1.0, TouchPhase::Moved),
+                (18, true, 1.0, TouchPhase::Moved),
+                (22, true, 1.0, TouchPhase::Moved),
+                (30, true, 1.0, TouchPhase::Moved),
+            ];
+            let mut ev_ix = 0;
+            for frame in 0..50 {
+                while ev_ix < schedule_frames.len() && schedule_frames[ev_ix].0 == frame {
+                    let (_, precise, dy, phase) = schedule_frames[ev_ix];
+                    let handling = s.process_scroll_input(dy, precise, phase, now);
+                    assert_eq!(handling, ScrollHandling::SmoothQueued);
+                    if frame == 30 {
+                        let end_h = s.process_scroll_input(0.0, true, TouchPhase::Ended, now);
+                        assert_eq!(end_h, ScrollHandling::NoDelta);
+                    }
+                    ev_ix += 1;
+                }
+                let continues = s.step_smooth_scroll(now);
+                steps.push(s.last_step_dy);
+                if !continues && frame >= 30 {
+                    break;
+                }
+                now += frame_dt;
+            }
+        }
+
+        // Between frame 2 and the arrival of the final 66.7ms tick (frame 30),
+        // steps must remain non-zero (no 33ms stall) and never surge at the end.
+        assert!(
+            steps[2..30].iter().all(|&step| step > 0.05),
+            "expected no mid-tail freeze frames, got {steps:?}"
+        );
+        let end_peak = steps[30..].iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            end_peak <= 0.24,
+            "expected smooth easing at Ended without surge, got peak={end_peak:.4} in {steps:?}"
+        );
+        let total: f32 = steps.iter().sum();
+        assert!((total - 10.0).abs() < 0.02, "total={total}");
+    }
+
+    #[test]
+    fn coalesced_16ms_medium_tick_paces_smoothly_and_overscroll_keeps_cooldown() {
+        let state = ChatListState::new(10, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(100.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(200.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            for ix in 0..10 {
+                s.set_measured_height(ix, px(100.));
+            }
+        }
+        state.scroll_to(ListOffset {
+            item_ix: 5,
+            offset_in_item: px(0.),
+        });
+
+        let frame_dt = Duration::from_micros(8_333);
+        let mut now = Instant::now();
+        let mut steps = Vec::new();
+        {
+            let mut s = state.0.borrow_mut();
+            // Steady 7px/frame at 120Hz -> 1 frame missed -> 16.7ms coalesced 12px -> 5px/frame
+            let _ = s.process_scroll_input(7.0, true, TouchPhase::Started, now);
+            s.step_smooth_scroll(now);
+            now += frame_dt;
+            let _ = s.process_scroll_input(7.0, true, TouchPhase::Moved, now);
+            s.step_smooth_scroll(now);
+            now += frame_dt;
+            s.step_smooth_scroll(now);
+            now += frame_dt;
+            let h = s.process_scroll_input(12.0, true, TouchPhase::Moved, now);
+            assert_eq!(h, ScrollHandling::SmoothQueued);
+            s.step_smooth_scroll(now);
+            steps.push(s.last_step_dy);
+            now += frame_dt;
+            let h2 = s.process_scroll_input(5.0, true, TouchPhase::Moved, now);
+            assert_eq!(h2, ScrollHandling::SmoothQueued);
+            s.step_smooth_scroll(now);
+            steps.push(s.last_step_dy);
+
+            // Fast initial overscroll (Immediate) still refreshes interactive_scroll_until.
+            s.interactive_scroll_until = None;
+            now += frame_dt;
+            let h3 = s.process_scroll_input(-40.0, true, TouchPhase::Started, now);
+            assert_eq!(h3, ScrollHandling::Immediate);
+            assert!(
+                s.interactive_scroll_until.is_some_and(|until| until > now),
+                "Immediate overscroll must keep interactive_scroll_until active"
+            );
+        }
+
+        // Coalesced 12px event splits cleanly instead of teleporting 12px in 1 frame.
+        assert!(
+            steps[0] < 8.5 && steps[1] < 8.5,
+            "expected coalesced 12px to split cleanly, got {steps:?}"
+        );
+    }
+
+    #[test]
+    fn fast_scroll_coalesced_16ms_ticks_avoid_zero_freeze_and_2x_jump() {
+        let state = ChatListState::new(30, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(100.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(400.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            for ix in 0..30 {
+                s.set_measured_height(ix, px(100.));
+            }
+        }
+        state.scroll_to(ListOffset {
+            item_ix: 15,
+            offset_in_item: px(0.),
+        });
+
+        // Replay a fast swipe starting at dy=-4.0 that accelerates to ~59px/frame,
+        // drops a 120Hz event before frame 9, and receives a coalesced -113px tick on frame 10.
+        let frame_dt = Duration::from_micros(8_333);
+        let mut now = Instant::now();
+        let mut steps = Vec::new();
+        let mut expected_total = 0.0_f32;
+        {
+            let mut s = state.0.borrow_mut();
+            let schedule = [
+                (0, TouchPhase::Started, -4.0_f32),
+                (1, TouchPhase::Moved, -13.0),
+                (2, TouchPhase::Moved, -22.0),
+                (3, TouchPhase::Moved, -35.0),
+                (4, TouchPhase::Moved, -51.0),
+                (5, TouchPhase::Moved, -62.0),
+                (6, TouchPhase::Moved, -60.0),
+                (7, TouchPhase::Moved, -59.0),
+                (8, TouchPhase::Moved, -59.0),
+                // Frame 9: no OS event arrives (16.7ms coalescing gap).
+                (10, TouchPhase::Moved, -113.0),
+                (11, TouchPhase::Moved, -55.0),
+                (12, TouchPhase::Moved, -53.0),
+            ];
+            let mut ev_ix = 0;
+            for frame in 0..25 {
+                while ev_ix < schedule.len() && schedule[ev_ix].0 == frame {
+                    let (_, phase, dy) = schedule[ev_ix];
+                    expected_total += dy;
+                    let handling = s.process_scroll_input(dy, true, phase, now);
+                    assert_eq!(handling, ScrollHandling::SmoothQueued);
+                    ev_ix += 1;
+                }
+                let continues = s.step_smooth_scroll(now);
+                steps.push(s.last_step_dy);
+                if !continues && frame >= 12 {
+                    break;
+                }
+                now += frame_dt;
+            }
+        }
+
+        // Frame 9 (missed OS tick) must NOT freeze at 0px, and frame 10 (-113px coalesced)
+        // must NOT spike near 2x (~113px).
+        let f9 = -steps[9];
+        let f10 = -steps[10];
+        let f11 = -steps[11];
+        assert!(
+            (40.0..=72.0).contains(&f9),
+            "expected missed frame 9 to keep scrolling smoothly (~59px), got {f9:.2} in {steps:?}"
+        );
+        assert!(
+            (40.0..=72.0).contains(&f10) && (40.0..=72.0).contains(&f11),
+            "expected coalesced frame 10/11 to stay ~56px without 2x spike, got f10={f10:.2}, f11={f11:.2} in {steps:?}"
+        );
+        let actual_total: f32 = steps.iter().sum();
+        assert!(
+            (actual_total - expected_total).abs() < 0.02,
+            "expected={expected_total}, actual={actual_total}"
+        );
+    }
+
+    #[test]
+    fn started_fast_trackpad_flick_buffers_smoothly_without_frame2_freeze() {
+        let state = ChatListState::new(10, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(100.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(200.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            for ix in 0..10 {
+                s.set_measured_height(ix, px(100.));
+            }
+        }
+        state.scroll_to(ListOffset {
+            item_ix: 5,
+            offset_in_item: px(0.),
+        });
+
+        let frame_dt = Duration::from_micros(8_333);
+        let mut now = Instant::now();
+        let mut steps = Vec::new();
+        {
+            let mut s = state.0.borrow_mut();
+            // Frame 0: Started(dy=-9.0) followed by a missed OS frame, then coalesced Moved(-25.0).
+            let h0 = s.process_scroll_input(-9.0, true, TouchPhase::Started, now);
+            assert_eq!(h0, ScrollHandling::SmoothQueued);
+            s.step_smooth_scroll(now);
+            steps.push(s.last_step_dy);
+
+            // Frame 1: no OS event arrives.
+            now += frame_dt;
+            s.step_smooth_scroll(now);
+            steps.push(s.last_step_dy);
+
+            // Frame 2: Moved(-25.0) arrives.
+            now += frame_dt;
+            let h2 = s.process_scroll_input(-25.0, true, TouchPhase::Moved, now);
+            assert_eq!(h2, ScrollHandling::SmoothQueued);
+            s.step_smooth_scroll(now);
+            steps.push(s.last_step_dy);
+        }
+
+        // Frame 1 must not freeze at 0px!
+        assert!(
+            -steps[1] >= 2.0,
+            "expected smooth carry-over on frame 2 without 0px freeze, got {steps:?}"
+        );
+    }
+
+    #[test]
+    fn stalled_16ms_frame_with_coalesced_ticks_does_not_drain_lookahead_buffer() {
+        let state = ChatListState::new(30, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(100.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(400.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            for ix in 0..30 {
+                s.set_measured_height(ix, px(100.));
+            }
+        }
+        state.scroll_to(ListOffset {
+            item_ix: 15,
+            offset_in_item: px(0.),
+        });
+
+        let frame_dt = Duration::from_micros(8_333);
+        let mut now = Instant::now();
+        let mut steps = Vec::new();
+        {
+            let mut s = state.0.borrow_mut();
+            let _ = s.process_scroll_input(120.0, true, TouchPhase::Moved, now);
+            let _ = s.process_scroll_input(115.0, true, TouchPhase::Moved, now + frame_dt);
+            now += frame_dt;
+            s.step_smooth_scroll(now);
+            steps.push(s.last_step_dy);
+
+            // Simulate an 8ms paint stall -> next frame fires 16.3ms later while 2 ticks arrived.
+            let _ = s.process_scroll_input(
+                111.0,
+                true,
+                TouchPhase::Moved,
+                now + Duration::from_millis(9),
+            );
+            let _ = s.process_scroll_input(
+                100.0,
+                true,
+                TouchPhase::Moved,
+                now + Duration::from_millis(16),
+            );
+            now += Duration::from_micros(16_310);
+            s.step_smooth_scroll(now);
+            steps.push(s.last_step_dy);
+
+            // Next normal 8.3ms frame receives +95px: must not crater to ~60px.
+            now += frame_dt;
+            let _ = s.process_scroll_input(95.0, true, TouchPhase::Moved, now);
+            s.step_smooth_scroll(now);
+            steps.push(s.last_step_dy);
+        }
+
+        assert!(
+            steps[1] < 265.0 && steps[2] >= 80.0,
+            "stalled 16ms frame over-drained lookahead buffer and cratered next frame: {steps:?}"
+        );
+    }
+
+    #[test]
+    fn replay_restore_preserves_smooth_scroll_gesture_and_matched_heights() {
+        let state = ChatListState::new(6, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(48.));
+        let bounds = Bounds::from_corners(point(px(0.), px(0.)), point(px(500.), px(200.)));
+        {
+            let mut s = state.0.borrow_mut();
+            s.last_bounds = Some(bounds);
+            for ix in 0..6 {
+                s.set_measured_height(ix, px(80. + ix as f32 * 10.));
+            }
+        }
+        state.scroll_to(ListOffset {
+            item_ix: 3,
+            offset_in_item: px(12.),
+        });
+        let now = Instant::now();
+        {
+            let mut s = state.0.borrow_mut();
+            let h = s.process_scroll_input(20.0, true, TouchPhase::Moved, now);
+            assert_eq!(h, ScrollHandling::SmoothQueued);
+        }
+
+        let (prev_heights, prev_bounds, gesture) = state.snapshot_replay_state();
+        let saved_top = Some(state.logical_scroll_top());
+        state.reset(6);
+        state.restore_replay_state(saved_top, &prev_heights, prev_bounds, Some(gesture));
+
+        let mut s = state.0.borrow_mut();
+        assert_eq!(s.unmeasured_count, 0);
+        assert!((s.pending_smooth_delta_y - 20.0).abs() < 0.01);
+        assert!(s.last_wheel_event_at.is_some());
+        let h_next = s.process_scroll_input(
+            35.0,
+            true,
+            TouchPhase::Moved,
+            now + Duration::from_micros(8_333),
+        );
+        assert_eq!(h_next, ScrollHandling::SmoothQueued);
     }
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, ClipboardItem, Context, CursorStyle, Focusable, FontWeight, HighlightStyle, Hsla,
-    MouseButton, SharedString, StyledText, div, img, prelude::*, pulsating_between, px, svg,
+    MouseButton, SharedString, div, img, prelude::*, pulsating_between, px, svg,
 };
 
 use crate::aura::{AURA_BREATHE_DURATION_MS, render_agent_aura_with_fade, synced_pulse_element};
@@ -143,6 +143,7 @@ mod mermaid;
 mod tests;
 mod tools;
 
+pub(crate) use compact_tool_row::compute_review_chip_bounds;
 pub(crate) use mermaid::{MermaidBlockViewState, mermaid_theme_from_chat};
 pub use tools::build_review_display_map;
 
@@ -241,6 +242,7 @@ impl ChatView {
             cx,
         );
         TrackRowBounds::new(
+            item.id,
             idx,
             self.selection_state.rendered_row_bounds.clone(),
             row_div,
@@ -644,9 +646,7 @@ impl ChatView {
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, plain.len()));
 
         if drafts.is_empty() {
-            let styled = StyledText::new(plain.clone());
             return SelectableText::new(
-                styled,
                 item_id,
                 idx,
                 plain,
@@ -655,6 +655,7 @@ impl ChatView {
                 Rc::clone(text_registry),
             )
             .with_highlights(base_hl)
+            .with_shaped_cache(Rc::clone(&self.render_cache.shaped_texts), 0)
             .with_quote_ranges(extra_quote_ranges)
             .with_search_results(self.active_search_results())
             .into_any_element();
@@ -684,9 +685,7 @@ impl ChatView {
                     slice_range_for_segment(Some(d.selected_range.clone()), &seg_range)
                 }));
 
-                let styled = StyledText::new(seg_plain.clone());
                 let selectable = SelectableText::new(
-                    styled,
                     item_id,
                     idx,
                     seg_plain,
@@ -695,6 +694,7 @@ impl ChatView {
                     Rc::clone(text_registry),
                 )
                 .with_highlights(Rc::from(seg_hl))
+                .with_shaped_cache(Rc::clone(&self.render_cache.shaped_texts), seg_range.start)
                 .with_base_offset(seg_range.start)
                 .with_quote_ranges(seg_quotes)
                 .with_search_results(search_results.clone());
@@ -965,9 +965,7 @@ impl ChatView {
         let quote_ranges: Vec<Range<usize>> =
             drafts.iter().map(|d| d.selected_range.clone()).collect();
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));
-        let styled = StyledText::new(raw.clone());
         let selectable = SelectableText::new(
-            styled,
             item.id,
             idx,
             raw,
@@ -976,6 +974,7 @@ impl ChatView {
             Rc::clone(text_registry),
         )
         .with_highlights(base_hl)
+        .with_shaped_cache(Rc::clone(&self.render_cache.shaped_texts), 0)
         .with_quote_ranges(quote_ranges)
         .with_search_results(self.active_search_results());
 
@@ -1117,9 +1116,7 @@ impl ChatView {
                     })
                     .collect();
 
-                let styled = StyledText::new(cell.plain.clone());
                 let selectable = SelectableText::new(
-                    styled,
                     item.id,
                     idx,
                     cell.plain.clone(),
@@ -1128,6 +1125,10 @@ impl ChatView {
                     Rc::clone(text_registry),
                 )
                 .with_highlights(Rc::clone(&cell.highlights))
+                .with_shaped_cache(
+                    Rc::clone(&self.render_cache.shaped_texts),
+                    row_ix * col_count + col_ix,
+                )
                 .with_base_offset(cell.base_offset)
                 .with_quote_ranges(cell_quotes)
                 .with_search_results(search_results.clone());

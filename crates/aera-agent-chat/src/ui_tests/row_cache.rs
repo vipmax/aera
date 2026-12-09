@@ -18,9 +18,10 @@ fn test_cached_chat_rows_preserve_selection_bounds_and_invalidate_per_row(cx: &m
     let (view, cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
-        v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
-            .with_uniform_item_height(px(48.));
-        v.scroll.is_top_aligned = true;
+        v.list_state =
+            crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Bottom, px(100.))
+                .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = false;
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
@@ -699,4 +700,343 @@ fn test_set_tool_mb_theme_remeasures_cached_row_and_session_reset_clears_row_cac
             );
         });
     });
+}
+
+#[gpui::test]
+fn test_scroll_bypasses_row_cache_slots_and_preserves_shaped_text_cache(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+        v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
+            .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    let (first_id, tail_id) = cx.update(|window, cx| {
+        let ids = view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("scroll test prompt", cx);
+            });
+            v.submit_input(cx);
+            for i in 0..80 {
+                v.handle_acp_event(
+                    AcpEvent::Notification(SessionNotification::new(
+                        sid.clone(),
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                            TextContent::new(format!(
+                                "Paragraph {i:02} with enough words to exercise shaping cache.\n\n"
+                            )),
+                        ))),
+                    )),
+                    cx,
+                );
+            }
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: v.model.items.len() - 1,
+                offset_in_item: px(0.),
+            });
+            (
+                v.model.items[0].id,
+                v.model.items[v.model.items.len() - 1].id,
+            )
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        ids
+    });
+
+    // Stationary draw settled near tail: tail row is cached, first row is off-screen.
+    let shaped_count_before = cx.update(|_window, cx| {
+        let v = view.read(cx);
+        assert!(v.render_cache.row_cache.slot_entity_id(tail_id).is_some());
+        assert!(v.render_cache.row_cache.slot_entity_id(first_id).is_none());
+        let sc = v.render_cache.shaped_texts.borrow().len();
+        assert!(
+            sc > 0,
+            "expected ShapedTextCache entries after initial draw"
+        );
+        sc
+    });
+
+    // Scroll to the top item: is_scrolling == true must bypass CachedChatRowView creation for item 0,
+    // while populating ShapedTextCache for newly shaped rows.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.render_cache.row_cache.slot_entity_id(first_id).is_none(),
+            "active scroll frame must bypass CachedChatRowView slot allocation"
+        );
+        assert!(
+            v.render_cache.shaped_texts.borrow().len() > shaped_count_before,
+            "scrolling should populate ShapedTextCache"
+        );
+    });
+
+    // Next stationary draw settles row_cache for visible rows around item 0,
+    // then the following stationary draw hits reuse_prepaint (render_count == 1).
+    cx.update(|window, cx| {
+        view.update(cx, |_, cx| cx.notify());
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.render_cache.row_cache.slot_entity_id(first_id).is_some(),
+            "first stationary frame after scroll should populate row_cache"
+        );
+        assert_eq!(
+            v.render_cache.row_cache.slot_render_count(first_id),
+            Some(1)
+        );
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |_, cx| cx.notify());
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert_eq!(
+            v.render_cache.row_cache.slot_render_count(first_id),
+            Some(1),
+            "settled stationary frame must hit GPUI reuse_prepaint"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_interactive_scroll_cooldown_avoids_one_frame_cache_thrashing(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+        v.list_state =
+            crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Bottom, px(100.))
+                .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = false;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("cooldown test", cx);
+            });
+            v.submit_input(cx);
+            for i in 0..80 {
+                v.handle_acp_event(
+                    AcpEvent::Notification(SessionNotification::new(
+                        sid.clone(),
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                            TextContent::new(format!("Cooldown paragraph {i:02}.\n\n")),
+                        ))),
+                    )),
+                    cx,
+                );
+            }
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // Clear row_cache slots above viewport and simulate an upward trackpad ScrollEvent.
+    let vp = view.read_with(cx, |v, _| v.list_state.viewport_bounds());
+    let uncovered_id = view.read_with(cx, |v, _| v.model.items[40].id);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 42,
+                offset_in_item: px(10.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        view.update(cx, |_, cx| cx.notify());
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        view.read_with(cx, |v, _| v
+            .render_cache
+            .row_cache
+            .slot_entity_id(uncovered_id)
+            .is_none()),
+        "item 40 above viewport should not be cached yet"
+    );
+
+    cx.simulate_event(gpui::ScrollEvent {
+        position: vp.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(120.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // A 1-frame stationary pause within the interactive cooldown must keep bypassing row_cache
+    // so trackpad micro-pauses do not allocate and immediately discard CachedChatRowView entities.
+    cx.update(|window, cx| {
+        view.update(cx, |_, cx| cx.notify());
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.render_cache
+                .row_cache
+                .slot_entity_id(uncovered_id)
+                .is_none(),
+            "1-frame pause during interactive scroll cooldown must not allocate row_cache slots"
+        );
+    });
+
+    // Once interactive cooldown expires, the stationary draw populates row_cache cleanly.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.list_state.expire_interactive_scroll_cooldown_for_test();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.render_cache
+                .row_cache
+                .slot_entity_id(uncovered_id)
+                .is_some(),
+            "stationary draw after cooldown expiry should populate row_cache"
+        );
+        assert_eq!(
+            v.render_cache.row_cache.slot_render_count(uncovered_id),
+            Some(1)
+        );
+    });
+}
+
+#[gpui::test]
+fn test_scroll_up_across_unmeasured_short_and_tall_rows_preserves_viewport_anchor(
+    cx: &mut TestAppContext,
+) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = crate::model::ChatSessionModel::default();
+        v.model.begin_user_and_agent_turn("mixed unmeasured scroll");
+        let sid = v.model.session_id.clone();
+
+        // Start with several tall paragraphs (>120px) above expanded compact tool rows (~21px).
+        for i in 0..8 {
+            v.model.apply_acp_notification(SessionNotification::new(
+                sid.clone(),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(format!(
+                        "Tall paragraph {i:02} with plenty of wrapped lines so its measured height                          far exceeds the forty-eight pixel default item estimate used for unmeasured rows.\n\n"
+                    )),
+                ))),
+            ));
+        }
+        for i in 0..40 {
+            v.model.apply_acp_notification(SessionNotification::new(
+                sid.clone(),
+                SessionUpdate::ToolCall(
+                    ToolCall::new(format!("tc-short-{i}"), format!("read src/file_{i}.rs"))
+                        .kind(ToolKind::Read)
+                        .status(ToolCallStatus::Completed),
+                ),
+            ));
+        }
+        for i in 0..16 {
+            v.model.apply_acp_notification(SessionNotification::new(
+                sid.clone(),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(format!("Tail paragraph {i:02} at the bottom.\n\n")),
+                ))),
+            ));
+        }
+        v.model.finish_acp_turn("end_turn");
+
+        let group_ix = v
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind() == BlockKind::ToolGroup)
+            .expect("tool group");
+        let ops = v.model.toggle_expanded(group_ix);
+        let _ = ops;
+
+        let total = v.model.items.len() + 1;
+        v.list_state =
+            crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Bottom, px(100.))
+                .with_uniform_item_height(px(48.));
+        v.scroll.is_top_aligned = false;
+        v
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // Pick a measured top-visible item near the boundary and scroll up by >100px (overdraw)
+    // across unmeasured compact tool rows (~21px) and then across unmeasured tall paragraphs.
+    let vp = view.read_with(cx, |v, _| v.list_state.viewport_bounds());
+    for step_delta in [px(160.), px(240.), px(240.)] {
+        let (anchor_ix, before_top_y) = view.read_with(cx, |v, _| {
+            let bounds = v.selection_state.rendered_row_bounds.borrow();
+            let &(ix, b) = bounds
+                .iter()
+                .filter(|(_, b)| b.bottom() > vp.top() + px(2.))
+                .min_by_key(|(ix, _)| *ix)
+                .expect("visible top anchor row");
+            (ix, b.top())
+        });
+
+        cx.simulate_event(gpui::ScrollEvent {
+            position: vp.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), step_delta)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Started,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let after_top_y = view.read_with(cx, |v, _| {
+            v.row_bounds(anchor_ix)
+                .expect("anchor row should remain visible after upward scroll")
+                .top()
+        });
+        let expected_top_y = before_top_y + step_delta;
+        assert!(
+            (after_top_y - expected_top_y).abs() <= px(1.5),
+            "upward scroll across unmeasured rows jumped! step={step_delta:?},              before={before_top_y:?}, expected={expected_top_y:?}, actual={after_top_y:?}"
+        );
+    }
 }
