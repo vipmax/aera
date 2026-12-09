@@ -1,17 +1,25 @@
 use std::time::Duration;
 
 use gpui::{
-    Anchor, AnyElement, ClipboardItem, Context, CursorStyle, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
-    StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
-    prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point,
+    prelude::FluentBuilder as _, px, size,
 };
 
 use crate::chat_view::{ChatView, ClearSelection, CopySelection, Find, OpenFileRequested};
+use crate::model::BlockKind;
 use crate::selection::{
     ChatSelection, TextAnchor, for_each_text_range_rect, hit_test_blocks, hit_test_direct,
     hit_test_link, plain_text_for_item, word_range_at,
 };
+
+#[derive(Clone, Copy)]
+struct CompactToolRowHit {
+    item_id: u64,
+    idx: usize,
+    is_review: bool,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum SelectionMode {
@@ -728,18 +736,187 @@ impl ChatView {
         .detach();
     }
 
-    pub fn handle_global_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn compact_row_inner_bounds(
+        &self,
+        row_idx: usize,
+        row_bounds: Bounds<Pixels>,
+    ) -> Option<(u64, Pixels, Bounds<Pixels>, bool)> {
+        let item = self.model.items.get(row_idx)?;
+        let kind = item.kind();
+        if !matches!(
+            kind,
+            BlockKind::ToolGroup | BlockKind::ToolCall | BlockKind::Thought
+        ) {
+            return None;
+        }
+        let av = self.avatars.size;
+        let text_pl = av + 14.0;
+        let text_top = (av * 0.5 - 10.0).max(0.0);
+        let body_top_pad = if item.is_first_in_turn {
+            px((text_top - 2.0).max(0.0))
+        } else {
+            px(0.)
+        };
+        let row_top_pad = if row_idx == 0 { px(14.) } else { px(0.) };
+        let row_outer_inner_w = (row_bounds.size.width - px(36.)).max(px(0.));
+        let wrapper_w = self
+            .layout_widths
+            .tool_max_width
+            .map_or(row_outer_inner_w, |w| {
+                row_outer_inner_w.min(px(w + text_pl + 12.0))
+            });
+        let is_indented = kind == BlockKind::ToolCall && item.group_id > 0;
+        let left = row_bounds.origin.x
+            + px(18.)
+            + px(text_pl)
+            + if is_indented { px(10.) } else { px(0.) };
+        let right = row_bounds.origin.x + px(18.) + wrapper_w - px(12.);
+        if right <= left {
+            return None;
+        }
+        let top = row_bounds.origin.y + row_top_pad + body_top_pad;
+        let row_height = if kind == BlockKind::ToolGroup {
+            px(22.)
+        } else {
+            px(21.)
+        };
+        let inner_bounds = Bounds::new(point(left, top), size(right - left, row_height));
+        let has_review = item.as_tool_call().is_some_and(|tc| {
+            tc.diffs
+                .iter()
+                .any(|d| d.added_lines > 0 || d.deleted_lines > 0)
+        });
+        Some((item.id, row_height, inner_bounds, has_review))
+    }
+
+    fn hit_test_compact_tool_row(&self, pos: Point<Pixels>) -> Option<CompactToolRowHit> {
+        let rows = self.selection_state.rendered_row_bounds.borrow();
+        for &(row_idx, row_bounds) in rows.iter() {
+            if pos.y < row_bounds.top() || pos.y > row_bounds.bottom() {
+                continue;
+            }
+            let Some((item_id, row_height, inner_bounds, has_review)) =
+                self.compact_row_inner_bounds(row_idx, row_bounds)
+            else {
+                continue;
+            };
+            if !inner_bounds.contains(&pos) {
+                continue;
+            }
+            let is_review = has_review
+                && crate::blocks_ui::compute_review_chip_bounds(
+                    inner_bounds,
+                    row_height,
+                    item_id,
+                    &self.render_cache.tool_headers,
+                )
+                .is_some_and(|rb| rb.contains(&pos));
+            return Some(CompactToolRowHit {
+                item_id,
+                idx: row_idx,
+                is_review,
+            });
+        }
+        None
+    }
+
+    pub fn handle_tool_row_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.list_state.has_hitbox() && !self.list_state.is_viewport_hovered(window) {
+            return;
+        }
+        if let Some(hit) = self.hit_test_compact_tool_row(ev.position) {
+            self.render_cache
+                .pressed_tool_row
+                .set(Some((hit.item_id, hit.is_review)));
+            cx.stop_propagation();
+        }
+    }
+
+    pub fn handle_tool_row_mouse_up(
+        &mut self,
+        ev: &MouseUpEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((pressed_id, is_review)) = self.render_cache.pressed_tool_row.get() else {
+            return;
+        };
+        self.render_cache.pressed_tool_row.set(None);
+        if self.list_state.has_hitbox() && !self.list_state.is_viewport_hovered(window) {
+            return;
+        }
+        let Some(hit) = self.hit_test_compact_tool_row(ev.position) else {
+            return;
+        };
+        if hit.item_id != pressed_id {
+            return;
+        }
+        if is_review {
+            if hit.is_review {
+                cx.stop_propagation();
+                self.request_review_diffs_for_item(pressed_id, cx);
+            }
+        } else if !hit.is_review {
+            cx.stop_propagation();
+            self.toggle_expanded_by_id(pressed_id, hit.idx, cx);
+        }
+    }
+
+    pub fn handle_global_mouse_exit(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.selection_state.hovered_link.take().is_some() {
+            changed = true;
+        }
+        if self.render_cache.hovered_review_item.get().is_some() {
+            self.render_cache.hovered_review_item.set(None);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn handle_global_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.selection_state.is_selecting {
             let vp = self.list_state.viewport_bounds();
-            let in_viewport = f32::from(vp.size.height) <= 0.0 || vp.contains(&ev.position);
+            let in_viewport = if self.list_state.has_hitbox() {
+                self.list_state.is_viewport_hovered(window)
+            } else {
+                f32::from(vp.size.height) <= 0.0 || vp.contains(&ev.position)
+            };
             let hovered = if in_viewport {
                 let blocks = self.selection_state.rendered_texts.borrow();
                 hit_test_link(&blocks, ev.position)
             } else {
                 None
             };
+            let next_review = if in_viewport && hovered.is_none() {
+                self.hit_test_compact_tool_row(ev.position)
+                    .filter(|hit| hit.is_review)
+                    .map(|hit| hit.item_id)
+            } else {
+                None
+            };
+            let mut changed = false;
             if self.selection_state.hovered_link != hovered {
                 self.selection_state.hovered_link = hovered;
+                changed = true;
+            }
+            if self.render_cache.hovered_review_item.get() != next_review {
+                self.render_cache.hovered_review_item.set(next_review);
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
             return;

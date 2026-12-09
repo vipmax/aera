@@ -1,12 +1,15 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, DecorationRun, Element, ElementId, GlobalElementId, Half, HighlightStyle, Hsla,
-    InspectorElementId, LayoutId, LineLayout, Pixels, Point, SharedString, StrikethroughStyle,
-    Style, StyledText, TextAlign, TextLayout, TextRun, TextStyle, UnderlineStyle, Window,
-    WrapBoundary, fill, point, px, size, underline_y_offset,
+    App, AvailableSpace, Bounds, DecorationRun, Element, ElementId, Font, GlobalElementId, Half,
+    HighlightStyle, Hsla, InspectorElementId, LayoutId, LineLayout, Pixels, Point, SharedString,
+    Size, StrikethroughStyle, Style, TextAlign, TextOverflow, TextRun, TextStyle, TruncateFrom,
+    UnderlineStyle, WhiteSpace, Window, WrapBoundary, WrappedLine, fill, point, px, size,
+    underline_y_offset,
 };
 use smallvec::SmallVec;
 
@@ -18,6 +21,319 @@ use crate::theme::ChatTheme;
 pub type HighlightRun = (Range<usize>, HighlightStyle);
 pub type SharedHighlights = Rc<[HighlightRun]>;
 pub type SharedLinks = Rc<[MarkdownLink]>;
+
+const MAX_SHAPED_TEXT_ENTRIES: usize = 512;
+
+#[derive(Default)]
+struct ShapedKeyHasher(u64);
+
+impl Hasher for ShapedKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, val: u64) {
+        self.0 ^= val;
+        self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, val: usize) {
+        self.write_u64(val as u64);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TextShapeStyleKey {
+    font: Font,
+    font_size: Pixels,
+    line_height: Pixels,
+    white_space: WhiteSpace,
+    line_clamp: Option<usize>,
+    scale_factor_bits: u32,
+}
+
+impl TextShapeStyleKey {
+    #[inline]
+    fn from_style(
+        text_style: &TextStyle,
+        font_size: Pixels,
+        line_height: Pixels,
+        scale_factor_bits: u32,
+    ) -> Self {
+        Self {
+            font: text_style.font(),
+            font_size,
+            line_height,
+            white_space: text_style.white_space,
+            line_clamp: text_style.line_clamp,
+            scale_factor_bits,
+        }
+    }
+}
+
+pub struct ShapedTextData {
+    pub lines: SmallVec<[WrappedLine; 1]>,
+    pub len: usize,
+    pub line_height: Pixels,
+    pub wrap_width: Option<Pixels>,
+    pub size: Size<Pixels>,
+}
+
+impl std::fmt::Debug for ShapedTextData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShapedTextData")
+            .field("lines", &self.lines.len())
+            .field("len", &self.len)
+            .field("line_height", &self.line_height)
+            .field("wrap_width", &self.wrap_width)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ChatTextLayout {
+    shaped: Option<Rc<ShapedTextData>>,
+    bounds: Bounds<Pixels>,
+}
+
+impl std::fmt::Debug for ChatTextLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatTextLayout")
+            .field("shaped", &self.shaped)
+            .field("bounds", &self.bounds)
+            .finish()
+    }
+}
+
+impl ChatTextLayout {
+    #[inline]
+    pub fn line_layouts(&self) -> &[WrappedLine] {
+        self.shaped.as_deref().map_or(&[], |s| s.lines.as_slice())
+    }
+
+    #[inline]
+    pub fn line_height(&self) -> Pixels {
+        self.shaped.as_deref().map_or(px(0.), |s| s.line_height)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.shaped.as_deref().map_or(0, |s| s.len)
+    }
+
+    pub fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
+        let Some(shaped) = self.shaped.as_deref() else {
+            return Err(0);
+        };
+        if position.y < self.bounds.top() {
+            return Err(0);
+        }
+        let line_height = shaped.line_height;
+        let mut line_origin = self.bounds.origin;
+        let mut line_start_ix = 0usize;
+        for line in &shaped.lines {
+            let line_bottom = line_origin.y + line.size(line_height).height;
+            if position.y > line_bottom {
+                line_origin.y = line_bottom;
+                line_start_ix += line.len() + 1;
+            } else {
+                let position_within_line = position - line_origin;
+                return match line.index_for_position(position_within_line, line_height) {
+                    Ok(index_within_line) => Ok(line_start_ix + index_within_line),
+                    Err(index_within_line) => Err(line_start_ix + index_within_line),
+                };
+            }
+        }
+        Err(line_start_ix.saturating_sub(1))
+    }
+
+    #[cfg(test)]
+    pub fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
+        let shaped = self.shaped.as_deref()?;
+        let line_height = shaped.line_height;
+        let mut line_origin = self.bounds.origin;
+        let mut line_start_ix = 0usize;
+        for line in &shaped.lines {
+            let line_end_ix = line_start_ix + line.len();
+            if index < line_start_ix {
+                break;
+            }
+            if index > line_end_ix {
+                line_origin.y += line.size(line_height).height;
+                line_start_ix = line_end_ix + 1;
+                continue;
+            }
+            let ix_within_line = index - line_start_ix;
+            return Some(line_origin + line.position_for_index(ix_within_line, line_height)?);
+        }
+        None
+    }
+}
+
+struct CachedShapedEntry {
+    last_used: u64,
+    plain: SharedString,
+    highlights: SharedHighlights,
+    style: TextShapeStyleKey,
+    unwrapped: Option<Rc<ShapedTextData>>,
+    wrapped: Option<(Pixels, Rc<ShapedTextData>)>,
+}
+
+#[derive(Default)]
+pub(crate) struct ShapedTextCache {
+    entries: HashMap<(u64, usize), CachedShapedEntry, BuildHasherDefault<ShapedKeyHasher>>,
+    clock: u64,
+}
+
+impl std::fmt::Debug for ShapedTextCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShapedTextCache")
+            .field("entries", &self.entries.len())
+            .field("clock", &self.clock)
+            .finish()
+    }
+}
+
+#[inline]
+fn shared_str_eq(a: &SharedString, b: &SharedString) -> bool {
+    (a.as_ptr() == b.as_ptr() && a.len() == b.len()) || a == b
+}
+
+#[inline]
+fn shared_highlights_eq(a: &SharedHighlights, b: &SharedHighlights) -> bool {
+    Rc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
+}
+
+impl ShapedTextCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn evict_coldest_if_full(&mut self, incoming_key: (u64, usize)) {
+        if self.entries.contains_key(&incoming_key) || self.entries.len() < MAX_SHAPED_TEXT_ENTRIES
+        {
+            return;
+        }
+        let target = MAX_SHAPED_TEXT_ENTRIES * 3 / 4;
+        let drop_count = self.entries.len().saturating_sub(target);
+        if drop_count == 0 {
+            return;
+        }
+        let mut ages: Vec<(u64, (u64, usize))> = self
+            .entries
+            .iter()
+            .map(|(&k, entry)| (entry.last_used, k))
+            .collect();
+        if drop_count < ages.len() {
+            ages.select_nth_unstable_by_key(drop_count - 1, |&(age, _)| age);
+        }
+        for &(_, k) in &ages[..drop_count.min(ages.len())] {
+            self.entries.remove(&k);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_shape(
+        &mut self,
+        item_id: u64,
+        subkey: usize,
+        plain: &SharedString,
+        highlights: &SharedHighlights,
+        text_style: &TextStyle,
+        style_key: &TextShapeStyleKey,
+        wrap_width: Option<Pixels>,
+        window: &mut Window,
+    ) -> Rc<ShapedTextData> {
+        let key = (item_id, subkey);
+        let tick = self.tick();
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = tick;
+            if shared_str_eq(&entry.plain, plain)
+                && shared_highlights_eq(&entry.highlights, highlights)
+                && &entry.style == style_key
+            {
+                match wrap_width {
+                    None => {
+                        if let Some(ref shaped) = entry.unwrapped {
+                            return Rc::clone(shaped);
+                        }
+                    }
+                    Some(w) => {
+                        if let Some((cached_w, ref shaped)) = entry.wrapped
+                            && cached_w == w
+                        {
+                            return Rc::clone(shaped);
+                        }
+                    }
+                }
+            } else {
+                entry.plain = plain.clone();
+                entry.highlights = Rc::clone(highlights);
+                entry.style = style_key.clone();
+                entry.unwrapped = None;
+                entry.wrapped = None;
+            }
+        }
+
+        let shaped = Rc::new(shape_text_uncached(
+            plain,
+            highlights.as_ref(),
+            text_style,
+            style_key.font_size,
+            style_key.line_height,
+            wrap_width,
+            None,
+            window,
+        ));
+
+        self.evict_coldest_if_full(key);
+        let entry = self
+            .entries
+            .entry(key)
+            .or_insert_with(|| CachedShapedEntry {
+                last_used: tick,
+                plain: plain.clone(),
+                highlights: Rc::clone(highlights),
+                style: style_key.clone(),
+                unwrapped: None,
+                wrapped: None,
+            });
+        entry.last_used = tick;
+        match wrap_width {
+            None => entry.unwrapped = Some(Rc::clone(&shaped)),
+            Some(w) => entry.wrapped = Some((w, Rc::clone(&shaped))),
+        }
+        shaped
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextAnchor {
@@ -38,7 +354,7 @@ pub struct RenderedTextBlock {
     pub base_offset: usize,
     pub plain: SharedString,
     pub bounds: Bounds<Pixels>,
-    pub layout: TextLayout,
+    pub layout: ChatTextLayout,
     pub links: SharedLinks,
 }
 
@@ -54,7 +370,6 @@ impl std::fmt::Debug for RenderedTextBlock {
 }
 
 pub struct SelectableText {
-    inner: Option<StyledText>,
     highlights: Option<SharedHighlights>,
     item_id: u64,
     item_idx: usize,
@@ -65,6 +380,9 @@ pub struct SelectableText {
     quote_ranges: Vec<Range<usize>>,
     search_results: Option<ChatSearchResults>,
     registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
+    shaped_cache: Option<(Rc<RefCell<ShapedTextCache>>, usize)>,
+    shaped_slot: Rc<RefCell<Option<Rc<ShapedTextData>>>>,
+    layout: ChatTextLayout,
 }
 
 impl std::fmt::Debug for SelectableText {
@@ -82,7 +400,6 @@ impl std::fmt::Debug for SelectableText {
 
 impl SelectableText {
     pub fn new(
-        inner: StyledText,
         item_id: u64,
         item_idx: usize,
         plain: SharedString,
@@ -91,7 +408,6 @@ impl SelectableText {
         registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
     ) -> Self {
         Self {
-            inner: Some(inner),
             highlights: None,
             item_id,
             item_idx,
@@ -102,11 +418,23 @@ impl SelectableText {
             quote_ranges: Vec::new(),
             search_results: None,
             registry,
+            shaped_cache: None,
+            shaped_slot: Rc::new(RefCell::new(None)),
+            layout: ChatTextLayout::default(),
         }
     }
 
     pub fn with_highlights(mut self, highlights: SharedHighlights) -> Self {
         self.highlights = Some(highlights);
+        self
+    }
+
+    pub(crate) fn with_shaped_cache(
+        mut self,
+        cache: Rc<RefCell<ShapedTextCache>>,
+        subkey: usize,
+    ) -> Self {
+        self.shaped_cache = Some((cache, subkey));
         self
     }
 
@@ -131,6 +459,9 @@ fn compute_text_runs(
     default_style: &TextStyle,
     highlights: &[HighlightRun],
 ) -> Vec<TextRun> {
+    if highlights.is_empty() {
+        return vec![default_style.to_run(text.len())];
+    }
     let mut runs = Vec::with_capacity(highlights.len() * 2 + 1);
     let mut ix = 0usize;
     for (range, highlight) in highlights {
@@ -160,6 +491,90 @@ fn compute_text_runs(
         runs.push(default_style.to_run(text.len() - ix));
     }
     runs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_text_uncached(
+    plain: &SharedString,
+    highlights: &[HighlightRun],
+    text_style: &TextStyle,
+    font_size: Pixels,
+    line_height: Pixels,
+    wrap_width: Option<Pixels>,
+    truncate_width: Option<(Pixels, SharedString, TruncateFrom)>,
+    window: &Window,
+) -> ShapedTextData {
+    let single_run_buf;
+    let runs_vec_buf;
+    let runs: &[TextRun] = if highlights.is_empty() {
+        single_run_buf = [text_style.to_run(plain.len())];
+        &single_run_buf
+    } else {
+        runs_vec_buf = compute_text_runs(plain.as_ref(), text_style, highlights);
+        &runs_vec_buf
+    };
+
+    let (text, owned_runs): (SharedString, Option<Vec<TextRun>>) =
+        if let Some((trunc_w, affix, from)) = truncate_width {
+            let mut line_wrapper = window
+                .text_system()
+                .line_wrapper(text_style.font(), font_size);
+            if let Some(max_lines) = text_style.line_clamp
+                && let Some(w) = wrap_width
+            {
+                let (t, r) = line_wrapper.truncate_wrapped_line(
+                    plain.clone(),
+                    w,
+                    max_lines,
+                    &affix,
+                    runs,
+                    from,
+                );
+                (t, Some(r.into_owned()))
+            } else if let Ok(unclipped) =
+                window
+                    .text_system()
+                    .shape_text(plain.clone(), font_size, runs, None, None)
+                && unclipped
+                    .iter()
+                    .all(|line| line.size(line_height).width <= trunc_w)
+            {
+                (plain.clone(), None)
+            } else {
+                let (t, r) = line_wrapper.truncate_line(plain.clone(), trunc_w, &affix, runs, from);
+                (t, Some(r.into_owned()))
+            }
+        } else {
+            (plain.clone(), None)
+        };
+
+    let active_runs = owned_runs.as_deref().unwrap_or(runs);
+    let len = text.len();
+    let (lines, len) = window
+        .text_system()
+        .shape_text(
+            text,
+            font_size,
+            active_runs,
+            wrap_width,
+            text_style.line_clamp,
+        )
+        .map_or_default(|lines| (lines, len));
+
+    let mut out_size: Size<Pixels> = Size::default();
+    for line in &lines {
+        let line_size = line.size(line_height);
+        out_size.height += line_size.height;
+        out_size.width = out_size.width.max(line_size.width).ceil();
+    }
+
+    ShapedTextData {
+        lines,
+        len,
+        line_height,
+        wrap_width,
+        size: out_size,
+    }
 }
 
 #[inline]
@@ -673,10 +1088,8 @@ fn paint_line_foreground_culled(
 
     let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
     let baseline_offset = point(px(0.), padding_top + layout.ascent);
-    let u_y_off = underline_y_offset(line_height, layout.ascent, layout.descent);
-    let strike_y_off = ((layout.ascent * 0.5) + baseline_offset.y) * 0.5;
     let text_system = cx.text_system();
-    let content_mask = window.content_mask();
+    let mask = window.content_mask().bounds;
 
     let (effective_skip_wraps, start_run_ix, start_glyph_ix, vis_y, start_glyph) = if skip_wraps > 0
         && let Some(wb) = wrap_boundaries.get(skip_wraps - 1)
@@ -710,6 +1123,79 @@ fn paint_line_foreground_culled(
         layout,
         wraps.peek().copied(),
     );
+
+    if let [single] = decorations
+        && single.underline.is_none()
+        && single.strikethrough.is_none()
+    {
+        let color = single.color;
+        let mut glyph_origin = point(aligned_start_x, vis_y);
+        let mut anchor_x = glyph_origin.x;
+        let mut anchor_position = initial_last_glyph_x;
+        let mask_top = mask.top();
+        let mask_bottom = mask.bottom();
+        let mask_left = mask.left();
+        let mask_right = mask.right();
+
+        'fast_runs: for (run_ix, run) in layout.runs.iter().enumerate().skip(start_run_ix) {
+            let max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
+            let cull_w = max_glyph_size.width;
+            let cull_h = max_glyph_size.height.max(line_height);
+            let mut line_y_ok = glyph_origin.y + cull_h > mask_top && glyph_origin.y < mask_bottom;
+            let skip_g = if run_ix == start_run_ix {
+                start_glyph_ix
+            } else {
+                0
+            };
+
+            for (glyph_ix, glyph) in run.glyphs.iter().enumerate().skip(skip_g) {
+                glyph_origin.x = anchor_x + (glyph.position.x - anchor_position);
+
+                if wraps.peek() == Some(&&WrapBoundary { run_ix, glyph_ix }) {
+                    wraps.next();
+                    glyph_origin.y += line_height;
+                    if glyph_origin.y >= cull_bottom {
+                        break 'fast_runs;
+                    }
+                    line_y_ok = glyph_origin.y + cull_h > mask_top && glyph_origin.y < mask_bottom;
+                    glyph_origin.x = aligned_origin_x(
+                        origin,
+                        align_width,
+                        glyph.position.x,
+                        align,
+                        layout,
+                        wraps.peek().copied(),
+                    );
+                    anchor_x = glyph_origin.x;
+                    anchor_position = glyph.position.x;
+                }
+
+                if line_y_ok && glyph_origin.x + cull_w > mask_left && glyph_origin.x < mask_right {
+                    let vertical_offset = point(px(0.0), glyph.position.y);
+                    let _ = if glyph.is_emoji {
+                        window.paint_emoji(
+                            glyph_origin + baseline_offset + vertical_offset,
+                            run.font_id,
+                            glyph.id,
+                            layout.font_size,
+                        )
+                    } else {
+                        window.paint_glyph(
+                            glyph_origin + baseline_offset + vertical_offset,
+                            run.font_id,
+                            glyph.id,
+                            layout.font_size,
+                            color,
+                        )
+                    };
+                }
+            }
+        }
+        return;
+    }
+
+    let u_y_off = underline_y_offset(line_height, layout.ascent, layout.descent);
+    let strike_y_off = ((layout.ascent * 0.5) + baseline_offset.y) * 0.5;
 
     let (mut dec_ix, mut run_end, mut color, mut current_underline, mut current_strikethrough) =
         if let Some(start_glyph) = start_glyph {
@@ -852,7 +1338,7 @@ fn paint_line_foreground_culled(
                 origin: glyph_origin,
                 size: cull_glyph_size,
             };
-            if max_glyph_bounds.intersects(&content_mask.bounds) {
+            if max_glyph_bounds.intersects(&mask) {
                 let vertical_offset = point(px(0.0), glyph.position.y);
                 let _ = if glyph.is_emoji {
                     window.paint_emoji(
@@ -902,7 +1388,7 @@ fn paint_line_foreground_culled(
 }
 
 fn paint_text_layout_culled(
-    layout: &TextLayout,
+    layout: &ChatTextLayout,
     bounds: Bounds<Pixels>,
     highlights: &[HighlightRun],
     cull_top: Pixels,
@@ -923,6 +1409,7 @@ fn paint_text_layout_culled(
             .iter()
             .any(|(_, style)| style.background_color.is_some());
     let mut decorations: SmallVec<[DecorationRun; 8]> = SmallVec::new();
+    let lines = layout.line_layouts();
 
     if maybe_has_bg {
         let mut first_vis: Option<(usize, Pixels, usize, usize)> = None;
@@ -934,7 +1421,7 @@ fn paint_text_layout_culled(
             let mut line_start = 0usize;
             let mut hl_ix = 0usize;
 
-            for (ix, line) in layout.line_layouts().into_iter().enumerate() {
+            for (ix, line) in lines.iter().enumerate() {
                 let line_len = line.len();
                 let line_bottom = line_origin.y + line.size(line_height).height;
                 if line_origin.y >= cull_bottom {
@@ -990,12 +1477,7 @@ fn paint_text_layout_culled(
             let mut line_start = first_vis_start;
             let mut hl_ix = first_hl_ix;
 
-            for line in layout
-                .line_layouts()
-                .into_iter()
-                .skip(first_vis_ix)
-                .take(vis_count)
-            {
+            for line in lines.iter().skip(first_vis_ix).take(vis_count) {
                 let line_len = line.len();
                 let line_bottom = line_origin.y + line.size(line_height).height;
                 if !line.unwrapped_layout.runs.is_empty() {
@@ -1036,57 +1518,54 @@ fn paint_text_layout_culled(
     } else {
         let mut vis_start: Option<usize> = None;
         let mut vis_end = 0usize;
+        let mut line_origin = bounds.origin;
+        let mut line_start = 0usize;
+        let mut hl_ix = 0usize;
 
-        window.paint_layer(|window| {
-            let mut line_origin = bounds.origin;
-            let mut line_start = 0usize;
-            let mut hl_ix = 0usize;
-
-            for line in layout.line_layouts() {
-                let line_len = line.len();
-                let line_bottom = line_origin.y + line.size(line_height).height;
-                if line_origin.y >= cull_bottom {
-                    break;
-                }
-                if line_bottom > cull_top {
-                    if vis_start.is_none() {
-                        vis_start = Some(line_start);
-                    }
-                    vis_end = line_start + line_len;
-                    if !line.unwrapped_layout.runs.is_empty() {
-                        build_line_decorations(
-                            line_start,
-                            line_len,
-                            &text_style,
-                            highlights,
-                            &mut hl_ix,
-                            &mut decorations,
-                        );
-                        let skip_wraps = compute_skip_wraps(
-                            line_origin.y,
-                            cull_top,
-                            line_height,
-                            line.wrap_boundaries.len(),
-                        );
-                        paint_line_foreground_culled(
-                            line_origin,
-                            &line.unwrapped_layout,
-                            line_height,
-                            align,
-                            align_width,
-                            &decorations,
-                            &line.wrap_boundaries,
-                            skip_wraps,
-                            cull_bottom,
-                            window,
-                            cx,
-                        );
-                    }
-                }
-                line_origin.y = line_bottom;
-                line_start += line_len + 1;
+        for line in lines {
+            let line_len = line.len();
+            let line_bottom = line_origin.y + line.size(line_height).height;
+            if line_origin.y >= cull_bottom {
+                break;
             }
-        });
+            if line_bottom > cull_top {
+                if vis_start.is_none() {
+                    vis_start = Some(line_start);
+                }
+                vis_end = line_start + line_len;
+                if !line.unwrapped_layout.runs.is_empty() {
+                    build_line_decorations(
+                        line_start,
+                        line_len,
+                        &text_style,
+                        highlights,
+                        &mut hl_ix,
+                        &mut decorations,
+                    );
+                    let skip_wraps = compute_skip_wraps(
+                        line_origin.y,
+                        cull_top,
+                        line_height,
+                        line.wrap_boundaries.len(),
+                    );
+                    paint_line_foreground_culled(
+                        line_origin,
+                        &line.unwrapped_layout,
+                        line_height,
+                        align,
+                        align_width,
+                        &decorations,
+                        &line.wrap_boundaries,
+                        skip_wraps,
+                        cull_bottom,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            line_origin.y = line_bottom;
+            line_start += line_len + 1;
+        }
 
         vis_start.map(|start| start..vis_end)
     }
@@ -1094,7 +1573,7 @@ fn paint_text_layout_culled(
 
 /// Returns the byte range covered by logical lines intersecting `[clip_top, clip_bottom)`.
 fn visible_byte_range(
-    layout: &TextLayout,
+    layout: &ChatTextLayout,
     bounds_top: Pixels,
     clip_top: Pixels,
     clip_bottom: Pixels,
@@ -1131,7 +1610,7 @@ fn visible_byte_range(
 /// `wrap_boundaries`, avoiding GPUI's `position_for_index` wrap-boundary ambiguity
 /// (which maps the first byte of a wrapped line onto the end of the previous visual line).
 pub(crate) fn for_each_text_range_rect(
-    layout: &TextLayout,
+    layout: &ChatTextLayout,
     bounds: Bounds<Pixels>,
     sel: &Range<usize>,
     emit: impl FnMut(Bounds<Pixels>),
@@ -1140,7 +1619,7 @@ pub(crate) fn for_each_text_range_rect(
 }
 
 pub(crate) fn for_each_text_range_rect_clipped(
-    layout: &TextLayout,
+    layout: &ChatTextLayout,
     bounds: Bounds<Pixels>,
     sel: &Range<usize>,
     clip: Option<Bounds<Pixels>>,
@@ -1248,10 +1727,10 @@ pub(crate) fn for_each_text_range_rect_clipped(
     }
 }
 
-/// Paints background quads behind `StyledText` using its already-shaped
-/// `TextLayout` so highlight boundaries never split `TextRun`s or alter line wrapping.
+/// Paints background quads behind `SelectableText` using its already-shaped
+/// `ChatTextLayout` so highlight boundaries never alter line wrapping.
 fn paint_text_range(
-    layout: &TextLayout,
+    layout: &ChatTextLayout,
     bounds: Bounds<Pixels>,
     sel: &Range<usize>,
     bg: Hsla,
@@ -1277,78 +1756,149 @@ impl Element for SelectableText {
 
     fn request_layout(
         &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        if let Some(ref highlights) = self.highlights
-            && !highlights.is_empty()
-            && let Some(inner) = self.inner.take()
-        {
-            let runs = compute_text_runs(self.plain.as_ref(), &window.text_style(), highlights);
-            self.inner = Some(inner.with_runs(runs));
-        }
-        if let Some(inner) = self.inner.as_mut() {
-            inner.request_layout(id, inspector_id, window, cx)
-        } else {
-            (window.request_layout(Style::default(), [], cx), ())
-        }
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let line_height = window.pixel_snap(
+            text_style
+                .line_height
+                .to_pixels(font_size.into(), window.rem_size()),
+        );
+        let scale_factor_bits = window.scale_factor().to_bits();
+        let style_key =
+            TextShapeStyleKey::from_style(&text_style, font_size, line_height, scale_factor_bits);
+
+        let plain = self.plain.clone();
+        let highlights: SharedHighlights = self
+            .highlights
+            .as_ref()
+            .map_or_else(|| Rc::from([]), Rc::clone);
+        let shaped_cache = self
+            .shaped_cache
+            .as_ref()
+            .map(|(cache, subkey)| (Rc::clone(cache), *subkey));
+        let shaped_slot = Rc::clone(&self.shaped_slot);
+        let item_id = self.item_id;
+
+        let layout_id = window.request_measured_layout(
+            Style::default(),
+            move |known_dimensions, available_space, window, _cx| {
+                let wrap_width = if text_style.white_space == WhiteSpace::Normal {
+                    known_dimensions.width.or(match available_space.width {
+                        AvailableSpace::Definite(x) => Some(x),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+
+                let truncate_width = text_style.text_overflow.as_ref().and_then(|overflow| {
+                    let w = known_dimensions.width.or(match available_space.width {
+                        AvailableSpace::Definite(x) => match text_style.line_clamp {
+                            Some(max_lines) => Some(x * max_lines),
+                            None => Some(x),
+                        },
+                        _ => None,
+                    })?;
+                    Some(match overflow {
+                        TextOverflow::Truncate(s) => (w, s.clone(), TruncateFrom::End),
+                        TextOverflow::TruncateStart(s) => (w, s.clone(), TruncateFrom::Start),
+                        TextOverflow::TruncateMiddle(s) => (w, s.clone(), TruncateFrom::Middle),
+                    })
+                });
+
+                if truncate_width.is_none()
+                    && let Some(ref current) = *shaped_slot.borrow()
+                    && current.wrap_width == wrap_width
+                {
+                    return current.size;
+                }
+
+                let shaped = if truncate_width.is_none()
+                    && let Some((ref cache, subkey)) = shaped_cache
+                {
+                    cache.borrow_mut().get_or_shape(
+                        item_id,
+                        subkey,
+                        &plain,
+                        &highlights,
+                        &text_style,
+                        &style_key,
+                        wrap_width,
+                        window,
+                    )
+                } else {
+                    Rc::new(shape_text_uncached(
+                        &plain,
+                        highlights.as_ref(),
+                        &text_style,
+                        font_size,
+                        line_height,
+                        wrap_width,
+                        truncate_width,
+                        window,
+                    ))
+                };
+
+                let measured_size = shaped.size;
+                *shaped_slot.borrow_mut() = Some(shaped);
+                measured_size
+            },
+        );
+        (layout_id, ())
     }
 
     fn prepaint(
         &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
     ) -> Self::PrepaintState {
-        let Some(inner) = self.inner.as_mut() else {
-            return;
-        };
-        inner.prepaint(id, inspector_id, bounds, request_layout, window, cx);
+        let shaped = self.shaped_slot.borrow_mut().take();
+        self.layout = ChatTextLayout { shaped, bounds };
         self.registry.borrow_mut().push(RenderedTextBlock {
             item_id: self.item_id,
             idx: self.item_idx,
             base_offset: self.base_offset,
             plain: self.plain.clone(),
             bounds,
-            layout: inner.layout().clone(),
+            layout: self.layout.clone(),
             links: Rc::clone(&self.links),
         });
     }
 
     fn paint(
         &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(inner) = self.inner.as_mut() else {
-            return;
-        };
         let clip = window.content_mask().bounds;
         if clip.size.width <= px(0.) || clip.size.height <= px(0.) {
             return;
         }
-        let line_height = inner.layout().line_height();
+        let line_height = self.layout.line_height();
         let cull_top = clip.top() - line_height;
         let cull_bottom = clip.bottom() + line_height;
         if bounds.bottom() <= cull_top || bounds.top() >= cull_bottom {
             return;
         }
 
-        let culled_vis_range = if let Some(ref highlights) = self.highlights
-            && self.plain.len() == inner.layout().len()
-        {
+        let culled_vis_range = if self.plain.len() == self.layout.len() {
+            let highlights = self.highlights.as_deref().unwrap_or(&[]);
             Some(paint_text_layout_culled(
-                inner.layout(),
+                &self.layout,
                 bounds,
                 highlights,
                 cull_top,
@@ -1357,62 +1907,71 @@ impl Element for SelectableText {
                 cx,
             ))
         } else {
-            inner.paint(
-                id,
-                inspector_id,
-                bounds,
-                request_layout,
-                prepaint,
-                window,
-                cx,
-            );
+            let align = window.text_style().text_align;
+            let mut line_origin = bounds.origin;
+            for line in self.layout.line_layouts() {
+                let _ = line.paint_background(
+                    line_origin,
+                    line_height,
+                    align,
+                    Some(bounds),
+                    window,
+                    cx,
+                );
+                let _ = line.paint(line_origin, line_height, align, Some(bounds), window, cx);
+                line_origin.y += line.size(line_height).height;
+            }
             None
         };
 
-        let theme = ChatTheme::global(cx);
-        if let Some(ref res) = self.search_results {
+        let search_span = self.search_results.as_ref().and_then(|res| {
             let item_start = res.matches.partition_point(|m| m.item_idx < self.item_idx);
-            if res
-                .matches
+            res.matches
                 .get(item_start)
                 .is_some_and(|m| m.item_idx == self.item_idx)
-            {
-                let vis_range = culled_vis_range.unwrap_or_else(|| {
-                    visible_byte_range(inner.layout(), bounds.top(), clip.top(), clip.bottom())
-                });
-                if let Some(vis_range) = vis_range {
-                    let item_end = item_start
-                        + res.matches[item_start..]
-                            .partition_point(|m| m.item_idx == self.item_idx);
-                    let item_matches = &res.matches[item_start..item_end];
-                    let seg_start = self.base_offset;
-                    let seg_end = seg_start + self.plain.len();
-                    let vis_global_start = seg_start.saturating_add(vis_range.start);
-                    let vis_global_end = seg_start.saturating_add(vis_range.end);
-                    let first_vis_m =
-                        item_matches.partition_point(|m| m.end_col <= vis_global_start);
-                    for (offset, m) in item_matches[first_vis_m..].iter().enumerate() {
-                        if m.start_col > vis_global_end {
-                            break;
-                        }
-                        let local_s = m.start_col.max(seg_start);
-                        let local_e = m.end_col.min(seg_end);
-                        if local_s < local_e {
-                            let is_current = res.current == Some(item_start + first_vis_m + offset);
-                            let bg = if is_current {
-                                theme.search_match_active_bg
-                            } else {
-                                theme.search_match_bg
-                            };
-                            paint_text_range(
-                                inner.layout(),
-                                bounds,
-                                &((local_s - seg_start)..(local_e - seg_start)),
-                                bg,
-                                Some(clip),
-                                window,
-                            );
-                        }
+                .then_some((res, item_start))
+        });
+        let has_quotes = !self.quote_ranges.is_empty();
+        let has_sel = self.sel_range.as_ref().is_some_and(|r| !r.is_empty());
+        if search_span.is_none() && !has_quotes && !has_sel {
+            return;
+        }
+
+        let theme = ChatTheme::global(cx);
+        if let Some((res, item_start)) = search_span {
+            let vis_range = culled_vis_range.unwrap_or_else(|| {
+                visible_byte_range(&self.layout, bounds.top(), clip.top(), clip.bottom())
+            });
+            if let Some(vis_range) = vis_range {
+                let item_end = item_start
+                    + res.matches[item_start..].partition_point(|m| m.item_idx == self.item_idx);
+                let item_matches = &res.matches[item_start..item_end];
+                let seg_start = self.base_offset;
+                let seg_end = seg_start + self.plain.len();
+                let vis_global_start = seg_start.saturating_add(vis_range.start);
+                let vis_global_end = seg_start.saturating_add(vis_range.end);
+                let first_vis_m = item_matches.partition_point(|m| m.end_col <= vis_global_start);
+                for (offset, m) in item_matches[first_vis_m..].iter().enumerate() {
+                    if m.start_col > vis_global_end {
+                        break;
+                    }
+                    let local_s = m.start_col.max(seg_start);
+                    let local_e = m.end_col.min(seg_end);
+                    if local_s < local_e {
+                        let is_current = res.current == Some(item_start + first_vis_m + offset);
+                        let bg = if is_current {
+                            theme.search_match_active_bg
+                        } else {
+                            theme.search_match_bg
+                        };
+                        paint_text_range(
+                            &self.layout,
+                            bounds,
+                            &((local_s - seg_start)..(local_e - seg_start)),
+                            bg,
+                            Some(clip),
+                            window,
+                        );
                     }
                 }
             }
@@ -1422,7 +1981,7 @@ impl Element for SelectableText {
             let e = qr.end.min(self.plain.len());
             if s < e {
                 paint_text_range(
-                    inner.layout(),
+                    &self.layout,
                     bounds,
                     &(s..e),
                     theme.accent.opacity(0.22),
@@ -1433,7 +1992,7 @@ impl Element for SelectableText {
         }
         if let Some(sel) = self.sel_range.as_ref().filter(|r| !r.is_empty()) {
             paint_text_range(
-                inner.layout(),
+                &self.layout,
                 bounds,
                 sel,
                 theme.selection_bg,
@@ -1443,7 +2002,6 @@ impl Element for SelectableText {
         }
     }
 }
-
 pub(crate) fn table_plain_text(markdown: &str, allow_incomplete_links: bool) -> String {
     let defaults = ChatTheme::vesper();
     if let Some(layout) = build_table_layout(
@@ -2316,7 +2874,6 @@ mod tests {
             ) -> impl IntoElement {
                 self.registry.borrow_mut().clear();
                 let selectable = SelectableText::new(
-                    StyledText::new(self.plain.clone()),
                     1,
                     0,
                     self.plain.clone(),
@@ -2391,7 +2948,7 @@ mod tests {
             let line = blk
                 .layout
                 .line_layouts()
-                .into_iter()
+                .iter()
                 .next()
                 .expect("at least one wrapped line");
             assert!(
@@ -2477,7 +3034,6 @@ mod tests {
             ) -> impl IntoElement {
                 self.registry.borrow_mut().clear();
                 let selectable = SelectableText::new(
-                    StyledText::new(self.plain.clone()),
                     1,
                     0,
                     self.plain.clone(),
@@ -2598,6 +3154,72 @@ mod tests {
                 .filter(|r| r.bottom() > clip.top() && r.top() < clip.bottom())
                 .collect();
             assert_eq!(clipped, expected);
+        });
+    }
+
+    #[gpui::test]
+    fn shaped_text_cache_reuses_wrapped_and_unwrapped_layouts_and_evicts_coldest(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, FontWeight, IntoElement, Render, Window, div, px};
+
+        struct DummyView;
+        impl Render for DummyView {
+            fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let (_view, cx) = cx.add_window_view(|_, _| DummyView);
+        cx.update(|window, _cx| {
+            let mut cache = ShapedTextCache::new();
+            let plain: SharedString = "Alpha beta gamma delta epsilon zeta eta theta".into();
+            let hl: SharedHighlights = Rc::from([]);
+            let style = window.text_style();
+            let font_size = px(13.5);
+            let line_height = px(20.0);
+            let key_a = TextShapeStyleKey::from_style(
+                &style,
+                font_size,
+                line_height,
+                window.scale_factor().to_bits(),
+            );
+
+            // Both unwrapped (Taffy min/max probe) and wrapped cache slots coexist without eviction.
+            let u1 = cache.get_or_shape(10, 0, &plain, &hl, &style, &key_a, None, window);
+            let w1 = cache.get_or_shape(10, 0, &plain, &hl, &style, &key_a, Some(px(140.)), window);
+            let u2 = cache.get_or_shape(10, 0, &plain, &hl, &style, &key_a, None, window);
+            let w2 = cache.get_or_shape(10, 0, &plain, &hl, &style, &key_a, Some(px(140.)), window);
+            assert!(Rc::ptr_eq(&u1, &u2), "unwrapped probe should reuse Rc");
+            assert!(
+                Rc::ptr_eq(&w1, &w2),
+                "wrapped probe/reentry should reuse Rc"
+            );
+            assert_ne!(Rc::as_ptr(&u1), Rc::as_ptr(&w1));
+            assert_eq!(cache.len(), 1);
+
+            // Style change invalidates both variants for that key cleanly.
+            let mut style_bold = style.clone();
+            style_bold.font_weight = FontWeight::BOLD;
+            let key_b = TextShapeStyleKey::from_style(
+                &style_bold,
+                font_size,
+                line_height,
+                window.scale_factor().to_bits(),
+            );
+            let u3 = cache.get_or_shape(10, 0, &plain, &hl, &style_bold, &key_b, None, window);
+            assert!(!Rc::ptr_eq(&u1, &u3));
+
+            // Bounded eviction keeps entries <= MAX_SHAPED_TEXT_ENTRIES.
+            let short: SharedString = "x".into();
+            for id in 100..700u64 {
+                let _ =
+                    cache.get_or_shape(id, 0, &short, &hl, &style, &key_a, Some(px(120.)), window);
+            }
+            assert!(cache.len() <= MAX_SHAPED_TEXT_ENTRIES);
+
+            cache.clear();
+            assert_eq!(cache.len(), 0);
         });
     }
 }

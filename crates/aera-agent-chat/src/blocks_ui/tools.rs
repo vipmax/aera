@@ -5,7 +5,7 @@ use super::*;
 use crate::chat_view::{CachedEditedFileRow, CachedEditedFilesCard};
 
 impl ChatView {
-    pub(super) fn toggle_expanded_by_id(
+    pub(crate) fn toggle_expanded_by_id(
         &mut self,
         item_id: u64,
         hint_idx: usize,
@@ -23,7 +23,7 @@ impl ChatView {
         }
     }
 
-    pub(super) fn request_review_diffs_for_item(&mut self, item_id: u64, cx: &mut Context<Self>) {
+    pub(crate) fn request_review_diffs_for_item(&mut self, item_id: u64, cx: &mut Context<Self>) {
         let Some((turn_id, diffs)) = self
             .model
             .items
@@ -63,7 +63,6 @@ impl ChatView {
             row_height: px(22.),
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
-            pressed_row: Rc::clone(&self.render_cache.pressed_tool_row),
             kind: CompactToolRowKind::Group {
                 is_active,
                 expanded,
@@ -129,7 +128,6 @@ impl ChatView {
             row_height: px(21.),
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
-            pressed_row: Rc::clone(&self.render_cache.pressed_tool_row),
             kind: CompactToolRowKind::ToolCall {
                 badge: tool.badge,
                 badge_bg,
@@ -141,6 +139,7 @@ impl ChatView {
                 has_diffs,
                 added_lines,
                 deleted_lines,
+                hovered_review: self.render_cache.hovered_review_item.get() == Some(item.id),
             },
         };
 
@@ -197,7 +196,6 @@ impl ChatView {
             row_height: px(21.),
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
-            pressed_row: Rc::clone(&self.render_cache.pressed_tool_row),
             kind: CompactToolRowKind::Thought {
                 badge_bg: t.control,
                 badge_fg: t.muted,

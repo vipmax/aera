@@ -319,8 +319,15 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
             .iter()
             .rposition(|b| b.kind() == BlockKind::ToolCall && b.tool_id() == "tc-hover-1")
             .expect("tool call present");
-        v.row_bounds(ix).expect("tool row bounds")
+        let user_id = v.model.items[..ix]
+            .iter()
+            .rfind(|b| b.kind() == BlockKind::Text)
+            .expect("visible user message sibling")
+            .id;
+        let tool_id = v.model.items[ix].id;
+        (v.row_bounds(ix).expect("tool row bounds"), tool_id, user_id)
     });
+    let (row_bounds, tool_id, user_id) = row_bounds;
     cx.run_until_parked();
 
     let mid_pt = gpui::point(row_bounds.center().x, row_bounds.center().y);
@@ -332,6 +339,15 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
 
     // Moving outside the review chip should not trigger a refresh.
     let before_outside = renders.get();
+    let (chat_renders_outside, user_renders_before) = cx.update(|_, cx| {
+        let chat = host.read(cx).chat.read(cx);
+        let ur = chat.render_cache.row_cache.slot_render_count(user_id);
+        assert!(
+            ur.is_some(),
+            "expected visible sibling user row in row_cache"
+        );
+        (chat.render_count.get(), ur)
+    });
     cx.simulate_mouse_move(mid_pt, None, gpui::Modifiers::default());
     cx.run_until_parked();
     assert_eq!(
@@ -339,18 +355,37 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
         before_outside,
         "moving mouse outside review chip must not trigger unnecessary redraws"
     );
+    cx.update(|_, cx| {
+        let chat = host.read(cx).chat.read(cx);
+        assert_eq!(chat.render_count.get(), chat_renders_outside);
+        assert_eq!(chat.render_cache.hovered_review_item.get(), None);
+        assert_eq!(
+            chat.render_cache.row_cache.slot_render_count(user_id),
+            user_renders_before
+        );
+    });
 
-    // Entering the `+N -M` review chip must trigger an immediate refresh.
-    let before_enter = renders.get();
+    // Entering the `+N -M` review chip must trigger an immediate refresh on ChatView only.
+    let chat_renders_enter = cx.update(|_, cx| host.read(cx).chat.read(cx).render_count.get());
     cx.simulate_mouse_move(review_pt, None, gpui::Modifiers::default());
     cx.run_until_parked();
-    assert!(
-        renders.get() > before_enter,
-        "entering review chip must immediately refresh window to paint hover state"
-    );
+    cx.update(|_, cx| {
+        let chat = host.read(cx).chat.read(cx);
+        assert!(
+            chat.render_count.get() > chat_renders_enter,
+            "entering review chip must immediately redraw ChatView to paint hover state"
+        );
+        assert_eq!(chat.render_cache.hovered_review_item.get(), Some(tool_id));
+        assert_eq!(
+            chat.render_cache.row_cache.slot_render_count(user_id),
+            user_renders_before,
+            "hovering a tool review chip must not re-render unrelated sibling rows"
+        );
+    });
 
     // Moving within the already-hovered review chip must not keep refreshing.
     let before_inside = renders.get();
+    let chat_renders_inside = cx.update(|_, cx| host.read(cx).chat.read(cx).render_count.get());
     cx.simulate_mouse_move(review_pt_inside, None, gpui::Modifiers::default());
     cx.run_until_parked();
     assert_eq!(
@@ -358,15 +393,29 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
         before_inside,
         "moving within already-hovered review chip must not spam redraws"
     );
+    cx.update(|_, cx| {
+        let chat = host.read(cx).chat.read(cx);
+        assert_eq!(chat.render_count.get(), chat_renders_inside);
+        assert_eq!(chat.render_cache.hovered_review_item.get(), Some(tool_id));
+    });
 
     // Leaving the review chip must trigger an immediate refresh to clear hover state.
-    let before_leave = renders.get();
+    let chat_renders_leave = cx.update(|_, cx| host.read(cx).chat.read(cx).render_count.get());
     cx.simulate_mouse_move(mid_pt, None, gpui::Modifiers::default());
     cx.run_until_parked();
-    assert!(
-        renders.get() > before_leave,
-        "leaving review chip must immediately refresh window to clear hover state"
-    );
+    cx.update(|_, cx| {
+        let chat = host.read(cx).chat.read(cx);
+        assert!(
+            chat.render_count.get() > chat_renders_leave,
+            "leaving review chip must immediately redraw ChatView to clear hover state"
+        );
+        assert_eq!(chat.render_cache.hovered_review_item.get(), None);
+        assert_eq!(
+            chat.render_cache.row_cache.slot_render_count(user_id),
+            user_renders_before,
+            "leaving tool review chip must not re-render unrelated sibling rows"
+        );
+    });
 }
 
 #[gpui::test]

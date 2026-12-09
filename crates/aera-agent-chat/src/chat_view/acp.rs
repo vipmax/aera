@@ -386,6 +386,16 @@ impl ChatView {
                         let was_scrolled_up = !self.is_at_bottom();
                         let saved_top =
                             was_scrolled_up.then(|| self.list_state.logical_scroll_top());
+                        let had_active_scroll =
+                            was_scrolled_up || self.list_state.has_active_scroll_gesture();
+                        let prev_signatures: Vec<u64> = self
+                            .model
+                            .items
+                            .iter()
+                            .map(crate::chat_view::row_cache::item_replay_signature)
+                            .collect();
+                        let (prev_heights, prev_bounds, prev_gesture) =
+                            self.list_state.snapshot_replay_state();
                         let (exp_groups, exp_tools) = self.model.expanded_state_snapshot();
                         let saved_diffs = self.model.tool_diffs_snapshot();
                         let saved_user_images = self.model.user_images_snapshot();
@@ -436,6 +446,8 @@ impl ChatView {
                         self.render_cache.mermaid_states.borrow_mut().clear();
                         self.render_cache.pending_mermaid_retain.set(false);
                         self.render_cache.pressed_tool_row.set(None);
+                        self.render_cache.hovered_review_item.set(None);
+                        self.render_cache.shaped_texts.borrow_mut().clear();
                         self.overlays.zoom_pill.clear();
                         let _ = self.model.clear_for_replay();
                         for notif in std::mem::take(&mut self.acp.replay_buffer) {
@@ -526,14 +538,33 @@ impl ChatView {
                             }
                         }
                         let count = self.model.items.len();
-                        self.apply_ops(vec![ListOp::Reset(count)]);
-                        if let Some(mut top) = saved_top {
-                            if top.item_ix > count {
-                                top.item_ix = count;
-                                top.offset_in_item = px(0.);
+                        let mut matched_heights: Vec<(gpui::Pixels, bool)> =
+                            Vec::with_capacity(count + 1);
+                        for (ix, item) in self.model.items.iter().enumerate() {
+                            if prev_signatures.get(ix).is_some_and(|&sig| {
+                                sig == crate::chat_view::row_cache::item_replay_signature(item)
+                            }) && let Some(&(h, measured)) = prev_heights.get(ix)
+                                && measured
+                            {
+                                matched_heights.push((h, true));
+                            } else {
+                                matched_heights.push((gpui::px(0.), false));
                             }
-                            self.list_state.scroll_to(top);
-                        } else {
+                        }
+                        if count == prev_signatures.len()
+                            && let Some(&(h, measured)) = prev_heights.get(count)
+                            && measured
+                        {
+                            matched_heights.push((h, true));
+                        }
+                        self.apply_ops(vec![ListOp::Reset(count)]);
+                        self.list_state.restore_replay_state(
+                            saved_top,
+                            &matched_heights,
+                            prev_bounds,
+                            had_active_scroll.then_some(prev_gesture),
+                        );
+                        if !had_active_scroll {
                             self.scroll_to_end();
                             if self.scroll.is_top_aligned {
                                 self.scroll.pending_reveal_composer = true;

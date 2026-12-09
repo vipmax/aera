@@ -14,7 +14,7 @@ use aera_mermaid::{
 use gpui::{
     AnyElement, ClipboardItem, Context, CursorStyle, Hsla, ImageSource, MouseButton, ObjectFit,
     PinchEvent, Pixels, Point, Rgba, ScrollEvent, ScrollHandle, SharedString, StyledImage as _,
-    StyledText, Task, Window, div, img, prelude::*, px, svg,
+    Task, Window, div, img, prelude::*, px, svg,
 };
 
 use crate::chat_view::{ChatView, TableScrollEntry};
@@ -883,9 +883,7 @@ impl ChatView {
         let quote_ranges: Vec<Range<usize>> =
             drafts.iter().map(|d| d.selected_range.clone()).collect();
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));
-        let styled = StyledText::new(raw.clone());
         let selectable = SelectableText::new(
-            styled,
             item.id,
             idx,
             raw,
@@ -894,6 +892,7 @@ impl ChatView {
             self.selection_state.rendered_texts.clone(),
         )
         .with_highlights(base_hl)
+        .with_shaped_cache(Rc::clone(&self.render_cache.shaped_texts), 0)
         .with_quote_ranges(quote_ranges)
         .with_search_results(self.active_search_results());
 
