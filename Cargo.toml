@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [".", "crates/*"]
+exclude = ["vendor/gpui_macos"]
 
 [workspace.package]
 edition = "2024"
@@ -116,7 +117,7 @@ pedantic = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 dbg_macro = "warn"
 todo = "warn"
-# Pedantic lints that are pure noise for UI code.
+# Pedantic lints that are pure noise for UI/GPUI code.
 must_use_candidate = "allow"
 module_name_repetitions = "allow"
 too_many_lines = "allow"
@@ -142,3 +143,6 @@ opt-level = 3
 inherits = "release"
 debug = "line-tables-only"
 strip = false
+
+[patch."https://github.com/zed-industries/zed"]
+gpui_macos = { path = "vendor/gpui_macos" }
