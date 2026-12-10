@@ -695,6 +695,7 @@ pub struct ChatView {
     pub search: ChatSearchState,
     pub theme: ChatTheme,
     pub layout_widths: ChatLayoutWidths,
+    pub smooth_scroll_enabled: bool,
     pub notifications_enabled: bool,
     show_titlebar: bool,
     pub(crate) scroll: ChatScrollState,
@@ -796,6 +797,8 @@ impl ChatView {
             let total = self.model.items.len() + 1;
             self.list_state = ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
                 .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
+            self.list_state
+                .set_smooth_scroll_enabled(self.smooth_scroll_enabled);
             self.scroll.is_top_aligned = false;
         }
         self
@@ -929,6 +932,23 @@ impl ChatView {
         self.render_cache.row_cache.bump_style_epoch();
         self.list_state
             .remeasure_items(0..self.list_state.item_count());
+        cx.notify();
+    }
+
+    pub fn with_smooth_scroll(mut self, enabled: bool) -> Self {
+        self.smooth_scroll_enabled = enabled;
+        self.list_state.set_smooth_scroll_enabled(enabled);
+        self
+    }
+
+    pub fn set_smooth_scroll(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.smooth_scroll_enabled == enabled
+            && self.list_state.smooth_scroll_enabled() == enabled
+        {
+            return;
+        }
+        self.smooth_scroll_enabled = enabled;
+        self.list_state.set_smooth_scroll_enabled(enabled);
         cx.notify();
     }
 
@@ -1208,6 +1228,7 @@ impl ChatView {
             search,
             theme,
             layout_widths: ChatLayoutWidths::default(),
+            smooth_scroll_enabled: true,
             notifications_enabled: false,
             show_titlebar: init.show_titlebar,
             scroll: ChatScrollState {

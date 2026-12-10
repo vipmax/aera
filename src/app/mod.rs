@@ -539,11 +539,13 @@ impl AeraApp {
         let chat_theme = chat_theme_from(theme, multibuffer_theme.clone());
         ChatTheme::set_global(chat_theme.clone(), cx);
         let layout_widths = settings.chat_layout_widths();
+        let smooth_scroll = settings.agent_chat_smooth_scroll;
         let system_prompt = settings.agent_system_prompt_config();
         agent_store.update(cx, |store, cx| {
             store.set_external_image_viewer(true, cx);
             store.set_theme(chat_theme, cx);
             store.set_layout_widths(layout_widths, cx);
+            store.set_smooth_scroll_enabled(smooth_scroll, cx);
             store.set_system_prompt(system_prompt, cx);
         });
 

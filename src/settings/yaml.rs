@@ -165,6 +165,7 @@ struct YamlExport<'a> {
     history_show_graph: bool,
     agent_chat_text_width: YamlChatWidth,
     agent_chat_tool_width: YamlChatWidth,
+    agent_chat_smooth_scroll: bool,
     agent_system_prompt: &'a str,
     agent_system_prompt_mode: YamlSystemPromptMode,
     agent_dock_bounce: YamlDockBounceMode,
@@ -195,6 +196,8 @@ struct YamlImport {
     agent_chat_text_width: Option<YamlChatWidth>,
     #[serde(deserialize_with = "some")]
     agent_chat_tool_width: Option<YamlChatWidth>,
+    #[serde(deserialize_with = "some")]
+    agent_chat_smooth_scroll: Option<bool>,
     #[serde(deserialize_with = "some")]
     agent_system_prompt: Option<Nullable<String>>,
     #[serde(deserialize_with = "some")]
@@ -238,6 +241,7 @@ pub(super) fn format_yaml_bundle(settings: &AppSettings, agent_avatar_size: Opti
         history_show_graph: normalized.history_show_graph,
         agent_chat_text_width: YamlChatWidth::from_option(normalized.agent_chat_text_width),
         agent_chat_tool_width: YamlChatWidth::from_option(normalized.agent_chat_tool_width),
+        agent_chat_smooth_scroll: normalized.agent_chat_smooth_scroll,
         agent_system_prompt: &normalized.agent_system_prompt,
         agent_system_prompt_mode: normalized.agent_system_prompt_mode.into(),
         agent_dock_bounce: normalized.agent_dock_bounce.into(),
@@ -301,6 +305,10 @@ pub(super) fn parse_yaml_bundle(yaml: &str) -> Result<YamlSettingsBundle, String
     }
     if let Some(width) = doc.agent_chat_tool_width {
         settings.agent_chat_tool_width = width.into_option()?;
+        matched = true;
+    }
+    if let Some(smooth) = doc.agent_chat_smooth_scroll {
+        settings.agent_chat_smooth_scroll = smooth;
         matched = true;
     }
     if let Some(prompt) = doc.agent_system_prompt {

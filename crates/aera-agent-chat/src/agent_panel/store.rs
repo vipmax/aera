@@ -231,6 +231,7 @@ pub struct AgentSessionStore {
     auto_update_task: Option<gpui::Task<()>>,
     theme: ChatTheme,
     layout_widths: ChatLayoutWidths,
+    smooth_scroll_enabled: bool,
     system_prompt: Option<AgentSystemPromptConfig>,
     external_image_viewer: bool,
     chat_subscriptions: Vec<(usize, Subscription)>,
@@ -329,6 +330,7 @@ impl AgentSessionStore {
             auto_update_task: None,
             theme: ChatTheme::global(cx),
             layout_widths: ChatLayoutWidths::default(),
+            smooth_scroll_enabled: true,
             system_prompt: None,
             external_image_viewer: false,
             chat_subscriptions: Vec::new(),
@@ -465,6 +467,22 @@ impl AgentSessionStore {
         for sess in &self.sessions {
             sess.chat
                 .update(cx, |chat, cx| chat.set_layout_widths(normalized, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn smooth_scroll_enabled(&self) -> bool {
+        self.smooth_scroll_enabled
+    }
+
+    pub fn set_smooth_scroll_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.smooth_scroll_enabled == enabled {
+            return;
+        }
+        self.smooth_scroll_enabled = enabled;
+        for sess in &self.sessions {
+            sess.chat
+                .update(cx, |chat, cx| chat.set_smooth_scroll(enabled, cx));
         }
         cx.notify();
     }
@@ -1526,6 +1544,7 @@ impl AgentSessionStore {
                 .with_titlebar(false)
                 .with_theme(chat_theme)
                 .with_layout_widths(layout_widths)
+                .with_smooth_scroll(self.smooth_scroll_enabled)
                 .with_external_image_viewer(self.external_image_viewer)
                 .with_working_dir(chat_cwd)
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
@@ -1600,6 +1619,7 @@ impl AgentSessionStore {
                 .with_titlebar(false)
                 .with_theme(chat_theme)
                 .with_layout_widths(layout_widths)
+                .with_smooth_scroll(self.smooth_scroll_enabled)
                 .with_external_image_viewer(self.external_image_viewer)
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
                 .with_file_icon_providers(
@@ -1718,6 +1738,7 @@ impl AgentSessionStore {
                     .with_titlebar(false)
                     .with_theme(chat_theme)
                     .with_layout_widths(layout_widths)
+                    .with_smooth_scroll(self.smooth_scroll_enabled)
                     .with_external_image_viewer(self.external_image_viewer)
                     .with_turn_diff_backend(self.turn_diff_backend.clone())
                     .with_file_icon_providers(
@@ -1748,6 +1769,7 @@ impl AgentSessionStore {
                     .with_titlebar(false)
                     .with_theme(chat_theme)
                     .with_layout_widths(layout_widths)
+                    .with_smooth_scroll(self.smooth_scroll_enabled)
                     .with_external_image_viewer(self.external_image_viewer)
                     .with_working_dir(chat_cwd)
                     .with_turn_diff_backend(self.turn_diff_backend.clone())

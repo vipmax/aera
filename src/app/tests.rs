@@ -2931,3 +2931,74 @@ fn git_state_changed_and_reload_repo_sync_agent_store_branch_label(cx: &mut gpui
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn toggling_agent_chat_smooth_scroll_updates_store_and_open_sessions(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, init};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-smooth-scroll-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let (app, cx) = cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    cx.run_until_parked();
+
+    let session_id = app.update_in(cx, |app, window, cx| {
+        app.agent_store
+            .update(cx, |store, cx| store.launch_mock_agent(window, cx))
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, cx| {
+        assert!(app.settings.agent_chat_smooth_scroll);
+        assert!(app.agent_store.read(cx).smooth_scroll_enabled());
+        let chat = app
+            .agent_store
+            .read(cx)
+            .get(session_id)
+            .expect("mock session")
+            .chat
+            .clone();
+        assert!(chat.read(cx).smooth_scroll_enabled);
+        assert!(chat.read(cx).list_state.smooth_scroll_enabled());
+    });
+
+    app.update(cx, |app, cx| {
+        app.toggle_agent_chat_smooth_scroll(cx);
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, cx| {
+        assert!(!app.settings.agent_chat_smooth_scroll);
+        assert!(!app.agent_store.read(cx).smooth_scroll_enabled());
+        let chat = app
+            .agent_store
+            .read(cx)
+            .get(session_id)
+            .expect("mock session")
+            .chat
+            .clone();
+        assert!(!chat.read(cx).smooth_scroll_enabled);
+        assert!(!chat.read(cx).list_state.smooth_scroll_enabled());
+    });
+
+    app.update(cx, |app, cx| {
+        app.reset_all_settings(cx);
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, cx| {
+        assert!(app.settings.agent_chat_smooth_scroll);
+        assert!(app.agent_store.read(cx).smooth_scroll_enabled());
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -51,6 +51,7 @@ pub enum SettingId {
     AgentAvatarSize,
     AgentChatTextWidth,
     AgentChatToolWidth,
+    AgentChatSmoothScroll,
     AgentSystemPrompt,
     AgentDockBounce,
     RestoreLastProject,
@@ -188,6 +189,25 @@ pub const SETTINGS_CATALOG: &[SettingDescriptor] = &[
         description: "Maximum width in pixels for tool calls, code blocks, thoughts, and edited files (or Full)",
         keywords: &[
             "agent", "chat", "tool", "call", "code", "diff", "edited", "width", "max", "full", "px",
+        ],
+    },
+    SettingDescriptor {
+        id: SettingId::AgentChatSmoothScroll,
+        category: SettingCategory::Agent,
+        title: "Agent Chat Smooth 120 FPS Scroll",
+        description: "Pace trackpad and wheel scroll deltas smoothly across 120Hz frames in Agent Chat conversations",
+        keywords: &[
+            "agent",
+            "chat",
+            "smooth",
+            "120",
+            "120hz",
+            "120fps",
+            "fps",
+            "scroll",
+            "trackpad",
+            "momentum",
+            "animation",
         ],
     },
     SettingDescriptor {

@@ -739,6 +739,23 @@ impl AeraApp {
                 )
                 .into_any_element(),
 
+            SettingId::AgentChatSmoothScroll => card
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(header))
+                        .child(self.render_toggle_switch(
+                            ("toggle-agent-chat-smooth-scroll", scope_id),
+                            self.settings.agent_chat_smooth_scroll,
+                            cx.listener(|this, _, _, cx| this.toggle_agent_chat_smooth_scroll(cx)),
+                        )),
+                )
+                .into_any_element(),
+
             SettingId::AgentSystemPrompt => card
                 .child(header)
                 .child(self.render_agent_system_prompt_control(scope_id, cx))

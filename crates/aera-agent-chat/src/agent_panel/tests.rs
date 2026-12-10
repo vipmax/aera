@@ -638,6 +638,73 @@ fn store_set_layout_widths_propagates_to_open_and_new_sessions(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn store_set_smooth_scroll_propagates_to_open_new_and_restored_sessions(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let first_id = window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        panel.read(cx).active_session_id().expect("first session")
+    });
+
+    window.update(|window, cx| {
+        assert!(store.read(cx).smooth_scroll_enabled());
+        let first_chat = store
+            .read(cx)
+            .get(first_id)
+            .expect("first session")
+            .chat
+            .clone();
+        assert!(first_chat.read(cx).smooth_scroll_enabled);
+        assert!(first_chat.read(cx).list_state.smooth_scroll_enabled());
+
+        store.update(cx, |store, cx| {
+            store.set_smooth_scroll_enabled(false, cx);
+        });
+        assert!(!store.read(cx).smooth_scroll_enabled());
+        assert!(!first_chat.read(cx).smooth_scroll_enabled);
+        assert!(!first_chat.read(cx).list_state.smooth_scroll_enabled());
+
+        let second_id = store.update(cx, |store, cx| store.launch_mock_agent(window, cx));
+        let saved = SavedAgentSession {
+            id: "mock-restored-smooth-1".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock Agent".to_string(),
+            profile: "Default".to_string(),
+            cwd: String::new(),
+            title: "Restored".to_string(),
+            created_at: 1,
+            updated_at: 1,
+            message_count: 1,
+            prompt_count: 1,
+            items_json: r#"[{"author":"User","markdown":"hello"}]"#.to_string(),
+        };
+        let restored_id = store.update(cx, |store, cx| {
+            store.restore_saved_session(&saved, window, cx)
+        });
+
+        let second_chat = store
+            .read(cx)
+            .get(second_id)
+            .expect("second session")
+            .chat
+            .clone();
+        let restored_chat = store
+            .read(cx)
+            .get(restored_id)
+            .expect("restored session")
+            .chat
+            .clone();
+        assert!(!second_chat.read(cx).smooth_scroll_enabled);
+        assert!(!second_chat.read(cx).list_state.smooth_scroll_enabled());
+        assert!(!restored_chat.read(cx).smooth_scroll_enabled);
+        assert!(!restored_chat.read(cx).list_state.smooth_scroll_enabled());
+    });
+}
+
+#[gpui::test]
 fn store_external_image_viewer_propagates_and_forwards_requests(cx: &mut TestAppContext) {
     use crate::image_viewer::OpenImageViewerRequested;
     use std::sync::{Arc, Mutex};

@@ -12,6 +12,7 @@ fn defaults_and_clamping_handle_invalid_inputs() {
         history_show_graph: false,
         agent_chat_text_width: Some(120.0),
         agent_chat_tool_width: Some(f32::NAN),
+        agent_chat_smooth_scroll: false,
         agent_system_prompt: "  Be concise.\nUse Rust.  ".to_string(),
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
         agent_dock_bounce: DockBounceMode::Continuous,
@@ -54,6 +55,7 @@ fn partial_json_deserializes_with_defaults() {
         AgentSystemPromptMode::Append
     );
     assert_eq!(parsed.agent_system_prompt_config(), None);
+    assert!(parsed.agent_chat_smooth_scroll);
     assert_eq!(parsed.agent_dock_bounce, DockBounceMode::Once);
     assert!(parsed.restore_last_project);
 }
@@ -74,6 +76,7 @@ fn saves_and_loads_from_sqlite() {
         history_show_graph: false,
         agent_chat_text_width: Some(680.0),
         agent_chat_tool_width: Some(960.0),
+        agent_chat_smooth_scroll: false,
         agent_system_prompt: "Always write unit tests.".to_string(),
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
         agent_dock_bounce: DockBounceMode::Off,
@@ -142,6 +145,7 @@ fn yaml_round_trip_preserves_all_settings() {
         history_show_graph: false,
         agent_chat_text_width: Some(740.0),
         agent_chat_tool_width: None,
+        agent_chat_smooth_scroll: false,
         agent_system_prompt: "Line 1\nLine 2".to_string(),
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
         agent_dock_bounce: DockBounceMode::Continuous,
@@ -315,6 +319,29 @@ fn search_finds_chat_width_settings() {
             .iter()
             .any(|s| s.id == SettingId::AgentChatToolWidth)
     );
+}
+
+#[test]
+fn search_and_yaml_support_agent_chat_smooth_scroll() {
+    for query in [
+        "smooth",
+        "120 fps",
+        "agent chat smooth 120 fps scroll",
+        "trackpad",
+    ] {
+        let matches = filter_settings(query);
+        assert!(
+            matches
+                .iter()
+                .any(|s| s.id == SettingId::AgentChatSmoothScroll),
+            "expected query `{query}` to match SettingId::AgentChatSmoothScroll"
+        );
+    }
+
+    let parsed = AppSettings::from_yaml("agent_chat_smooth_scroll: false\n")
+        .expect("parse smooth scroll yaml");
+    assert!(!parsed.settings.agent_chat_smooth_scroll);
+    assert!(AppSettings::from_yaml("agent_chat_smooth_scroll: maybe\n").is_err());
 }
 
 #[test]

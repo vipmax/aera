@@ -92,6 +92,7 @@ impl AeraApp {
         let chat_theme = chat_theme_from(self.theme, mb_theme);
         ChatTheme::set_global(chat_theme.clone(), cx);
         let layout_widths = self.settings.chat_layout_widths();
+        let smooth_scroll = self.settings.agent_chat_smooth_scroll;
         let system_prompt = self.settings.agent_system_prompt_config();
         if let Some(viewer) = &self.image_viewer {
             let theme_for_viewer = chat_theme.clone();
@@ -100,6 +101,7 @@ impl AeraApp {
         self.agent_store.update(cx, |store, cx| {
             store.set_theme(chat_theme, cx);
             store.set_layout_widths(layout_widths, cx);
+            store.set_smooth_scroll_enabled(smooth_scroll, cx);
             store.set_system_prompt(system_prompt, cx);
         });
 
@@ -405,6 +407,12 @@ impl AeraApp {
             } else {
                 Some(aera_agent_chat::DEFAULT_CUSTOM_CHAT_TOOL_WIDTH)
             };
+        });
+    }
+
+    pub(crate) fn toggle_agent_chat_smooth_scroll(&mut self, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| {
+            s.agent_chat_smooth_scroll = !s.agent_chat_smooth_scroll;
         });
     }
 

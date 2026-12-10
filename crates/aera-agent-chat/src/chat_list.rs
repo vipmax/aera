@@ -119,6 +119,7 @@ struct StateInner {
     #[cfg(test)]
     last_step_dy: f32,
     scroll_dirty: bool,
+    smooth_scroll_enabled: bool,
     interactive_scroll_until: Option<Instant>,
     pending_smooth_delta_y: f32,
     smooth_remaining_secs: f32,
@@ -191,6 +192,7 @@ impl ChatListState {
                 #[cfg(test)]
                 last_step_dy: 0.0,
                 scroll_dirty: false,
+                smooth_scroll_enabled: true,
                 interactive_scroll_until: None,
                 pending_smooth_delta_y: 0.0,
                 smooth_remaining_secs: 0.0,
@@ -230,6 +232,23 @@ impl ChatListState {
             }
         }
         self
+    }
+
+    pub fn smooth_scroll_enabled(&self) -> bool {
+        self.0.borrow().smooth_scroll_enabled
+    }
+
+    pub fn set_smooth_scroll_enabled(&self, enabled: bool) {
+        let mut s = self.0.borrow_mut();
+        if s.smooth_scroll_enabled == enabled {
+            return;
+        }
+        s.smooth_scroll_enabled = enabled;
+        if !enabled {
+            s.clear_smooth_scroll();
+            s.scroll_keep_alive_until = None;
+            s.last_wheel_event_at = None;
+        }
     }
 
     pub fn alignment(&self) -> ListAlignment {
@@ -357,16 +376,18 @@ impl ChatListState {
         }
         if let Some(g) = gesture {
             s.interactive_scroll_until = g.interactive_scroll_until;
-            s.pending_smooth_delta_y = g.pending_smooth_delta_y;
-            s.smooth_remaining_secs = g.smooth_remaining_secs;
-            s.smooth_ema_gap_secs = g.smooth_ema_gap_secs;
-            s.smooth_last_frame = g.smooth_last_frame;
-            s.last_wheel_event_at = g.last_wheel_event_at;
-            s.scroll_keep_alive_until = g.scroll_keep_alive_until;
             s.ongoing_scroll = g.ongoing_scroll;
+            if s.smooth_scroll_enabled {
+                s.pending_smooth_delta_y = g.pending_smooth_delta_y;
+                s.smooth_remaining_secs = g.smooth_remaining_secs;
+                s.smooth_ema_gap_secs = g.smooth_ema_gap_secs;
+                s.smooth_last_frame = g.smooth_last_frame;
+                s.last_wheel_event_at = g.last_wheel_event_at;
+                s.scroll_keep_alive_until = g.scroll_keep_alive_until;
 
-            if g.pending_smooth_delta_y.abs() > 0.005 {
-                s.scroll_dirty = true;
+                if g.pending_smooth_delta_y.abs() > 0.005 {
+                    s.scroll_dirty = true;
+                }
             }
         }
     }
@@ -837,6 +858,16 @@ impl StateInner {
         touch_phase: TouchPhase,
         now: Instant,
     ) -> ScrollHandling {
+        if !self.smooth_scroll_enabled {
+            self.clear_smooth_scroll();
+            self.scroll_keep_alive_until = None;
+            self.last_wheel_event_at = None;
+            if !dy.is_finite() || dy == 0.0 {
+                return ScrollHandling::NoDelta;
+            }
+            self.interactive_scroll_until = Some(now + INTERACTIVE_SCROLL_COOLDOWN);
+            return ScrollHandling::Immediate;
+        }
         let is_started = matches!(touch_phase, TouchPhase::Started);
         let is_ended = matches!(touch_phase, TouchPhase::Ended | TouchPhase::Cancelled);
         if is_started {
@@ -962,7 +993,10 @@ impl StateInner {
         {
             self.last_step_dy = 0.0;
         }
-        if !self.pending_smooth_delta_y.is_finite() || self.pending_smooth_delta_y.abs() <= 0.005 {
+        if !self.smooth_scroll_enabled
+            || !self.pending_smooth_delta_y.is_finite()
+            || self.pending_smooth_delta_y.abs() <= 0.005
+        {
             self.pending_smooth_delta_y = 0.0;
             self.smooth_remaining_secs = 0.0;
             self.smooth_last_frame = None;
@@ -1270,8 +1304,9 @@ impl Element for ChatList {
 
         let now = Instant::now();
         let smooth_continues = s.step_smooth_scroll(now);
-        let keep_alive =
-            smooth_continues || s.scroll_keep_alive_until.is_some_and(|until| now < until);
+        let keep_alive = smooth_continues
+            || (s.smooth_scroll_enabled
+                && s.scroll_keep_alive_until.is_some_and(|until| now < until));
         if keep_alive {
             window.request_animation_frame();
         }
@@ -2208,5 +2243,60 @@ mod tests {
             now + Duration::from_micros(8_333),
         );
         assert_eq!(h_next, ScrollHandling::SmoothQueued);
+    }
+
+    #[test]
+    fn disabling_smooth_scroll_uses_immediate_handling_and_clears_pending_buffer() {
+        let state = ChatListState::new(10, ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(100.));
+        assert!(state.smooth_scroll_enabled());
+        let now = Instant::now();
+
+        {
+            let mut s = state.0.borrow_mut();
+            let h = s.process_scroll_input(8.0, true, TouchPhase::Moved, now);
+            assert_eq!(h, ScrollHandling::SmoothQueued);
+            assert!(s.pending_smooth_delta_y > 0.0);
+            assert!(s.scroll_keep_alive_until.is_some());
+        }
+
+        state.set_smooth_scroll_enabled(false);
+        assert!(!state.smooth_scroll_enabled());
+
+        {
+            let mut s = state.0.borrow_mut();
+            assert_eq!(s.pending_smooth_delta_y, 0.0);
+            assert!(s.scroll_keep_alive_until.is_none());
+            assert!(s.last_wheel_event_at.is_none());
+
+            let t1 = now + Duration::from_millis(8);
+            assert_eq!(
+                s.process_scroll_input(4.0, true, TouchPhase::Moved, t1),
+                ScrollHandling::Immediate
+            );
+            assert_eq!(
+                s.process_scroll_input(-20.0, false, TouchPhase::Moved, t1),
+                ScrollHandling::Immediate
+            );
+            assert_eq!(
+                s.process_scroll_input(0.0, true, TouchPhase::Ended, t1),
+                ScrollHandling::NoDelta
+            );
+            assert_eq!(s.pending_smooth_delta_y, 0.0);
+            assert!(s.scroll_keep_alive_until.is_none());
+            assert!(s.interactive_scroll_until.is_some_and(|until| until > t1));
+            assert!(!s.step_smooth_scroll(t1));
+        }
+
+        state.set_smooth_scroll_enabled(true);
+        assert!(state.smooth_scroll_enabled());
+        {
+            let mut s = state.0.borrow_mut();
+            let t2 = now + Duration::from_millis(20);
+            assert_eq!(
+                s.process_scroll_input(4.0, true, TouchPhase::Moved, t2),
+                ScrollHandling::SmoothQueued
+            );
+        }
     }
 }
