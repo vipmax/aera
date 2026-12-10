@@ -104,12 +104,21 @@ pub struct PendingPermission {
 pub struct QueuedPrompt {
     pub id: u64,
     pub input: Entity<PromptInput>,
-    pub(crate) _subscriptions: Vec<Subscription>,
+    pub(crate) preview_cache: RefCell<Option<queue::QueuedPreviewCache>>,
+    pub(crate) focus_subscribed: bool,
+    pub(crate) subscriptions: Vec<Subscription>,
 }
 
 impl QueuedPrompt {
     pub fn parts(&self, cx: &App) -> Vec<PromptPart> {
         self.input.read(cx).parts()
+    }
+
+    pub(crate) fn has_quotes(&self, cx: &App) -> bool {
+        self.preview_cache
+            .borrow()
+            .as_ref()
+            .map_or_else(|| self.input.read(cx).has_quote_syntax(), |c| c.has_quotes)
     }
 }
 
@@ -736,7 +745,7 @@ mod acp;
 mod auth;
 mod inline_quotes;
 mod popovers;
-mod queue;
+pub(crate) mod queue;
 mod row_cache;
 pub(crate) use row_cache::ChatRowCache;
 mod scroll;
@@ -1388,6 +1397,31 @@ impl Render for ChatView {
         } else if let Some(focus) = self.scroll.pending_focus_handle.take() {
             window.focus(&focus, cx);
         }
+        for item in &mut self.queue.queued_prompts {
+            if !item.focus_subscribed {
+                item.focus_subscribed = true;
+                let id = item.id;
+                let focus = item.input.focus_handle(cx);
+                item.subscriptions
+                    .push(cx.on_focus(&focus, window, move |this, _, cx| {
+                        if let Some(q) = this.queue.queued_prompts.iter().find(|q| q.id == id)
+                            && q.has_quotes(cx)
+                        {
+                            this.remeasure_composer_row();
+                            cx.notify();
+                        }
+                    }));
+                item.subscriptions
+                    .push(cx.on_focus_out(&focus, window, move |this, _, _, cx| {
+                        if let Some(q) = this.queue.queued_prompts.iter().find(|q| q.id == id)
+                            && q.has_quotes(cx)
+                        {
+                            this.remeasure_composer_row();
+                            cx.notify();
+                        }
+                    }));
+            }
+        }
         if self.search.open {
             if self.search.last_is_streaming != self.model.is_streaming
                 && !self.model.items.is_empty()
@@ -1423,9 +1457,15 @@ impl Render for ChatView {
         let entity = cx.entity().clone();
         let sticky_for_list = sticky.clone();
         let chat_list =
-            chat_list_with_metrics(self.list_state.clone(), move |metrics, _window, cx| {
+            chat_list_with_metrics(self.list_state.clone(), move |metrics, window, cx| {
                 entity.update(cx, |this, cx| {
-                    this.render_list_row_with_metrics(metrics, &sticky_for_list, resolved_sel, cx)
+                    this.render_list_row_with_metrics(
+                        metrics,
+                        &sticky_for_list,
+                        resolved_sel,
+                        window,
+                        cx,
+                    )
                 })
             });
 

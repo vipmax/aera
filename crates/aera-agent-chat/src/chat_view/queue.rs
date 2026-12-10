@@ -1,8 +1,208 @@
-use gpui::pulsating_between;
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui::{HighlightStyle, StyledText, pulsating_between};
 
 use crate::aura::{AURA_BREATHE_DURATION_MS, synced_pulse_element};
+use crate::inline_image::{
+    build_inline_image_container, compute_inline_zoom_bounds, sanitized_inline_zoom,
+};
+use crate::markdown::{
+    ParsedBlockKind, parse_markdown_inline_with_links_streaming_themed, split_user_markdown_blocks,
+};
+use crate::quote::extract_focused_quote;
 
 use super::*;
+
+#[derive(Clone, Debug)]
+pub(crate) enum QueuedPreviewBlock {
+    Quote {
+        plain: SharedString,
+        highlights: Rc<[(Range<usize>, HighlightStyle)]>,
+    },
+    Paragraph {
+        plain: SharedString,
+        highlights: Rc<[(Range<usize>, HighlightStyle)]>,
+    },
+    Image {
+        image: Arc<Image>,
+        width: u16,
+        height: u16,
+        zoom: f32,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct QueuedPreviewCache {
+    pub content_revision: u64,
+    pub zoom_revision: u64,
+    pub text_color: Hsla,
+    pub muted_color: Hsla,
+    pub fg_color: Hsla,
+    pub info_color: Hsla,
+    pub success_color: Hsla,
+    pub accent_color: Hsla,
+    pub has_quotes: bool,
+    pub blocks: Vec<QueuedPreviewBlock>,
+}
+
+impl QueuedPreviewCache {
+    #[inline]
+    fn matches(&self, input: &PromptInput, theme: &ChatTheme) -> bool {
+        self.content_revision == input.content_revision()
+            && self.zoom_revision == input.zoom_revision()
+            && self.text_color == theme.text
+            && self.muted_color == theme.muted
+            && self.fg_color == theme.fg
+            && self.info_color == theme.info
+            && self.success_color == theme.success
+            && self.accent_color == theme.accent
+    }
+}
+
+fn build_queued_preview_cache(input: &PromptInput, theme: &ChatTheme) -> QueuedPreviewCache {
+    let content_revision = input.content_revision();
+    let zoom_revision = input.zoom_revision();
+    let text_color = theme.text;
+    let muted_color = theme.muted;
+    let fg_color = theme.fg;
+    let info_color = theme.info;
+    let success_color = theme.success;
+    let accent_color = theme.accent;
+
+    if !input.has_quote_syntax() {
+        return QueuedPreviewCache {
+            content_revision,
+            zoom_revision,
+            text_color,
+            muted_color,
+            fg_color,
+            info_color,
+            success_color,
+            accent_color,
+            has_quotes: false,
+            blocks: Vec::new(),
+        };
+    }
+
+    let parts = input.parts();
+    let mut blocks = Vec::new();
+    let mut has_quotes = false;
+    let focus_highlight_bg = accent_color.opacity(0.22);
+
+    for part in parts {
+        match part {
+            PromptPart::Text(text) => {
+                for parsed in split_user_markdown_blocks(&text) {
+                    if parsed.kind == ParsedBlockKind::Quote {
+                        has_quotes = true;
+                        if let Some(focused) = extract_focused_quote(&parsed.raw_text) {
+                            let plain_str = focused.context_text;
+                            let mut hl = Vec::new();
+                            if let Some(ref r) = focused.highlight_range {
+                                if r.start > 0 {
+                                    hl.push((
+                                        0..r.start,
+                                        HighlightStyle {
+                                            color: Some(muted_color),
+                                            ..Default::default()
+                                        },
+                                    ));
+                                }
+                                hl.push((
+                                    r.clone(),
+                                    HighlightStyle {
+                                        color: Some(fg_color),
+                                        font_weight: Some(FontWeight::MEDIUM),
+                                        background_color: Some(focus_highlight_bg),
+                                        ..Default::default()
+                                    },
+                                ));
+                                if r.end < plain_str.len() {
+                                    hl.push((
+                                        r.end..plain_str.len(),
+                                        HighlightStyle {
+                                            color: Some(muted_color),
+                                            ..Default::default()
+                                        },
+                                    ));
+                                }
+                            } else if !plain_str.is_empty() {
+                                hl.push((
+                                    0..plain_str.len(),
+                                    HighlightStyle {
+                                        color: Some(text_color),
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                            blocks.push(QueuedPreviewBlock::Quote {
+                                plain: plain_str.into(),
+                                highlights: Rc::from(hl),
+                            });
+                        } else {
+                            let (plain_str, hl, _links) =
+                                parse_markdown_inline_with_links_streaming_themed(
+                                    &parsed.markdown,
+                                    muted_color,
+                                    text_color,
+                                    info_color,
+                                    success_color,
+                                    None,
+                                    false,
+                                );
+                            blocks.push(QueuedPreviewBlock::Quote {
+                                plain: plain_str.into(),
+                                highlights: Rc::from(hl),
+                            });
+                        }
+                    } else {
+                        let (plain_str, hl, _links) =
+                            parse_markdown_inline_with_links_streaming_themed(
+                                &parsed.markdown,
+                                text_color,
+                                fg_color,
+                                info_color,
+                                success_color,
+                                None,
+                                false,
+                            );
+                        blocks.push(QueuedPreviewBlock::Paragraph {
+                            plain: plain_str.into(),
+                            highlights: Rc::from(hl),
+                        });
+                    }
+                }
+            }
+            PromptPart::Image(img) => {
+                blocks.push(QueuedPreviewBlock::Image {
+                    image: img.gpui_image,
+                    width: img.width,
+                    height: img.height,
+                    zoom: img.zoom,
+                });
+            }
+        }
+    }
+
+    if !has_quotes {
+        blocks.clear();
+    }
+
+    QueuedPreviewCache {
+        content_revision,
+        zoom_revision,
+        text_color,
+        muted_color,
+        fg_color,
+        info_color,
+        success_color,
+        accent_color,
+        has_quotes,
+        blocks,
+    }
+}
 
 impl ChatView {
     pub fn respond_permission(&mut self, option_id: Option<String>, cx: &mut Context<Self>) {
@@ -125,11 +325,17 @@ impl ChatView {
             }
         });
 
+        let preview_cache = RefCell::new(Some(build_queued_preview_cache(
+            input.read(cx),
+            &self.theme,
+        )));
         let at_bottom = self.is_at_bottom();
         self.queue.queued_prompts.push(QueuedPrompt {
             id,
             input,
-            _subscriptions: vec![sub_submit, sub_img, sub_obs],
+            preview_cache,
+            focus_subscribed: false,
+            subscriptions: vec![sub_submit, sub_img, sub_obs],
         });
         if at_bottom {
             self.scroll.follow_tail_on_overflow = true;
@@ -731,7 +937,11 @@ impl ChatView {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
     }
 
-    pub(crate) fn render_queued_prompts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_queued_prompts(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = &self.theme;
         let av = self.avatars.size;
         let text_pl = av + 14.0;
@@ -822,33 +1032,205 @@ impl ChatView {
                                         .when_some(text_max_width, |d, w| d.max_w(px(w + 12.0)))
                                         .flex()
                                         .flex_col()
-                                        .child(
-                                            div()
-                                                .id(("queued-input-wrap", item_id))
-                                                .w_full()
-                                                .min_w_0()
-                                                .capture_action(cx.listener(
-                                                    |this, _: &ClearSelection, window, cx| {
-                                                        let focus =
-                                                            this.input_state.focus_handle(cx);
-                                                        window.focus(&focus, cx);
-                                                        cx.stop_propagation();
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .capture_key_down(cx.listener(
-                                                    |this, ev: &gpui::KeyDownEvent, window, cx| {
-                                                        if ev.keystroke.key == "escape" {
+                                        .child({
+                                            let is_focused =
+                                                input_entity.focus_handle(cx).is_focused(window);
+                                            let show_preview = if is_focused {
+                                                false
+                                            } else {
+                                                let mut cache_ref = item.preview_cache.borrow_mut();
+                                                let input_read = input_entity.read(cx);
+                                                let needs_rebuild = cache_ref
+                                                    .as_ref()
+                                                    .is_none_or(|c| !c.matches(input_read, t));
+                                                if needs_rebuild {
+                                                    *cache_ref = Some(build_queued_preview_cache(
+                                                        input_read, t,
+                                                    ));
+                                                }
+                                                cache_ref.as_ref().is_some_and(|c| c.has_quotes)
+                                            };
+
+                                            if show_preview {
+                                                let cache_ref = item.preview_cache.borrow();
+                                                let blocks = cache_ref
+                                                    .as_ref()
+                                                    .map_or(&[][..], |c| c.blocks.as_slice());
+                                                let starts_with_quote = matches!(
+                                                    blocks.first(),
+                                                    Some(QueuedPreviewBlock::Quote { .. })
+                                                );
+                                                let preview_children: Vec<AnyElement> = blocks
+                                                    .iter()
+                                                    .map(|block| match block {
+                                                        QueuedPreviewBlock::Quote {
+                                                            plain,
+                                                            highlights,
+                                                        } => div()
+                                                            .w_full()
+                                                            .pl(px(6.))
+                                                            .pr(px(10.))
+                                                            .py(px(6.))
+                                                            .rounded(px(7.))
+                                                            .bg(t.surface)
+                                                            .flex()
+                                                            .flex_row()
+                                                            .gap(px(8.))
+                                                            .child(
+                                                                div()
+                                                                    .w(px(3.))
+                                                                    .self_stretch()
+                                                                    .my(px(2.))
+                                                                    .flex_shrink_0()
+                                                                    .rounded(px(1.5))
+                                                                    .bg(t.accent),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .text_size(px(13.))
+                                                                    .line_height(px(19.5))
+                                                                    .text_color(t.muted)
+                                                                    .child(
+                                                                        StyledText::new(
+                                                                            plain.clone(),
+                                                                        )
+                                                                        .with_highlights(
+                                                                            highlights
+                                                                                .iter()
+                                                                                .cloned(),
+                                                                        ),
+                                                                    ),
+                                                            )
+                                                            .into_any_element(),
+                                                        QueuedPreviewBlock::Paragraph {
+                                                            plain,
+                                                            highlights,
+                                                        } => div()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .text_size(px(13.5))
+                                                            .line_height(px(20.))
+                                                            .text_color(t.text)
+                                                            .child(
+                                                                StyledText::new(plain.clone())
+                                                                    .with_highlights(
+                                                                        highlights.iter().cloned(),
+                                                                    ),
+                                                            )
+                                                            .into_any_element(),
+                                                        QueuedPreviewBlock::Image {
+                                                            image,
+                                                            width,
+                                                            height,
+                                                            zoom,
+                                                        } => {
+                                                            let nat_w = u32::from(*width);
+                                                            let nat_h = u32::from(*height);
+                                                            let (base_w, base_h) =
+                                                                fit_inline_image_size(nat_w, nat_h);
+                                                            let (min_z, max_z) =
+                                                                compute_inline_zoom_bounds(
+                                                                    base_w,
+                                                                    base_h,
+                                                                    nat_w,
+                                                                    nat_h,
+                                                                    text_max_width,
+                                                                );
+                                                            let clamped_zoom =
+                                                                sanitized_inline_zoom(*zoom)
+                                                                    .clamp(min_z, max_z);
+                                                            let aspect = (base_w / base_h.max(1.0))
+                                                                .max(0.01);
+                                                            let mut disp_w = (base_w
+                                                                * clamped_zoom)
+                                                                .round()
+                                                                .max(1.0);
+                                                            let mut disp_h = (base_h
+                                                                * clamped_zoom)
+                                                                .round()
+                                                                .max(1.0);
+                                                            if let Some(aw) =
+                                                                text_max_width.filter(|w| {
+                                                                    w.is_finite() && *w > 1.0
+                                                                })
+                                                                && disp_w > aw
+                                                            {
+                                                                disp_w = aw.floor().max(1.0);
+                                                                disp_h = (disp_w / aspect)
+                                                                    .round()
+                                                                    .max(1.0);
+                                                            }
+                                                            build_inline_image_container(
+                                                                image.clone(),
+                                                                disp_w,
+                                                                disp_h,
+                                                            )
+                                                            .into_any_element()
+                                                        }
+                                                    })
+                                                    .collect();
+                                                let input_for_preview = input_entity.clone();
+                                                div()
+                                                    .id(("queued-preview-wrap", item_id))
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .px(px(6.))
+                                                    .pt(px(if starts_with_quote { 0. } else { 6. }))
+                                                    .pb(px(4.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(6.))
+                                                    .cursor(CursorStyle::IBeam)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            let focus =
+                                                                input_for_preview.focus_handle(cx);
+                                                            window.focus(&focus, cx);
+                                                            this.remeasure_composer_row();
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .children(preview_children)
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .id(("queued-input-wrap", item_id))
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .capture_action(cx.listener(
+                                                        |this, _: &ClearSelection, window, cx| {
                                                             let focus =
                                                                 this.input_state.focus_handle(cx);
                                                             window.focus(&focus, cx);
+                                                            this.remeasure_composer_row();
                                                             cx.stop_propagation();
                                                             cx.notify();
-                                                        }
-                                                    },
-                                                ))
-                                                .child(input_entity.clone()),
-                                        )
+                                                        },
+                                                    ))
+                                                    .capture_key_down(cx.listener(
+                                                        |this,
+                                                         ev: &gpui::KeyDownEvent,
+                                                         window,
+                                                         cx| {
+                                                            if ev.keystroke.key == "escape" {
+                                                                let focus = this
+                                                                    .input_state
+                                                                    .focus_handle(cx);
+                                                                window.focus(&focus, cx);
+                                                                this.remeasure_composer_row();
+                                                                cx.stop_propagation();
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(input_entity.clone())
+                                                    .into_any_element()
+                                            }
+                                        })
                                         .child(
                                             div()
                                                 .w_full()

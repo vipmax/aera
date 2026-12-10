@@ -539,6 +539,14 @@ impl PromptInput {
             .any(|ch| ch != INLINE_IMAGE_MARKER && !ch.is_whitespace())
     }
 
+    #[inline]
+    pub(crate) fn has_quote_syntax(&self) -> bool {
+        self.core
+            .content
+            .lines()
+            .any(|line| line.trim_start().starts_with('>'))
+    }
+
     pub fn parts(&self) -> Vec<PromptPart> {
         let content = self.core.content.as_ref();
         if self.images.is_empty() && !content.contains(INLINE_IMAGE_MARKER) {

@@ -200,7 +200,17 @@ fn test_queued_prompt_multiline_mouse_selection_hits_exact_lines(cx: &mut TestAp
         window.draw(cx).clear(cx);
         let v = view.read(cx);
         assert_eq!(v.queue.queued_prompts.len(), 1);
-        v.queue.queued_prompts[0].input.clone()
+        assert!(v.queue.queued_prompts[0].has_quotes(cx));
+        let q_inp = v.queue.queued_prompts[0].input.clone();
+        assert!(
+            q_inp.read(cx).segment_layouts.is_empty(),
+            "unfocused queued prompt with quotes must render quote preview, not raw PromptInput"
+        );
+        let focus = q_inp.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        q_inp
     });
 
     // Click line 0, 3, 4 (blank), 5, 6, 8 in the queued PromptInput.

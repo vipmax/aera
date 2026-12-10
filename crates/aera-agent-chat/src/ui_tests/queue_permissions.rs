@@ -776,3 +776,149 @@ fn test_agent_session_store_forwards_attention_events(cx: &mut TestAppContext) {
         vec![(AgentAttentionReason::TurnFinished, true)]
     );
 }
+
+#[gpui::test]
+fn test_queued_prompt_renders_quote_cards_when_unfocused_and_edits_on_focus(
+    cx: &mut TestAppContext,
+) {
+    use crate::acp_client::{AcpCommand, AcpEvent};
+    use crate::chat_view::queue::QueuedPreviewBlock;
+    use crate::model::{AuthorRole, BlockKind};
+    use agent_client_protocol::v1::schema::ContentBlock;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    // Start active streaming turn.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state
+                .update(cx, |input, cx| input.set_value("turn one", cx));
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(matches!(cmd_rx.try_recv(), Ok(AcpCommand::SendPrompt(_))));
+
+    // Enqueue a prompt containing a quoted list item and a focused inline quote marker.
+    let quoted_body = concat!(
+        "> - Когда в хвосте инерции скорость падает меньше 1 px на кадр, при округлении до целых пикселей появляются заметные «ступеньки» (1px, 0, 1px, 0, 0, 1px).\n",
+        "> (Focused on: \"появляются заметные «ступеньки»\")\n",
+        "\n",
+        "а вот эта штука у нас есть???"
+    );
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state
+                .update(cx, |input, cx| input.set_value(quoted_body, cx));
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert_eq!(v.queue.queued_prompts.len(), 1);
+        let q = &v.queue.queued_prompts[0];
+        assert!(q.has_quotes(cx));
+        assert!(
+            !q.input.focus_handle(cx).is_focused(window),
+            "queued prompt starts unfocused"
+        );
+        assert!(
+            q.input.read(cx).segment_layouts.is_empty(),
+            "unfocused queued quote must render formatted preview rather than raw PromptInput"
+        );
+        let cache = q.preview_cache.borrow();
+        let cache = cache.as_ref().expect("preview cache populated");
+        assert_eq!(cache.blocks.len(), 2);
+        match &cache.blocks[0] {
+            QueuedPreviewBlock::Quote { plain, highlights } => {
+                assert!(!plain.contains('>'));
+                assert!(!plain.contains("(Focused on:"));
+                assert!(plain.starts_with("- Когда в хвосте инерции"));
+                assert!(
+                    highlights.len() >= 2,
+                    "focused phrase should produce distinct highlight runs"
+                );
+            }
+            other => panic!("expected Quote preview block, got {other:?}"),
+        }
+        match &cache.blocks[1] {
+            QueuedPreviewBlock::Paragraph { plain, .. } => {
+                assert_eq!(plain.as_ref(), "а вот эта штука у нас есть???");
+            }
+            other => panic!("expected Paragraph preview block, got {other:?}"),
+        }
+    });
+
+    // Focusing the queued item switches to PromptInput for in-place editing; Escape returns to preview.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let focus = v.queue.queued_prompts[0].input.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let q = &v.queue.queued_prompts[0];
+        assert!(q.input.focus_handle(cx).is_focused(window));
+        assert!(
+            !q.input.read(cx).segment_layouts.is_empty(),
+            "focused queued quote must render editable PromptInput"
+        );
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.input_state.focus_handle(cx).is_focused(window));
+        assert!(
+            !v.queue.queued_prompts[0]
+                .input
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+
+    // Finishing the active turn dispatches raw markdown intact into model items.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queue.queued_prompts.is_empty());
+        let user_blocks: Vec<_> = v
+            .model
+            .items
+            .iter()
+            .filter(|b| b.author == AuthorRole::User)
+            .collect();
+        let last_two = &user_blocks[user_blocks.len() - 2..];
+        assert_eq!(last_two[0].kind(), BlockKind::Quote);
+        assert_eq!(last_two[1].kind(), BlockKind::Text);
+        assert_eq!(last_two[1].raw_text(), "а вот эта штука у нас есть???");
+    });
+
+    match cmd_rx.try_recv() {
+        Ok(AcpCommand::SendPrompt(blocks)) => match &blocks[0] {
+            ContentBlock::Text(t) => assert_eq!(t.text, quoted_body),
+            other => panic!("expected text content block, got {other:?}"),
+        },
+        other => panic!("expected dispatched SendPrompt, got {other:?}"),
+    }
+}

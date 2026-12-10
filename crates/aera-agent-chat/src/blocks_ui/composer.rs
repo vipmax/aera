@@ -140,7 +140,11 @@ impl ChatView {
         .into_any_element()
     }
 
-    pub fn render_composer_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_composer_row(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let row_idx = self.model.items.len();
         let av = self.avatars.size;
         let text_pl = av + 14.0;
@@ -233,7 +237,7 @@ impl ChatView {
                     div()
                         .w_full()
                         .pb(px(12.))
-                        .child(self.render_queued_prompts(cx)),
+                        .child(self.render_queued_prompts(window, cx)),
                 )
             })
             .child(

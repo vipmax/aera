@@ -753,10 +753,11 @@ impl ChatView {
         metrics: ChatListItemMetrics,
         sticky: &StickyAvatarState,
         resolved_sel: Option<ResolvedSelection>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if metrics.index == self.model.items.len() {
-            return self.render_composer_row(cx);
+            return self.render_composer_row(window, cx);
         }
         let Some(item) = self.model.items.get(metrics.index) else {
             return div().into_any_element();
