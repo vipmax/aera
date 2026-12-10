@@ -7,8 +7,8 @@ use crate::completion::native_matches_to_result;
 
 use super::{
     BlockTerminalSession, BlockViewState, Context, FocusHandle, InteractiveState, PathBuf,
-    PtyEvent, PtySession, TerminalDisplayMode, TerminalInlineQuoteSlot, TerminalOptions,
-    TerminalPanel, TerminalScreen, TextInput, folder_display_name, next_tab_id,
+    PtyEvent, PtySession, TerminalCommandSpec, TerminalDisplayMode, TerminalInlineQuoteSlot,
+    TerminalOptions, TerminalPanel, TerminalScreen, TextInput, folder_display_name, next_tab_id,
 };
 
 const NATIVE_COMPLETION_TIMEOUT: Duration = Duration::from_millis(450);
@@ -36,6 +36,8 @@ pub struct TerminalTab {
     pub interactive_exit_code: Option<i32>,
     pub inline_quote_slots: Vec<TerminalInlineQuoteSlot>,
     pub shell_override: Option<String>,
+    pub command_override: Option<TerminalCommandSpec>,
+    pub display_cwd: Option<String>,
     sync_flush_generation: u64,
 }
 
@@ -76,7 +78,13 @@ impl TerminalTab {
         cx: &mut Context<TerminalPanel>,
     ) -> Self {
         let id = next_tab_id();
-        let block_session = if spawn_pty {
+        let has_override = options.command_override.is_some();
+        let display_mode = if has_override {
+            TerminalDisplayMode::Interactive
+        } else {
+            options.default_display_mode
+        };
+        let block_session = if spawn_pty && !has_override {
             let session = BlockTerminalSession::new_with_shell(working_dir, options.shell.clone());
             let rx = session.event_rx.clone();
             Self::spawn_block_listener(id, rx, cx);
@@ -109,7 +117,7 @@ impl TerminalTab {
         let mut tab = Self {
             id,
             custom_title: None,
-            display_mode: options.default_display_mode,
+            display_mode,
             block_session,
             block_view_state: BlockViewState::default(),
             input_focus: cx.focus_handle(),
@@ -126,6 +134,8 @@ impl TerminalTab {
             interactive_exit_code: None,
             inline_quote_slots: Vec::new(),
             shell_override: options.shell.clone(),
+            command_override: options.command_override.clone(),
+            display_cwd: options.display_cwd.clone(),
             sync_flush_generation: 0,
         };
         if spawn_pty && tab.display_mode == TerminalDisplayMode::Interactive {
@@ -264,12 +274,14 @@ impl TerminalTab {
         let (tx, rx) = async_channel::unbounded();
         let cols = u16::try_from(self.interactive_screen.cols).unwrap_or(100);
         let rows = u16::try_from(self.interactive_screen.rows).unwrap_or(30);
-        if let Ok(pty) = PtySession::spawn_with_shell(
+        if let Ok(pty) = PtySession::spawn_with_command_spec(
             &self.block_session.current_directory,
             cols,
             rows,
             tx,
+            &[],
             self.shell_override.as_deref(),
+            self.command_override.as_ref(),
         ) {
             let tab_id = self.id;
             self.interactive_pty = Some(pty);
@@ -387,6 +399,12 @@ impl TerminalTab {
             let trimmed = custom.trim();
             if !trimmed.is_empty() {
                 return trimmed.to_owned();
+            }
+        }
+        if let Some(ref remote) = self.display_cwd {
+            let trimmed = remote.trim();
+            if !trimmed.is_empty() {
+                return folder_display_name(std::path::Path::new(trimmed));
             }
         }
         folder_display_name(&self.block_session.current_directory)

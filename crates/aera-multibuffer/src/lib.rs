@@ -28,11 +28,12 @@ pub use multibuffer::{
     ChunkedLineIter, ChunkedLines, DiffHunk, DiffHunkLines, DiffLine, DiffLineKind, DiffLineMeta,
     DiffLineView, EditTransaction, Excerpt, ExcerptId, ExcerptIter, ExcerptList, ExcerptLocation,
     FileDiffStatus, FileDiskState, FlatLineIter, FlatLines, LineChunk, MultiBuffer,
-    MultiBufferPoint, MultiBufferRow, MultiBufferUndoManager, TextEdit,
+    MultiBufferPoint, MultiBufferRow, MultiBufferUndoManager, PreparedDirtySave, TextEdit,
     split_lines_preserving_trailing_newline,
 };
 pub use project_search::{
-    ProjectSearchOutput, ProjectSearchQuery, search_project, update_project_search_files,
+    ProjectSearchOutput, ProjectSearchQuery, StreamedSearchHit, append_streamed_search_batch,
+    search_project, update_project_search_files, update_streamed_search_files,
 };
 pub use syntax::{HighlightSpan, LexerState, SyntaxHighlighter, TokenType};
 pub use text_diff::{

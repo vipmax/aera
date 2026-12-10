@@ -86,6 +86,13 @@ impl SessionListKind {
         }
     }
 
+    const fn remote_row_prefix(self) -> &'static str {
+        match self {
+            Self::Empty => "running-remote-session",
+            Self::Popover => "popover-remote-session",
+        }
+    }
+
     const fn scroll_id(self) -> &'static str {
         match self {
             Self::Empty => "running-agent-session-scroll",
@@ -101,9 +108,18 @@ impl SessionListKind {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum SessionContextTarget {
+    Attached {
+        session_id: usize,
+        short_id: SharedString,
+        remote_kill: Option<(String, String)>,
+    },
+    RemoteDetached(RemoteActiveSessionInfo),
+}
+
 pub(super) struct SessionContextMenu {
-    session_id: usize,
-    short_id: SharedString,
+    target: SessionContextTarget,
     position: Point<Pixels>,
 }
 
@@ -118,6 +134,7 @@ pub(super) enum EmptyTab {
 pub(super) enum ArmedSessionAction {
     CloseRunning(usize),
     DeleteSaved(String),
+    KillRemote { host_id: String, session_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,10 +221,18 @@ impl AgentPanel {
             {
                 this.last_selected = store_ref.sessions().last().map(|s| s.id);
             }
-            if let Some(menu) = &this.context_menu
-                && store_ref.get(menu.session_id).is_none()
-            {
-                this.context_menu = None;
+            if let Some(menu) = &this.context_menu {
+                let stale = match &menu.target {
+                    SessionContextTarget::Attached { session_id, .. } => {
+                        store_ref.get(*session_id).is_none()
+                    }
+                    SessionContextTarget::RemoteDetached(info) => {
+                        store_ref.remote_active_session(&info.session_id).is_none()
+                    }
+                };
+                if stale {
+                    this.context_menu = None;
+                }
             }
             match &this.armed_session_action {
                 Some(ArmedSessionAction::CloseRunning(id)) if store_ref.get(*id).is_none() => {
@@ -215,6 +240,11 @@ impl AgentPanel {
                 }
                 Some(ArmedSessionAction::DeleteSaved(pid))
                     if !store_ref.saved_sessions().iter().any(|s| &s.id == pid) =>
+                {
+                    this.armed_session_action = None;
+                }
+                Some(ArmedSessionAction::KillRemote { session_id, .. })
+                    if store_ref.remote_active_session(session_id).is_none() =>
                 {
                     this.armed_session_action = None;
                 }
@@ -658,13 +688,52 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let agent = self
-            .store
-            .read(cx)
-            .get(id)
-            .and_then(|session| session.agent.clone());
+        let info = self.store.read(cx).get(id).map(|session| {
+            (
+                session.agent.clone(),
+                session.remote_host_id.clone(),
+                session.remote_host_label.clone(),
+                session.cwd.clone(),
+            )
+        });
+        let Some((agent, remote_host_id, remote_host_label, sess_cwd)) = info else {
+            return;
+        };
         match agent {
-            Some(installed) => self.launch_acp_agent(&installed, window, cx),
+            Some(installed) => {
+                if let Some(host_id) = remote_host_id {
+                    self.sessions_popover = None;
+                    self.work_in_menu = None;
+                    let storage_key = sess_cwd.to_string_lossy().to_string();
+                    let prefix = format!("remote://{host_id}");
+                    let remote_cwd = storage_key
+                        .strip_prefix(&prefix)
+                        .unwrap_or(&storage_key)
+                        .to_string();
+                    let host_label =
+                        remote_host_label.map_or_else(|| host_id.clone(), |s| s.to_string());
+                    let new_id = self.store.update(cx, |store, cx| {
+                        store.launch_remote_acp_agent(
+                            &installed,
+                            host_id,
+                            host_label,
+                            remote_cwd,
+                            storage_key,
+                            window,
+                            cx,
+                        )
+                    });
+                    if let Some(session) = self.store.read(cx).get(new_id) {
+                        let focus = session.chat.read(cx).input_focus_handle(cx);
+                        window.focus(&focus, cx);
+                    }
+                    self.active_session = Some(new_id);
+                    self.last_selected = Some(new_id);
+                    cx.notify();
+                } else {
+                    self.launch_acp_agent(&installed, window, cx);
+                }
+            }
             None => self.launch_mock_agent(window, cx),
         }
     }
@@ -690,6 +759,8 @@ impl AgentPanel {
                 chat.update(cx, super::chat_view::ChatView::close_config_menu);
             }
             self.sessions_popover = Some(anchor);
+            self.store
+                .update(cx, AgentSessionStore::request_remote_sessions_refresh);
         }
         cx.notify();
     }
@@ -844,7 +915,31 @@ impl AgentPanel {
         }
     }
 
-    /// Closes a running session in the shared store.
+    /// Attaches to a live remote session running on a connected host and opens it here.
+    pub fn open_remote_active_session(
+        &mut self,
+        info: &RemoteActiveSessionInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions_popover = None;
+        self.context_menu = None;
+        self.armed_session_action = None;
+        let Some(id) = self.store.update(cx, |store, cx| {
+            store.open_remote_active_session(info, window, cx)
+        }) else {
+            return;
+        };
+        if let Some(session) = self.store.read(cx).get(id) {
+            let focus = session.chat.read(cx).input_focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        self.active_session = Some(id);
+        self.last_selected = Some(id);
+        cx.notify();
+    }
+
+    /// Closes a running session in the shared store (detaching from remote sessions).
     pub fn close_session(&mut self, id: usize, cx: &mut Context<Self>) {
         self.context_menu = None;
         if self.armed_session_action == Some(ArmedSessionAction::CloseRunning(id)) {
@@ -852,6 +947,47 @@ impl AgentPanel {
         }
         self.store
             .update(cx, |store, cx| store.close_session(id, cx));
+    }
+
+    /// Stops (kills) an active remote session on its remote daemon.
+    pub fn kill_remote_session(&mut self, host_id: &str, session_id: &str, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if matches!(
+            &self.armed_session_action,
+            Some(ArmedSessionAction::KillRemote {
+                session_id: armed_sid,
+                ..
+            }) if armed_sid == session_id
+        ) {
+            self.armed_session_action = None;
+        }
+        self.store.update(cx, |store, cx| {
+            store.kill_remote_session(host_id, session_id, cx);
+        });
+    }
+
+    pub(super) fn handle_kill_remote_session_click(
+        &mut self,
+        host_id: &str,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            &self.armed_session_action,
+            Some(ArmedSessionAction::KillRemote {
+                host_id: h,
+                session_id: s,
+            }) if h == host_id && s == session_id
+        ) {
+            self.armed_session_action = None;
+            self.kill_remote_session(host_id, session_id, cx);
+        } else {
+            self.armed_session_action = Some(ArmedSessionAction::KillRemote {
+                host_id: host_id.to_string(),
+                session_id: session_id.to_string(),
+            });
+            cx.notify();
+        }
     }
 
     pub(super) fn clear_armed_session_action(&mut self, cx: &mut Context<Self>) {
@@ -898,12 +1034,29 @@ impl AgentPanel {
         &mut self,
         session_id: usize,
         short_id: SharedString,
+        remote_kill: Option<(String, String)>,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
         self.context_menu = Some(SessionContextMenu {
-            session_id,
-            short_id,
+            target: SessionContextTarget::Attached {
+                session_id,
+                short_id,
+                remote_kill,
+            },
+            position,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_remote_context_menu(
+        &mut self,
+        info: RemoteActiveSessionInfo,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(SessionContextMenu {
+            target: SessionContextTarget::RemoteDetached(info),
             position,
         });
         cx.notify();
@@ -917,7 +1070,7 @@ impl AgentPanel {
 
     pub(super) fn render_avatar_with_status(
         avatar: Option<Arc<Image>>,
-        session_id: usize,
+        session_id: impl std::fmt::Display,
         aura_prefix: &str,
         avatar_size: f32,
         dot_border: Hsla,
@@ -992,12 +1145,33 @@ impl AgentPanel {
                 let (msgs, tools) = session.msg_and_tool_counts(cx);
                 let streaming = session.is_streaming(cx);
                 let connecting_tick = session.connecting_tick(cx);
+                let reconnecting_attempt = session.reconnecting_attempt(cx);
+                let needs_attention = session.needs_attention(cx);
                 let is_connecting = connecting_tick.is_some();
                 let short_id = session.display_short_id(cx);
                 let short_id_for_menu = short_id.clone();
+                let remote_kill = session.remote_host_id.as_ref().and_then(|hid| {
+                    let sid = session
+                        .persistent_id
+                        .as_deref()
+                        .or_else(|| {
+                            let s = session.chat.read(cx).model.session_id.0.as_ref();
+                            (!s.is_empty()).then_some(s)
+                        })?
+                        .to_string();
+                    Some((hid.clone(), sid))
+                });
                 let avatar = session.chat.read(cx).avatars.agent_avatar.clone();
                 let agent_name = session.agent_name.clone();
                 let profile = session.profile.clone();
+                let remote_badge = session.remote_host_id.as_deref().map(|hid| {
+                    session
+                        .remote_host_label
+                        .as_ref()
+                        .map(std::string::ToString::to_string)
+                        .or_else(|| store.remote_host_label(hid).map(str::to_string))
+                        .unwrap_or_else(|| hid.to_string())
+                });
                 let location_label = store.session_location_label(session);
 
                 div()
@@ -1019,7 +1193,13 @@ impl AgentPanel {
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            this.open_context_menu(id, short_id_for_menu.clone(), ev.position, cx);
+                            this.open_context_menu(
+                                id,
+                                short_id_for_menu.clone(),
+                                remote_kill.clone(),
+                                ev.position,
+                                cx,
+                            );
                         }),
                     )
                     .child(Self::render_avatar_with_status(
@@ -1060,6 +1240,20 @@ impl AgentPanel {
                                             .text_color(theme.accent)
                                             .child(profile),
                                     )
+                                    .when_some(remote_badge, |d, host| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(theme.control)
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.fg)
+                                                .child(host),
+                                        )
+                                    })
                                     .when_some(location_label, |d, loc| {
                                         if let Some(branch) = loc.strip_prefix("⎇ ") {
                                             d.child(
@@ -1110,9 +1304,187 @@ impl AgentPanel {
                                         };
                                         d.child(div().text_color(theme.accent).child(label))
                                     })
-                                    .when(connecting_tick.is_none() && streaming, |d| {
+                                    .when_some(reconnecting_attempt, |d, attempt| {
+                                        d.child(
+                                            div()
+                                                .text_color(theme.danger)
+                                                .child(format!("Reconnecting ({attempt})…")),
+                                        )
+                                    })
+                                    .when(reconnecting_attempt.is_none() && needs_attention, |d| {
+                                        d.child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.accent)
+                                                .child("Needs approval"),
+                                        )
+                                    })
+                                    .when(
+                                        reconnecting_attempt.is_none()
+                                            && !needs_attention
+                                            && connecting_tick.is_none()
+                                            && streaming,
+                                        |d| {
+                                            d.child(
+                                                div().text_color(theme.accent).child("Working…"),
+                                            )
+                                        },
+                                    ),
+                            ),
+                    )
+            })
+            .collect();
+
+        let remote_prefix = kind.remote_row_prefix();
+        let remote_rows: Vec<_> = store
+            .detached_remote_active_sessions(cx)
+            .into_iter()
+            .enumerate()
+            .map(|(ix, info)| {
+                let info_owned = info.clone();
+                let info_for_click = info_owned.clone();
+                let info_for_menu = info_owned;
+                let debug_id = format!("{remote_prefix}-{ix}");
+                let short_id: String = info.session_id.chars().take(8).collect();
+                let saved_meta = store.saved_session_meta(&info.session_id);
+                let (agent_name, profile_opt) = store.resolve_remote_agent_label(info);
+                let profile = profile_opt.unwrap_or_else(|| "Default".to_string());
+                let title = saved_meta
+                    .and_then(|m| crate::model::clean_saved_session_title(&m.title))
+                    .unwrap_or_else(|| format!("{agent_name} · {short_id}"));
+                let msg_count = saved_meta.map_or(0, |m| m.message_count);
+                let location = std::path::Path::new(&info.remote_cwd)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| info.remote_cwd.clone(), str::to_string);
+                let needs_attention = info.status == RemoteSessionLiveStatus::NeedsAttention
+                    || info.pending_permissions > 0;
+                let is_connecting = info.status == RemoteSessionLiveStatus::Connecting;
+                let is_streaming = info.status == RemoteSessionLiveStatus::Streaming;
+                let is_busy = info.status.is_busy();
+                let host_label = if info.host_label.is_empty() {
+                    info.host_id.clone()
+                } else {
+                    info.host_label.clone()
+                };
+                let row_bg = theme.surface;
+
+                div()
+                    .id((remote_prefix, ix))
+                    .debug_selector(move || debug_id.clone())
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(row_bg)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_remote_active_session(&info_for_click, window, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_remote_context_menu(info_for_menu.clone(), ev.position, cx);
+                        }),
+                    )
+                    .child(Self::render_avatar_with_status(
+                        store.agent_avatar(&info.agent_id),
+                        &info.session_id,
+                        "remote-session-aura",
+                        48.0,
+                        row_bg,
+                        is_busy,
+                        &theme,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(11.))
+                                    .child(div().text_color(theme.muted).child(agent_name))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.accent)
+                                            .child(profile),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(theme.control)
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg)
+                                            .child(host_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(theme.dim)
+                                            .truncate()
+                                            .child(location),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_size(px(10.5))
+                                    .text_color(theme.dim)
+                                    .child(div().font(aera_ui::monospace_font()).child(short_id))
+                                    .when(msg_count > 0, |d| d.child(format!("{msg_count} msgs")))
+                                    .when(needs_attention, |d| {
+                                        d.child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.accent)
+                                                .child("Needs approval"),
+                                        )
+                                    })
+                                    .when(!needs_attention && is_connecting, |d| {
+                                        d.child(div().text_color(theme.accent).child("Connecting…"))
+                                    })
+                                    .when(!needs_attention && !is_connecting && is_streaming, |d| {
                                         d.child(div().text_color(theme.accent).child("Working…"))
-                                    }),
+                                    })
+                                    .when(
+                                        !needs_attention && !is_connecting && !is_streaming,
+                                        |d| {
+                                            d.child(
+                                                div()
+                                                    .text_color(theme.success)
+                                                    .child("Live · Click to attach"),
+                                            )
+                                        },
+                                    ),
                             ),
                     )
             })
@@ -1137,7 +1509,8 @@ impl AgentPanel {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .children(rows),
+                    .children(rows)
+                    .children(remote_rows),
             )
             .child(aera_ui::OverlayScrollbar::scroll(
                 (kind.scroll_id(), 1u32),
@@ -1149,7 +1522,7 @@ impl AgentPanel {
     pub(super) fn render_running_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let theme = store.theme().clone();
-        let count = store.sessions().len();
+        let count = store.sessions().len() + store.detached_remote_active_sessions(cx).len();
         div()
             .w_full()
             .flex()

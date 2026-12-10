@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use aera_multibuffer::{Buffer, Excerpt, FileDiffStatus};
 
-const MAX_SEARCH_MATCHES: usize = 150;
-const MAX_SEARCH_VISITED_DIRS: usize = 5_000;
-const MAX_CLEAN_FILE_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const MAX_SEARCH_MATCHES: usize = 150;
+pub(crate) const MAX_SEARCH_VISITED_DIRS: usize = 5_000;
+pub(crate) const MAX_CLEAN_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 4096;
 
 const ARENA_PAGE_SHIFT: usize = 8;
@@ -408,8 +408,25 @@ impl FileTreeState {
         RepoPathMode::StripFromFullPath
     }
 
-    /// Resets the tree to `dir` purely in memory and returns the root path to load in the background.
+    /// Resets the tree to a local `dir` purely in memory and returns the root path to load in the background.
     pub fn set_root(&mut self, dir: Option<PathBuf>) -> Option<PathBuf> {
+        let valid_dir = dir.filter(|p| p.is_dir());
+        let canonical = valid_dir
+            .as_deref()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        self.set_root_inner(valid_dir, canonical)
+    }
+
+    /// Resets the tree to a remote directory path without probing the local filesystem.
+    pub fn set_remote_root(&mut self, dir: PathBuf) -> Option<PathBuf> {
+        self.set_root_inner(Some(dir), None)
+    }
+
+    fn set_root_inner(
+        &mut self,
+        root_dir: Option<PathBuf>,
+        canonical_root_dir: Option<PathBuf>,
+    ) -> Option<PathBuf> {
         self.root_generation = self.root_generation.wrapping_add(1);
         self.search_generation = self.search_generation.wrapping_add(1);
         Arc::make_mut(&mut self.folder_children_cache).clear();
@@ -419,11 +436,8 @@ impl FileTreeState {
         self.loading_dirs.clear();
         self.selected_file_path = None;
         self.search_query.clear();
-        self.root_dir = dir.filter(|p| p.is_dir());
-        self.canonical_root_dir = self
-            .root_dir
-            .as_deref()
-            .and_then(|p| std::fs::canonicalize(p).ok());
+        self.root_dir = root_dir;
+        self.canonical_root_dir = canonical_root_dir;
 
         let to_load = if let Some(ref root) = self.root_dir {
             let name_cow = root

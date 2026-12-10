@@ -262,10 +262,14 @@ impl ChatView {
             });
             return;
         }
-        if let (Some(backend), Some(dir)) = (
-            self.turn_diff.backend.clone(),
-            self.turn_diff.working_dir.clone().filter(|d| d.exists()),
-        ) {
+        let backend_opt = self.turn_diff.backend.clone();
+        let dir_opt = backend_opt.as_ref().and_then(|b| {
+            self.turn_diff
+                .working_dir
+                .clone()
+                .filter(|d| !b.requires_local_working_dir() || d.exists())
+        });
+        if let (Some(backend), Some(dir)) = (backend_opt, dir_opt) {
             let summary_bg = summary.clone();
             cx.spawn(async move |this, cx| {
                 let patch = cx
@@ -382,7 +386,12 @@ impl ChatView {
         let Some(backend) = self.turn_diff.backend.clone() else {
             return;
         };
-        let Some(dir) = self.turn_diff.working_dir.clone().filter(|d| d.exists()) else {
+        let Some(dir) = self
+            .turn_diff
+            .working_dir
+            .clone()
+            .filter(|d| !backend.requires_local_working_dir() || d.exists())
+        else {
             self.show_toast("Working directory unavailable", cx);
             return;
         };
@@ -438,7 +447,12 @@ impl ChatView {
         let Some(backend) = self.turn_diff.backend.clone() else {
             return;
         };
-        let Some(dir) = self.turn_diff.working_dir.clone().filter(|d| d.exists()) else {
+        let Some(dir) = self
+            .turn_diff
+            .working_dir
+            .clone()
+            .filter(|d| !backend.requires_local_working_dir() || d.exists())
+        else {
             self.show_toast("Working directory unavailable", cx);
             return;
         };

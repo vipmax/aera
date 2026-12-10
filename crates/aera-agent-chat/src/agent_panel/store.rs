@@ -7,7 +7,9 @@ use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, Image, SharedString, Subscription, Window,
 };
 
-use crate::acp_client::{AcpLaunchConfig, AgentSystemPromptConfig};
+use crate::acp_client::{
+    AcpLaunchConfig, AcpTransport, AgentSystemPromptConfig, RemoteAcpConnector,
+};
 use crate::acp_profiles::base_profiles_dir;
 use crate::acp_registry::{
     ACPRegistryAgentEntry, DEFAULT_REGISTRY_URL, InstalledAgent, cached_registry_icon_paths,
@@ -37,10 +39,13 @@ pub struct SavedAgentSession {
     pub items_json: String,
     pub created_at: i64,
     pub updated_at: i64,
+    pub remote_host_id: Option<String>,
+    pub last_seq: u64,
 }
 
 pub type LoadSavedSessionsFn = Arc<dyn Fn(&[String]) -> Vec<SavedAgentSession> + Send + Sync>;
 pub type LoadSavedSessionItemsFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub type LoadSavedSessionByIdFn = Arc<dyn Fn(&str) -> Option<SavedAgentSession> + Send + Sync>;
 pub type SearchSavedSessionSnippetsFn =
     Arc<dyn Fn(&[String], &str) -> Vec<(String, String)> + Send + Sync>;
 pub type SaveSettingFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -90,6 +95,9 @@ pub struct AgentSession {
     pub profile: SharedString,
     pub agent: Option<InstalledAgent>,
     pub cwd: PathBuf,
+    pub remote_host_id: Option<String>,
+    pub remote_host_label: Option<SharedString>,
+    pub last_seq: u64,
     pub created_at: i64,
     pub updated_at: i64,
     pub(super) activity_seq: u64,
@@ -132,7 +140,7 @@ impl AgentSession {
         self.chat.read(cx).model.counts()
     }
 
-    pub(super) fn is_streaming(&self, cx: &App) -> bool {
+    pub fn is_streaming(&self, cx: &App) -> bool {
         self.chat.read(cx).model.is_streaming
     }
 
@@ -146,11 +154,19 @@ impl AgentSession {
             return false;
         };
         let chat_sid = view.model.session_id.0.as_ref();
-        self.agent.is_some()
+        (self.agent.is_some() || self.remote_host_id.is_some())
             && !view.acp.is_connecting
             && !view.acp.is_auth_required()
             && !chat_sid.is_empty()
             && chat_sid != persistent_id
+    }
+
+    pub(super) fn reconnecting_attempt(&self, cx: &App) -> Option<u8> {
+        self.chat.read(cx).acp_reconnecting_attempt()
+    }
+
+    pub fn needs_attention(&self, cx: &App) -> bool {
+        self.chat.read(cx).has_pending_permission()
     }
 
     pub(super) fn display_short_id(&self, cx: &App) -> SharedString {
@@ -177,6 +193,64 @@ pub struct WorktreeOption {
 pub enum WorkInTarget {
     Existing(PathBuf),
     NewWorktree,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteAgentContext {
+    pub host_id: String,
+    pub host_label: String,
+    pub remote_cwd: String,
+    pub storage_key: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteSessionLiveStatus {
+    Connecting,
+    Idle,
+    Streaming,
+    NeedsAttention,
+}
+
+impl RemoteSessionLiveStatus {
+    #[must_use]
+    pub const fn is_busy(self) -> bool {
+        matches!(
+            self,
+            Self::Connecting | Self::Streaming | Self::NeedsAttention
+        )
+    }
+
+    const fn sort_rank(self) -> u8 {
+        match self {
+            Self::NeedsAttention => 0,
+            Self::Streaming => 1,
+            Self::Connecting => 2,
+            Self::Idle => 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteActiveSessionInfo {
+    pub session_id: String,
+    pub host_id: String,
+    pub host_label: String,
+    pub agent_id: String,
+    pub agent_name: Option<String>,
+    pub remote_cwd: String,
+    pub storage_key: String,
+    pub status: RemoteSessionLiveStatus,
+    pub head_seq: u64,
+    pub pending_permissions: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteSessionsRefreshRequested;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSessionKillRequested {
+    pub host_id: String,
+    pub session_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -229,6 +303,12 @@ pub struct AgentSessionStore {
     pub(super) updating_agent_ids: BTreeSet<String>,
     install_tasks: Vec<gpui::Task<()>>,
     auto_update_task: Option<gpui::Task<()>>,
+    load_saved_session_by_id: Option<LoadSavedSessionByIdFn>,
+    remote_connector: Option<Arc<dyn RemoteAcpConnector>>,
+    remote_context: Option<RemoteAgentContext>,
+    remote_host_labels: BTreeMap<String, String>,
+    remote_active_sessions: BTreeMap<String, Vec<RemoteActiveSessionInfo>>,
+    remote_saved_session_cache: HashMap<String, SavedAgentSession>,
     theme: ChatTheme,
     layout_widths: ChatLayoutWidths,
     smooth_scroll_enabled: bool,
@@ -254,6 +334,8 @@ impl EventEmitter<PreviewMarkdownRequested> for AgentSessionStore {}
 impl EventEmitter<OpenFileRequested> for AgentSessionStore {}
 impl EventEmitter<OpenImageViewerRequested> for AgentSessionStore {}
 impl EventEmitter<AgentAttentionRequested> for AgentSessionStore {}
+impl EventEmitter<RemoteSessionsRefreshRequested> for AgentSessionStore {}
+impl EventEmitter<RemoteSessionKillRequested> for AgentSessionStore {}
 
 impl AgentSessionStore {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -328,6 +410,12 @@ impl AgentSessionStore {
             updating_agent_ids: BTreeSet::new(),
             install_tasks: Vec::new(),
             auto_update_task: None,
+            load_saved_session_by_id: None,
+            remote_connector: None,
+            remote_context: None,
+            remote_host_labels: BTreeMap::new(),
+            remote_active_sessions: BTreeMap::new(),
+            remote_saved_session_cache: HashMap::new(),
             theme: ChatTheme::global(cx),
             layout_widths: ChatLayoutWidths::default(),
             smooth_scroll_enabled: true,
@@ -530,6 +618,242 @@ impl AgentSessionStore {
         self.installed_agents.push(agent);
     }
 
+    pub fn set_saved_session_by_id_loader(
+        &mut self,
+        loader: impl Fn(&str) -> Option<SavedAgentSession> + Send + Sync + 'static,
+    ) {
+        self.load_saved_session_by_id = Some(Arc::new(loader));
+    }
+
+    pub fn set_remote_connector(&mut self, connector: Option<Arc<dyn RemoteAcpConnector>>) {
+        self.remote_connector = connector;
+    }
+
+    pub fn set_remote_host_labels(
+        &mut self,
+        labels: BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_host_labels = labels;
+        for sess in &mut self.sessions {
+            if let Some(ref hid) = sess.remote_host_id {
+                sess.remote_host_label = self
+                    .remote_host_labels
+                    .get(hid)
+                    .map(|l| SharedString::from(l.clone()));
+            }
+        }
+        for (hid, list) in &mut self.remote_active_sessions {
+            if let Some(label) = self.remote_host_labels.get(hid) {
+                for item in list {
+                    item.host_label.clone_from(label);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn remote_host_label(&self, host_id: &str) -> Option<&str> {
+        self.remote_host_labels.get(host_id).map(String::as_str)
+    }
+
+    pub fn remote_context(&self) -> Option<&RemoteAgentContext> {
+        self.remote_context.as_ref()
+    }
+
+    pub fn set_remote_active_sessions(
+        &mut self,
+        host_id: &str,
+        sessions: Vec<RemoteActiveSessionInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if sessions.is_empty() {
+            self.remote_active_sessions.remove(host_id).is_some()
+        } else {
+            let same = self
+                .remote_active_sessions
+                .get(host_id)
+                .is_some_and(|prev| prev == &sessions);
+            if same {
+                false
+            } else {
+                self.remote_active_sessions
+                    .insert(host_id.to_string(), sessions);
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        let active_ids: BTreeSet<&str> = self
+            .remote_active_sessions
+            .values()
+            .flatten()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        self.remote_saved_session_cache
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        if let Some(loader) = &self.load_saved_session_by_id {
+            let missing_ids: Vec<String> = active_ids
+                .into_iter()
+                .filter(|id| {
+                    !self.saved_sessions.iter().any(|s| s.id == *id)
+                        && !self.remote_saved_session_cache.contains_key(*id)
+                })
+                .map(str::to_string)
+                .collect();
+            for id in missing_ids {
+                if let Some(mut saved) = loader(&id) {
+                    saved.items_json = String::new();
+                    self.remote_saved_session_cache.insert(id, saved);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn remote_active_sessions(&self) -> impl Iterator<Item = &RemoteActiveSessionInfo> {
+        self.remote_active_sessions.values().flatten()
+    }
+
+    pub fn remote_active_session(&self, session_id: &str) -> Option<&RemoteActiveSessionInfo> {
+        self.remote_active_sessions()
+            .find(|s| s.session_id == session_id)
+    }
+
+    fn is_session_attached(&self, remote_session_id: &str, cx: &App) -> bool {
+        self.sessions.iter().any(|s| {
+            s.persistent_id.as_deref() == Some(remote_session_id)
+                || s.chat.read(cx).model.session_id.0.as_ref() == remote_session_id
+        })
+    }
+
+    pub fn detached_remote_active_sessions(&self, cx: &App) -> Vec<&RemoteActiveSessionInfo> {
+        let mut out: Vec<&RemoteActiveSessionInfo> = self
+            .remote_active_sessions()
+            .filter(|info| !self.is_session_attached(&info.session_id, cx))
+            .collect();
+        out.sort_by(|a, b| {
+            a.status
+                .sort_rank()
+                .cmp(&b.status.sort_rank())
+                .then_with(|| a.host_id.cmp(&b.host_id))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        out
+    }
+
+    pub(super) fn saved_session_meta(&self, session_id: &str) -> Option<&SavedAgentSession> {
+        self.saved_sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .or_else(|| self.remote_saved_session_cache.get(session_id))
+    }
+
+    fn match_installed_agent(
+        &self,
+        agent_id: &str,
+        agent_name: Option<&str>,
+    ) -> Option<InstalledAgent> {
+        self.installed_agents
+            .iter()
+            .find(|a| a.id == agent_id)
+            .or_else(|| {
+                let root = crate::acp_profiles::root_agent_id(agent_id, None);
+                self.installed_agents
+                    .iter()
+                    .find(|a| a.id == root || a.root_agent_id() == root)
+            })
+            .or_else(|| {
+                agent_name.and_then(|name| self.installed_agents.iter().find(|a| a.name == name))
+            })
+            .cloned()
+    }
+
+    pub(super) fn resolve_remote_agent_label(
+        &self,
+        info: &RemoteActiveSessionInfo,
+    ) -> (String, Option<String>) {
+        if let Some(saved) = self.saved_session_meta(&info.session_id) {
+            let profile = (!saved.profile.is_empty() && saved.profile != "Default")
+                .then(|| saved.profile.clone());
+            return (saved.agent_name.clone(), profile);
+        }
+        let matched = self.match_installed_agent(&info.agent_id, info.agent_name.as_deref());
+        let name = info
+            .agent_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| matched.as_ref().map(|a| a.name.clone()))
+            .unwrap_or_else(|| info.agent_id.clone());
+        let profile = matched.and_then(|a| {
+            let label = a.profile_display_name();
+            (!label.is_empty() && label != "Default").then_some(label)
+        });
+        (name, profile)
+    }
+
+    pub fn request_remote_sessions_refresh(&mut self, cx: &mut Context<Self>) {
+        cx.emit(RemoteSessionsRefreshRequested);
+    }
+
+    pub fn kill_remote_session(&mut self, host_id: &str, session_id: &str, cx: &mut Context<Self>) {
+        let attached_ids: Vec<usize> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.persistent_id.as_deref() == Some(session_id)
+                    || s.chat.read(cx).model.session_id.0.as_ref() == session_id
+            })
+            .map(|s| s.id)
+            .collect();
+        for id in &attached_ids {
+            if let Some(session) = self.sessions.iter().find(|s| s.id == *id) {
+                let chat = session.chat.clone();
+                chat.update(cx, |view, _| view.shutdown());
+            }
+        }
+        if !attached_ids.is_empty() {
+            self.sessions.retain(|s| !attached_ids.contains(&s.id));
+            self.chat_subscriptions
+                .retain(|(sid, _)| !attached_ids.contains(sid));
+        }
+
+        if let Some(list) = self.remote_active_sessions.get_mut(host_id) {
+            list.retain(|s| s.session_id != session_id);
+            if list.is_empty() {
+                self.remote_active_sessions.remove(host_id);
+            }
+        }
+        self.remote_saved_session_cache.remove(session_id);
+        cx.emit(RemoteSessionKillRequested {
+            host_id: host_id.to_string(),
+            session_id: session_id.to_string(),
+        });
+        cx.notify();
+    }
+
+    pub fn set_remote_project(
+        &mut self,
+        ctx: Option<RemoteAgentContext>,
+        repo_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let next_cwd = ctx.as_ref().map(|c| PathBuf::from(&c.storage_key));
+        let cwd_changed = self.default_cwd != next_cwd || self.remote_context != ctx;
+        self.remote_context = ctx;
+        self.repo_name = repo_name;
+        self.default_cwd.clone_from(&next_cwd);
+        if self.remote_context.is_some() {
+            self.worktrees.clear();
+            self.work_in = next_cwd.map(WorkInTarget::Existing);
+        }
+        if cwd_changed {
+            self.reload_saved_sessions(cx);
+        }
+        cx.notify();
+    }
+
     pub fn set_turn_diff_backend(
         &mut self,
         backend: Option<Arc<dyn TurnDiffBackend>>,
@@ -561,7 +885,7 @@ impl AgentSessionStore {
         cx.notify();
     }
 
-    fn project_cwds(&self) -> Vec<String> {
+    pub(super) fn project_cwds(&self) -> Vec<String> {
         let mut cwds = Vec::new();
         if let Some(ref cwd) = self.default_cwd {
             cwds.push(cwd.to_string_lossy().to_string());
@@ -641,21 +965,32 @@ impl AgentSessionStore {
             return;
         };
 
-        let (is_streaming, sess_ready_for_sid, sid_mismatch, msg_count, metadata_rev, chat_sid) = {
+        let (
+            is_streaming,
+            is_connecting,
+            is_auth_required,
+            sid_mismatch,
+            msg_count,
+            metadata_rev,
+            chat_sid,
+            chat_last_seq,
+        ) = {
             let view = chat.read(cx);
             let sess = &self.sessions[ix];
             (
                 view.model.is_streaming,
-                sess.agent.is_some() && !view.acp.is_connecting && !view.acp.is_auth_required(),
+                view.acp.is_connecting,
+                view.acp.is_auth_required(),
                 sess.has_mismatched_acp_session_id(view),
                 view.model.non_loading_item_count(),
                 view.model.metadata_revision,
                 view.model.session_id.0.clone(),
+                view.acp_last_seq(),
             )
         };
 
-        if msg_count == 0 {
-            if sid_mismatch {
+        if sid_mismatch {
+            if msg_count == 0 {
                 let sess = &mut self.sessions[ix];
                 let now = unix_now_secs();
                 let prefix: String = chat_sid.chars().take(8).collect();
@@ -666,13 +1001,38 @@ impl AgentSessionStore {
                 sess.last_seen_msg_count = 0;
                 sess.last_persisted_count = 0;
                 sess.last_persisted_revision = 0;
+                if chat_last_seq > sess.last_seq {
+                    sess.last_seq = chat_last_seq;
+                }
                 cx.notify();
             }
+            // Never reassign an already-bound persistent_id or overwrite DB with another session's items.
             return;
         }
 
-        if sid_mismatch {
-            // Never reassign an already-bound persistent_id or overwrite DB with another session's items.
+        let mut pid_assigned = false;
+        {
+            let sess = &mut self.sessions[ix];
+            let needs_acp_sid = (sess.agent.is_some() || sess.remote_host_id.is_some())
+                && !is_connecting
+                && !is_auth_required;
+            if sess.persistent_id.is_none() {
+                if needs_acp_sid && !chat_sid.is_empty() {
+                    sess.persistent_id = Some(chat_sid.to_string());
+                    pid_assigned = true;
+                } else if sess.agent.is_none() && sess.remote_host_id.is_none() {
+                    sess.persistent_id = Some(format!("mock-{}", sess.short_id));
+                    pid_assigned = true;
+                }
+            }
+            if chat_last_seq > sess.last_seq {
+                sess.last_seq = chat_last_seq;
+            }
+        }
+        if msg_count == 0 {
+            if pid_assigned {
+                cx.notify();
+            }
             return;
         }
 
@@ -680,13 +1040,6 @@ impl AgentSessionStore {
         let needs_persist = {
             let next_seq = self.next_activity_seq.wrapping_add(1);
             let sess = &mut self.sessions[ix];
-            if sess.persistent_id.is_none() {
-                if sess_ready_for_sid && !chat_sid.is_empty() {
-                    sess.persistent_id = Some(chat_sid.to_string());
-                } else if sess.agent.is_none() {
-                    sess.persistent_id = Some(format!("mock-{}", sess.short_id));
-                }
-            }
             if msg_count != sess.last_seen_msg_count {
                 sess.last_seen_msg_count = msg_count;
                 sess.updated_at = unix_now_secs();
@@ -718,7 +1071,7 @@ impl AgentSessionStore {
             return;
         };
 
-        let (title, message_count, prompt_count, items_json, agent_id, metadata_rev) = {
+        let (title, message_count, prompt_count, items_json, agent_id, metadata_rev, chat_last_seq) = {
             let view = sess.chat.read(cx);
             if sess.has_mismatched_acp_session_id(view) {
                 return;
@@ -745,6 +1098,7 @@ impl AgentSessionStore {
                 view.model.serialize_items(),
                 view.avatars.agent_id.clone(),
                 view.model.metadata_revision,
+                view.acp_last_seq(),
             )
         };
 
@@ -756,6 +1110,7 @@ impl AgentSessionStore {
             sess.updated_at
         };
 
+        let last_seq = sess.last_seq.max(chat_last_seq);
         let mut record = SavedAgentSession {
             id: persistent_id.clone(),
             agent_id,
@@ -768,6 +1123,8 @@ impl AgentSessionStore {
             items_json,
             created_at: sess.created_at,
             updated_at,
+            remote_host_id: sess.remote_host_id.clone(),
+            last_seq,
         };
 
         self.sessions[ix].updated_at = updated_at;
@@ -955,7 +1312,9 @@ impl AgentSessionStore {
                 }
                 fallback
             }
-            Some(WorkInTarget::Existing(p)) if p.is_dir() => p.clone(),
+            Some(WorkInTarget::Existing(p)) if self.remote_context.is_some() || p.is_dir() => {
+                p.clone()
+            }
             _ => fallback,
         }
     }
@@ -1430,6 +1789,8 @@ impl AgentSessionStore {
             config_options_len: usize,
             selected_model_label: String,
             session_id: String,
+            has_pending_permission: bool,
+            reconnecting_attempt: Option<u8>,
         }
 
         impl ChatHeaderSnapshot {
@@ -1449,6 +1810,8 @@ impl AgentSessionStore {
                     config_options_len: view.model.config_options.len(),
                     selected_model_label: view.model.selected_model_label().to_string(),
                     session_id: view.model.session_id.0.to_string(),
+                    has_pending_permission: view.has_pending_permission(),
+                    reconnecting_attempt: view.acp_reconnecting_attempt(),
                 }
             }
 
@@ -1467,6 +1830,8 @@ impl AgentSessionStore {
                     && self.config_options_len == view.model.config_options.len()
                     && self.selected_model_label == view.model.selected_model_label()
                     && self.session_id == view.model.session_id.0.as_ref()
+                    && self.has_pending_permission == view.has_pending_permission()
+                    && self.reconnecting_attempt == view.acp_reconnecting_attempt()
             }
         }
 
@@ -1576,6 +1941,9 @@ impl AgentSessionStore {
             profile: SharedString::from("Default"),
             agent: None,
             cwd,
+            remote_host_id: None,
+            remote_host_label: None,
+            last_seq: 0,
             created_at: now,
             updated_at: now,
             activity_seq,
@@ -1588,11 +1956,75 @@ impl AgentSessionStore {
         id
     }
 
-    /// Starts a new real ACP agent session and returns its id.
+    /// Starts a new real ACP agent session (local or bound to the active remote project) and returns its id.
     pub fn launch_acp_agent(
         &mut self,
         agent: &InstalledAgent,
         cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        if let Some(ctx) = self.remote_context.clone()
+            && self.remote_connector.is_some()
+        {
+            let prefix = format!("remote://{}", ctx.host_id);
+            let raw = cwd.to_string_lossy();
+            if cwd == Path::new(&ctx.storage_key) {
+                return self.launch_remote_acp_agent(
+                    agent,
+                    ctx.host_id,
+                    ctx.host_label,
+                    ctx.remote_cwd,
+                    ctx.storage_key,
+                    window,
+                    cx,
+                );
+            } else if let Some(remote_wt) = raw.strip_prefix(&prefix) {
+                return self.launch_remote_acp_agent(
+                    agent,
+                    ctx.host_id,
+                    ctx.host_label,
+                    remote_wt.to_string(),
+                    raw.into_owned(),
+                    window,
+                    cx,
+                );
+            }
+        }
+        self.launch_acp_with_transport(agent, cwd, None, None, None, window, cx)
+    }
+
+    /// Starts a new autonomous ACP agent session on a remote host via `RemoteAcpConnector`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_remote_acp_agent(
+        &mut self,
+        agent: &InstalledAgent,
+        host_id: String,
+        host_label: String,
+        remote_cwd: String,
+        storage_key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        self.launch_acp_with_transport(
+            agent,
+            PathBuf::from(storage_key),
+            Some(host_id),
+            Some(host_label),
+            Some(remote_cwd),
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_acp_with_transport(
+        &mut self,
+        agent: &InstalledAgent,
+        cwd: PathBuf,
+        remote_host_id: Option<String>,
+        remote_host_label: Option<String>,
+        remote_cwd: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
@@ -1603,6 +2035,18 @@ impl AgentSessionStore {
             SharedString::from(format!("{:08x}", 0xA3C0_0000u32.wrapping_add(id as u32)));
         let mut launch_cfg = AcpLaunchConfig::from_installed(agent, cwd.clone());
         launch_cfg.system_prompt.clone_from(&self.system_prompt);
+        if remote_host_id.is_some()
+            && let Some(connector) = &self.remote_connector
+        {
+            launch_cfg.transport = AcpTransport::Remote(Arc::clone(connector));
+            launch_cfg.remote_cwd = remote_cwd.or_else(|| {
+                let raw = cwd.to_string_lossy();
+                remote_host_id.as_deref().and_then(|hid| {
+                    let prefix = format!("remote://{hid}");
+                    raw.strip_prefix(&prefix).map(str::to_string)
+                })
+            });
+        }
         let saved_config = self.config_options_for(&agent.id);
         let profiles = self.available_avatar_profiles();
         let user_path = self.saved_user_avatar_path();
@@ -1650,6 +2094,9 @@ impl AgentSessionStore {
             profile: SharedString::from(agent.profile_display_name()),
             agent: Some(agent.clone()),
             cwd,
+            remote_host_id,
+            remote_host_label: remote_host_label.map(SharedString::from),
+            last_seq: 0,
             created_at: now,
             updated_at: now,
             activity_seq,
@@ -1691,15 +2138,7 @@ impl AgentSessionStore {
         let matched_agent = if saved.agent_id == "mock" {
             None
         } else {
-            self.installed_agents
-                .iter()
-                .find(|a| a.id == saved.agent_id)
-                .or_else(|| {
-                    self.installed_agents
-                        .iter()
-                        .find(|a| a.name == saved.agent_name)
-                })
-                .cloned()
+            self.match_installed_agent(&saved.agent_id, Some(&saved.agent_name))
         };
 
         let profiles = self.available_avatar_profiles();
@@ -1725,12 +2164,51 @@ impl AgentSessionStore {
 
         let chat_theme = self.theme.clone();
         let layout_widths = self.layout_widths;
-        let chat = if let Some(ref agent) = matched_agent {
-            let mut launch_cfg = AcpLaunchConfig::from_installed(agent, cwd.clone());
+        let remote_connector_for_restore = saved
+            .remote_host_id
+            .as_ref()
+            .and_then(|_| self.remote_connector.as_ref().map(Arc::clone));
+        let chat = if matched_agent.is_some() || remote_connector_for_restore.is_some() {
+            let mut launch_cfg = if let Some(ref agent) = matched_agent {
+                AcpLaunchConfig::from_installed(agent, cwd.clone())
+            } else {
+                AcpLaunchConfig {
+                    agent_id: Some(saved.agent_id.clone()),
+                    command: saved.agent_id.clone(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    cwd: cwd.clone(),
+                    remote_cwd: None,
+                    resume_session_id: None,
+                    attach_session_id: None,
+                    system_prompt: None,
+                    transport: AcpTransport::Local,
+                }
+            };
+            launch_cfg.agent_id = Some(saved.agent_id.clone());
             launch_cfg.resume_session_id = Some(saved.id.clone());
             launch_cfg.system_prompt.clone_from(&self.system_prompt);
-            let agent_id_str = agent.id.clone();
-            let agent_label_str = agent.name.clone();
+            if let Some(ref hid) = saved.remote_host_id
+                && let Some(connector) = remote_connector_for_restore
+            {
+                let prefix = format!("remote://{hid}");
+                let r_cwd = saved
+                    .cwd
+                    .strip_prefix(&prefix)
+                    .unwrap_or(&saved.cwd)
+                    .to_string();
+                launch_cfg.transport = AcpTransport::Remote(connector);
+                launch_cfg.remote_cwd = Some(r_cwd);
+                launch_cfg.attach_session_id = Some((saved.id.clone(), saved.last_seq));
+                // Remote delta attach streams only `seq > last_seq`; keep saved items intact.
+                launch_cfg.resume_session_id = None;
+            }
+            let agent_id_str = matched_agent
+                .as_ref()
+                .map_or_else(|| saved.agent_id.clone(), |a| a.id.clone());
+            let agent_label_str = matched_agent
+                .as_ref()
+                .map_or_else(|| saved.agent_name.clone(), |a| a.name.clone());
             let sid = saved.id.clone();
             let json = restored_json;
             cx.new(|cx| {
@@ -1804,6 +2282,13 @@ impl AgentSessionStore {
             profile: SharedString::from(saved.profile.clone()),
             agent: matched_agent,
             cwd,
+            remote_host_id: saved.remote_host_id.clone(),
+            remote_host_label: saved
+                .remote_host_id
+                .as_deref()
+                .and_then(|hid| self.remote_host_labels.get(hid))
+                .map(|l| SharedString::from(l.clone())),
+            last_seq: saved.last_seq,
             created_at: saved.created_at,
             updated_at: saved.updated_at,
             activity_seq,
@@ -1816,6 +2301,138 @@ impl AgentSessionStore {
         id
     }
 
+    /// Opens or attaches to an active remote session running on a connected host.
+    pub fn open_remote_active_session(
+        &mut self,
+        info: &RemoteActiveSessionInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if let Some(existing) = self.sessions.iter().find(|s| {
+            s.persistent_id.as_deref() == Some(info.session_id.as_str())
+                || s.chat.read(cx).model.session_id.0.as_ref() == info.session_id
+        }) {
+            return Some(existing.id);
+        }
+
+        if let Some(mut saved) = self
+            .saved_session_meta(&info.session_id)
+            .cloned()
+            .or_else(|| {
+                self.load_saved_session_by_id
+                    .as_ref()
+                    .and_then(|loader| loader(&info.session_id))
+            })
+        {
+            if saved.remote_host_id.is_none() {
+                saved.remote_host_id = Some(info.host_id.clone());
+            }
+            return Some(self.restore_saved_session(&saved, window, cx));
+        }
+
+        let connector = self.remote_connector.as_ref().map(Arc::clone)?;
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let short_prefix: String = info.session_id.chars().take(8).collect();
+        let short_id = SharedString::from(short_prefix);
+        let cwd = PathBuf::from(&info.storage_key);
+        let matched_agent = self.match_installed_agent(&info.agent_id, info.agent_name.as_deref());
+        let (resolved_name, resolved_profile) = self.resolve_remote_agent_label(info);
+        let profile_label = resolved_profile.unwrap_or_else(|| "Default".to_string());
+
+        let mut launch_cfg = if let Some(ref agent) = matched_agent {
+            AcpLaunchConfig::from_installed(agent, cwd.clone())
+        } else {
+            AcpLaunchConfig {
+                agent_id: Some(info.agent_id.clone()),
+                command: info.agent_id.clone(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: cwd.clone(),
+                remote_cwd: None,
+                resume_session_id: None,
+                attach_session_id: None,
+                system_prompt: None,
+                transport: AcpTransport::Local,
+            }
+        };
+        launch_cfg.agent_id = Some(info.agent_id.clone());
+        launch_cfg.transport = AcpTransport::Remote(connector);
+        launch_cfg.remote_cwd = Some(info.remote_cwd.clone());
+        launch_cfg.attach_session_id = Some((info.session_id.clone(), 0));
+        launch_cfg.resume_session_id = None;
+        launch_cfg.system_prompt.clone_from(&self.system_prompt);
+
+        let saved_config = self.config_options_for(&info.agent_id);
+        let profiles = self.available_avatar_profiles();
+        let user_path = self.saved_user_avatar_path();
+        let agent_paths = Arc::clone(&self.saved_agent_paths);
+        let preloaded_user = self.user_avatar.clone();
+        let agent_id_str = matched_agent
+            .as_ref()
+            .map_or_else(|| info.agent_id.clone(), |a| a.id.clone());
+        let preloaded_agent = self.agent_avatar_pair(&agent_id_str);
+        let avatar_size = self.saved_avatar_size();
+        let chat_theme = self.theme.clone();
+        let layout_widths = self.layout_widths;
+        let agent_label_str = resolved_name.clone();
+        let chat = cx.new(|cx| {
+            ChatView::new_acp(launch_cfg, window, cx)
+                .with_titlebar(false)
+                .with_theme(chat_theme)
+                .with_layout_widths(layout_widths)
+                .with_smooth_scroll(self.smooth_scroll_enabled)
+                .with_external_image_viewer(self.external_image_viewer)
+                .with_turn_diff_backend(self.turn_diff_backend.clone())
+                .with_file_icon_providers(
+                    self.file_icon_renderer.clone(),
+                    self.file_icon_painter.clone(),
+                )
+                .with_saved_config_options(saved_config)
+                .with_preloaded_avatars(preloaded_user, preloaded_agent)
+                .with_avatar_settings(
+                    agent_id_str,
+                    agent_label_str,
+                    profiles,
+                    user_path,
+                    agent_paths,
+                    avatar_size,
+                    cx,
+                )
+        });
+        self.attachchat_subscriptions(id, info.agent_id.clone(), &chat, cx);
+
+        let now = unix_now_secs();
+        let activity_seq = self.bump_activity_seq();
+        let host_label = self
+            .remote_host_labels
+            .get(&info.host_id)
+            .cloned()
+            .unwrap_or_else(|| info.host_label.clone());
+        self.sessions.push(AgentSession {
+            id,
+            short_id,
+            persistent_id: Some(info.session_id.clone()),
+            agent_name: SharedString::from(resolved_name),
+            profile: SharedString::from(profile_label),
+            agent: matched_agent,
+            cwd,
+            remote_host_id: Some(info.host_id.clone()),
+            remote_host_label: Some(SharedString::from(host_label)),
+            last_seq: 0,
+            created_at: now,
+            updated_at: now,
+            activity_seq,
+            last_seen_msg_count: 0,
+            last_persisted_count: 0,
+            last_persisted_revision: 0,
+            chat,
+        });
+        cx.notify();
+        Some(id)
+    }
+
     /// Stops and removes a running session by id.
     pub fn close_session(&mut self, id: usize, cx: &mut Context<Self>) {
         if self
@@ -1825,7 +2442,9 @@ impl AgentSessionStore {
         {
             self.persist_session_by_id(id, cx);
         }
+        let mut was_remote = false;
         if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
+            was_remote = session.remote_host_id.is_some();
             let chat = session.chat.clone();
             chat.update(cx, |view, _| view.shutdown());
         }
@@ -1833,6 +2452,9 @@ impl AgentSessionStore {
         self.sessions.retain(|s| s.id != id);
         self.chat_subscriptions.retain(|(sid, _)| *sid != id);
         if self.sessions.len() != before {
+            if was_remote {
+                cx.emit(RemoteSessionsRefreshRequested);
+            }
             cx.notify();
         }
     }

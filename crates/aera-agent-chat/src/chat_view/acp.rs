@@ -5,8 +5,13 @@ impl ChatView {
         let mut model = ChatSessionModel::default();
         model.status_text = "Connecting…".to_string();
 
-        let working_dir = (!config.cwd.as_os_str().is_empty()).then(|| config.cwd.clone());
+        let working_dir = if let Some(ref remote_cwd) = config.remote_cwd {
+            (!remote_cwd.is_empty()).then(|| PathBuf::from(remote_cwd))
+        } else {
+            (!config.cwd.as_os_str().is_empty()).then(|| config.cwd.clone())
+        };
         let is_resuming = config.resume_session_id.is_some();
+        let initial_seq = config.attach_session_id.as_ref().map_or(0, |(_, seq)| *seq);
 
         let mut view = Self::init_common(
             ChatViewInit {
@@ -23,6 +28,8 @@ impl ChatView {
                     is_acp: true,
                     is_connecting: true,
                     connecting_tick: 0,
+                    last_seq: initial_seq,
+                    reconnecting_attempt: None,
                     pending_replay_clear: is_resuming,
                     replay_buffer: Vec::new(),
                     active_prompt_task: None,
@@ -51,6 +58,11 @@ impl ChatView {
         self.acp.disconnect_error = None;
         self.acp.is_connecting = true;
         self.acp.connecting_tick = 0;
+        self.acp.reconnecting_attempt = None;
+        self.acp.last_seq = self
+            .acp
+            .last_seq
+            .max(config.attach_session_id.as_ref().map_or(0, |(_, seq)| *seq));
         self.acp.pending_replay_clear = config.resume_session_id.is_some();
         self.acp.replay_buffer.clear();
         self.model.status_text = "Connecting…".to_string();
@@ -60,9 +72,12 @@ impl ChatView {
             .spawn(run_acp_connection(config, cmd_rx, event_tx));
 
         let ui_task = cx.spawn(async move |this, cx| {
-            while let Ok(event) = event_rx.recv().await {
+            while let Ok(first) = event_rx.recv().await {
                 let updated = this.update(cx, |view, cx| {
-                    view.handle_acp_event(event, cx);
+                    view.handle_acp_event(first, cx);
+                    while let Ok(ev) = event_rx.try_recv() {
+                        view.handle_acp_event(ev, cx);
+                    }
                 });
                 if updated.is_err() {
                     break;
@@ -332,6 +347,7 @@ impl ChatView {
                 config_options,
             } => {
                 self.acp.is_connecting = false;
+                self.acp.reconnecting_attempt = None;
                 self.acp.auth = None;
                 self.acp.disconnect_error = None;
                 self.acp.pending_replay_clear = false;
@@ -341,7 +357,9 @@ impl ChatView {
                 let prev_sid = self.model.session_id.0.as_ref();
                 let session_changed = !prev_sid.is_empty() && prev_sid != session_id.0.as_ref();
                 self.model.session_id = session_id;
-                self.model.config_options = config_options;
+                if !config_options.is_empty() {
+                    self.model.config_options = config_options;
+                }
                 let overrides: Vec<(String, String)> = self
                     .model
                     .config_options
@@ -583,6 +601,7 @@ impl ChatView {
             }
             AcpEvent::Notification(notif) => {
                 self.acp.is_connecting = false;
+                self.acp.reconnecting_attempt = None;
                 if self.acp.pending_replay_clear {
                     self.acp.replay_buffer.push(notif);
                     return;
@@ -649,6 +668,14 @@ impl ChatView {
                 self.start_aura_fade_if_needed(prev_turn, cx);
                 self.finalize_turn_diff_with_attention(prev_turn, drain_queue, notify_on_idle, cx);
                 self.sync_input_placeholder(cx);
+            }
+            AcpEvent::SeqUpdated(seq) => {
+                self.acp.last_seq = self.acp.last_seq.max(seq);
+                return;
+            }
+            AcpEvent::Reconnecting { attempt } => {
+                self.acp.reconnecting_attempt = Some(attempt);
+                self.model.status_text = format!("Reconnecting… ({attempt})");
             }
             AcpEvent::Error(err) => {
                 let was_resuming_saved = self.acp.is_connecting && self.acp.pending_replay_clear;

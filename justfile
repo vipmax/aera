@@ -64,6 +64,53 @@ dev:
     plutil -lint "$contents_dir/Info.plist" >/dev/null
     RUST_BACKTRACE=1 exec "$macos_dir/aera"
 
+# Build the standalone `aera-remote` daemon binary for the current host (`localhost` / local dev).
+build-remote-local profile="release":
+    cargo build --profile "{{profile}}" -p aera-remote --no-default-features --features server --bin aera-remote --locked
+
+# Cross-compile and package the `aera-remote` daemon binary for a target triple into dist/.
+build-remote target="x86_64-unknown-linux-musl" profile="dist":
+    #!/usr/bin/env zsh
+    set -euo pipefail
+
+    target_dir="${CARGO_TARGET_DIR:-target}"
+    cargo_cmd=(build)
+    if [[ "{{target}}" == *-unknown-linux-musl && "$(uname -s)" == "Darwin" ]]; then
+        if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+            printf 'Missing cargo-zigbuild for cross-compiling %s on macOS. Install: cargo install cargo-zigbuild\n' "{{target}}" >&2
+            exit 1
+        fi
+        cargo_cmd=(zigbuild)
+    fi
+
+    cargo "${cargo_cmd[@]}" --profile "{{profile}}" --target "{{target}}" -p aera-remote --no-default-features --features server --bin aera-remote --locked
+
+    bin="$target_dir/{{target}}/{{profile}}/aera-remote"
+    if [[ ! -x "$bin" ]]; then
+        printf 'Missing binary at %s\n' "$bin" >&2
+        exit 1
+    fi
+
+    mkdir -p dist
+    raw_out="dist/aera-remote-{{target}}"
+    tar_out="dist/aera-remote-{{target}}.tar.gz"
+    stage="tmp/remote-stage-{{target}}"
+    rm -rf "$stage" "$raw_out" "${raw_out}.sha256" "$tar_out" "${tar_out}.sha256"
+    mkdir -p "$stage"
+
+    cp "$bin" "$raw_out"
+    chmod 755 "$raw_out"
+    cp "$bin" "$stage/aera-remote"
+    chmod 755 "$stage/aera-remote"
+    COPYFILE_DISABLE=1 tar -czf "$tar_out" -C "$stage" aera-remote
+    rm -rf "$stage"
+
+    (cd dist && shasum -a 256 "aera-remote-{{target}}" > "aera-remote-{{target}}.sha256")
+    (cd dist && shasum -a 256 "aera-remote-{{target}}.tar.gz" > "aera-remote-{{target}}.tar.gz.sha256")
+
+    printf 'BIN: %s\n' "$raw_out"
+    printf 'TAR: %s\n' "$tar_out"
+
 # Build the release binary (or another Cargo profile/target, e.g. `just build dist aarch64-apple-darwin`).
 build profile="release" target="":
     #!/usr/bin/env zsh

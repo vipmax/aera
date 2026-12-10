@@ -13,6 +13,8 @@ mod icons;
 mod layout;
 mod markdown_preview;
 mod panel;
+mod project_backend;
+mod remote_acp;
 mod settings;
 mod settings_view;
 mod storage;

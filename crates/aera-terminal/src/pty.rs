@@ -8,6 +8,13 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 
 use crate::shell::ShellKind;
 
+/// Custom executable & argument list used to override the default login shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalCommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
 /// Events emitted by a running PTY session.
 #[derive(Debug)]
 pub enum PtyEvent {
@@ -73,6 +80,27 @@ impl PtySession {
         extra_env: &[(&str, &str)],
         shell_override: Option<&str>,
     ) -> Result<Self, String> {
+        Self::spawn_with_command_spec(
+            working_dir,
+            cols,
+            rows,
+            event_tx,
+            extra_env,
+            shell_override,
+            None,
+        )
+    }
+
+    /// Spawns a PTY session using either `command_override` (e.g. `ssh -tt ...`) or the default login shell.
+    pub fn spawn_with_command_spec(
+        working_dir: &Path,
+        cols: u16,
+        rows: u16,
+        event_tx: async_channel::Sender<PtyEvent>,
+        extra_env: &[(&str, &str)],
+        shell_override: Option<&str>,
+        command_override: Option<&TerminalCommandSpec>,
+    ) -> Result<Self, String> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -84,10 +112,19 @@ impl PtySession {
             .map_err(|err| format!("failed to open pty: {err}"))?;
 
         let (shell, shell_kind) = ShellKind::resolve_shell(shell_override);
-        let mut cmd = CommandBuilder::new(&shell);
-        for arg in shell_kind.login_args() {
-            cmd.arg(arg);
-        }
+        let mut cmd = if let Some(spec) = command_override {
+            let mut b = CommandBuilder::new(&spec.program);
+            for arg in &spec.args {
+                b.arg(arg);
+            }
+            b
+        } else {
+            let mut b = CommandBuilder::new(&shell);
+            for arg in shell_kind.login_args() {
+                b.arg(arg);
+            }
+            b
+        };
         if working_dir.exists() {
             cmd.cwd(working_dir);
         }

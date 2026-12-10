@@ -513,7 +513,7 @@ pub fn search_commits_git(repo_root: &Path, query: &str, limit: usize) -> Vec<Gi
     parse_log_bytes(&out.stdout, &refs_by_hash)
 }
 
-fn contains_ignore_ascii_case(haystack: &str, needle: &[u8]) -> bool {
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }

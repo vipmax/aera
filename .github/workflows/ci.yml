@@ -27,5 +27,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked
+      - name: Check aera-remote server-only build
+        run: cargo check -p aera-remote --no-default-features --features server --bin aera-remote --locked
       - name: Test
         run: cargo test --workspace --locked

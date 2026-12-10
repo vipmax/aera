@@ -62,6 +62,7 @@ impl Database {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS agent_settings (
                 key   TEXT PRIMARY KEY,
@@ -72,20 +73,22 @@ impl Database {
                 value TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS agent_sessions (
-                id            TEXT PRIMARY KEY,
-                agent_id      TEXT NOT NULL,
-                agent_name    TEXT NOT NULL,
-                profile       TEXT NOT NULL,
-                cwd           TEXT NOT NULL,
-                title         TEXT NOT NULL,
-                message_count INTEGER NOT NULL DEFAULT 0,
-                prompt_count  INTEGER NOT NULL DEFAULT 0,
-                items_json    TEXT NOT NULL DEFAULT '',
-                data_type     TEXT NOT NULL DEFAULT 'json',
-                data          BLOB,
-                search_text   TEXT NOT NULL DEFAULT '',
-                created_at    INTEGER NOT NULL,
-                updated_at    INTEGER NOT NULL
+                id             TEXT PRIMARY KEY,
+                agent_id       TEXT NOT NULL,
+                agent_name     TEXT NOT NULL,
+                profile        TEXT NOT NULL,
+                cwd            TEXT NOT NULL,
+                title          TEXT NOT NULL,
+                message_count  INTEGER NOT NULL DEFAULT 0,
+                prompt_count   INTEGER NOT NULL DEFAULT 0,
+                items_json     TEXT NOT NULL DEFAULT '',
+                data_type      TEXT NOT NULL DEFAULT 'json',
+                data           BLOB,
+                search_text    TEXT NOT NULL DEFAULT '',
+                created_at     INTEGER NOT NULL,
+                updated_at     INTEGER NOT NULL,
+                remote_host_id TEXT,
+                last_seq       INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS agent_session_images (
                 hash      TEXT PRIMARY KEY,
@@ -97,10 +100,31 @@ impl Database {
                 image_hash TEXT NOT NULL,
                 PRIMARY KEY (session_id, image_hash)
             );
+            CREATE TABLE IF NOT EXISTS remote_hosts (
+                id                      TEXT PRIMARY KEY,
+                name                    TEXT NOT NULL,
+                ssh_target              TEXT NOT NULL,
+                port                    INTEGER,
+                identity_file           TEXT,
+                extra_ssh_args_json     TEXT NOT NULL DEFAULT '[]',
+                default_cwd             TEXT,
+                auto_sync_profiles      INTEGER NOT NULL DEFAULT 1,
+                upload_binary_over_ssh  INTEGER NOT NULL DEFAULT 0,
+                last_connected_at       INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS remote_projects (
+                id              TEXT PRIMARY KEY,
+                host_id         TEXT NOT NULL REFERENCES remote_hosts(id) ON DELETE CASCADE,
+                remote_path     TEXT NOT NULL,
+                last_opened_at  INTEGER NOT NULL,
+                UNIQUE(host_id, remote_path)
+            );
             CREATE INDEX IF NOT EXISTS idx_agent_sessions_cwd_updated
                 ON agent_sessions (cwd, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_agent_session_image_refs_hash
-                ON agent_session_image_refs (image_hash);",
+                ON agent_session_image_refs (image_hash);
+            CREATE INDEX IF NOT EXISTS idx_remote_projects_host_opened
+                ON remote_projects (host_id, last_opened_at DESC);",
         )?;
 
         let mut existing_cols = HashSet::new();
@@ -124,6 +148,18 @@ impl Database {
         if !existing_cols.contains("search_text") {
             conn.execute(
                 "ALTER TABLE agent_sessions ADD COLUMN search_text TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("remote_host_id") {
+            conn.execute(
+                "ALTER TABLE agent_sessions ADD COLUMN remote_host_id TEXT",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("last_seq") {
+            conn.execute(
+                "ALTER TABLE agent_sessions ADD COLUMN last_seq INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -237,6 +273,21 @@ impl Database {
         self.save_app_state("recent_projects", &json)
     }
 
+    /// Loads unified local + remote recent project storage keys in MRU order.
+    pub fn load_recent_project_mru(&self) -> Result<Vec<String>> {
+        let Some(raw) = self.load_app_state("recent_project_mru")? else {
+            return Ok(Vec::new());
+        };
+        Ok(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default())
+    }
+
+    /// Replaces the unified local + remote recent project MRU order in `app_state`.
+    pub fn save_recent_project_mru(&mut self, keys: &[String]) -> Result<()> {
+        let json = serde_json::to_string(keys)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.save_app_state("recent_project_mru", &json)
+    }
+
     /// Loads the last opened project path, if any.
     pub fn load_current_project(&self) -> Result<Option<String>> {
         self.load_app_state("current_project")
@@ -285,7 +336,8 @@ impl Database {
         };
         let sql = format!(
             "SELECT id, agent_id, agent_name, profile, cwd, title,
-                    message_count, prompt_count, created_at, updated_at
+                    message_count, prompt_count, created_at, updated_at,
+                    remote_host_id, last_seq
              FROM agent_sessions
              {where_clause}
              ORDER BY updated_at DESC"
@@ -296,6 +348,7 @@ impl Database {
         while let Some(row) = rows.next()? {
             let msg_count: i64 = row.get(6)?;
             let prompt_count: i64 = row.get(7)?;
+            let raw_last_seq: i64 = row.get(11)?;
             sessions.push(SavedAgentSession {
                 id: row.get(0)?,
                 agent_id: row.get(1)?,
@@ -308,9 +361,44 @@ impl Database {
                 items_json: String::new(),
                 created_at: row.get(8)?,
                 updated_at: row.get(9)?,
+                remote_host_id: row.get(10)?,
+                last_seq: u64::try_from(raw_last_seq).unwrap_or(0),
             });
         }
         Ok(sessions)
+    }
+
+    /// Loads metadata (without `items_json`) for a single persisted agent session by id.
+    pub fn load_agent_session_by_id(&self, id: &str) -> Result<Option<SavedAgentSession>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, agent_id, agent_name, profile, cwd, title,
+                    message_count, prompt_count, created_at, updated_at,
+                    remote_host_id, last_seq
+             FROM agent_sessions
+             WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query(params![id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let msg_count: i64 = row.get(6)?;
+        let prompt_count: i64 = row.get(7)?;
+        let raw_last_seq: i64 = row.get(11)?;
+        Ok(Some(SavedAgentSession {
+            id: row.get(0)?,
+            agent_id: row.get(1)?,
+            agent_name: row.get(2)?,
+            profile: row.get(3)?,
+            cwd: row.get(4)?,
+            title: row.get(5)?,
+            message_count: usize::try_from(msg_count).unwrap_or(0),
+            prompt_count: usize::try_from(prompt_count).unwrap_or(0),
+            items_json: String::new(),
+            created_at: row.get(8)?,
+            updated_at: row.get(9)?,
+            remote_host_id: row.get(10)?,
+            last_seq: u64::try_from(raw_last_seq).unwrap_or(0),
+        }))
     }
 
     /// Loads serialized `items_json` for a single persisted agent session on demand,
@@ -431,22 +519,24 @@ impl Database {
             "INSERT INTO agent_sessions (
                 id, agent_id, agent_name, profile, cwd, title,
                 message_count, prompt_count, items_json, data_type, data, search_text,
-                created_at, updated_at
+                created_at, updated_at, remote_host_id, last_seq
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
-                agent_id      = excluded.agent_id,
-                agent_name    = excluded.agent_name,
-                profile       = excluded.profile,
-                cwd           = excluded.cwd,
-                title         = excluded.title,
-                message_count = excluded.message_count,
-                prompt_count  = excluded.prompt_count,
-                items_json    = '',
-                data_type     = excluded.data_type,
-                data          = excluded.data,
-                search_text   = excluded.search_text,
-                updated_at    = excluded.updated_at",
+                agent_id       = excluded.agent_id,
+                agent_name     = excluded.agent_name,
+                profile        = excluded.profile,
+                cwd            = excluded.cwd,
+                title          = excluded.title,
+                message_count  = excluded.message_count,
+                prompt_count   = excluded.prompt_count,
+                items_json     = '',
+                data_type      = excluded.data_type,
+                data           = excluded.data,
+                search_text    = excluded.search_text,
+                updated_at     = excluded.updated_at,
+                remote_host_id = excluded.remote_host_id,
+                last_seq       = MAX(agent_sessions.last_seq, excluded.last_seq)",
             params![
                 session.id,
                 session.agent_id,
@@ -461,6 +551,8 @@ impl Database {
                 prepared.search_text,
                 session.created_at,
                 session.updated_at,
+                session.remote_host_id,
+                i64::try_from(session.last_seq).unwrap_or(i64::MAX),
             ],
         )?;
         tx.commit()
@@ -483,6 +575,148 @@ impl Database {
         }
         tx.commit()
     }
+
+    /// Loads all saved remote SSH hosts ordered by most recently connected, then name.
+    pub fn load_remote_hosts(&self) -> Result<Vec<RemoteHostRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, ssh_target, port, identity_file, extra_ssh_args_json,
+                    default_cwd, auto_sync_profiles, upload_binary_over_ssh, last_connected_at
+             FROM remote_hosts
+             ORDER BY COALESCE(last_connected_at, 0) DESC, name ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut hosts = Vec::new();
+        while let Some(row) = rows.next()? {
+            let port_raw: Option<i64> = row.get(3)?;
+            let extra_json: String = row.get(5)?;
+            let auto_sync: i64 = row.get(7)?;
+            let upload_ssh: i64 = row.get(8)?;
+            hosts.push(RemoteHostRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                ssh_target: row.get(2)?,
+                port: port_raw.and_then(|p| u16::try_from(p).ok()),
+                identity_file: row.get(4)?,
+                extra_ssh_args: serde_json::from_str(&extra_json).unwrap_or_default(),
+                default_cwd: row.get(6)?,
+                auto_sync_profiles: auto_sync != 0,
+                upload_binary_over_ssh: upload_ssh != 0,
+                last_connected_at: row.get(9)?,
+            });
+        }
+        Ok(hosts)
+    }
+
+    /// Inserts or updates a remote SSH host configuration.
+    pub fn upsert_remote_host(&mut self, host: &RemoteHostRecord) -> Result<()> {
+        let extra_json = serde_json::to_string(&host.extra_ssh_args)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.conn.execute(
+            "INSERT INTO remote_hosts (
+                id, name, ssh_target, port, identity_file, extra_ssh_args_json,
+                default_cwd, auto_sync_profiles, upload_binary_over_ssh, last_connected_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                name                   = excluded.name,
+                ssh_target             = excluded.ssh_target,
+                port                   = excluded.port,
+                identity_file          = excluded.identity_file,
+                extra_ssh_args_json    = excluded.extra_ssh_args_json,
+                default_cwd            = excluded.default_cwd,
+                auto_sync_profiles     = excluded.auto_sync_profiles,
+                upload_binary_over_ssh = excluded.upload_binary_over_ssh,
+                last_connected_at      = excluded.last_connected_at",
+            params![
+                host.id,
+                host.name,
+                host.ssh_target,
+                host.port.map(i64::from),
+                host.identity_file,
+                extra_json,
+                host.default_cwd,
+                i64::from(host.auto_sync_profiles),
+                i64::from(host.upload_binary_over_ssh),
+                host.last_connected_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a remote host by id (and cascades to `remote_projects`).
+    pub fn delete_remote_host(&mut self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM remote_hosts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Loads saved remote project folders ordered by most recently opened.
+    pub fn load_remote_projects(&self) -> Result<Vec<RemoteProjectRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, host_id, remote_path, last_opened_at
+             FROM remote_projects
+             ORDER BY last_opened_at DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut projects = Vec::new();
+        while let Some(row) = rows.next()? {
+            projects.push(RemoteProjectRecord {
+                id: row.get(0)?,
+                host_id: row.get(1)?,
+                remote_path: row.get(2)?,
+                last_opened_at: row.get(3)?,
+            });
+        }
+        Ok(projects)
+    }
+
+    /// Inserts or updates a remote project folder entry.
+    pub fn upsert_remote_project(&mut self, project: &RemoteProjectRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO remote_projects (id, host_id, remote_path, last_opened_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(host_id, remote_path) DO UPDATE SET
+                last_opened_at = excluded.last_opened_at",
+            params![
+                project.id,
+                project.host_id,
+                project.remote_path,
+                project.last_opened_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a saved remote project entry by id.
+    pub fn delete_remote_project(&mut self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM remote_projects WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+}
+
+/// Persisted remote SSH host entry (`remote_hosts` table).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteHostRecord {
+    pub id: String,
+    pub name: String,
+    pub ssh_target: String,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    pub extra_ssh_args: Vec<String>,
+    pub default_cwd: Option<String>,
+    pub auto_sync_profiles: bool,
+    pub upload_binary_over_ssh: bool,
+    pub last_connected_at: Option<i64>,
+}
+
+/// Persisted remote project path entry (`remote_projects` table).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteProjectRecord {
+    pub id: String,
+    pub host_id: String,
+    pub remote_path: String,
+    pub last_opened_at: i64,
 }
 
 /// Initial application state loaded once at startup from `aera.db`.
@@ -493,7 +727,10 @@ pub struct StartupSnapshot {
     pub window_bounds: Option<SavedWindowBounds>,
     pub agent_settings: BTreeMap<String, String>,
     pub recent_projects: Vec<String>,
+    pub recent_project_mru: Vec<String>,
     pub current_project: Option<String>,
+    pub remote_hosts: Vec<RemoteHostRecord>,
+    pub remote_projects: Vec<RemoteProjectRecord>,
 }
 
 enum DbCmd {
@@ -502,6 +739,10 @@ enum DbCmd {
     LoadSessions {
         cwds: Vec<String>,
         reply: mpsc::SyncSender<Vec<SavedAgentSession>>,
+    },
+    LoadSessionById {
+        id: String,
+        reply: mpsc::SyncSender<Option<SavedAgentSession>>,
     },
     LoadSessionItems {
         id: String,
@@ -520,8 +761,13 @@ enum DbCmd {
         value: String,
     },
     SaveRecentProjects(Vec<String>),
+    SaveRecentProjectMru(Vec<String>),
     SaveCurrentProject(String),
     SaveWindowBounds(SavedWindowBounds),
+    UpsertRemoteHost(RemoteHostRecord),
+    DeleteRemoteHost(String),
+    UpsertRemoteProject(RemoteProjectRecord),
+    DeleteRemoteProject(String),
     Flush(mpsc::SyncSender<()>),
 }
 
@@ -576,6 +822,14 @@ impl AppDatabase {
                                     .unwrap_or_default();
                             let _ = reply.send(rows);
                         }
+                        DbCmd::LoadSessionById { id, reply } => {
+                            let session = log_db_err(
+                                "load_agent_session_by_id",
+                                db.load_agent_session_by_id(&id),
+                            )
+                            .flatten();
+                            let _ = reply.send(session);
+                        }
                         DbCmd::LoadSessionItems { id, reply } => {
                             let items = log_db_err(
                                 "load_agent_session_items",
@@ -619,11 +873,26 @@ impl AppDatabase {
                                     db.load_recent_projects(),
                                 )
                                 .unwrap_or_default(),
+                                recent_project_mru: log_db_err(
+                                    "load_recent_project_mru",
+                                    db.load_recent_project_mru(),
+                                )
+                                .unwrap_or_default(),
                                 current_project: log_db_err(
                                     "load_current_project",
                                     db.load_current_project(),
                                 )
                                 .flatten(),
+                                remote_hosts: log_db_err(
+                                    "load_remote_hosts",
+                                    db.load_remote_hosts(),
+                                )
+                                .unwrap_or_default(),
+                                remote_projects: log_db_err(
+                                    "load_remote_projects",
+                                    db.load_remote_projects(),
+                                )
+                                .unwrap_or_default(),
                             };
                             let _ = reply.send(snapshot);
                         }
@@ -639,11 +908,29 @@ impl AppDatabase {
                         DbCmd::SaveRecentProjects(paths) => {
                             log_db_err("save_recent_projects", db.save_recent_projects(&paths));
                         }
+                        DbCmd::SaveRecentProjectMru(keys) => {
+                            log_db_err(
+                                "save_recent_project_mru",
+                                db.save_recent_project_mru(&keys),
+                            );
+                        }
                         DbCmd::SaveCurrentProject(path) => {
                             log_db_err("save_current_project", db.save_current_project(&path));
                         }
                         DbCmd::SaveWindowBounds(bounds) => {
                             log_db_err("save_window_bounds", db.save_window_bounds(bounds));
+                        }
+                        DbCmd::UpsertRemoteHost(host) => {
+                            log_db_err("upsert_remote_host", db.upsert_remote_host(&host));
+                        }
+                        DbCmd::DeleteRemoteHost(id) => {
+                            log_db_err("delete_remote_host", db.delete_remote_host(&id));
+                        }
+                        DbCmd::UpsertRemoteProject(project) => {
+                            log_db_err("upsert_remote_project", db.upsert_remote_project(&project));
+                        }
+                        DbCmd::DeleteRemoteProject(id) => {
+                            log_db_err("delete_remote_project", db.delete_remote_project(&id));
                         }
                         DbCmd::Flush(reply) => {
                             let _ = reply.send(());
@@ -682,6 +969,10 @@ impl AppDatabase {
         let _ = self.tx.send(DbCmd::SaveRecentProjects(paths));
     }
 
+    pub fn save_recent_project_mru(&self, keys: Vec<String>) {
+        let _ = self.tx.send(DbCmd::SaveRecentProjectMru(keys));
+    }
+
     pub fn save_current_project(&self, path: String) {
         let _ = self.tx.send(DbCmd::SaveCurrentProject(path));
     }
@@ -711,6 +1002,21 @@ impl AppDatabase {
             return Vec::new();
         }
         rx.recv().unwrap_or_default()
+    }
+
+    pub fn load_agent_session_by_id(&self, id: &str) -> Option<SavedAgentSession> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(DbCmd::LoadSessionById {
+                id: id.to_string(),
+                reply,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        rx.recv().ok().flatten()
     }
 
     pub fn load_agent_session_items(&self, id: &str) -> Option<String> {
@@ -746,6 +1052,22 @@ impl AppDatabase {
             return Vec::new();
         }
         rx.recv().unwrap_or_default()
+    }
+
+    pub fn upsert_remote_host(&self, host: RemoteHostRecord) {
+        let _ = self.tx.send(DbCmd::UpsertRemoteHost(host));
+    }
+
+    pub fn delete_remote_host(&self, id: String) {
+        let _ = self.tx.send(DbCmd::DeleteRemoteHost(id));
+    }
+
+    pub fn upsert_remote_project(&self, project: RemoteProjectRecord) {
+        let _ = self.tx.send(DbCmd::UpsertRemoteProject(project));
+    }
+
+    pub fn delete_remote_project(&self, id: String) {
+        let _ = self.tx.send(DbCmd::DeleteRemoteProject(id));
     }
 
     /// Blocks until every previously queued write has been committed to SQLite.
@@ -1073,6 +1395,8 @@ mod tests {
             items_json: "[]".to_string(),
             created_at: 100,
             updated_at: 200,
+            remote_host_id: None,
+            last_seq: 0,
         };
         let s2 = SavedAgentSession {
             id: "sess-2".to_string(),
@@ -1086,6 +1410,8 @@ mod tests {
             items_json: "[]".to_string(),
             created_at: 150,
             updated_at: 300,
+            remote_host_id: None,
+            last_seq: 0,
         };
 
         db.upsert_agent_session(&s1).expect("insert s1");
@@ -1099,6 +1425,15 @@ mod tests {
         let mut s2_meta = s2.clone();
         s2_meta.items_json.clear();
         assert_eq!(repo_a, vec![s1_meta.clone()]);
+        assert_eq!(
+            db.load_agent_session_by_id("sess-2").expect("load by id"),
+            Some(s2_meta.clone())
+        );
+        assert_eq!(
+            db.load_agent_session_by_id("missing")
+                .expect("load missing by id"),
+            None
+        );
 
         let all = db.load_agent_sessions(&[]).expect("load all");
         assert_eq!(all, vec![s2_meta, s1_meta]);
@@ -1142,6 +1477,8 @@ mod tests {
             items_json: items,
             created_at: 100,
             updated_at: 200,
+            remote_host_id: None,
+            last_seq: 0,
         };
         db.upsert_agent_session(&sess).expect("insert");
 
@@ -1194,6 +1531,8 @@ mod tests {
             items_json: serde_json::to_string(&items).expect("serialize items"),
             created_at: 100,
             updated_at: 200,
+            remote_host_id: None,
+            last_seq: 0,
         }
     }
 
@@ -1369,6 +1708,10 @@ mod tests {
         db.save_app_settings_json(r#"{"theme_id":"nord"}"#.to_string());
         db.save_agent_setting("avatar_size".to_string(), "36".to_string());
         db.save_recent_projects(vec!["/tmp/one".to_string(), "/tmp/two".to_string()]);
+        db.save_recent_project_mru(vec![
+            "remote://agy~/flow".to_string(),
+            "/tmp/one".to_string(),
+        ]);
         db.save_current_project("/tmp/one".to_string());
         db.save_window_bounds(SavedWindowBounds {
             x: 10.0,
@@ -1389,6 +1732,10 @@ mod tests {
             Some("36")
         );
         assert_eq!(snap.recent_projects, vec!["/tmp/one", "/tmp/two"]);
+        assert_eq!(
+            snap.recent_project_mru,
+            vec!["remote://agy~/flow", "/tmp/one"]
+        );
         assert_eq!(snap.current_project.as_deref(), Some("/tmp/one"));
         assert!(snap.window_bounds.is_some());
     }
@@ -1410,5 +1757,79 @@ mod tests {
         worker.delete_agent_session("worker-1".to_string());
         worker.flush();
         assert!(worker.load_agent_session_items("worker-1").is_none());
+    }
+
+    #[test]
+    fn persists_remote_hosts_projects_and_cascade_deletes() {
+        let db = AppDatabase::open_in_memory().expect("app db");
+        let host = RemoteHostRecord {
+            id: "host-gpu".to_string(),
+            name: "GPU Box".to_string(),
+            ssh_target: "max@gpu.example".to_string(),
+            port: Some(2222),
+            identity_file: Some("~/.ssh/id_ed25519".to_string()),
+            extra_ssh_args: vec!["-J".to_string(), "bastion".to_string()],
+            default_cwd: Some("/srv/app".to_string()),
+            auto_sync_profiles: true,
+            upload_binary_over_ssh: false,
+            last_connected_at: Some(1_700_000_000),
+        };
+        let proj = RemoteProjectRecord {
+            id: "proj-1".to_string(),
+            host_id: "host-gpu".to_string(),
+            remote_path: "/srv/app".to_string(),
+            last_opened_at: 1_700_000_123,
+        };
+        db.upsert_remote_host(host.clone());
+        db.upsert_remote_project(proj.clone());
+        db.flush();
+
+        let snap = db.load_startup_snapshot();
+        assert_eq!(snap.remote_hosts, vec![host]);
+        assert_eq!(snap.remote_projects, vec![proj]);
+
+        // Cascade delete host removes its remote projects automatically.
+        db.delete_remote_host("host-gpu".to_string());
+        db.flush();
+        let after = db.load_startup_snapshot();
+        assert_eq!(after.remote_hosts, Vec::new());
+        assert_eq!(after.remote_projects, Vec::new());
+    }
+
+    #[test]
+    fn persists_remote_session_metadata_and_migrates_legacy_columns() {
+        let mut db = Database::open_in_memory().expect("db");
+        let sess = SavedAgentSession {
+            id: "remote-sess-1".to_string(),
+            agent_id: "claude-code-acp".to_string(),
+            agent_name: "Claude Code".to_string(),
+            profile: "Work".to_string(),
+            cwd: "remote://host-gpu/srv/app".to_string(),
+            title: "Refactor protocol".to_string(),
+            message_count: 3,
+            prompt_count: 1,
+            items_json: r#"{"items":[],"checkpoints":{}}"#.to_string(),
+            created_at: 100,
+            updated_at: 200,
+            remote_host_id: Some("host-gpu".to_string()),
+            last_seq: 42,
+        };
+        db.upsert_agent_session(&sess).expect("upsert");
+
+        let loaded = db
+            .load_agent_sessions(&["remote://host-gpu/srv/app".to_string()])
+            .expect("load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].remote_host_id.as_deref(), Some("host-gpu"));
+        assert_eq!(loaded[0].last_seq, 42);
+
+        // Saving a lower seq preserves monotonic MAX(last_seq).
+        let mut stale = sess.clone();
+        stale.last_seq = 10;
+        db.upsert_agent_session(&stale).expect("upsert stale");
+        let reloaded = db
+            .load_agent_sessions(&["remote://host-gpu/srv/app".to_string()])
+            .expect("reload");
+        assert_eq!(reloaded[0].last_seq, 42);
     }
 }

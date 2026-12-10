@@ -33,7 +33,7 @@ use crate::interactive_view::{
     InteractiveState, copy_selection_to_clipboard, paste_from_clipboard,
     render_interactive_terminal,
 };
-use crate::pty::{PtyEvent, PtySession};
+use crate::pty::{PtyEvent, PtySession, TerminalCommandSpec};
 use crate::screen::{MouseTrackingMode, TerminalScreen};
 use crate::vt_input::{TermMouseButton, TermMouseEventType, encode_key_event, encode_mouse_event};
 
@@ -78,6 +78,8 @@ pub struct TerminalOptions {
     pub default_display_mode: TerminalDisplayMode,
     pub font_size: f32,
     pub shell: Option<String>,
+    pub command_override: Option<TerminalCommandSpec>,
+    pub display_cwd: Option<String>,
 }
 
 impl Default for TerminalOptions {
@@ -86,6 +88,8 @@ impl Default for TerminalOptions {
             default_display_mode: TerminalDisplayMode::MultiBuffer,
             font_size: 12.0,
             shell: None,
+            command_override: None,
+            display_cwd: None,
         }
     }
 }
@@ -410,6 +414,22 @@ impl TerminalPanel {
             }
         }
         self.working_dir = working_dir;
+    }
+
+    pub fn set_command_override(
+        &mut self,
+        command_override: Option<TerminalCommandSpec>,
+        display_cwd: Option<String>,
+    ) {
+        for tab in &mut self.tabs {
+            tab.command_override.clone_from(&command_override);
+            tab.display_cwd.clone_from(&display_cwd);
+            if command_override.is_some() {
+                tab.display_mode = TerminalDisplayMode::Interactive;
+            }
+        }
+        self.options.command_override = command_override;
+        self.options.display_cwd = display_cwd;
     }
 
     pub fn create_tab(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
