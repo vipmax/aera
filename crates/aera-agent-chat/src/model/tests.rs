@@ -1922,3 +1922,136 @@ fn loading_placeholder_cleanup_preserves_turn_boundaries_across_cancel_and_error
     assert!(start_model.items[1].is_first_in_turn);
     assert!(start_model.items[1].is_last_in_turn);
 }
+
+#[test]
+fn non_edit_tools_ignore_diff_output_and_read_content() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, SessionId, TextContent, ToolCall, ToolCallContent, ToolCallLocation,
+        ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    };
+
+    let sid = SessionId::new("s-non-edit-diffs");
+    let mut model = ChatSessionModel::default();
+    let _ = model.begin_user_and_agent_turn("check git diff");
+
+    let git_diff_output = "\
+diff --git a/crates/aera-remote/src/server/proxy.rs b/crates/aera-remote/src/server/proxy.rs
+--- a/crates/aera-remote/src/server/proxy.rs
++++ b/crates/aera-remote/src/server/proxy.rs
+@@ -1,2 +1,3 @@
+ fn a() {}
++fn b() {}
+diff --git a/src/remote_acp.rs b/src/remote_acp.rs
+--- a/src/remote_acp.rs
++++ b/src/remote_acp.rs
+@@ -10,2 +10,2 @@
+-use crate::old_url;
++use crate::default_release_base_url;
+-let url = None;
++let url = Some(default_release_base_url());
+";
+
+    // 1. Execute tool (`git diff`) with unified diff in Content and raw_output (both initial and update).
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("exec-git-diff", "git diff")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::InProgress),
+        ),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "exec-git-diff",
+            ToolCallUpdateFields::new()
+                .status(ToolCallStatus::Completed)
+                .raw_output(serde_json::json!({ "output": git_diff_output }))
+                .content(vec![ToolCallContent::Content(
+                    agent_client_protocol::v1::schema::Content::new(ContentBlock::Text(
+                        TextContent::new(git_diff_output),
+                    )),
+                )]),
+        )),
+    ));
+
+    // 2. Read tool returning JSON `{ path, content }` must never look like a file creation diff.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("read-file", "Read src/remote_acp.rs")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed)
+                .locations(vec![ToolCallLocation::new("src/remote_acp.rs")])
+                .raw_output(serde_json::json!({
+                    "path": "src/remote_acp.rs",
+                    "content": "pub fn connect() {}\n"
+                })),
+        ),
+    ));
+
+    // 3. ToolKind::Other running a shell diff command must not scrape raw_output stdout as an edit.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("other-shell-diff", "Run git diff")
+                .kind(ToolKind::Other)
+                .status(ToolCallStatus::Completed)
+                .raw_output(serde_json::json!({ "output": git_diff_output })),
+        ),
+    ));
+
+    let turn_id = model.active_streaming_turn_id().expect("active turn");
+    assert!(
+        model.turn_tool_diffs(turn_id).is_empty(),
+        "read/execute/non-edit tool outputs must not produce ToolDiff entries, got: {:?}",
+        model.turn_tool_diffs(turn_id)
+    );
+
+    // 4. Explicit ToolCallContent::Diff on ToolKind::Other (legacy edit tools without kind) still works.
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::ToolCall(
+            ToolCall::new("explicit-diff", "Write src/new.rs")
+                .kind(ToolKind::Other)
+                .status(ToolCallStatus::Completed)
+                .content(vec![ToolCallContent::Diff(
+                    agent_client_protocol::v1::schema::Diff::new("src/new.rs", "fn x() {}\n"),
+                )]),
+        ),
+    ));
+    let diffs = model.turn_tool_diffs(turn_id);
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].path, "src/new.rs");
+}
+
+#[test]
+fn parse_unified_diff_splits_multifile_patches_by_file() {
+    let multi = "\
+diff --git a/src/alpha.rs b/src/alpha.rs
+--- a/src/alpha.rs
++++ b/src/alpha.rs
+@@ -1,2 +1,3 @@
+ fn a() {}
++fn a2() {}
+diff --git a/src/beta.rs b/src/beta.rs
+--- a/src/beta.rs
++++ b/src/beta.rs
+@@ -5,2 +5,2 @@
+-let old = 1;
++let new = 2;
+";
+    let parsed =
+        super::tool_extract::parse_unified_diff(multi, "fallback.rs").expect("parsed diffs");
+    assert_eq!(
+        parsed.len(),
+        2,
+        "must emit one ToolDiff per file: {parsed:?}"
+    );
+    assert_eq!(parsed[0].path, "src/alpha.rs");
+    assert_eq!(parsed[0].added_lines, 1);
+    assert_eq!(parsed[0].deleted_lines, 0);
+    assert_eq!(parsed[1].path, "src/beta.rs");
+    assert_eq!(parsed[1].added_lines, 1);
+    assert_eq!(parsed[1].deleted_lines, 1);
+}

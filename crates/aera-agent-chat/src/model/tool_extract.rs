@@ -189,6 +189,7 @@ pub(super) fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCal
         fields.raw_output.as_ref(),
     );
     let updated_diffs = extract_tool_diffs(
+        tool.badge,
         content_slice,
         loc_slice,
         fields.raw_input.as_ref(),
@@ -232,7 +233,9 @@ pub(super) fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCal
     };
 
     tool.title = next_title.into_boxed_str();
-    if !updated_diffs.is_empty() {
+    if !tool_badge_allows_diffs(tool.badge) {
+        tool.diffs.clear();
+    } else if !updated_diffs.is_empty() {
         tool.diffs = updated_diffs;
     }
     if !updated_detail.is_empty() {
@@ -759,12 +762,25 @@ pub(super) fn first_json_str(
         .map(str::to_string)
 }
 
+#[inline]
+const fn tool_badge_allows_diffs(badge: ToolBadge) -> bool {
+    matches!(
+        badge,
+        ToolBadge::Edit | ToolBadge::Delete | ToolBadge::Move | ToolBadge::Tool
+    )
+}
+
 pub(super) fn extract_tool_diffs(
+    badge: ToolBadge,
     contents: &[ToolCallContent],
     locations: &[ToolCallLocation],
     raw_input: Option<&serde_json::Value>,
     raw_output: Option<&serde_json::Value>,
 ) -> Vec<ToolDiff> {
+    if !tool_badge_allows_diffs(badge) {
+        return Vec::new();
+    }
+
     let mut diffs: Vec<ToolDiff> = contents
         .iter()
         .filter_map(|c| match c {
@@ -783,19 +799,30 @@ pub(super) fn extract_tool_diffs(
     let loc_path = locations
         .first()
         .map_or_default(|l| l.path.to_string_lossy().to_string());
+    let allow_loose_text_or_patch = badge == ToolBadge::Edit;
 
-    for payload in [raw_input, raw_output].into_iter().flatten() {
-        extract_diffs_from_json(payload, &loc_path, &mut diffs, 0);
+    let payloads: [Option<&serde_json::Value>; 2] = if allow_loose_text_or_patch {
+        [raw_input, raw_output]
+    } else {
+        // Non-Edit tools (e.g. ToolKind::Other wrapping a shell command) must not
+        // scrape diffs out of raw_output stdout or bare "content"/"text" fields.
+        [raw_input, None]
+    };
+
+    for payload in payloads.into_iter().flatten() {
+        extract_diffs_from_json(payload, &loc_path, &mut diffs, 0, allow_loose_text_or_patch);
         if !diffs.is_empty() {
             return diffs;
         }
     }
 
-    for c in contents {
-        if let ToolCallContent::Content(inner) = c {
-            let text = extract_text_from_block(&inner.content);
-            if let Some(parsed) = parse_unified_diff(&text, &loc_path) {
-                diffs.extend(parsed);
+    if allow_loose_text_or_patch {
+        for c in contents {
+            if let ToolCallContent::Content(inner) = c {
+                let text = extract_text_from_block(&inner.content);
+                if let Some(parsed) = parse_unified_diff(&text, &loc_path) {
+                    diffs.extend(parsed);
+                }
             }
         }
     }
@@ -807,27 +834,42 @@ pub(super) fn extract_diffs_from_json(
     fallback_path: &str,
     diffs: &mut Vec<ToolDiff>,
     depth: u8,
+    allow_loose_text_or_patch: bool,
 ) {
     if depth > 3 {
         return;
     }
     let serde_json::Value::Object(map) = val else {
-        if let serde_json::Value::String(s) = val {
-            let trimmed = s.trim();
-            if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(parsed_json) = serde_json::from_str::<serde_json::Value>(trimmed)
-            {
-                extract_diffs_from_json(&parsed_json, fallback_path, diffs, depth + 1);
-                if !diffs.is_empty() {
-                    return;
+        if allow_loose_text_or_patch {
+            if let serde_json::Value::String(s) = val {
+                let trimmed = s.trim();
+                if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                    && let Ok(parsed_json) = serde_json::from_str::<serde_json::Value>(trimmed)
+                {
+                    extract_diffs_from_json(
+                        &parsed_json,
+                        fallback_path,
+                        diffs,
+                        depth + 1,
+                        allow_loose_text_or_patch,
+                    );
+                    if !diffs.is_empty() {
+                        return;
+                    }
                 }
-            }
-            if let Some(parsed) = parse_unified_diff(s, fallback_path) {
-                diffs.extend(parsed);
-            }
-        } else if let serde_json::Value::Array(arr) = val {
-            for item in arr {
-                extract_diffs_from_json(item, fallback_path, diffs, depth + 1);
+                if let Some(parsed) = parse_unified_diff(s, fallback_path) {
+                    diffs.extend(parsed);
+                }
+            } else if let serde_json::Value::Array(arr) = val {
+                for item in arr {
+                    extract_diffs_from_json(
+                        item,
+                        fallback_path,
+                        diffs,
+                        depth + 1,
+                        allow_loose_text_or_patch,
+                    );
+                }
             }
         }
         return;
@@ -884,12 +926,14 @@ pub(super) fn extract_diffs_from_json(
         }
     }
 
-    for diff_key in ["diff", "patch", "fileDiff", "unified_diff"] {
-        if let Some(diff_str) = map.get(diff_key).and_then(|v| v.as_str())
-            && let Some(parsed) = parse_unified_diff(diff_str, &path)
-        {
-            diffs.extend(parsed);
-            return;
+    if allow_loose_text_or_patch {
+        for diff_key in ["diff", "patch", "fileDiff", "unified_diff"] {
+            if let Some(diff_str) = map.get(diff_key).and_then(|v| v.as_str())
+                && let Some(parsed) = parse_unified_diff(diff_str, &path)
+            {
+                diffs.extend(parsed);
+                return;
+            }
         }
     }
 
@@ -928,7 +972,7 @@ pub(super) fn extract_diffs_from_json(
     );
 
     if let Some(new_text) = new_text
-        && (old_text.is_some() || !path.is_empty())
+        && (old_text.is_some() || (allow_loose_text_or_patch && !path.is_empty()))
     {
         diffs.push(ToolDiff::new(path, old_text, new_text));
         return;
@@ -938,7 +982,7 @@ pub(super) fn extract_diffs_from_json(
         "result", "data", "output", "metadata", "payload", "response",
     ] {
         if let Some(nested) = map.get(nested_key) {
-            extract_diffs_from_json(nested, &path, diffs, depth + 1);
+            extract_diffs_from_json(nested, &path, diffs, depth + 1, allow_loose_text_or_patch);
             if !diffs.is_empty() {
                 return;
             }
@@ -954,33 +998,102 @@ pub(super) fn parse_unified_diff(text: &str, fallback_path: &str) -> Option<Vec<
     {
         return None;
     }
+    let mut diffs = Vec::new();
     let mut has_diff_markers = false;
-    let mut path = fallback_path.to_string();
-    let mut old_lines = Vec::new();
-    let mut new_lines = Vec::new();
+    let mut has_file_changes = false;
+    let mut in_hunk = false;
+    let mut current_path = fallback_path;
+    let mut pending_old_path: Option<&str> = None;
+    let mut old_lines: Vec<&str> = Vec::new();
+    let mut new_lines: Vec<&str> = Vec::new();
+
+    let flush_file = |diffs: &mut Vec<ToolDiff>,
+                      has_markers: bool,
+                      has_changes: &mut bool,
+                      path: &str,
+                      old: &mut Vec<&str>,
+                      new: &mut Vec<&str>| {
+        if has_markers && *has_changes && (!old.is_empty() || !new.is_empty()) {
+            let old_text = (!old.is_empty()).then(|| old.join("\n"));
+            diffs.push(ToolDiff::new(path, old_text, new.join("\n")));
+        }
+        old.clear();
+        new.clear();
+        *has_changes = false;
+    };
+
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("+++ ") {
+        if line.starts_with("diff --git ") {
+            flush_file(
+                &mut diffs,
+                has_diff_markers,
+                &mut has_file_changes,
+                current_path,
+                &mut old_lines,
+                &mut new_lines,
+            );
+            current_path = fallback_path;
+            pending_old_path = None;
+            has_diff_markers = true;
+            in_hunk = false;
+        } else if let Some(rest) = line
+            .strip_prefix("--- ")
+            .filter(|r| !in_hunk || r.starts_with("a/") || *r == "/dev/null")
+        {
+            if !old_lines.is_empty() || !new_lines.is_empty() {
+                flush_file(
+                    &mut diffs,
+                    has_diff_markers,
+                    &mut has_file_changes,
+                    current_path,
+                    &mut old_lines,
+                    &mut new_lines,
+                );
+                current_path = fallback_path;
+            }
+            let cleaned = rest.strip_prefix("a/").unwrap_or(rest).trim();
+            pending_old_path = (!cleaned.is_empty() && cleaned != "/dev/null").then_some(cleaned);
+            has_diff_markers = true;
+            in_hunk = false;
+        } else if let Some(rest) = line
+            .strip_prefix("+++ ")
+            .filter(|r| !in_hunk || r.starts_with("b/") || *r == "/dev/null")
+        {
             let cleaned = rest.strip_prefix("b/").unwrap_or(rest).trim();
             if !cleaned.is_empty() && cleaned != "/dev/null" {
-                path = cleaned.to_string();
+                current_path = cleaned;
+            } else if cleaned == "/dev/null"
+                && let Some(old_path) = pending_old_path
+            {
+                current_path = old_path;
             }
             has_diff_markers = true;
-        } else if line.starts_with("--- ") || line.starts_with("@@") {
+            in_hunk = false;
+        } else if line.starts_with("@@") {
             has_diff_markers = true;
+            in_hunk = true;
         } else if let Some(rest) = line.strip_prefix('-') {
             old_lines.push(rest);
+            has_file_changes = true;
         } else if let Some(rest) = line.strip_prefix('+') {
             new_lines.push(rest);
+            has_file_changes = true;
         } else if let Some(rest) = line.strip_prefix(' ') {
             old_lines.push(rest);
             new_lines.push(rest);
         }
     }
-    if !has_diff_markers || (old_lines.is_empty() && new_lines.is_empty()) {
-        return None;
-    }
-    let old_text = (!old_lines.is_empty()).then(|| old_lines.join("\n"));
-    Some(vec![ToolDiff::new(path, old_text, new_lines.join("\n"))])
+
+    flush_file(
+        &mut diffs,
+        has_diff_markers,
+        &mut has_file_changes,
+        current_path,
+        &mut old_lines,
+        &mut new_lines,
+    );
+
+    (!diffs.is_empty()).then_some(diffs)
 }
 
 pub(super) fn push_text_from_block(block: &ContentBlock, dst: &mut String) {

@@ -1134,6 +1134,7 @@ impl ChatSessionModel {
                     tc.raw_output.as_ref(),
                 );
                 let mut tool_diffs = extract_tool_diffs(
+                    badge,
                     &tc.content,
                     &tc.locations,
                     tc.raw_input.as_ref(),

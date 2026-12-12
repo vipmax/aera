@@ -101,25 +101,20 @@ impl ChatView {
             && let Some(turn_id) = prev_turn
             && self.model.turn_has_tool_calls(turn_id)
         {
-            let fallback_diffs = self.model.turn_tool_diffs(turn_id);
             if let Some((snap_turn, dir, snapshot)) =
                 snapshot_entry.filter(|(t, _, _)| *t == turn_id)
             {
                 self.turn_diff.finalizing = drain_queue;
-                let dir_bg = dir.clone();
                 self.turn_diff.turn_diff_task = Some(cx.spawn(async move |this, cx| {
                     let computed = cx
                         .background_executor()
-                        .spawn(async move { backend.compute_summary(&dir_bg, &snapshot) })
+                        .spawn(async move { backend.compute_summary(&dir, &snapshot) })
                         .await;
                     let _ = this.update(cx, |view, cx| {
                         view.turn_diff.turn_diff_task = None;
                         view.turn_diff.finalizing = false;
                         if view.turn_diff.generation == diff_gen {
-                            let resolved = computed.or_else(|| {
-                                EditedFilesSummary::from_tool_diffs(&fallback_diffs, Some(&dir))
-                            });
-                            let ops = if let Some(summary) = resolved {
+                            let ops = if let Some(summary) = computed {
                                 view.model.upsert_edited_files_for_turn(snap_turn, summary)
                             } else {
                                 view.model.remove_edited_files_for_turn(snap_turn)
@@ -153,6 +148,7 @@ impl ChatView {
                 return;
             }
 
+            let fallback_diffs = self.model.turn_tool_diffs(turn_id);
             let working_dir = self.turn_diff.working_dir.clone();
             if let Some(summary) =
                 EditedFilesSummary::from_tool_diffs(&fallback_diffs, working_dir.as_deref())

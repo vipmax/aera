@@ -804,3 +804,52 @@ fn turn_diff_batch_check_rejects_invalid_shas_and_reads_large_blobs_across_chunk
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn turn_diff_returns_none_when_preexisting_dirty_file_is_untouched_during_turn() {
+    use aera_agent_chat::TurnDiffBackend as _;
+
+    let repo = std::env::temp_dir().join(format!(
+        "aera-turn-diff-untouched-dirty-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run(&["init"]);
+    std::fs::write(
+        repo.join("src/remote_acp.rs"),
+        "use crate::old_url;\nlet url = None;\n",
+    )
+    .expect("write");
+    run(&["add", "."]);
+    run(&["commit", "-m", "init"]);
+
+    // Pre-existing +2 -2 dirty change in working tree before the turn begins.
+    std::fs::write(
+        repo.join("src/remote_acp.rs"),
+        "use crate::default_release_base_url;\nlet url = Some(default_release_base_url());\n",
+    )
+    .expect("dirty write");
+
+    let backend = GitTurnDiffBackend;
+    let snapshot = backend.capture_snapshot(&repo).expect("pre-turn snapshot");
+    assert!(
+        backend.compute_summary(&repo, &snapshot).is_none(),
+        "pre-existing dirty file untouched during turn must produce None"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
