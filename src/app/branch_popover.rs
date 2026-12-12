@@ -183,7 +183,10 @@ impl AeraApp {
 
         self.load_history_commits(true, cx);
 
-        if let Some((watcher, rx)) = RepoWatcher::start(resolved) {
+        if let Some((watcher, rx)) = RepoWatcher::start(resolved.clone()) {
+            self.agent_store.update(cx, |store, cx| {
+                store.set_watched_root(Some(resolved), cx);
+            });
             self.repo_watcher = Some(watcher);
             self.watcher_task = Some(cx.spawn(async move |this, cx| {
                 while let Ok(event) = rx.recv().await {
@@ -192,6 +195,9 @@ impl AeraApp {
                     });
                 }
             }));
+        } else {
+            self.agent_store
+                .update(cx, |store, cx| store.set_watched_root(None, cx));
         }
 
         cx.notify();

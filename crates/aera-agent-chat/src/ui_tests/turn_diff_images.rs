@@ -2583,3 +2583,210 @@ diff --git a/src/remote_acp.rs b/src/remote_acp.rs
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[gpui::test]
+fn test_read_only_tools_skip_compute_summary_and_external_watcher_drives_live_diff(
+    cx: &mut TestAppContext,
+) {
+    use crate::acp_client::{AcpCommand, AcpEvent};
+    use crate::turn_diff::{EditedFilesSummary, TurnDiffBackend, TurnDiffSnapshot};
+    use agent_client_protocol::v1::schema::{
+        SessionId, SessionNotification, SessionUpdate, ToolCall, ToolCallId, ToolCallStatus,
+        ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    };
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBackend {
+        compute_calls: Arc<AtomicUsize>,
+    }
+
+    impl TurnDiffBackend for CountingBackend {
+        fn capture_snapshot(&self, _working_dir: &Path) -> Option<TurnDiffSnapshot> {
+            Some(TurnDiffSnapshot::new(1u64))
+        }
+
+        fn compute_summary(
+            &self,
+            _working_dir: &Path,
+            _snapshot: &TurnDiffSnapshot,
+        ) -> Option<EditedFilesSummary> {
+            self.compute_calls.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+
+        fn revert_turn(
+            &self,
+            _working_dir: Option<&Path>,
+            _summary: &mut EditedFilesSummary,
+        ) -> bool {
+            false
+        }
+
+        fn restore_turn(
+            &self,
+            _working_dir: Option<&Path>,
+            _summary: &mut EditedFilesSummary,
+        ) -> bool {
+            false
+        }
+    }
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "aera-watcher-gate-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    let compute_calls = Arc::new(AtomicUsize::new(0));
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let backend: Arc<dyn TurnDiffBackend> = Arc::new(CountingBackend {
+        compute_calls: compute_calls.clone(),
+    });
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx)
+            .with_turn_diff_backend(Some(backend))
+            .with_working_dir(Some(temp_dir.clone()))
+            .with_watched_root(Some(temp_dir.clone()));
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    // Turn 1: Read + Search tools only -> 0 compute_summary calls even at TurnFinished.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state
+                .update(cx, |inp, cx| inp.set_value("read files", cx));
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert!(matches!(
+        cmd_rx.try_recv().ok(),
+        Some(AcpCommand::SendPrompt(_))
+    ));
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = SessionId::new("s-watcher-gate");
+            for (id, kind) in [("tc-r", ToolKind::Read), ("tc-s", ToolKind::Search)] {
+                v.handle_acp_event(
+                    AcpEvent::Notification(SessionNotification::new(
+                        sid.clone(),
+                        SessionUpdate::ToolCall(
+                            ToolCall::new(ToolCallId::new(id), id)
+                                .kind(kind)
+                                .status(ToolCallStatus::Completed),
+                        ),
+                    )),
+                    cx,
+                );
+            }
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        compute_calls.load(Ordering::SeqCst),
+        0,
+        "read/search-only turn must never invoke compute_summary"
+    );
+
+    // Turn 2: Mutating tools with external watcher active -> tool events don't trigger live diff;
+    // watcher event triggers once, and TurnFinished triggers once.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state
+                .update(cx, |inp, cx| inp.set_value("edit file", cx));
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert!(matches!(
+        cmd_rx.try_recv().ok(),
+        Some(AcpCommand::SendPrompt(_))
+    ));
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = SessionId::new("s-watcher-gate");
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::ToolCall(
+                        ToolCall::new(ToolCallId::new("tc-exec"), "cargo fmt")
+                            .kind(ToolKind::Execute)
+                            .status(ToolCallStatus::InProgress),
+                    ),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                        ToolCallId::new("tc-exec"),
+                        ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+                    )),
+                )),
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        compute_calls.load(Ordering::SeqCst),
+        0,
+        "tool events must not spawn live compute_summary while external watcher is active"
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.notify_working_tree_changed(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        compute_calls.load(Ordering::SeqCst),
+        1,
+        "watcher notification must trigger live compute_summary"
+    );
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        compute_calls.load(Ordering::SeqCst),
+        2,
+        "TurnFinished must run exactly one final compute_summary"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

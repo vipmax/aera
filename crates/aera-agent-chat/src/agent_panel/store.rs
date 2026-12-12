@@ -217,6 +217,7 @@ pub struct AgentSessionStore {
     pub(super) work_in: Option<WorkInTarget>,
     on_create_worktree: Option<CreateWorktreeFn>,
     turn_diff_backend: Option<Arc<dyn TurnDiffBackend>>,
+    watched_root: Option<PathBuf>,
     file_icon_renderer: Option<RenderFileIconFn>,
     file_icon_painter: Option<aera_multibuffer::PaintFileIconFn>,
     registry_agents: Vec<ACPRegistryAgentEntry>,
@@ -316,6 +317,7 @@ impl AgentSessionStore {
             work_in: None,
             on_create_worktree: None,
             turn_diff_backend: None,
+            watched_root: None,
             file_icon_renderer: None,
             file_icon_painter: None,
             registry_agents,
@@ -542,6 +544,26 @@ impl AgentSessionStore {
         }
         self.turn_diff_backend = backend;
         cx.notify();
+    }
+
+    pub fn set_watched_root(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.watched_root == root {
+            return;
+        }
+        for sess in &self.sessions {
+            let r = root.clone();
+            sess.chat
+                .update(cx, |chat, cx| chat.set_watched_root(r, cx));
+        }
+        self.watched_root = root;
+    }
+
+    pub fn notify_working_tree_changed(&mut self, cx: &mut Context<Self>) {
+        for sess in &self.sessions {
+            if sess.chat.read(cx).model.is_streaming {
+                sess.chat.update(cx, ChatView::notify_working_tree_changed);
+            }
+        }
     }
 
     pub fn set_file_icon_providers(
@@ -1547,6 +1569,7 @@ impl AgentSessionStore {
                 .with_smooth_scroll(self.smooth_scroll_enabled)
                 .with_external_image_viewer(self.external_image_viewer)
                 .with_working_dir(chat_cwd)
+                .with_watched_root(self.watched_root.clone())
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
                 .with_file_icon_providers(
                     self.file_icon_renderer.clone(),
@@ -1621,6 +1644,7 @@ impl AgentSessionStore {
                 .with_layout_widths(layout_widths)
                 .with_smooth_scroll(self.smooth_scroll_enabled)
                 .with_external_image_viewer(self.external_image_viewer)
+                .with_watched_root(self.watched_root.clone())
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
                 .with_file_icon_providers(
                     self.file_icon_renderer.clone(),
@@ -1740,6 +1764,7 @@ impl AgentSessionStore {
                     .with_layout_widths(layout_widths)
                     .with_smooth_scroll(self.smooth_scroll_enabled)
                     .with_external_image_viewer(self.external_image_viewer)
+                    .with_watched_root(self.watched_root.clone())
                     .with_turn_diff_backend(self.turn_diff_backend.clone())
                     .with_file_icon_providers(
                         self.file_icon_renderer.clone(),
@@ -1772,6 +1797,7 @@ impl AgentSessionStore {
                     .with_smooth_scroll(self.smooth_scroll_enabled)
                     .with_external_image_viewer(self.external_image_viewer)
                     .with_working_dir(chat_cwd)
+                    .with_watched_root(self.watched_root.clone())
                     .with_turn_diff_backend(self.turn_diff_backend.clone())
                     .with_file_icon_providers(
                         self.file_icon_renderer.clone(),

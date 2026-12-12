@@ -31,7 +31,9 @@ impl ChatView {
         let Some((turn_id, dir, snapshot)) = self.turn_diff.active_snapshot.as_ref() else {
             return;
         };
-        if !self.model.turn_has_tool_calls(*turn_id) {
+        if !self.model.turn_has_mutating_tool_calls(*turn_id)
+            && !self.turn_diff.saw_fs_change_in_turn
+        {
             return;
         }
         if self.turn_diff.live_in_flight {
@@ -97,9 +99,10 @@ impl ChatView {
         let diff_gen = self.turn_diff.generation;
 
         let snapshot_entry = self.turn_diff.active_snapshot.take();
+        let saw_fs_change = std::mem::take(&mut self.turn_diff.saw_fs_change_in_turn);
         if let Some(backend) = self.turn_diff.backend.clone()
             && let Some(turn_id) = prev_turn
-            && self.model.turn_has_tool_calls(turn_id)
+            && (self.model.turn_has_mutating_tool_calls(turn_id) || saw_fs_change)
         {
             if let Some((snap_turn, dir, snapshot)) =
                 snapshot_entry.filter(|(t, _, _)| *t == turn_id)

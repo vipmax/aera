@@ -2055,3 +2055,43 @@ diff --git a/src/beta.rs b/src/beta.rs
     assert_eq!(parsed[1].added_lines, 1);
     assert_eq!(parsed[1].deleted_lines, 1);
 }
+
+#[test]
+fn turn_has_mutating_tool_calls_excludes_read_search_think_fetch_mode() {
+    use agent_client_protocol::v1::schema::{SessionId, ToolCall, ToolCallStatus, ToolKind};
+
+    let sid = SessionId::new("s-mutating-gate");
+    let mut model = ChatSessionModel::default();
+    let _ = model.begin_user_and_agent_turn("inspect codebase");
+    let turn_id = model.active_streaming_turn_id().expect("turn");
+
+    for (id, kind) in [
+        ("t-read", ToolKind::Read),
+        ("t-search", ToolKind::Search),
+        ("t-think", ToolKind::Think),
+        ("t-fetch", ToolKind::Fetch),
+        ("t-mode", ToolKind::SwitchMode),
+    ] {
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::ToolCall(
+                ToolCall::new(id, id)
+                    .kind(kind)
+                    .status(ToolCallStatus::Completed),
+            ),
+        ));
+        assert!(!model.tool_may_modify_files(id));
+    }
+    assert!(!model.turn_has_mutating_tool_calls(turn_id));
+
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::ToolCall(
+            ToolCall::new("t-exec", "cargo test")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+    assert!(model.tool_may_modify_files("t-exec"));
+    assert!(model.turn_has_mutating_tool_calls(turn_id));
+}

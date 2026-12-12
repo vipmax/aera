@@ -574,8 +574,11 @@ impl AeraApp {
             .detach();
         }
         if let Some(watch_root) = repo_root.clone().or_else(|| project_path.clone())
-            && let Some((watcher, rx)) = RepoWatcher::start(watch_root)
+            && let Some((watcher, rx)) = RepoWatcher::start(watch_root.clone())
         {
+            agent_store.update(cx, |store, cx| {
+                store.set_watched_root(Some(watch_root), cx);
+            });
             repo_watcher = Some(watcher);
             watcher_task = Some(cx.spawn(async move |this, cx| {
                 while let Ok(event) = rx.recv().await {

@@ -57,6 +57,38 @@ impl ChatSessionModel {
         })
     }
 
+    pub fn turn_has_mutating_tool_calls(&self, turn_id: i32) -> bool {
+        let range = self.turn_slice_range(turn_id);
+        self.items[range].iter().any(|b| match &b.payload {
+            BlockPayload::ToolCall(tool) => tool.badge.may_modify_files(),
+            BlockPayload::ToolGroup { .. } => {
+                self.collapsed_groups.get(&b.group_id).is_some_and(|kids| {
+                    kids.iter()
+                        .any(|c| c.as_tool_call().is_some_and(|t| t.badge.may_modify_files()))
+                })
+            }
+            _ => false,
+        })
+    }
+
+    pub fn tool_may_modify_files(&self, tool_id: &str) -> bool {
+        if let Some(&idx) = self.tool_index_by_id.get(tool_id)
+            && let Some(tool) = self.items.get(idx).and_then(|b| b.as_tool_call())
+        {
+            return tool.badge.may_modify_files();
+        }
+        for children in self.collapsed_groups.values() {
+            if let Some(tool) = children
+                .iter()
+                .find(|c| c.tool_id() == tool_id)
+                .and_then(|c| c.as_tool_call())
+            {
+                return tool.badge.may_modify_files();
+            }
+        }
+        false
+    }
+
     pub fn turn_tool_diffs(&self, turn_id: i32) -> Vec<ToolDiff> {
         let range = self.turn_slice_range(turn_id);
         let mut diffs = Vec::new();
