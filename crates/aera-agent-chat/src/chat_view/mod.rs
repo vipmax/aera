@@ -14,7 +14,8 @@ use crate::avatar_settings::{
 pub type RenderFileIconFn = Arc<dyn Fn(&str, f32, gpui::Rgba) -> AnyElement + Send + Sync>;
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ImageContent, SessionId, SessionUpdate, TextContent,
+    ContentBlock, ImageContent, SessionId, SessionUpdate, TextContent, ToolCallContent,
+    ToolCallStatus,
 };
 use gpui::{
     Anchor, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Entity,
@@ -605,6 +606,9 @@ impl ChatRenderCache {
 
 pub(crate) struct ChatTurnDiffState {
     pub(crate) working_dir: Option<PathBuf>,
+    pub(crate) watched_root: Option<PathBuf>,
+    pub(crate) external_watcher_active: bool,
+    pub(crate) saw_fs_change_in_turn: bool,
     pub(crate) backend: Option<Arc<dyn TurnDiffBackend>>,
     pub(crate) file_icon_renderer: Option<RenderFileIconFn>,
     pub(crate) file_icon_painter: Option<aera_multibuffer::PaintFileIconFn>,
@@ -620,12 +624,28 @@ pub(crate) struct ChatTurnDiffState {
 }
 
 impl ChatTurnDiffState {
+    pub(crate) fn refresh_external_watcher_active(&mut self) {
+        self.external_watcher_active = match (&self.watched_root, &self.working_dir) {
+            (Some(watched), Some(dir)) => {
+                if dir.starts_with(watched) {
+                    true
+                } else if let (Ok(cw), Ok(cd)) = (watched.canonicalize(), dir.canonicalize()) {
+                    cd.starts_with(&cw)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+    }
+
     pub(crate) fn reset(&mut self) {
         self.turn_diff_task = None;
         self.live_diff_task = None;
         self.active_snapshot = None;
         self.live_in_flight = false;
         self.live_pending = false;
+        self.saw_fs_change_in_turn = false;
         self.finalizing = false;
         self.reverting_item_ids.clear();
         self.restoring_checkpoint_turns.clear();
@@ -796,7 +816,27 @@ impl ChatView {
 
     pub fn with_working_dir(mut self, cwd: Option<PathBuf>) -> Self {
         self.turn_diff.working_dir = cwd;
+        self.turn_diff.refresh_external_watcher_active();
         self
+    }
+
+    pub fn with_watched_root(mut self, root: Option<PathBuf>) -> Self {
+        self.turn_diff.watched_root = root;
+        self.turn_diff.refresh_external_watcher_active();
+        self
+    }
+
+    pub fn set_watched_root(&mut self, root: Option<PathBuf>, _cx: &mut Context<Self>) {
+        self.turn_diff.watched_root = root;
+        self.turn_diff.refresh_external_watcher_active();
+    }
+
+    pub fn notify_working_tree_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.model.is_streaming || !self.turn_diff.external_watcher_active {
+            return;
+        }
+        self.turn_diff.saw_fs_change_in_turn = true;
+        self.schedule_live_turn_diff(cx);
     }
 
     pub fn with_restored_items(mut self, session_id: &str, items_json: &str) -> Self {
@@ -1336,6 +1376,9 @@ impl ChatView {
             },
             turn_diff: ChatTurnDiffState {
                 working_dir: init.working_dir,
+                watched_root: None,
+                external_watcher_active: false,
+                saw_fs_change_in_turn: false,
                 backend: None,
                 file_icon_renderer: None,
                 file_icon_painter: None,

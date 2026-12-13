@@ -14,6 +14,8 @@ pub struct GitTurnDiffBackend;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PreTurnGitSnapshot {
+    #[serde(skip)]
+    repo_root: Option<PathBuf>,
     #[serde(default)]
     pub(super) base_commit_hash: Option<String>,
     #[serde(default)]
@@ -484,6 +486,7 @@ fn capture_pre_turn_snapshot(working_dir: &Path) -> Option<PreTurnGitSnapshot> {
     };
 
     Some(PreTurnGitSnapshot {
+        repo_root: Some(repo_root),
         base_commit_hash,
         base_index_hash,
         untracked_files,
@@ -493,53 +496,58 @@ fn capture_pre_turn_snapshot(working_dir: &Path) -> Option<PreTurnGitSnapshot> {
     })
 }
 
-fn parse_raw_diff_z(bytes: &[u8]) -> Vec<(char, String)> {
-    let tokens: Vec<&[u8]> = bytes.split(|&b| b == 0).filter(|t| !t.is_empty()).collect();
-    let mut entries = Vec::new();
-    let mut i = 0usize;
-    while i < tokens.len() {
-        let meta = String::from_utf8_lossy(tokens[i]);
-        i += 1;
-        if !meta.starts_with(':') {
-            continue;
-        }
-        let status_field = meta.split_whitespace().last().unwrap_or("");
-        let status_char = status_field.chars().next().unwrap_or('M');
-        if matches!(status_char, 'R' | 'C') {
-            if i + 1 < tokens.len() {
-                let old_path = String::from_utf8_lossy(tokens[i]).to_string();
-                let new_path = String::from_utf8_lossy(tokens[i + 1]).to_string();
-                i += 2;
-                if status_char == 'R' && !old_path.is_empty() {
-                    entries.push(('D', old_path));
-                }
-                if !new_path.is_empty() {
-                    entries.push(('A', new_path));
-                }
-            } else {
-                break;
-            }
-        } else if i < tokens.len() {
-            let path = String::from_utf8_lossy(tokens[i]).to_string();
-            i += 1;
-            if !path.is_empty() {
-                entries.push((status_char, path));
-            }
-        }
+pub(super) fn parse_raw_and_numstat_z(
+    bytes: &[u8],
+) -> (
+    Vec<(char, String)>,
+    std::collections::BTreeMap<String, (usize, usize)>,
+) {
+    if bytes.is_empty() {
+        return (Vec::new(), std::collections::BTreeMap::new());
     }
-    entries
-}
-
-fn parse_numstat_z(bytes: &[u8]) -> std::collections::BTreeMap<String, (usize, usize)> {
-    let mut map = std::collections::BTreeMap::new();
     let tokens: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut entries = Vec::new();
+    let mut numstat = std::collections::BTreeMap::new();
+    let mut in_numstat = false;
     let mut i = 0usize;
     while i < tokens.len() {
-        let rec = String::from_utf8_lossy(tokens[i]);
-        i += 1;
-        if rec.is_empty() {
+        let tok = tokens[i];
+        if tok.is_empty() {
+            i += 1;
             continue;
         }
+        if !in_numstat && tok.starts_with(b":") {
+            let meta = String::from_utf8_lossy(tok);
+            i += 1;
+            let status_field = meta.split_whitespace().last().unwrap_or("");
+            let status_char = status_field.chars().next().unwrap_or('M');
+            if matches!(status_char, 'R' | 'C') {
+                if i + 1 < tokens.len() {
+                    let old_path = String::from_utf8_lossy(tokens[i]).to_string();
+                    let new_path = String::from_utf8_lossy(tokens[i + 1]).to_string();
+                    i += 2;
+                    if status_char == 'R' && !old_path.is_empty() {
+                        entries.push(('D', old_path));
+                    }
+                    if !new_path.is_empty() {
+                        entries.push(('A', new_path));
+                    }
+                } else {
+                    break;
+                }
+            } else if i < tokens.len() {
+                let path = String::from_utf8_lossy(tokens[i]).to_string();
+                i += 1;
+                if !path.is_empty() {
+                    entries.push((status_char, path));
+                }
+            }
+            continue;
+        }
+
+        in_numstat = true;
+        let rec = String::from_utf8_lossy(tok);
+        i += 1;
         let parts: Vec<&str> = rec.splitn(3, '\t').collect();
         if parts.len() < 3 {
             continue;
@@ -552,14 +560,14 @@ fn parse_numstat_z(bytes: &[u8]) -> std::collections::BTreeMap<String, (usize, u
                 let new_path = String::from_utf8_lossy(tokens[i + 1]).to_string();
                 i += 2;
                 if !new_path.is_empty() {
-                    map.insert(new_path, (adds, dels));
+                    numstat.insert(new_path, (adds, dels));
                 }
             }
         } else {
-            map.insert(path_part.to_string(), (adds, dels));
+            numstat.insert(path_part.to_string(), (adds, dels));
         }
     }
-    map
+    (entries, numstat)
 }
 
 fn build_text_file_patch(
@@ -686,23 +694,21 @@ fn compute_turn_summary(
     if !snapshot.is_git_repository {
         return None;
     }
-    let repo_root = resolve_git_root(working_dir)?;
-    let working_dir = repo_root.as_path();
+    let owned_root;
+    let working_dir = if let Some(root) = snapshot.repo_root.as_deref().filter(|p| p.exists()) {
+        root
+    } else {
+        owned_root = resolve_git_root(working_dir)?;
+        owned_root.as_path()
+    };
 
     let raw_diff_info = snapshot.base_commit_hash.as_deref().and_then(|base_ref| {
-        let raw_bytes = run_git_bytes(
+        let combined_bytes = run_git_bytes(
             working_dir,
-            &["diff", "--raw", "-z", "--no-renames", base_ref],
+            &["diff", "--raw", "--numstat", "-z", "--no-renames", base_ref],
             &[0],
         )?;
-        let raw_entries = parse_raw_diff_z(&raw_bytes);
-        let numstat = run_git_bytes(
-            working_dir,
-            &["diff", "--numstat", "-z", "--no-renames", base_ref],
-            &[0],
-        )
-        .map_or_default(|b| parse_numstat_z(&b));
-        Some((raw_entries, numstat))
+        Some(parse_raw_and_numstat_z(&combined_bytes))
     });
     let current_untracked = list_untracked_files(working_dir);
 

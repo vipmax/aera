@@ -412,6 +412,7 @@ impl ChatView {
                 let diff_gen = self.turn_diff.generation;
                 self.turn_diff.live_in_flight = false;
                 self.turn_diff.live_pending = false;
+                self.turn_diff.saw_fs_change_in_turn = false;
                 self.turn_diff.active_snapshot = None;
                 let dir_bg = dir.clone();
                 self.acp.active_prompt_task = Some(cx.spawn(async move |this, cx| {
@@ -478,6 +479,7 @@ impl ChatView {
                 let diff_gen = self.turn_diff.generation;
                 self.turn_diff.live_in_flight = false;
                 self.turn_diff.live_pending = false;
+                self.turn_diff.saw_fs_change_in_turn = false;
                 self.turn_diff.active_snapshot = None;
                 let dir_bg = dir.clone();
                 self.acp.active_prompt_task = Some(cx.spawn(async move |this, cx| {

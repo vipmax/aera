@@ -295,7 +295,10 @@ impl AeraApp {
         }
 
         let watch_root = new_repo_root.unwrap_or(resolved);
-        if let Some((watcher, rx)) = RepoWatcher::start(watch_root) {
+        if let Some((watcher, rx)) = RepoWatcher::start(watch_root.clone()) {
+            self.agent_store.update(cx, |store, cx| {
+                store.set_watched_root(Some(watch_root), cx);
+            });
             self.repo_watcher = Some(ProjectWatcherHandle::Local(watcher));
             self.watcher_task = Some(cx.spawn(async move |this, cx| {
                 while let Ok(event) = rx.recv().await {
@@ -304,6 +307,9 @@ impl AeraApp {
                     });
                 }
             }));
+        } else {
+            self.agent_store
+                .update(cx, |store, cx| store.set_watched_root(None, cx));
         }
 
         self.persist_projects();

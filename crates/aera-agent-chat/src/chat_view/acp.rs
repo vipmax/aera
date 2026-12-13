@@ -271,12 +271,48 @@ impl ChatView {
                     };
                     if !ops.is_empty() {
                         view.apply_ops(ops);
-                        view.schedule_live_turn_diff(cx);
+                        if is_after {
+                            view.turn_diff.saw_fs_change_in_turn = true;
+                            view.schedule_live_turn_diff(cx);
+                        }
                     }
                     cx.notify();
                 });
             })
             .detach();
+        }
+    }
+
+    fn should_trigger_live_diff(&self, update: &SessionUpdate) -> bool {
+        match update {
+            SessionUpdate::ToolCall(tc) => {
+                ToolBadge::from_tool_kind(tc.kind).may_modify_files()
+                    && (matches!(
+                        tc.status,
+                        ToolCallStatus::Completed | ToolCallStatus::Failed
+                    ) || tc
+                        .content
+                        .iter()
+                        .any(|c| matches!(c, ToolCallContent::Diff(_))))
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                let is_terminal = matches!(
+                    update.fields.status,
+                    Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
+                );
+                let has_diff = update
+                    .fields
+                    .content
+                    .as_deref()
+                    .is_some_and(|cs| cs.iter().any(|c| matches!(c, ToolCallContent::Diff(_))));
+                let tool_id = update.tool_call_id.0.as_ref();
+                let may_modify = update.fields.kind.map_or_else(
+                    || self.model.tool_may_modify_files(tool_id),
+                    |k| ToolBadge::from_tool_kind(k).may_modify_files(),
+                );
+                may_modify && (is_terminal || has_diff)
+            }
+            _ => false,
         }
     }
 
@@ -606,17 +642,15 @@ impl ChatView {
                     self.acp.replay_buffer.push(notif);
                     return;
                 }
-                let is_tool_event = matches!(
-                    notif.update,
-                    SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_)
-                );
+                let live_diff_trigger = !self.turn_diff.external_watcher_active
+                    && self.should_trigger_live_diff(&notif.update);
                 let ops = self.model.apply_acp_notification(notif);
                 self.apply_ops(ops);
                 if !self.model.has_loading_placeholder() {
                     self.acp.cancel_cleanup_task = None;
                 }
                 self.drain_pending_snapshot_ops(cx);
-                if is_tool_event {
+                if live_diff_trigger {
                     self.schedule_live_turn_diff(cx);
                 }
             }
@@ -625,6 +659,7 @@ impl ChatView {
                 old_text,
                 new_text,
             } => {
+                self.turn_diff.saw_fs_change_in_turn = true;
                 let ops = self.model.apply_fs_write(&path, old_text, new_text);
                 self.apply_ops(ops);
                 self.schedule_live_turn_diff(cx);
