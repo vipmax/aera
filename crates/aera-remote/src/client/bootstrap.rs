@@ -12,7 +12,20 @@ use tokio::io::AsyncWriteExt as _;
 use crate::client::ssh_transport::{SshControlMaster, posix_single_quote};
 use crate::protocol::FILE_CHUNK_SIZE;
 use crate::protocol::rpc::{RemoteArch, RemoteOs, RemotePlatform};
-use crate::protocol::{DAEMON_VERSION, PROTOCOL_VERSION};
+use crate::protocol::{APP_VERSION, DAEMON_VERSION, PROTOCOL_VERSION};
+
+pub const DEFAULT_RELEASE_REPO_URL: &str = "https://github.com/vipmax/aera";
+
+#[must_use]
+pub fn default_release_base_url() -> String {
+    if let Ok(override_url) = std::env::var("AERA_REMOTE_RELEASE_URL") {
+        let trimmed = override_url.trim();
+        if !trimmed.is_empty() {
+            return trimmed.trim_end_matches('/').to_string();
+        }
+    }
+    format!("{DEFAULT_RELEASE_REPO_URL}/releases/download/v{APP_VERSION}")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteDaemonInfo {
@@ -32,6 +45,17 @@ pub struct BootstrapOptions {
 
 #[derive(Debug, Default)]
 pub struct DaemonBootstrap;
+
+/// Where the freshly installed remote binary came from; drives local cache bookkeeping
+/// once the remote has verified the installed version.
+enum InstallSource {
+    /// The remote host fetched the release itself; nothing local to cache.
+    RemoteDownload,
+    /// Release bytes downloaded locally; cached only after the remote verifies them.
+    LocalDownload(Vec<u8>),
+    /// An existing local file (override, sibling build, versioned cache, dev fallback).
+    LocalFile(PathBuf),
+}
 
 impl DaemonBootstrap {
     #[must_use]
@@ -93,40 +117,65 @@ impl DaemonBootstrap {
             return Ok(info);
         }
 
-        if let Some(local_bin) = opts
-            .local_binary_override
-            .clone()
-            .or_else(|| find_local_daemon_binary(info.platform))
-        {
+        let platform = info.platform;
+        let local_bin = match opts.local_binary_override.clone() {
+            Some(path) => Some(path),
+            None => tokio::task::spawn_blocking(move || find_local_daemon_binary(platform))
+                .await
+                .ok()
+                .flatten(),
+        };
+
+        let source = if let Some(local_bin) = local_bin {
             on_status("Uploading aera-remote binary over SSH...");
             upload_binary_to_remote(master, &local_bin, &info.bin_path).await?;
+            InstallSource::LocalFile(local_bin)
         } else if !opts.upload_binary_over_ssh
             && let Some(ref base_url) = opts.release_base_url
         {
             on_status("Downloading aera-remote release on remote host...");
-            if download_release_on_remote(master, info.platform, base_url, &info.bin_path)
+            if download_release_on_remote(master, platform, base_url, &info.bin_path)
                 .await
-                .is_err()
+                .is_ok()
             {
+                InstallSource::RemoteDownload
+            } else {
                 on_status("Remote download failed; fetching locally and uploading via SSH...");
-                let local_bytes = download_release_bytes_locally(info.platform, base_url).await?;
+                let local_bytes = download_release_bytes_locally(platform, base_url).await?;
                 upload_bytes_to_remote(master, &local_bytes, &info.bin_path).await?;
+                InstallSource::LocalDownload(local_bytes)
             }
         } else if let Some(ref base_url) = opts.release_base_url {
             on_status("Fetching release locally and uploading aera-remote via SSH...");
-            let local_bytes = download_release_bytes_locally(info.platform, base_url).await?;
+            let local_bytes = download_release_bytes_locally(platform, base_url).await?;
             upload_bytes_to_remote(master, &local_bytes, &info.bin_path).await?;
+            InstallSource::LocalDownload(local_bytes)
+        } else if let Some(fallback_bin) =
+            unversioned_local_daemon_path(platform).filter(|p| p.is_file())
+        {
+            on_status("Uploading local aera-remote binary over SSH...");
+            upload_binary_to_remote(master, &fallback_bin, &info.bin_path).await?;
+            InstallSource::LocalFile(fallback_bin)
         } else {
             anyhow::bail!(
                 "aera-remote is not installed or outdated on remote host ({}) and no release URL or local binary is available for {}",
                 info.installed_version.as_deref().unwrap_or("missing"),
-                Self::target_triple(info.platform),
+                Self::target_triple(platform),
             );
-        }
+        };
 
         on_status("Verifying remote aera-remote version...");
         let verified = Self::probe_remote(master).await?;
-        if !verified.matches_expected {
+        if verified.matches_expected {
+            // Only now do we know the downloaded bytes really are `DAEMON_VERSION`; caching
+            // earlier would let a mismatched release poison the versioned cache.
+            if let InstallSource::LocalDownload(bytes) = source {
+                cache_verified_daemon_binary(platform, bytes).await;
+            }
+        } else {
+            if let InstallSource::LocalFile(ref path) = source {
+                evict_if_versioned_cache(platform, path).await;
+            }
             anyhow::bail!(
                 "remote aera-remote version mismatch after install: expected '{}', got '{}'",
                 Self::expected_version_banner(),
@@ -173,27 +222,142 @@ pub fn parse_probe_output(stdout: &str, expected_banner: &str) -> anyhow::Result
     })
 }
 
-fn find_local_daemon_binary(platform: RemotePlatform) -> Option<PathBuf> {
+fn local_bin_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".aera").join("bin"))
+}
+
+fn versioned_cache_filename(platform: RemotePlatform, daemon_version: &str) -> String {
     let triple = DaemonBootstrap::target_triple(platform);
-    if let Some(home) = std::env::var_os("HOME") {
-        let cached = PathBuf::from(home)
-            .join(".aera")
-            .join("bin")
-            .join(format!("aera-remote-{triple}"));
-        if cached.is_file() {
-            return Some(cached);
+    let sanitized_ver: String = daemon_version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("aera-remote-{triple}-{sanitized_ver}")
+}
+
+fn versioned_local_daemon_path(platform: RemotePlatform) -> Option<PathBuf> {
+    local_bin_dir().map(|dir| dir.join(versioned_cache_filename(platform, DAEMON_VERSION)))
+}
+
+fn unversioned_local_daemon_path(platform: RemotePlatform) -> Option<PathBuf> {
+    let triple = DaemonBootstrap::target_triple(platform);
+    local_bin_dir().map(|dir| dir.join(format!("aera-remote-{triple}")))
+}
+
+/// Atomically publishes `bytes` as the cache entry for `daemon_version`, then prunes stale
+/// entries for the same target triple.
+///
+/// Blocking: call via `spawn_blocking`. Each writer gets its own unique temp file in `dir`,
+/// so concurrent caching (several hosts connecting at once) never interleaves writes, and
+/// the old entries are only removed once the new one is in place.
+fn cache_binary_in_dir(
+    dir: &Path,
+    platform: RemotePlatform,
+    daemon_version: &str,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+
+    std::fs::create_dir_all(dir)?;
+    let dest = dir.join(versioned_cache_filename(platform, daemon_version));
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".aera-remote-cache-")
+        .tempfile_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&dest).map_err(|err| err.error)?;
+
+    let triple = DaemonBootstrap::target_triple(platform);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name
+                .strip_prefix("aera-remote-")
+                .and_then(|rest| rest.strip_prefix(triple))
+                .is_some_and(|rest| rest.starts_with('-'))
+                && entry.path() != dest
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 
+    Ok(dest)
+}
+
+/// Caches release bytes that the remote host has already confirmed report `DAEMON_VERSION`.
+async fn cache_verified_daemon_binary(platform: RemotePlatform, bytes: Vec<u8>) {
+    let Some(dir) = local_bin_dir() else {
+        return;
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        cache_binary_in_dir(&dir, platform, DAEMON_VERSION, &bytes)
+    })
+    .await;
+}
+
+/// Drops a versioned cache entry that turned out to report the wrong version, so a bad
+/// cache can never wedge bootstrap permanently.
+async fn evict_if_versioned_cache(platform: RemotePlatform, uploaded: &Path) {
+    if versioned_local_daemon_path(platform).is_some_and(|cached| cached == uploaded) {
+        let _ = tokio::fs::remove_file(uploaded).await;
+    }
+}
+
+fn local_binary_matches_expected_version(bin_path: &Path) -> bool {
+    let Ok(out) = std::process::Command::new(bin_path)
+        .arg("version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout.trim() == DaemonBootstrap::expected_version_banner()
+}
+
+/// Blocking (stats files and may exec the sibling binary): call via `spawn_blocking`.
+///
+/// Order matters: the sibling binary is version-checked by construction, so it wins over
+/// the cache; the cache only ever contains bytes the remote has already verified.
+fn find_local_daemon_binary(platform: RemotePlatform) -> Option<PathBuf> {
     if platform == RemotePlatform::current()
         && let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
         let sibling = parent.join("aera-remote");
-        if sibling.is_file() {
+        if sibling.is_file() && local_binary_matches_expected_version(&sibling) {
             return Some(sibling);
         }
     }
+
+    if let Some(versioned) = versioned_local_daemon_path(platform)
+        && versioned.is_file()
+    {
+        return Some(versioned);
+    }
+
+    if cfg!(debug_assertions)
+        && let Some(unversioned) = unversioned_local_daemon_path(platform)
+        && unversioned.is_file()
+    {
+        return Some(unversioned);
+    }
+
     None
 }
 
@@ -415,5 +579,69 @@ mod tests {
         assert_eq!(info_mac.platform.arch, RemoteArch::Aarch64);
         assert_eq!(info_mac.installed_version, None);
         assert!(!info_mac.matches_expected);
+    }
+
+    #[test]
+    fn default_release_url_and_daemon_version_follow_app_version() {
+        assert_ne!(DAEMON_VERSION, "");
+        assert!(DAEMON_VERSION.starts_with(APP_VERSION));
+        let expected_default =
+            format!("{DEFAULT_RELEASE_REPO_URL}/releases/download/v{APP_VERSION}");
+        if std::env::var_os("AERA_REMOTE_RELEASE_URL").is_none() {
+            assert_eq!(default_release_base_url(), expected_default);
+        }
+    }
+
+    #[test]
+    fn versioned_cache_writes_new_and_prunes_stale_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let platform = RemotePlatform {
+            os: RemoteOs::Linux,
+            arch: RemoteArch::X86_64,
+        };
+        let old_path = cache_binary_in_dir(tmp.path(), platform, "0.0.1+old", b"old-bin")
+            .expect("write old cache");
+        assert!(old_path.is_file());
+
+        let unrelated = tmp
+            .path()
+            .join("aera-remote-aarch64-apple-darwin-0.0.1+old");
+        std::fs::write(&unrelated, b"other-arch").expect("write other arch");
+
+        let new_path = cache_binary_in_dir(tmp.path(), platform, "0.0.2+new", b"new-bin")
+            .expect("write new cache");
+        assert!(new_path.is_file());
+        assert!(!old_path.exists());
+        assert!(unrelated.is_file());
+        assert_eq!(std::fs::read(&new_path).expect("read new"), b"new-bin");
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .expect("read_dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files must not leak: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_cache_writes_never_publish_torn_binary() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let platform = RemotePlatform {
+            os: RemoteOs::Linux,
+            arch: RemoteArch::Aarch64,
+        };
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    cache_binary_in_dir(tmp.path(), platform, "1.2.3", &payload)
+                        .expect("cache write");
+                });
+            }
+        });
+        let dest = tmp.path().join(versioned_cache_filename(platform, "1.2.3"));
+        assert_eq!(std::fs::read(dest).expect("read cache"), payload);
     }
 }

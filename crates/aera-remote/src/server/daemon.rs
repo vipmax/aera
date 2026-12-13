@@ -174,6 +174,32 @@ impl DaemonServer {
         std::fs::create_dir_all(&self.socket_dir)
             .with_context(|| format!("failed creating socket dir {}", self.socket_dir.display()))?;
 
+        // Hold an exclusive advisory lock for the daemon's entire lifetime so
+        // `proxy --replace-daemon` can check liveness in O(1) without spawning `kill -0`.
+        // Keep the lockfile unlinked-free on disk to avoid inode races across restarts.
+        let lock_path = daemon_lock_path(&self.socket_dir);
+        let daemon_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("failed opening daemon lock {}", lock_path.display()))?;
+        match daemon_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::bail!(
+                    "another daemon is already running in {}",
+                    self.socket_dir.display()
+                );
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| {
+                    format!("failed locking daemon lock {}", lock_path.display())
+                });
+            }
+        }
+
         let stdin_path = self.socket_dir.join("stdin.sock");
         let stdout_path = self.socket_dir.join("stdout.sock");
         let stderr_path = self.socket_dir.join("stderr.sock");
@@ -232,6 +258,7 @@ impl DaemonServer {
         for p in [&stdin_path, &stdout_path, &stderr_path, &pid_path] {
             let _ = std::fs::remove_file(p);
         }
+        drop(daemon_lock);
         Ok(())
     }
 
@@ -1406,4 +1433,9 @@ pub fn socket_paths(socket_dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         socket_dir.join("stderr.sock"),
         socket_dir.join("daemon.pid"),
     )
+}
+
+#[must_use]
+pub fn daemon_lock_path(socket_dir: &Path) -> PathBuf {
+    socket_dir.join("daemon.lock")
 }

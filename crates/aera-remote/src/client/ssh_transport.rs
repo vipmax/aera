@@ -13,7 +13,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::client::RemoteHostConfig;
-use crate::client::connection::{ProxyTransportFactory, ProxyTransportProcess};
+use crate::client::connection::{ProxySpawnMode, ProxyTransportFactory, ProxyTransportProcess};
 
 const SSH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const SSH_CONNECT_TIMEOUT_SECS: &str = "10";
@@ -326,7 +326,7 @@ impl SshProxyTransport {
 impl ProxyTransportFactory for SshProxyTransport {
     fn spawn_proxy(
         &self,
-        reconnect: bool,
+        mode: ProxySpawnMode,
     ) -> BoxFuture<'static, anyhow::Result<ProxyTransportProcess>> {
         let master = Arc::clone(&self.master);
         let identifier = self.identifier.clone();
@@ -338,10 +338,14 @@ impl ProxyTransportFactory for SshProxyTransport {
 
             let q_bin = posix_single_quote(&remote_bin_path);
             let q_id = posix_single_quote(&identifier);
-            let remote_cmd = if reconnect {
-                format!("exec {q_bin} proxy --identifier {q_id} --reconnect")
-            } else {
-                format!("exec {q_bin} proxy --identifier {q_id}")
+            let remote_cmd = match mode {
+                ProxySpawnMode::Normal => format!("exec {q_bin} proxy --identifier {q_id}"),
+                ProxySpawnMode::Reconnect => {
+                    format!("exec {q_bin} proxy --identifier {q_id} --reconnect")
+                }
+                ProxySpawnMode::ReplaceDaemon => {
+                    format!("exec {q_bin} proxy --identifier {q_id} --replace-daemon")
+                }
             };
 
             let mut cmd = guard.command(&remote_cmd, false);

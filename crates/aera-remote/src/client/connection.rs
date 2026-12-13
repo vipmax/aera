@@ -170,10 +170,17 @@ pub struct ProxyTransportProcess {
     pub stdout: ChildStdout,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxySpawnMode {
+    Normal,
+    Reconnect,
+    ReplaceDaemon,
+}
+
 pub trait ProxyTransportFactory: std::fmt::Debug + Send + Sync {
     fn spawn_proxy(
         &self,
-        reconnect: bool,
+        mode: ProxySpawnMode,
     ) -> BoxFuture<'static, anyhow::Result<ProxyTransportProcess>>;
 }
 
@@ -189,7 +196,7 @@ pub struct LocalProxyTransport {
 impl ProxyTransportFactory for LocalProxyTransport {
     fn spawn_proxy(
         &self,
-        reconnect: bool,
+        mode: ProxySpawnMode,
     ) -> BoxFuture<'static, anyhow::Result<ProxyTransportProcess>> {
         let binary_path = self.binary_path.clone();
         let identifier = self.identifier.clone();
@@ -202,8 +209,14 @@ impl ProxyTransportFactory for LocalProxyTransport {
             if let Some(dir) = &socket_dir {
                 cmd.arg("--socket-dir").arg(dir);
             }
-            if reconnect {
-                cmd.arg("--reconnect");
+            match mode {
+                ProxySpawnMode::Normal => {}
+                ProxySpawnMode::Reconnect => {
+                    cmd.arg("--reconnect");
+                }
+                ProxySpawnMode::ReplaceDaemon => {
+                    cmd.arg("--replace-daemon");
+                }
             }
             cmd.envs(&env_overrides)
                 .stdin(Stdio::piped())
@@ -1502,18 +1515,28 @@ impl RemoteHostClient {
         let mut prev_boot_id: Option<u64> = None;
         let mut attempt: u8 = 0;
         let mut attempted_daemon_upgrade = false;
+        let mut replace_daemon_on_next_spawn = false;
 
         while !self.shutdown_flag.load(Ordering::Acquire) {
             self.queues.drain_all();
             self.fail_pending_rpcs("connection reconnecting");
-            let reconnect_flag = has_connected_once;
+            let spawn_mode = if replace_daemon_on_next_spawn {
+                ProxySpawnMode::ReplaceDaemon
+            } else if has_connected_once {
+                ProxySpawnMode::Reconnect
+            } else {
+                ProxySpawnMode::Normal
+            };
+            replace_daemon_on_next_spawn = false;
 
             let _ = self.state_tx.send(if attempt == 0 {
                 ConnectionState::Connecting {
-                    step: if reconnect_flag {
-                        "Reconnecting to remote daemon".to_string()
-                    } else {
-                        "Connecting to remote host".to_string()
+                    step: match spawn_mode {
+                        ProxySpawnMode::Normal => "Connecting to remote host".to_string(),
+                        ProxySpawnMode::Reconnect => "Reconnecting to remote daemon".to_string(),
+                        ProxySpawnMode::ReplaceDaemon => {
+                            "Restarting updated remote daemon".to_string()
+                        }
                     },
                 }
             } else {
@@ -1523,7 +1546,7 @@ impl RemoteHostClient {
                 }
             });
 
-            let proc = match self.transport.spawn_proxy(reconnect_flag).await {
+            let proc = match self.transport.spawn_proxy(spawn_mode).await {
                 Ok(proc) => proc,
                 Err(_err) => {
                     attempt = attempt.saturating_add(1);
@@ -1563,82 +1586,111 @@ impl RemoteHostClient {
                 _ = &mut conn_dead_rx => None,
             };
 
-            if let Some(Ok(RpcResponse::HelloAck {
-                daemon_version,
-                daemon_boot_id,
-                remote_home,
-                platform,
-                active_sessions,
-            })) = hello_res
-            {
-                if !has_connected_once
-                    && !attempted_daemon_upgrade
-                    && daemon_version != crate::protocol::DAEMON_VERSION
+            match hello_res {
+                Some(Ok(RpcResponse::HelloAck {
+                    daemon_version,
+                    daemon_boot_id,
+                    remote_home,
+                    platform,
+                    active_sessions,
+                })) => {
+                    if !has_connected_once
+                        && !attempted_daemon_upgrade
+                        && daemon_version != crate::protocol::DAEMON_VERSION
+                    {
+                        attempted_daemon_upgrade = true;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            self.call(RpcRequest::ShutdownDaemon),
+                        )
+                        .await;
+                        let _ = tokio::time::timeout(Duration::from_millis(750), &mut conn_dead_rx)
+                            .await;
+                        self.retire_handshake_proxy(
+                            &mut child,
+                            [writer_handle, reader_handle],
+                            "restarting outdated remote daemon",
+                        )
+                        .await;
+                        replace_daemon_on_next_spawn = true;
+                        attempt = 0;
+                        continue;
+                    }
+
+                    let rtt_ms =
+                        u32::try_from(hello_started.elapsed().as_millis()).unwrap_or(u32::MAX);
+
+                    if let Some(prev) = prev_boot_id
+                        && prev != daemon_boot_id
+                    {
+                        self.notify_server_restarted();
+                    } else if has_connected_once {
+                        // Re-subscribe all active ACP sessions and repo watches.
+                        self.resubscribe_all().await;
+                    }
+
+                    if let Ok(mut guard) = self.last_hello_sessions.lock() {
+                        *guard = active_sessions;
+                    }
+                    has_connected_once = true;
+                    prev_boot_id = Some(daemon_boot_id);
+                    attempt = 0;
+
+                    let _ = self.state_tx.send(ConnectionState::Connected {
+                        daemon_boot_id,
+                        rtt_ms,
+                        platform,
+                        remote_home,
+                    });
+
+                    let hb_handle = self.spawn_heartbeat_task();
+
+                    tokio::select! {
+                        () = self.shutdown_notify.notified() => {
+                            hb_handle.abort();
+                            writer_handle.abort();
+                            reader_handle.abort();
+                            let _ = child.kill().await;
+                            self.current_proxy_pid.store(0, Ordering::Release);
+                            self.fail_pending_rpcs("client shutdown");
+                            break;
+                        }
+                        () = self.force_reconnect_notify.notified() => {}
+                        _ = &mut conn_dead_rx => {}
+                    }
+
+                    hb_handle.abort();
+                    writer_handle.abort();
+                    reader_handle.abort();
+                }
+                // Only a protocol mismatch proves the daemon is incompatible. Any other
+                // handshake error is treated as transient: replacing the daemon would kill
+                // the user's live ACP sessions for nothing.
+                Some(Err(err))
+                    if err.code == RemoteErrorCode::ProtocolMismatch
+                        && !has_connected_once
+                        && !attempted_daemon_upgrade =>
                 {
                     attempted_daemon_upgrade = true;
                     let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
+                        Duration::from_millis(500),
                         self.call(RpcRequest::ShutdownDaemon),
                     )
                     .await;
-                    let _ =
-                        tokio::time::timeout(Duration::from_millis(750), &mut conn_dead_rx).await;
-                    writer_handle.abort();
-                    reader_handle.abort();
-                    let _ = child.kill().await;
-                    self.current_proxy_pid.store(0, Ordering::Release);
-                    self.fail_pending_rpcs("restarting outdated remote daemon");
+                    self.retire_handshake_proxy(
+                        &mut child,
+                        [writer_handle, reader_handle],
+                        "replacing incompatible remote daemon",
+                    )
+                    .await;
+                    replace_daemon_on_next_spawn = true;
                     attempt = 0;
                     continue;
                 }
-
-                let rtt_ms = u32::try_from(hello_started.elapsed().as_millis()).unwrap_or(u32::MAX);
-
-                if let Some(prev) = prev_boot_id
-                    && prev != daemon_boot_id
-                {
-                    self.notify_server_restarted();
-                } else if has_connected_once {
-                    // Re-subscribe all active ACP sessions and repo watches.
-                    self.resubscribe_all().await;
+                _ => {
+                    writer_handle.abort();
+                    reader_handle.abort();
                 }
-
-                if let Ok(mut guard) = self.last_hello_sessions.lock() {
-                    *guard = active_sessions;
-                }
-                has_connected_once = true;
-                prev_boot_id = Some(daemon_boot_id);
-                attempt = 0;
-
-                let _ = self.state_tx.send(ConnectionState::Connected {
-                    daemon_boot_id,
-                    rtt_ms,
-                    platform,
-                    remote_home,
-                });
-
-                let hb_handle = self.spawn_heartbeat_task();
-
-                tokio::select! {
-                    () = self.shutdown_notify.notified() => {
-                        hb_handle.abort();
-                        writer_handle.abort();
-                        reader_handle.abort();
-                        let _ = child.kill().await;
-                        self.current_proxy_pid.store(0, Ordering::Release);
-                        self.fail_pending_rpcs("client shutdown");
-                        break;
-                    }
-                    () = self.force_reconnect_notify.notified() => {}
-                    _ = &mut conn_dead_rx => {}
-                }
-
-                hb_handle.abort();
-                writer_handle.abort();
-                reader_handle.abort();
-            } else {
-                writer_handle.abort();
-                reader_handle.abort();
             }
 
             self.current_proxy_pid.store(0, Ordering::Release);
@@ -1828,6 +1880,22 @@ impl RemoteHostClient {
                 },
             }
         }
+    }
+
+    /// Tears down a proxy whose handshake revealed an outdated/incompatible daemon so the
+    /// supervisor can respawn it with `--replace-daemon`.
+    async fn retire_handshake_proxy(
+        &self,
+        child: &mut Child,
+        io_tasks: [tokio::task::JoinHandle<()>; 2],
+        reason: &str,
+    ) {
+        for task in io_tasks {
+            task.abort();
+        }
+        let _ = child.kill().await;
+        self.current_proxy_pid.store(0, Ordering::Release);
+        self.fail_pending_rpcs(reason);
     }
 
     fn spawn_writer_task(&self, mut stdin: ChildStdin) -> tokio::task::JoinHandle<()> {

@@ -16,7 +16,7 @@ use aera_agent_chat::{
 use aera_remote::client::{
     BootstrapOptions, ClientOptions, ConnectionState, DaemonBootstrap, IncomingStreamMsg,
     ProfileSyncClient, RemoteDaemonInfo, RemoteHostClient, RemoteHostConfig, SshConfigHostEntry,
-    SshControlMaster, SshProxyTransport, build_terminal_ssh_args_for,
+    SshControlMaster, SshProxyTransport, build_terminal_ssh_args_for, default_release_base_url,
 };
 use aera_remote::protocol::profile::ProfileSyncMode;
 use aera_remote::protocol::rpc::{
@@ -390,7 +390,7 @@ impl SharedRemoteHosts {
 
         let boot_opts = BootstrapOptions {
             upload_binary_over_ssh: cfg.upload_binary_over_ssh,
-            release_base_url: None,
+            release_base_url: Some(default_release_base_url()),
             local_binary_override: None,
         };
         let daemon_info = DaemonBootstrap::ensure_daemon_binary(&mut master, &boot_opts, |step| {

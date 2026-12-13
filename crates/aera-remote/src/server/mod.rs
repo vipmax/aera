@@ -32,6 +32,7 @@ pub enum ServerCommand {
         identifier: String,
         socket_dir: Option<PathBuf>,
         reconnect: bool,
+        replace_daemon: bool,
     },
     /// Reads length-prefixed `RemoteCommand` from stdin and calls `exec()`.
     Exec,
@@ -81,6 +82,7 @@ impl ServerCommand {
                 let mut identifier: Option<String> = None;
                 let mut socket_dir: Option<PathBuf> = None;
                 let mut reconnect = false;
+                let mut replace_daemon = false;
                 while let Some(arg) = iter.next() {
                     match arg.as_str() {
                         "--identifier" => {
@@ -93,6 +95,7 @@ impl ServerCommand {
                             ));
                         }
                         "--reconnect" => reconnect = true,
+                        "--replace-daemon" => replace_daemon = true,
                         other => bail!("unknown flag for `proxy`: {other}"),
                     }
                 }
@@ -101,6 +104,7 @@ impl ServerCommand {
                     identifier,
                     socket_dir,
                     reconnect,
+                    replace_daemon,
                 })
             }
             other => bail!("unknown subcommand `{other}` (expected: run | proxy | exec | version)"),
@@ -190,9 +194,10 @@ pub async fn run_cli(cmd: ServerCommand) -> anyhow::Result<i32> {
             identifier,
             socket_dir,
             reconnect,
+            replace_daemon,
         } => {
             let dir = socket_dir.unwrap_or_else(|| default_socket_dir(&identifier));
-            proxy::execute_proxy(&identifier, &dir, reconnect).await
+            proxy::execute_proxy(&identifier, &dir, reconnect, replace_daemon).await
         }
     }
 }

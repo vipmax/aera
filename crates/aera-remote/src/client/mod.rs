@@ -9,10 +9,14 @@ pub mod ssh_transport;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub use bootstrap::{BootstrapOptions, DaemonBootstrap, RemoteDaemonInfo};
+pub use bootstrap::{
+    BootstrapOptions, DEFAULT_RELEASE_REPO_URL, DaemonBootstrap, RemoteDaemonInfo,
+    default_release_base_url,
+};
 pub use connection::{
-    ClientOptions, ConnectionState, IncomingStreamMsg, LocalProxyTransport, ProxyTransportFactory,
-    ProxyTransportProcess, RemoteFsStat, RemoteHostClient, RemoteReadFileResult, RemoteWatchHandle,
+    ClientOptions, ConnectionState, IncomingStreamMsg, LocalProxyTransport, ProxySpawnMode,
+    ProxyTransportFactory, ProxyTransportProcess, RemoteFsStat, RemoteHostClient,
+    RemoteReadFileResult, RemoteWatchHandle,
 };
 pub use profile_sync::{ProfileSyncClient, ProfileSyncReport};
 pub use ssh_config::{SshConfigHostEntry, SshConfigParser};

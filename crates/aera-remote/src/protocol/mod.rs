@@ -14,7 +14,8 @@ use flate2::write::GzEncoder;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 pub const PROTOCOL_VERSION: u16 = 1;
-pub const DAEMON_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-r3");
+pub const APP_VERSION: &str = env!("AERA_APP_VERSION");
+pub const DAEMON_VERSION: &str = env!("AERA_DAEMON_VERSION");
 pub const FRAME_HEADER_LEN: usize = 14;
 pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024; // 16 MiB
 pub const COMPRESS_THRESHOLD: usize = 4096; // gzip only when > 4 KiB

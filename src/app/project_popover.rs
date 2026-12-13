@@ -5,6 +5,8 @@ use aera_remote::protocol::profile::ProfileSyncMode;
 
 use super::*;
 
+const PROJECT_POPOVER_WIDTH: f32 = 440.0;
+
 #[derive(Clone, Debug)]
 enum UnifiedRecentProject {
     Local {
@@ -62,54 +64,52 @@ impl AeraApp {
         self.current_project_name_cow().into_owned()
     }
 
-    pub(super) fn toggle_project_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_project_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.branch_popover.open = false;
         self.settings_ui.popup_open = false;
-        self.project_popover.open = !self.project_popover.open;
-        self.project_popover.error = None;
         if self.project_popover.open {
-            self.refresh_all_connected_remote_sessions(cx);
-            self.project_popover
-                .recent_filter_input
-                .update(cx, |input, cx| input.set_value("", cx));
-            self.project_popover.tab = if self.project_popover.recent_projects.is_empty()
-                && self.remote_projects.is_empty()
-            {
+            self.project_popover.close();
+            cx.notify();
+            return;
+        }
+        self.project_popover.open = true;
+        self.project_popover.error = None;
+        self.refresh_all_connected_remote_sessions(cx);
+        self.project_popover
+            .recent_filter_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.project_popover.tab =
+            if self.project_popover.recent_projects.is_empty() && self.remote_projects.is_empty() {
                 ProjectPopoverTab::Local
             } else {
                 ProjectPopoverTab::Recent
             };
-            let focus = match self.project_popover.tab {
-                ProjectPopoverTab::Recent => self
-                    .project_popover
-                    .recent_filter_input
-                    .read(cx)
-                    .focus_handle(cx),
-                ProjectPopoverTab::Local => {
-                    self.project_popover.path_input.read(cx).focus_handle(cx)
-                }
-                ProjectPopoverTab::Remote => self
-                    .project_popover
-                    .remote_path_input
-                    .read(cx)
-                    .focus_handle(cx),
-            };
-            window.focus(&focus, cx);
-        }
+        let focus = match self.project_popover.tab {
+            ProjectPopoverTab::Recent => self
+                .project_popover
+                .recent_filter_input
+                .read(cx)
+                .focus_handle(cx),
+            ProjectPopoverTab::Local => self.project_popover.path_input.read(cx).focus_handle(cx),
+            ProjectPopoverTab::Remote => self
+                .project_popover
+                .remote_path_input
+                .read(cx)
+                .focus_handle(cx),
+        };
+        window.focus(&focus, cx);
         cx.notify();
     }
 
     pub(super) fn close_project_popover(&mut self, cx: &mut Context<Self>) {
         if self.project_popover.open {
-            self.project_popover.open = false;
-            self.project_popover.error = None;
+            self.project_popover.close();
             cx.notify();
         }
     }
 
     pub(super) fn browse_project_folder(&mut self, cx: &mut Context<Self>) {
-        self.project_popover.open = false;
-        self.project_popover.error = None;
+        self.project_popover.close();
         cx.notify();
 
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -223,9 +223,9 @@ impl AeraApp {
         self.remote_save_conflicts.clear();
         self.remote_save_in_flight.clear();
         self.project_path = Some(resolved.clone());
-        self.project_popover.open = false;
+        self.project_popover.close();
+        self.project_popover.remote_browser.reset();
         self.branch_popover.open = false;
-        self.project_popover.error = None;
         self.branch_popover.comparison_target = ComparisonTarget::WorkingTree;
         self.changes.search_open = false;
         self.changes
@@ -439,10 +439,6 @@ impl AeraApp {
     ) -> impl IntoElement {
         let theme = self.theme;
         let border_color = theme.gutter_foreground.alpha(0.24);
-        let card_width = match self.project_popover.tab {
-            ProjectPopoverTab::Remote => 440.0,
-            ProjectPopoverTab::Recent | ProjectPopoverTab::Local => 384.0,
-        };
 
         div()
             .id("project-popover-backdrop")
@@ -462,7 +458,7 @@ impl AeraApp {
                     .absolute()
                     .top(px(2.0))
                     .left(px(left_inset + 76.0))
-                    .w(px(card_width))
+                    .w(px(PROJECT_POPOVER_WIDTH))
                     .p(px(10.0))
                     .rounded(px(10.0))
                     .bg(theme.panel_header_bg())
@@ -1250,6 +1246,10 @@ impl AeraApp {
             .as_deref()
             .and_then(|id| self.remote_hosts.iter().find(|h| h.id == id))
             .map(|h| h.name.clone());
+        let browser_open = self.project_popover.remote_browser.open
+            && selected_host_id.is_some()
+            && self.project_popover.remote_browser.host_id.as_deref()
+                == selected_host_id.as_deref();
 
         div()
             .flex()
@@ -1382,8 +1382,54 @@ impl AeraApp {
                                 }))
                                 .child("Open"),
                         )
+                    })
+                    .when(selected_host_id.is_some(), |row| {
+                        row.child(
+                            div()
+                                .id("remote-browse-btn")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(if browser_open {
+                                    theme.accent.alpha(0.18)
+                                } else {
+                                    theme.panel_header_bg()
+                                })
+                                .border_1()
+                                .border_color(if browser_open {
+                                    theme.accent.alpha(0.45)
+                                } else {
+                                    border_color
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(|s| s.bg(theme.button_hover_bg()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_remote_folder_browser(cx);
+                                }))
+                                .child(crate::icons::render_icon(
+                                    if browser_open {
+                                        Icon::FolderOpen
+                                    } else {
+                                        Icon::Folder
+                                    },
+                                    11.0,
+                                    theme.foreground,
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(if browser_open { "Hide" } else { "Browse..." }),
+                                ),
+                        )
                     }),
             )
+            .when(browser_open, |card| {
+                card.child(self.render_remote_folder_browser(cx))
+            })
             .when_some(self.project_popover.error.clone(), |card, err| {
                 card.child(
                     div()
@@ -1686,11 +1732,17 @@ impl AeraApp {
                 .into_any_element();
         }
 
+        let hosts_max_h = if self.project_popover.remote_browser.open {
+            140.0
+        } else {
+            230.0
+        };
+
         div()
             .id("remote-hosts-scroll")
             .relative()
             .w_full()
-            .max_h(px(230.0))
+            .max_h(px(hosts_max_h))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -1722,7 +1774,6 @@ impl AeraApp {
                     .is_some_and(|m| matches!(m.state, ConnectionState::Connected { .. }));
 
                 let host_id_select = host.id.clone();
-                let default_cwd_select = host.default_cwd.clone();
                 let host_id_conn = host.id.clone();
                 let host_id_agents = host.id.clone();
                 let host_id_edit = host.id.clone();
@@ -1758,23 +1809,7 @@ impl AeraApp {
                             .cursor(CursorStyle::PointingHand)
                             .hover(|s| s.bg(theme.row_hover_bg()))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.project_popover.selected_host_id =
-                                    Some(host_id_select.clone());
-                                if this
-                                    .project_popover
-                                    .remote_path_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .is_empty()
-                                    && let Some(ref cwd) = default_cwd_select
-                                {
-                                    let cwd = cwd.clone();
-                                    this.project_popover
-                                        .remote_path_input
-                                        .update(cx, |input, cx| input.set_value(cwd, cx));
-                                }
-                                cx.notify();
+                                this.select_remote_host_in_popover(host_id_select.clone(), cx);
                             }))
                             .child(
                                 div()

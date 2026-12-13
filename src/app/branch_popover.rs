@@ -108,7 +108,7 @@ impl AeraApp {
     }
 
     pub(super) fn toggle_branch_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.project_popover.open = false;
+        self.project_popover.close();
         self.settings_ui.popup_open = false;
         self.branch_popover.open = !self.branch_popover.open;
         self.branch_popover.worktree_error = None;

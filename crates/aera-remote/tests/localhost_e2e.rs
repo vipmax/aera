@@ -11,16 +11,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aera_remote::client::{
-    ClientOptions, ConnectionState, IncomingStreamMsg, LocalProxyTransport, RemoteHostClient,
-    RemoteHostConfig,
+    ClientOptions, ConnectionState, IncomingStreamMsg, LocalProxyTransport, ProxySpawnMode,
+    ProxyTransportFactory, ProxyTransportProcess, RemoteHostClient, RemoteHostConfig,
 };
 use aera_remote::protocol::command::RemoteCommand;
-use aera_remote::protocol::rpc::{RemoteErrorCode, RpcRequest, RpcResponse};
+use aera_remote::protocol::rpc::{
+    RemoteError, RemoteErrorCode, RemotePlatform, RpcRequest, RpcResponse,
+};
 use aera_remote::protocol::stream::{
     AcpLifecyclePayload, AcpPermissionReqPayload, RemoteConfigOption, ReplayCompletePayload,
     StreamEventTag,
 };
-use aera_remote::protocol::{DAEMON_VERSION, EXIT_CODE_SERVER_NOT_RUNNING, PROTOCOL_VERSION};
+use aera_remote::protocol::{
+    DAEMON_VERSION, EXIT_CODE_SERVER_NOT_RUNNING, FrameCodec, FrameKind, PROTOCOL_VERSION,
+};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, ContentBlock, ContentChunk, Implementation, InitializeResponse,
@@ -1626,4 +1630,326 @@ async fn e2e_session_attach_after_head_preserves_config_options_and_agent_name()
 
     let _ = client.call(RpcRequest::ShutdownDaemon).await;
     client.shutdown().await;
+}
+
+#[derive(Debug)]
+struct ScriptedUpgradeTransport {
+    legacy_mode: &'static str,
+    fifo_dir: std::path::PathBuf,
+    shutdown_marker: std::path::PathBuf,
+    real: LocalProxyTransport,
+    spawn_seq: std::sync::atomic::AtomicU64,
+    seen_modes: std::sync::Mutex<Vec<ProxySpawnMode>>,
+}
+
+impl ProxyTransportFactory for ScriptedUpgradeTransport {
+    fn spawn_proxy(
+        &self,
+        mode: ProxySpawnMode,
+    ) -> futures::future::BoxFuture<'static, anyhow::Result<ProxyTransportProcess>> {
+        if let Ok(mut guard) = self.seen_modes.lock() {
+            guard.push(mode);
+        }
+        if mode == ProxySpawnMode::Normal {
+            let seq = self
+                .spawn_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let c2s_fifo = self.fifo_dir.join(format!("c2s_{seq}.fifo"));
+            let s2c_fifo = self.fifo_dir.join(format!("s2c_{seq}.fifo"));
+            let legacy_mode = self.legacy_mode;
+            let shutdown_marker = self.shutdown_marker.clone();
+            return Box::pin(async move {
+                let mkfifo = |path: &Path| -> anyhow::Result<()> {
+                    let status = std::process::Command::new("mkfifo").arg(path).status()?;
+                    anyhow::ensure!(status.success(), "mkfifo {} failed", path.display());
+                    Ok(())
+                };
+                mkfifo(&c2s_fifo)?;
+                mkfifo(&s2c_fifo)?;
+
+                let mut cmd = tokio::process::Command::new("/bin/sh");
+                cmd.arg("-c")
+                    .arg("cat < \"$2\" & p=$!; cat > \"$1\"; kill $p 2>/dev/null || true")
+                    .arg("aera-mock-proxy")
+                    .arg(&c2s_fifo)
+                    .arg(&s2c_fifo)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                let mut child = cmd.spawn()?;
+                let stdin = child.stdin.take().expect("stdin");
+                let stdout = child.stdout.take().expect("stdout");
+
+                tokio::spawn(async move {
+                    let mut read_opts = tokio::fs::OpenOptions::new();
+                    read_opts.read(true);
+                    let mut write_opts = tokio::fs::OpenOptions::new();
+                    write_opts.write(true);
+                    let (c2s_res, s2c_res) =
+                        tokio::join!(read_opts.open(&c2s_fifo), write_opts.open(&s2c_fifo),);
+                    let (Ok(mut c2s), Ok(mut s2c)) = (c2s_res, s2c_res) else {
+                        return;
+                    };
+                    let mut codec = FrameCodec::new();
+                    while let Ok(Some((hdr, payload))) = codec.read_frame(&mut c2s).await {
+                        if hdr.kind != FrameKind::Request {
+                            continue;
+                        }
+                        let Ok(req) = serde_json::from_slice::<RpcRequest>(payload) else {
+                            continue;
+                        };
+                        match req {
+                            RpcRequest::Hello { .. } => {
+                                if legacy_mode == "protocol_mismatch" {
+                                    let err = RemoteError::new(
+                                        RemoteErrorCode::ProtocolMismatch,
+                                        "protocol mismatch from legacy daemon",
+                                    );
+                                    let bytes = serde_json::to_vec(&err).expect("encode err");
+                                    let _ = codec
+                                        .write_frame(
+                                            &mut s2c,
+                                            FrameKind::Error,
+                                            hdr.id,
+                                            false,
+                                            &bytes,
+                                        )
+                                        .await;
+                                } else {
+                                    let resp = RpcResponse::HelloAck {
+                                        daemon_version: "0.0.0-legacy".to_string(),
+                                        daemon_boot_id: 42,
+                                        remote_home: "/tmp".to_string(),
+                                        platform: RemotePlatform::current(),
+                                        active_sessions: Vec::new(),
+                                    };
+                                    let bytes = serde_json::to_vec(&resp).expect("encode ack");
+                                    let _ = codec
+                                        .write_frame(
+                                            &mut s2c,
+                                            FrameKind::Response,
+                                            hdr.id,
+                                            false,
+                                            &bytes,
+                                        )
+                                        .await;
+                                }
+                            }
+                            RpcRequest::ShutdownDaemon => {
+                                let _ = std::fs::write(&shutdown_marker, b"shutdown");
+                                let bytes =
+                                    serde_json::to_vec(&RpcResponse::Ack).expect("encode ack");
+                                let _ = codec
+                                    .write_frame(
+                                        &mut s2c,
+                                        FrameKind::Response,
+                                        hdr.id,
+                                        false,
+                                        &bytes,
+                                    )
+                                    .await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                Ok(ProxyTransportProcess {
+                    child,
+                    stdin,
+                    stdout,
+                })
+            });
+        }
+        self.real.spawn_proxy(mode)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_normal_connect_preserves_live_session_and_replace_daemon_restarts_daemon() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("preserve_session.log");
+    let (cmd, args, env) = mock_agent_command(&log_path);
+
+    let identifier = "e2e-preserve-replace";
+    let socket_dir = tmp.path().join("run").join(identifier);
+
+    // 1. Connect normally and start a live ACP session.
+    let client1 = build_client(tmp.path(), identifier, ClientOptions::default());
+    client1
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("client1 connected");
+    let boot_id_1 = match client1.state() {
+        ConnectionState::Connected { daemon_boot_id, .. } => daemon_boot_id,
+        other => panic!("expected Connected, got {other:?}"),
+    };
+    let pid_1: u32 = std::fs::read_to_string(socket_dir.join("daemon.pid"))
+        .expect("read pid1")
+        .lines()
+        .next()
+        .expect("pid1 line")
+        .trim()
+        .parse()
+        .expect("parse pid1");
+
+    let (session_id, _stream_id, ev_rx1) = client1
+        .start_session(
+            "mock-agent".to_string(),
+            cmd,
+            args,
+            env,
+            tmp.path().to_string_lossy().to_string(),
+            None,
+            None,
+        )
+        .await
+        .expect("start_session");
+    let _ = wait_for_connected_event(&ev_rx1).await;
+
+    // Disconnect client1 (simulating Aera app restart while daemon stays alive).
+    client1.shutdown().await;
+
+    // 2. Reconnect as a fresh client (Normal mode): must reuse the SAME daemon and live ACP session.
+    let client2 = build_client(tmp.path(), identifier, ClientOptions::default());
+    client2
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("client2 connected");
+    let boot_id_2 = match client2.state() {
+        ConnectionState::Connected { daemon_boot_id, .. } => daemon_boot_id,
+        other => panic!("expected Connected, got {other:?}"),
+    };
+    assert_eq!(
+        boot_id_2, boot_id_1,
+        "normal connect must reuse running daemon"
+    );
+
+    let sessions = client2.list_sessions().await.expect("list_sessions");
+    assert!(
+        sessions.iter().any(|s| s.session_id == session_id),
+        "live ACP session must survive client restart"
+    );
+    let (_attach_stream, attach_rx) = client2
+        .attach_session(session_id.clone(), 0)
+        .await
+        .expect("attach_session");
+    let _ = wait_for_connected_event(&attach_rx).await;
+    client2.shutdown().await;
+
+    // 3. Spawn `proxy --replace-daemon`: must kill old daemon process and launch a fresh boot_id.
+    let mut env_overrides = BTreeMap::new();
+    env_overrides.insert(
+        "AERA_REMOTE_HOME".to_string(),
+        tmp.path().to_string_lossy().to_string(),
+    );
+    let replace_transport = Arc::new(LocalProxyTransport {
+        binary_path: aera_remote_bin(),
+        identifier: identifier.to_string(),
+        socket_dir: Some(socket_dir.clone()),
+        env_overrides,
+    });
+    let replaced_proc = replace_transport
+        .spawn_proxy(ProxySpawnMode::ReplaceDaemon)
+        .await
+        .expect("spawn --replace-daemon");
+
+    let replace_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let new_pid_ready = std::fs::read_to_string(socket_dir.join("daemon.pid"))
+            .ok()
+            .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u32>().ok()))
+            .is_some_and(|pid| pid != pid_1);
+        if new_pid_ready && socket_dir.join("stdin.sock").exists() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < replace_deadline,
+            "timed out waiting for --replace-daemon to replace daemon pid {pid_1}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(replaced_proc);
+
+    let client3 = build_client(tmp.path(), identifier, ClientOptions::default());
+    client3
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("client3 connected");
+    let boot_id_3 = match client3.state() {
+        ConnectionState::Connected { daemon_boot_id, .. } => daemon_boot_id,
+        other => panic!("expected Connected, got {other:?}"),
+    };
+    assert_ne!(
+        boot_id_3, boot_id_1,
+        "--replace-daemon must start a new daemon"
+    );
+    let pid_3: u32 = std::fs::read_to_string(socket_dir.join("daemon.pid"))
+        .expect("read pid3")
+        .lines()
+        .next()
+        .expect("pid3 line")
+        .trim()
+        .parse()
+        .expect("parse pid3");
+    assert_ne!(pid_3, pid_1);
+
+    let _ = client3.call(RpcRequest::ShutdownDaemon).await;
+    client3.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_outdated_daemon_and_protocol_mismatch_trigger_shutdown_and_replace_daemon() {
+    for (legacy_mode, identifier) in [
+        ("outdated_version", "e2e-upgrade-version"),
+        ("protocol_mismatch", "e2e-upgrade-protocol"),
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shutdown_marker = tmp.path().join("shutdown_seen");
+        let mut env_overrides = BTreeMap::new();
+        env_overrides.insert(
+            "AERA_REMOTE_HOME".to_string(),
+            tmp.path().to_string_lossy().to_string(),
+        );
+        let transport = Arc::new(ScriptedUpgradeTransport {
+            legacy_mode,
+            fifo_dir: tmp.path().to_path_buf(),
+            shutdown_marker: shutdown_marker.clone(),
+            real: LocalProxyTransport {
+                binary_path: aera_remote_bin(),
+                identifier: identifier.to_string(),
+                socket_dir: Some(tmp.path().join("run").join(identifier)),
+                env_overrides,
+            },
+            spawn_seq: std::sync::atomic::AtomicU64::new(0),
+            seen_modes: std::sync::Mutex::new(Vec::new()),
+        });
+
+        let client = RemoteHostClient::connect(
+            RemoteHostConfig::local_test(identifier),
+            transport.clone(),
+            ClientOptions::default(),
+        )
+        .expect("connect");
+
+        client
+            .wait_connected(Duration::from_secs(5))
+            .await
+            .expect("client should upgrade and connect");
+        assert!(
+            shutdown_marker.exists(),
+            "{legacy_mode}: expected client to send ShutdownDaemon before replacing"
+        );
+        let modes = transport.seen_modes.lock().expect("lock").clone();
+        assert_eq!(
+            modes,
+            vec![ProxySpawnMode::Normal, ProxySpawnMode::ReplaceDaemon],
+            "{legacy_mode}: unexpected spawn sequence"
+        );
+
+        let _ = client.call(RpcRequest::ShutdownDaemon).await;
+        client.shutdown().await;
+    }
 }

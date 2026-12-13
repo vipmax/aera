@@ -315,6 +315,15 @@ pub(crate) struct ProjectPopoverState {
     pub(crate) host_upload_over_ssh: bool,
     pub(crate) error: Option<String>,
     pub(crate) scroll_handle: gpui::ScrollHandle,
+    pub(crate) remote_browser: RemoteFolderBrowserState,
+}
+
+impl ProjectPopoverState {
+    pub(crate) fn close(&mut self) {
+        self.open = false;
+        self.error = None;
+        self.remote_browser.close();
+    }
 }
 
 pub(crate) struct BranchPopoverState {
@@ -409,9 +418,11 @@ mod history_panel;
 mod markdown;
 mod project_popover;
 mod remote;
+mod remote_browser;
 mod review;
 
 use remote::ProjectPopoverTab;
+use remote_browser::RemoteFolderBrowserState;
 mod settings_panel;
 #[cfg(test)]
 mod tests;
@@ -988,6 +999,7 @@ impl AeraApp {
                 host_upload_over_ssh: false,
                 error: None,
                 scroll_handle: gpui::ScrollHandle::new(),
+                remote_browser: RemoteFolderBrowserState::default(),
             },
             branch_popover: BranchPopoverState {
                 metadata: GitBranchMetadata::default(),
@@ -1200,6 +1212,7 @@ impl AeraApp {
                 host_upload_over_ssh: false,
                 error: None,
                 scroll_handle: gpui::ScrollHandle::new(),
+                remote_browser: RemoteFolderBrowserState::default(),
             },
             branch_popover: BranchPopoverState {
                 metadata: GitBranchMetadata::default(),

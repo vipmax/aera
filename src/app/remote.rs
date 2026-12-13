@@ -260,9 +260,11 @@ impl AeraApp {
                         app.apply_remote_host_sessions(&host_id, initial_sessions, cx);
                         app.spawn_remote_state_watcher(host_id.clone(), &entry.client, cx);
                         app.refresh_remote_host_sessions(host_id.clone(), cx);
+                        app.on_remote_host_connected_for_browser(&host_id, cx);
                         app.probe_remote_host_agents(host_id, cx);
                     }
                     Ok(Err(err_msg)) => {
+                        app.on_remote_host_failed_for_browser(&host_id, err_msg.clone());
                         let meta = app.remote_host_meta.entry(host_id).or_default();
                         meta.status_step = None;
                         meta.last_error = Some(err_msg.clone());
@@ -270,6 +272,7 @@ impl AeraApp {
                     }
                     Err(join_err) => {
                         let msg = format!("Connection task failed: {join_err}");
+                        app.on_remote_host_failed_for_browser(&host_id, msg.clone());
                         let meta = app.remote_host_meta.entry(host_id).or_default();
                         meta.status_step = None;
                         meta.last_error = Some(msg.clone());
@@ -487,6 +490,7 @@ impl AeraApp {
                                         app.sync_remote_project_git_and_watcher(cx);
                                     }
                                     app.refresh_remote_host_sessions(hid.clone(), cx);
+                                    app.on_remote_host_connected_for_browser(&hid, cx);
                                 }
                                 ConnectionState::ServerRestarted
                                 | ConnectionState::Disconnected => {
@@ -494,10 +498,15 @@ impl AeraApp {
                                     app.agent_store.update(cx, |store, cx| {
                                         store.set_remote_active_sessions(&hid, Vec::new(), cx);
                                     });
+                                    app.on_remote_host_failed_for_browser(
+                                        &hid,
+                                        "Remote host disconnected.".to_string(),
+                                    );
                                 }
                                 ConnectionState::Failed { error } => {
                                     meta.last_error = Some(error.clone());
                                     meta.status_step = None;
+                                    app.on_remote_host_failed_for_browser(&hid, error.clone());
                                 }
                                 _ => {}
                             }
@@ -522,6 +531,9 @@ impl AeraApp {
     }
 
     pub(crate) fn disconnect_remote_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        if self.project_popover.remote_browser.host_id.as_deref() == Some(host_id) {
+            self.project_popover.remote_browser.reset();
+        }
         self.remote_host_watcher_tasks.remove(host_id);
         let removed = self.remote_registry.remove_entry(host_id);
         if let Some(meta) = self.remote_host_meta.get_mut(host_id) {
@@ -834,6 +846,7 @@ impl AeraApp {
 
         self.project_popover.open = false;
         self.project_popover.error = None;
+        self.project_popover.remote_browser.reset();
         self.branch_popover.open = false;
         self.branch_popover.metadata = GitBranchMetadata::default();
         self.branch_popover.comparison_target = ComparisonTarget::WorkingTree;
@@ -1262,6 +1275,9 @@ impl AeraApp {
         }
         if self.project_popover.agents_drawer_host_id.as_deref() == Some(host_id) {
             self.project_popover.agents_drawer_host_id = None;
+        }
+        if self.project_popover.remote_browser.host_id.as_deref() == Some(host_id) {
+            self.project_popover.remote_browser.reset();
         }
         if self.project_popover.editing_host_id.as_deref() == Some(host_id) {
             self.project_popover.add_host_open = false;
