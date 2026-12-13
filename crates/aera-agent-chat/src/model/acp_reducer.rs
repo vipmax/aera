@@ -41,20 +41,44 @@ impl ChatSessionModel {
         }
     }
 
-    pub fn turn_has_tool_calls(&self, turn_id: i32) -> bool {
+    fn turn_any_tool_call(
+        &self,
+        turn_id: i32,
+        mut pred: impl FnMut(&ToolCallBlock) -> bool,
+    ) -> bool {
         let range = self.turn_slice_range(turn_id);
         self.items[range].iter().any(|b| match &b.payload {
-            BlockPayload::ToolCall(tool) => tool.badge != ToolBadge::Think,
-            BlockPayload::ToolGroup { .. } => {
-                self.collapsed_groups.get(&b.group_id).is_some_and(|kids| {
-                    kids.iter().any(|c| {
-                        c.as_tool_call()
-                            .is_some_and(|t| t.badge != ToolBadge::Think)
-                    })
-                })
-            }
+            BlockPayload::ToolCall(tool) => pred(tool),
+            BlockPayload::ToolGroup { .. } => self
+                .collapsed_groups
+                .get(&b.group_id)
+                .is_some_and(|kids| kids.iter().any(|c| c.as_tool_call().is_some_and(&mut pred))),
             _ => false,
         })
+    }
+
+    pub fn turn_has_tool_calls(&self, turn_id: i32) -> bool {
+        self.turn_any_tool_call(turn_id, |tool| tool.badge != ToolBadge::Think)
+    }
+
+    pub fn turn_has_mutating_tool_calls(&self, turn_id: i32) -> bool {
+        self.turn_any_tool_call(turn_id, |tool| tool.badge.may_modify_files())
+    }
+
+    pub fn tool_may_modify_files(&self, tool_id: &str) -> bool {
+        let tool = self
+            .tool_index_by_id
+            .get(tool_id)
+            .and_then(|&idx| self.items.get(idx))
+            .and_then(ChatBlockItem::as_tool_call)
+            .or_else(|| {
+                self.collapsed_groups
+                    .values()
+                    .flatten()
+                    .find(|c| c.tool_id() == tool_id)
+                    .and_then(ChatBlockItem::as_tool_call)
+            });
+        tool.is_some_and(|t| t.badge.may_modify_files())
     }
 
     pub fn turn_tool_diffs(&self, turn_id: i32) -> Vec<ToolDiff> {
@@ -1134,6 +1158,7 @@ impl ChatSessionModel {
                     tc.raw_output.as_ref(),
                 );
                 let mut tool_diffs = extract_tool_diffs(
+                    badge,
                     &tc.content,
                     &tc.locations,
                     tc.raw_input.as_ref(),

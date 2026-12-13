@@ -101,6 +101,14 @@ impl ToolBadge {
             _ => Self::Tool,
         }
     }
+
+    /// Returns `true` when tools of this badge can legitimately modify workspace files.
+    pub const fn may_modify_files(self) -> bool {
+        matches!(
+            self,
+            Self::Edit | Self::Delete | Self::Move | Self::Run | Self::Tool
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

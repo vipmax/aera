@@ -397,6 +397,9 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         self.reload_files_tree(false, cx);
+        self.agent_store.update(cx, |store, cx| {
+            store.notify_working_tree_changed(cx);
+        });
 
         match event {
             RepoWatchEvent::GitStateChanged => {
