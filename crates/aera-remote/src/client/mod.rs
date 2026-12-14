@@ -16,7 +16,7 @@ pub use bootstrap::{
 pub use connection::{
     ClientOptions, ConnectionState, IncomingStreamMsg, LocalProxyTransport, ProxySpawnMode,
     ProxyTransportFactory, ProxyTransportProcess, RemoteFsStat, RemoteHostClient,
-    RemoteReadFileResult, RemoteWatchHandle,
+    RemoteReadFileResult, RemoteSessionHandle, RemoteWatchHandle,
 };
 pub use profile_sync::{ProfileSyncClient, ProfileSyncReport};
 pub use ssh_config::{SshConfigHostEntry, SshConfigParser};

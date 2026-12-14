@@ -202,9 +202,9 @@ impl AeraApp {
             let cmd = opts.command_override.clone();
             let display_cwd = opts.display_cwd.clone();
             let dir = cwd.clone();
-            terminal_panel.update(cx, |tp, _| {
-                tp.set_command_override(cmd, display_cwd);
+            terminal_panel.update(cx, |tp, cx| {
                 tp.set_working_dir(dir);
+                tp.set_command_override(cmd, display_cwd, cx);
             });
         }
     }

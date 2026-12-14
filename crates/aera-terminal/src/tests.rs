@@ -1924,3 +1924,107 @@ fn tab_rename_double_click_focuses_and_handles_arrow_keys(cx: &mut TestAppContex
     );
     assert!(input_focused, "terminal input should hold focus");
 }
+
+#[gpui::test]
+fn remote_command_override_locks_interactive_mode_and_focuses_new_tab(cx: &mut TestAppContext) {
+    use crate::TerminalDisplayMode;
+    use crate::pty::TerminalCommandSpec;
+
+    cx.update(crate::init);
+
+    let (panel, cx) = cx.add_window_view(|_, cx| {
+        TerminalPanel::new_headless(PathBuf::from("/tmp"), TerminalTheme::default(), cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        panel.read_with(cx, |p, _| p.tabs[0].display_mode),
+        TerminalDisplayMode::MultiBuffer,
+        "local terminal starts in MultiBuffer mode by default"
+    );
+
+    let spec = TerminalCommandSpec {
+        program: "ssh".to_string(),
+        args: vec!["-tt".to_string(), "prod".to_string()],
+    };
+    panel.update(cx, |p, cx| {
+        p.set_command_override(Some(spec.clone()), Some("prod:/srv/app".to_string()), cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        panel.read_with(cx, |p, _| p.tabs[0].display_mode),
+        TerminalDisplayMode::Interactive,
+        "switching to a remote target must switch existing tabs into Interactive mode"
+    );
+
+    // Toggling mode on a remote tab must be a no-op (BlockTerminalSession is local-only).
+    cx.update(|window, cx| {
+        panel.update(cx, |p, cx| p.toggle_active_mode(window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        panel.read_with(cx, |p, _| p.tabs[0].display_mode),
+        TerminalDisplayMode::Interactive,
+        "remote tabs must stay in Interactive mode when toggling display mode"
+    );
+
+    // Creating a new tab while remote is active must focus `interactive_focus`, not `input_focus`.
+    cx.update(|window, cx| {
+        window.activate_window();
+        panel.update(cx, |p, cx| p.create_tab(Some(window), cx));
+    });
+    cx.run_until_parked();
+    let (new_tab_mode, interactive_focused, input_focused) = cx.update(|window, cx| {
+        let p = panel.read(cx);
+        let tab = p.active_tab().expect("active tab");
+        (
+            tab.display_mode,
+            tab.interactive_focus.is_focused(window),
+            tab.input_focus.is_focused(window),
+        )
+    });
+    assert_eq!(new_tab_mode, TerminalDisplayMode::Interactive);
+    assert!(
+        interactive_focused,
+        "new remote tab should focus interactive_focus"
+    );
+    assert!(
+        !input_focused,
+        "new remote tab must not focus block input_focus"
+    );
+
+    // Simulate an alternate-screen TUI with scroll offset and an incomplete CSI escape sequence
+    // before switching away from the remote project.
+    panel.update(cx, |p, _| {
+        let tab = &mut p.tabs[0];
+        tab.interactive_parser
+            .advance(&mut tab.interactive_screen, b"\x1b[?1049h\x1b[");
+        tab.interactive_state.scroll_offset = 7;
+        assert!(tab.interactive_screen.is_alternate_buffer);
+    });
+
+    // Switching back to a local project restores MultiBuffer mode (default_display_mode)
+    // and fully resets interactive screen/parser/scroll state.
+    panel.update(cx, |p, cx| {
+        p.set_command_override(None, None, cx);
+    });
+    cx.run_until_parked();
+    panel.update(cx, |p, _| {
+        assert!(
+            p.tabs
+                .iter()
+                .all(|t| t.display_mode == TerminalDisplayMode::MultiBuffer
+                    && t.command_override.is_none()
+                    && !t.interactive_screen.is_alternate_buffer
+                    && t.interactive_state.scroll_offset == 0),
+            "clearing command_override should restore MultiBuffer mode and reset interactive state"
+        );
+        // Verify the VTE parser was reset (not stuck mid-CSI from the prior remote session).
+        let tab = &mut p.tabs[0];
+        tab.interactive_parser
+            .advance(&mut tab.interactive_screen, b"ok");
+        assert_eq!(tab.interactive_screen.lines[0].cells[0].ch(), 'o');
+        assert_eq!(tab.interactive_screen.lines[0].cells[1].ch(), 'k');
+    });
+}

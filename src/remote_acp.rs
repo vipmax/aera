@@ -184,6 +184,44 @@ pub(crate) fn make_remote_project_record(
 }
 
 #[derive(Clone)]
+pub(crate) struct PendingRemoteSave {
+    pub(crate) client: Arc<RemoteHostClient>,
+    pub(crate) remote_path: String,
+    pub(crate) content: String,
+    pub(crate) expected_sha256: Option<[u8; 32]>,
+}
+
+/// Flushes dirty remote buffers (concurrently, within `save_timeout`) and then shuts down all
+/// active remote clients (concurrently, within `shutdown_timeout`). Used during `on_app_quit`.
+pub(crate) async fn flush_remote_saves_and_shutdown(
+    pending_saves: Vec<PendingRemoteSave>,
+    entries: Vec<HostRuntimeEntry>,
+    save_timeout: Duration,
+    shutdown_timeout: Duration,
+) {
+    if !pending_saves.is_empty() {
+        let save_futs = pending_saves.into_iter().map(|save| async move {
+            let _ = save
+                .client
+                .fs_write_file(
+                    save.remote_path,
+                    save.expected_sha256,
+                    save.content.as_bytes(),
+                )
+                .await;
+        });
+        let _ = tokio::time::timeout(save_timeout, futures::future::join_all(save_futs)).await;
+    }
+    if !entries.is_empty() {
+        let shutdown_futs = entries
+            .into_iter()
+            .map(|entry| async move { entry.client.shutdown().await });
+        let _ =
+            tokio::time::timeout(shutdown_timeout, futures::future::join_all(shutdown_futs)).await;
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct HostRuntimeEntry {
     pub(crate) config: RemoteHostConfig,
     pub(crate) control_socket: PathBuf,
@@ -354,10 +392,7 @@ impl SharedRemoteHosts {
         F: Fn(&str) + Send + Sync,
     {
         if let Some(existing) = self.get_entry(host_id)
-            && !matches!(
-                existing.client.state(),
-                ConnectionState::Disconnected | ConnectionState::Failed { .. }
-            )
+            && matches!(existing.client.state(), ConnectionState::Connected { .. })
         {
             return Ok(existing);
         }
@@ -365,13 +400,56 @@ impl SharedRemoteHosts {
         let mutex = self.lock_for_host(host_id);
         let _guard = mutex.lock().await;
 
-        if let Some(existing) = self.get_entry(host_id)
-            && !matches!(
-                existing.client.state(),
-                ConnectionState::Disconnected | ConnectionState::Failed { .. }
-            )
-        {
-            return Ok(existing);
+        if let Some(existing) = self.get_entry(host_id) {
+            match existing.client.state() {
+                ConnectionState::Connected { .. } => return Ok(existing),
+                ConnectionState::Connecting { .. } => {
+                    if existing
+                        .client
+                        .wait_connected(CONNECT_TIMEOUT)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(existing);
+                    }
+                }
+                ConnectionState::Degraded { .. } => {
+                    // Wait briefly for the next heartbeat pong to recover without tearing down
+                    // live in-flight RPCs on a transient blip; if it does not recover, force reconnect.
+                    on_step("Waiting for remote session...");
+                    if existing
+                        .client
+                        .wait_connected(Duration::from_secs(6))
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(existing);
+                    }
+                    on_step("Reconnecting remote session...");
+                    existing.client.force_reconnect();
+                    if existing
+                        .client
+                        .wait_connected(Duration::from_secs(10))
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(existing);
+                    }
+                }
+                ConnectionState::Reconnecting { .. } | ConnectionState::ServerRestarted => {
+                    on_step("Reconnecting remote session...");
+                    existing.client.force_reconnect();
+                    if existing
+                        .client
+                        .wait_connected(Duration::from_secs(10))
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(existing);
+                    }
+                }
+                ConnectionState::Disconnected | ConnectionState::Failed { .. } => {}
+            }
         }
 
         let cfg = self
@@ -672,11 +750,11 @@ async fn drive_remote_acp(
     );
     let sync_mode = registry.sync_mode(&host_id);
 
-    let (remote_session_id, stream_id, rx, is_attach) = if let Some((attach_sid, after_seq)) =
+    let (remote_session_id, session_handle, rx, is_attach) = if let Some((attach_sid, after_seq)) =
         config.attach_session_id.clone()
     {
         match client.attach_session(attach_sid.clone(), after_seq).await {
-            Ok((stream_id, rx)) => (attach_sid, stream_id, rx, true),
+            Ok((handle, rx)) => (attach_sid, handle, rx, true),
             Err(err) => {
                 let msg = if err.code == RemoteErrorCode::SessionNotFound {
                     format!("Remote session '{attach_sid}' is no longer running on {host_name}.")
@@ -747,7 +825,7 @@ async fn drive_remote_acp(
             )
             .await
         {
-            Ok((sid, stream_id, rx)) => (sid, stream_id, rx, false),
+            Ok((sid, handle, rx)) => (sid, handle, rx, false),
             Err(err) => {
                 let _ = event_tx
                     .send(AcpEvent::Error(format!(
@@ -765,6 +843,7 @@ async fn drive_remote_acp(
     let mut has_explicit_agent_name = false;
     let mut cached_agent_name: Option<String> = Some(agent_id.clone());
     let mut cached_config_options: Vec<SessionConfigOption> = Vec::new();
+    let mut detached = false;
 
     loop {
         tokio::select! {
@@ -997,7 +1076,8 @@ async fn drive_remote_acp(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Ok(AcpCommand::Shutdown) | Err(_) => {
-                        let _ = client.call(RpcRequest::SessionDetach { stream_id }).await;
+                        let _ = client.detach_session(&session_handle).await;
+                        detached = true;
                         break;
                     }
                     Ok(AcpCommand::Cancel) => {
@@ -1100,6 +1180,10 @@ async fn drive_remote_acp(
                 }
             }
         }
+    }
+
+    if !detached {
+        client.unregister_session(&session_handle);
     }
 }
 
@@ -1222,5 +1306,70 @@ mod tests {
                 "antigravity".to_string(),
             ))
         );
+    }
+
+    #[test]
+    fn flush_remote_saves_and_shutdown_bounds_timeout_and_disconnects_client() {
+        #[derive(Debug)]
+        struct AlwaysFailTransport;
+
+        impl aera_remote::client::ProxyTransportFactory for AlwaysFailTransport {
+            fn spawn_proxy(
+                &self,
+                _mode: aera_remote::client::ProxySpawnMode,
+            ) -> BoxFuture<'static, anyhow::Result<aera_remote::client::ProxyTransportProcess>>
+            {
+                Box::pin(async { anyhow::bail!("offline transport") })
+            }
+        }
+
+        let rt = tokio_runtime().expect("tokio runtime");
+        rt.block_on(async {
+            let cfg = RemoteHostConfig::local_test("quit-test");
+            let client = RemoteHostClient::connect(
+                cfg.clone(),
+                Arc::new(AlwaysFailTransport),
+                ClientOptions {
+                    initial_backoff: Duration::from_secs(30),
+                    max_backoff: Duration::from_secs(30),
+                    ..ClientOptions::default()
+                },
+            )
+            .expect("connect");
+
+            let entry = HostRuntimeEntry {
+                config: cfg,
+                control_socket: PathBuf::from("/tmp/unused-quit-test.sock"),
+                client: Arc::clone(&client),
+                daemon_info: RemoteDaemonInfo {
+                    platform: RemotePlatform::current(),
+                    remote_home: "/tmp".to_string(),
+                    bin_path: "/tmp/aera-remote".to_string(),
+                    installed_version: None,
+                    matches_expected: true,
+                },
+            };
+            let save = PendingRemoteSave {
+                client: Arc::clone(&client),
+                remote_path: "/tmp/dirty.rs".to_string(),
+                content: "fn main() {}".to_string(),
+                expected_sha256: None,
+            };
+
+            let started = std::time::Instant::now();
+            flush_remote_saves_and_shutdown(
+                vec![save],
+                vec![entry],
+                Duration::from_millis(120),
+                Duration::from_millis(500),
+            )
+            .await;
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "quit flush + shutdown must stay bounded even on an offline host (took {:?})",
+                started.elapsed()
+            );
+            assert_eq!(client.state(), ConnectionState::Disconnected);
+        });
     }
 }

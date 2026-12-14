@@ -13,7 +13,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::client::RemoteHostConfig;
-use crate::client::connection::{ProxySpawnMode, ProxyTransportFactory, ProxyTransportProcess};
+use crate::client::connection::{
+    ProxySpawnMode, ProxyTransportFactory, ProxyTransportProcess, spawn_stderr_drain_task,
+};
 
 const SSH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const SSH_CONNECT_TIMEOUT_SECS: &str = "10";
@@ -25,10 +27,14 @@ pub struct SshControlMaster {
     control_socket: PathBuf,
     _temp_dir: TempDir,
     master_child: Option<Child>,
+    stderr_drain_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for SshControlMaster {
     fn drop(&mut self) {
+        if let Some(task) = self.stderr_drain_task.take() {
+            task.abort();
+        }
         if let Some(ref mut child) = self.master_child {
             let _ = child.start_kill();
         }
@@ -53,6 +59,7 @@ impl SshControlMaster {
             control_socket,
             _temp_dir: temp_dir,
             master_child: None,
+            stderr_drain_task: None,
         };
         master.spawn_master().await?;
         Ok(master)
@@ -109,6 +116,10 @@ impl SshControlMaster {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
+        if let Some(prev) = self.stderr_drain_task.take() {
+            prev.abort();
+        }
+        self.stderr_drain_task = child.stderr.take().map(spawn_stderr_drain_task);
         self.master_child = Some(child);
         Ok(())
     }
@@ -158,6 +169,9 @@ impl SshControlMaster {
             .stderr(Stdio::null());
         let _ = tokio::time::timeout(Duration::from_secs(1), exit_cmd.status()).await;
 
+        if let Some(task) = self.stderr_drain_task.take() {
+            task.abort();
+        }
         if let Some(mut child) = self.master_child.take() {
             let _ = child.kill().await;
         }
@@ -359,11 +373,7 @@ impl ProxyTransportFactory for SshProxyTransport {
             let mut child = cmd.spawn().context("failed spawning remote ssh proxy")?;
             let stdin = child.stdin.take().context("missing ssh proxy stdin")?;
             let stdout = child.stdout.take().context("missing ssh proxy stdout")?;
-            Ok(ProxyTransportProcess {
-                child,
-                stdin,
-                stdout,
-            })
+            Ok(ProxyTransportProcess::from_child(child, stdin, stdout))
         })
     }
 }

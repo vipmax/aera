@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use bytes::Bytes;
+use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sha2::{Digest as _, Sha256};
-use tokio::io::AsyncWriteExt as _;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, oneshot, watch};
 
 use crate::client::RemoteHostConfig;
@@ -127,6 +128,19 @@ pub struct RemoteReadFileResult {
     pub is_binary: bool,
 }
 
+/// Handle to a live remote ACP session subscription that tracks stream ID migrations across reconnects.
+#[derive(Debug, Clone)]
+pub struct RemoteSessionHandle {
+    current_stream_id: Arc<AtomicU64>,
+}
+
+impl RemoteSessionHandle {
+    #[must_use]
+    pub fn current_stream_id(&self) -> u64 {
+        self.current_stream_id.load(Ordering::Acquire)
+    }
+}
+
 /// Handle to a live remote filesystem/git watch subscription that tracks stream ID migrations across reconnects.
 #[derive(Debug, Clone)]
 pub struct RemoteWatchHandle {
@@ -165,9 +179,80 @@ impl Default for ClientOptions {
 
 #[derive(Debug)]
 pub struct ProxyTransportProcess {
-    pub child: Child,
-    pub stdin: ChildStdin,
-    pub stdout: ChildStdout,
+    inner: ProxyTransportInner,
+}
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // `Process` is the dominant production variant; avoid extra heap boxing.
+enum ProxyTransportInner {
+    Process {
+        child: Child,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+    },
+    InMemory {
+        stream: DuplexStream,
+    },
+}
+
+impl ProxyTransportProcess {
+    #[must_use]
+    pub fn from_child(child: Child, stdin: ChildStdin, stdout: ChildStdout) -> Self {
+        Self {
+            inner: ProxyTransportInner::Process {
+                child,
+                stdin,
+                stdout,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn from_duplex(stream: DuplexStream) -> Self {
+        Self {
+            inner: ProxyTransportInner::InMemory { stream },
+        }
+    }
+
+    /// Creates a connected pair of an in-memory [`ProxyTransportProcess`] and the
+    /// server-side [`DuplexStream`] with the given per-direction buffer capacity.
+    #[must_use]
+    pub fn in_memory(max_buf_size: usize) -> (Self, DuplexStream) {
+        let (client, server) = tokio::io::duplex(max_buf_size);
+        (Self::from_duplex(client), server)
+    }
+}
+
+enum ProxyLifecycle {
+    Process(Child),
+    InMemory,
+}
+
+impl ProxyLifecycle {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Process(child) => child.id().unwrap_or(0),
+            Self::InMemory => 0,
+        }
+    }
+
+    async fn kill(&mut self) {
+        if let Self::Process(child) = self {
+            let _ = child.kill().await;
+        }
+    }
+
+    async fn wait_exit_code_or_kill(&mut self, timeout: Duration) -> Option<i32> {
+        let Self::Process(child) = self else {
+            return None;
+        };
+        if let Ok(Ok(status)) = tokio::time::timeout(timeout, child.wait()).await {
+            status.code()
+        } else {
+            let _ = child.kill().await;
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,11 +314,7 @@ impl ProxyTransportFactory for LocalProxyTransport {
                 .with_context(|| format!("failed spawning {}", binary_path.display()))?;
             let stdin = child.stdin.take().context("missing proxy child stdin")?;
             let stdout = child.stdout.take().context("missing proxy child stdout")?;
-            Ok(ProxyTransportProcess {
-                child,
-                stdin,
-                stdout,
-            })
+            Ok(ProxyTransportProcess::from_child(child, stdin, stdout))
         })
     }
 }
@@ -243,6 +324,7 @@ enum SubscriptionKind {
     AcpSession {
         session_id: String,
         last_seq: Arc<AtomicU64>,
+        current_stream_id: Arc<AtomicU64>,
     },
     RepoWatch {
         root: String,
@@ -566,7 +648,14 @@ impl RemoteHostClient {
         remote_cwd: String,
         resume_session_id: Option<String>,
         system_prompt: Option<RemoteSystemPrompt>,
-    ) -> Result<(String, u64, async_channel::Receiver<IncomingStreamMsg>), RemoteError> {
+    ) -> Result<
+        (
+            String,
+            RemoteSessionHandle,
+            async_channel::Receiver<IncomingStreamMsg>,
+        ),
+        RemoteError,
+    > {
         let idempotency_key = self.next_idempotency_key();
         let resp = self
             .call(RpcRequest::SessionStart {
@@ -592,8 +681,8 @@ impl RemoteHostClient {
             ));
         };
 
-        let rx = self.register_session_subscription(stream_id, session_id.clone(), 0);
-        Ok((session_id, stream_id, rx))
+        let (handle, rx) = self.register_session_subscription(stream_id, session_id.clone(), 0);
+        Ok((session_id, handle, rx))
     }
 
     /// Subscribes to an ACP session with automatic `after_seq` replay on reconnects.
@@ -601,7 +690,13 @@ impl RemoteHostClient {
         &self,
         session_id: String,
         after_seq: u64,
-    ) -> Result<(u64, async_channel::Receiver<IncomingStreamMsg>), RemoteError> {
+    ) -> Result<
+        (
+            RemoteSessionHandle,
+            async_channel::Receiver<IncomingStreamMsg>,
+        ),
+        RemoteError,
+    > {
         let resp = self
             .call(RpcRequest::SessionAttach {
                 session_id: session_id.clone(),
@@ -620,8 +715,32 @@ impl RemoteHostClient {
             ));
         };
 
-        let rx = self.register_session_subscription(stream_id, session_id, after_seq);
-        Ok((stream_id, rx))
+        let (handle, rx) = self.register_session_subscription(stream_id, session_id, after_seq);
+        Ok((handle, rx))
+    }
+
+    /// Removes a local ACP session subscription without issuing an RPC (e.g., when already disconnected).
+    pub fn unregister_session(&self, handle: &RemoteSessionHandle) {
+        let _ = self.unregister_handle(&handle.current_stream_id);
+    }
+
+    /// Detaches an ACP session stream using its latest migrated `stream_id` and cleans up local state.
+    pub async fn detach_session(&self, handle: &RemoteSessionHandle) -> Result<(), RemoteError> {
+        let stream_id = self.unregister_handle(&handle.current_stream_id);
+        let resp = self.call(RpcRequest::SessionDetach { stream_id }).await?;
+        let RpcResponse::Ack = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to SessionDetach: {resp:?}"),
+            ));
+        };
+        Ok(())
+    }
+
+    /// Number of currently tracked client-side stream subscriptions.
+    #[must_use]
+    pub fn active_subscription_count(&self) -> usize {
+        self.subscriptions.lock().map_or(0, |g| g.len())
     }
 
     /// Downloads a binary stream by `stream_id` into a bounded buffer.
@@ -1302,8 +1421,7 @@ impl RemoteHostClient {
     }
 
     pub async fn watch_stop(&self, handle: &RemoteWatchHandle) -> Result<(), RemoteError> {
-        let stream_id = handle.current_stream_id();
-        self.unregister_subscription(stream_id);
+        let stream_id = self.unregister_handle(&handle.current_stream_id);
         let resp = self.call(RpcRequest::WatchStop { stream_id }).await?;
         let RpcResponse::Ack = resp else {
             return Err(RemoteError::new(
@@ -1372,7 +1490,7 @@ impl RemoteHostClient {
     }
 
     pub fn force_reconnect(&self) {
-        self.force_reconnect_notify.notify_waiters();
+        self.force_reconnect_notify.notify_one();
     }
 
     pub async fn shutdown(&self) {
@@ -1394,9 +1512,13 @@ impl RemoteHostClient {
         stream_id: u64,
         session_id: String,
         after_seq: u64,
-    ) -> async_channel::Receiver<IncomingStreamMsg> {
+    ) -> (
+        RemoteSessionHandle,
+        async_channel::Receiver<IncomingStreamMsg>,
+    ) {
         let (tx, rx) = async_channel::unbounded();
         let last_seq = Arc::new(AtomicU64::new(after_seq));
+        let current_stream_id = Arc::new(AtomicU64::new(stream_id));
 
         let mut subs = self.subscriptions.lock().ok();
         let early = self
@@ -1421,12 +1543,13 @@ impl RemoteHostClient {
                     kind: SubscriptionKind::AcpSession {
                         session_id,
                         last_seq,
+                        current_stream_id: Arc::clone(&current_stream_id),
                     },
                     tx,
                 },
             );
         }
-        rx
+        (RemoteSessionHandle { current_stream_id }, rx)
     }
 
     fn register_watch_subscription(
@@ -1501,6 +1624,16 @@ impl RemoteHostClient {
         }
     }
 
+    fn unregister_handle(&self, current_stream_id: &AtomicU64) -> u64 {
+        if let Ok(mut subs) = self.subscriptions.lock() {
+            let stream_id = current_stream_id.load(Ordering::Acquire);
+            subs.remove(&stream_id);
+            stream_id
+        } else {
+            current_stream_id.load(Ordering::Acquire)
+        }
+    }
+
     async fn enqueue_frame(&self, frame: OutboundFrame) -> bool {
         let tx = match frame.priority {
             OutboundPriority::High => &self.queues.high_tx,
@@ -1546,42 +1679,71 @@ impl RemoteHostClient {
                 }
             });
 
-            let proc = match self.transport.spawn_proxy(spawn_mode).await {
-                Ok(proc) => proc,
-                Err(_err) => {
-                    attempt = attempt.saturating_add(1);
-                    let delay = compute_backoff(attempt, &self.options);
-                    let _ = self.state_tx.send(ConnectionState::Reconnecting {
-                        attempt,
-                        next_retry_ms: delay.as_millis() as u64,
-                    });
-                    if self.sleep_or_shutdown(delay).await {
-                        break;
+            let proc = tokio::select! {
+                biased;
+                () = self.wait_shutdown() => break,
+                res = self.transport.spawn_proxy(spawn_mode) => match res {
+                    Ok(proc) => proc,
+                    Err(_err) => {
+                        if self.shutdown_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        attempt = attempt.saturating_add(1);
+                        let delay = compute_backoff(attempt, &self.options);
+                        let _ = self.state_tx.send(ConnectionState::Reconnecting {
+                            attempt,
+                            next_retry_ms: delay.as_millis() as u64,
+                        });
+                        match self.sleep_or_shutdown(delay).await {
+                            SleepOutcome::Shutdown => break,
+                            SleepOutcome::ForceReconnect => {
+                                attempt = 0;
+                                continue;
+                            }
+                            SleepOutcome::Elapsed => continue,
+                        }
                     }
-                    continue;
+                },
+            };
+
+            let (conn_dead_tx, mut conn_dead_rx) = oneshot::channel::<String>();
+            let (mut lifecycle, writer_handle, reader_handle, stderr_handle) = match proc.inner {
+                ProxyTransportInner::Process {
+                    mut child,
+                    stdin,
+                    stdout,
+                } => {
+                    let writer_handle = self.spawn_writer_task(stdin);
+                    let reader_handle = self.spawn_reader_task(stdout, conn_dead_tx);
+                    let stderr_handle = child.stderr.take().map(spawn_stderr_drain_task);
+                    (
+                        ProxyLifecycle::Process(child),
+                        writer_handle,
+                        reader_handle,
+                        stderr_handle,
+                    )
+                }
+                ProxyTransportInner::InMemory { stream } => {
+                    let (read_half, write_half) = tokio::io::split(stream);
+                    let writer_handle = self.spawn_writer_task(write_half);
+                    let reader_handle = self.spawn_reader_task(read_half, conn_dead_tx);
+                    (ProxyLifecycle::InMemory, writer_handle, reader_handle, None)
                 }
             };
 
-            let ProxyTransportProcess {
-                mut child,
-                stdin,
-                stdout,
-            } = proc;
-
             self.current_proxy_pid
-                .store(child.id().unwrap_or(0), Ordering::Release);
-
-            let (conn_dead_tx, mut conn_dead_rx) = oneshot::channel::<String>();
-            let writer_handle = self.spawn_writer_task(stdin);
-            let reader_handle = self.spawn_reader_task(stdout, conn_dead_tx);
+                .store(lifecycle.pid(), Ordering::Release);
 
             // Handshake Hello/HelloAck (always directly over active pipe).
+            let mut forced_reconnect = false;
             let hello_started = Instant::now();
             let hello_fut = self.call(RpcRequest::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 client_id: self.options.client_id.clone(),
             });
             let hello_res = tokio::select! {
+                biased;
+                () = self.wait_shutdown() => None,
                 res = tokio::time::timeout(Duration::from_secs(10), hello_fut) => res.ok(),
                 _ = &mut conn_dead_rx => None,
             };
@@ -1607,8 +1769,9 @@ impl RemoteHostClient {
                         let _ = tokio::time::timeout(Duration::from_millis(750), &mut conn_dead_rx)
                             .await;
                         self.retire_handshake_proxy(
-                            &mut child,
+                            &mut lifecycle,
                             [writer_handle, reader_handle],
+                            stderr_handle,
                             "restarting outdated remote daemon",
                         )
                         .await;
@@ -1636,32 +1799,48 @@ impl RemoteHostClient {
                     prev_boot_id = Some(daemon_boot_id);
                     attempt = 0;
 
+                    // Consume any stale force-reconnect permit that arrived while connecting so it
+                    // does not immediately tear down the freshly established session. Do this
+                    // before publishing `Connected` so a caller that observes `Connected` and then
+                    // calls `force_reconnect()` is never swallowed.
+                    let _ = std::pin::pin!(self.force_reconnect_notify.notified()).now_or_never();
+
                     let _ = self.state_tx.send(ConnectionState::Connected {
                         daemon_boot_id,
                         rtt_ms,
                         platform,
-                        remote_home,
+                        remote_home: remote_home.clone(),
                     });
 
-                    let hb_handle = self.spawn_heartbeat_task();
+                    let hb_handle =
+                        self.spawn_heartbeat_task(daemon_boot_id, platform, remote_home);
 
                     tokio::select! {
-                        () = self.shutdown_notify.notified() => {
+                        biased;
+                        () = self.wait_shutdown() => {
                             hb_handle.abort();
                             writer_handle.abort();
                             reader_handle.abort();
-                            let _ = child.kill().await;
+                            if let Some(h) = stderr_handle {
+                                h.abort();
+                            }
+                            lifecycle.kill().await;
                             self.current_proxy_pid.store(0, Ordering::Release);
                             self.fail_pending_rpcs("client shutdown");
                             break;
                         }
-                        () = self.force_reconnect_notify.notified() => {}
+                        () = self.force_reconnect_notify.notified() => {
+                            forced_reconnect = true;
+                        }
                         _ = &mut conn_dead_rx => {}
                     }
 
                     hb_handle.abort();
                     writer_handle.abort();
                     reader_handle.abort();
+                    if let Some(h) = stderr_handle {
+                        h.abort();
+                    }
                 }
                 // Only a protocol mismatch proves the daemon is incompatible. Any other
                 // handshake error is treated as transient: replacing the daemon would kill
@@ -1678,8 +1857,9 @@ impl RemoteHostClient {
                     )
                     .await;
                     self.retire_handshake_proxy(
-                        &mut child,
+                        &mut lifecycle,
                         [writer_handle, reader_handle],
+                        stderr_handle,
                         "replacing incompatible remote daemon",
                     )
                     .await;
@@ -1690,6 +1870,9 @@ impl RemoteHostClient {
                 _ => {
                     writer_handle.abort();
                     reader_handle.abort();
+                    if let Some(h) = stderr_handle {
+                        h.abort();
+                    }
                 }
             }
 
@@ -1698,14 +1881,9 @@ impl RemoteHostClient {
             self.fail_pending_pongs();
 
             // Check if proxy exited with EXIT_CODE_SERVER_NOT_RUNNING (90).
-            let exit_code = if let Ok(Ok(status)) =
-                tokio::time::timeout(Duration::from_millis(250), child.wait()).await
-            {
-                status.code()
-            } else {
-                let _ = child.kill().await;
-                None
-            };
+            let exit_code = lifecycle
+                .wait_exit_code_or_kill(Duration::from_millis(250))
+                .await;
 
             if self.shutdown_flag.load(Ordering::Acquire) {
                 break;
@@ -1721,14 +1899,23 @@ impl RemoteHostClient {
                 continue;
             }
 
+            if forced_reconnect {
+                attempt = 0;
+                continue;
+            }
+
             attempt = attempt.saturating_add(1);
             let delay = compute_backoff(attempt, &self.options);
             let _ = self.state_tx.send(ConnectionState::Reconnecting {
                 attempt,
                 next_retry_ms: delay.as_millis() as u64,
             });
-            if self.sleep_or_shutdown(delay).await {
-                break;
+            match self.sleep_or_shutdown(delay).await {
+                SleepOutcome::Shutdown => break,
+                SleepOutcome::ForceReconnect => {
+                    attempt = 0;
+                }
+                SleepOutcome::Elapsed => {}
             }
         }
     }
@@ -1752,6 +1939,7 @@ impl RemoteHostClient {
                 old_stream_id: u64,
                 session_id: String,
                 after_seq: u64,
+                current_stream_id: Arc<AtomicU64>,
             },
             Watch {
                 old_stream_id: u64,
@@ -1761,18 +1949,21 @@ impl RemoteHostClient {
         }
 
         let snapshot: Vec<Target> = {
-            let Ok(subs) = self.subscriptions.lock() else {
+            let Ok(mut subs) = self.subscriptions.lock() else {
                 return;
             };
+            subs.retain(|_, sub| !sub.tx.is_closed());
             subs.iter()
                 .filter_map(|(stream_id, sub)| match &sub.kind {
                     SubscriptionKind::AcpSession {
                         session_id,
                         last_seq,
+                        current_stream_id,
                     } => Some(Target::Acp {
                         old_stream_id: *stream_id,
                         session_id: session_id.clone(),
                         after_seq: last_seq.load(Ordering::Acquire),
+                        current_stream_id: Arc::clone(current_stream_id),
                     }),
                     SubscriptionKind::RepoWatch {
                         root,
@@ -1793,6 +1984,7 @@ impl RemoteHostClient {
                     old_stream_id,
                     session_id,
                     after_seq,
+                    current_stream_id,
                 } => match self
                     .call(RpcRequest::SessionAttach {
                         session_id: session_id.clone(),
@@ -1804,28 +1996,43 @@ impl RemoteHostClient {
                         stream_id: new_stream_id,
                         head_seq: _,
                     }) => {
-                        let mut subs = self.subscriptions.lock().ok();
-                        let early = self
-                            .early_stream_events
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.remove(&new_stream_id));
+                        let migrated = {
+                            let mut subs = self.subscriptions.lock().ok();
+                            let early = self
+                                .early_stream_events
+                                .lock()
+                                .ok()
+                                .and_then(|mut g| g.remove(&new_stream_id));
 
-                        if let Some(ref mut map) = subs
-                            && let Some(sub) = map.remove(&old_stream_id)
-                        {
-                            if let Some(early_msgs) = early {
-                                for msg in early_msgs {
-                                    if let IncomingStreamMsg::Event { seq, .. } = &msg
-                                        && let SubscriptionKind::AcpSession { last_seq, .. } =
-                                            &sub.kind
-                                    {
-                                        last_seq.fetch_max(*seq, Ordering::AcqRel);
+                            if let Some(ref mut map) = subs
+                                && let Some(sub) = map.remove(&old_stream_id)
+                            {
+                                if let Some(early_msgs) = early {
+                                    for msg in early_msgs {
+                                        if let IncomingStreamMsg::Event { seq, .. } = &msg
+                                            && let SubscriptionKind::AcpSession { last_seq, .. } =
+                                                &sub.kind
+                                        {
+                                            last_seq.fetch_max(*seq, Ordering::AcqRel);
+                                        }
+                                        let _ = sub.tx.try_send(msg);
                                     }
-                                    let _ = sub.tx.try_send(msg);
                                 }
+                                map.insert(new_stream_id, sub);
+                                current_stream_id.store(new_stream_id, Ordering::Release);
+                                true
+                            } else {
+                                false
                             }
-                            map.insert(new_stream_id, sub);
+                        };
+                        if !migrated {
+                            // Caller detached/unregistered while `SessionAttach` was in flight;
+                            // best-effort detach the newly attached stream on the daemon.
+                            let _ = self
+                                .call(RpcRequest::SessionDetach {
+                                    stream_id: new_stream_id,
+                                })
+                                .await;
                         }
                     }
                     Ok(_) | Err(_) => {
@@ -1849,23 +2056,37 @@ impl RemoteHostClient {
                     Ok(RpcResponse::WatchStarted {
                         stream_id: new_stream_id,
                     }) => {
-                        current_stream_id.store(new_stream_id, Ordering::Release);
-                        let mut subs = self.subscriptions.lock().ok();
-                        let early = self
-                            .early_stream_events
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.remove(&new_stream_id));
+                        let migrated = {
+                            let mut subs = self.subscriptions.lock().ok();
+                            let early = self
+                                .early_stream_events
+                                .lock()
+                                .ok()
+                                .and_then(|mut g| g.remove(&new_stream_id));
 
-                        if let Some(ref mut map) = subs
-                            && let Some(sub) = map.remove(&old_stream_id)
-                        {
-                            if let Some(early_msgs) = early {
-                                for msg in early_msgs {
-                                    let _ = sub.tx.try_send(msg);
+                            if let Some(ref mut map) = subs
+                                && let Some(sub) = map.remove(&old_stream_id)
+                            {
+                                if let Some(early_msgs) = early {
+                                    for msg in early_msgs {
+                                        let _ = sub.tx.try_send(msg);
+                                    }
                                 }
+                                map.insert(new_stream_id, sub);
+                                current_stream_id.store(new_stream_id, Ordering::Release);
+                                true
+                            } else {
+                                false
                             }
-                            map.insert(new_stream_id, sub);
+                        };
+                        if !migrated {
+                            // Caller stopped the watch while `WatchStart` was in flight;
+                            // best-effort stop the newly created stream on the daemon.
+                            let _ = self
+                                .call(RpcRequest::WatchStop {
+                                    stream_id: new_stream_id,
+                                })
+                                .await;
                         }
                     }
                     Ok(_) | Err(_) => {
@@ -1886,19 +2107,26 @@ impl RemoteHostClient {
     /// supervisor can respawn it with `--replace-daemon`.
     async fn retire_handshake_proxy(
         &self,
-        child: &mut Child,
+        lifecycle: &mut ProxyLifecycle,
         io_tasks: [tokio::task::JoinHandle<()>; 2],
+        stderr_task: Option<tokio::task::JoinHandle<()>>,
         reason: &str,
     ) {
         for task in io_tasks {
             task.abort();
         }
-        let _ = child.kill().await;
+        if let Some(task) = stderr_task {
+            task.abort();
+        }
+        lifecycle.kill().await;
         self.current_proxy_pid.store(0, Ordering::Release);
         self.fail_pending_rpcs(reason);
     }
 
-    fn spawn_writer_task(&self, mut stdin: ChildStdin) -> tokio::task::JoinHandle<()> {
+    fn spawn_writer_task<W>(&self, mut stdin: W) -> tokio::task::JoinHandle<()>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let high_rx = self.queues.high_rx.clone();
         let normal_rx = self.queues.normal_rx.clone();
         let bulk_rx = self.queues.bulk_rx.clone();
@@ -1939,11 +2167,14 @@ impl RemoteHostClient {
         })
     }
 
-    fn spawn_reader_task(
+    fn spawn_reader_task<R>(
         self: &Arc<Self>,
-        mut stdout: ChildStdout,
+        mut stdout: R,
         dead_tx: oneshot::Sender<String>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> tokio::task::JoinHandle<()>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
         let client = Arc::clone(self);
         tokio::spawn(async move {
             let mut codec = FrameCodec::new();
@@ -1960,7 +2191,12 @@ impl RemoteHostClient {
         })
     }
 
-    fn spawn_heartbeat_task(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+    fn spawn_heartbeat_task(
+        self: &Arc<Self>,
+        daemon_boot_id: u64,
+        platform: RemotePlatform,
+        remote_home: String,
+    ) -> tokio::task::JoinHandle<()> {
         let client = Arc::clone(self);
         tokio::spawn(async move {
             let mut missed: u8 = 0;
@@ -1998,6 +2234,15 @@ impl RemoteHostClient {
                     client.state_tx.send_if_modified(|state| match state {
                         ConnectionState::Connected { rtt_ms: prev, .. } => {
                             *prev = rtt_ms;
+                            true
+                        }
+                        ConnectionState::Degraded { .. } => {
+                            *state = ConnectionState::Connected {
+                                daemon_boot_id,
+                                rtt_ms,
+                                platform,
+                                remote_home: remote_home.clone(),
+                            };
                             true
                         }
                         _ => false,
@@ -2126,12 +2371,58 @@ impl RemoteHostClient {
         }
     }
 
-    async fn sleep_or_shutdown(&self, dur: Duration) -> bool {
+    async fn wait_shutdown(&self) {
+        let notified = self.shutdown_notify.notified();
+        tokio::pin!(notified);
+        // Register the waiter before checking `shutdown_flag` so a concurrent
+        // `shutdown()` cannot slip between the check and awaiting notification.
+        notified.as_mut().enable();
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+
+    async fn sleep_or_shutdown(&self, dur: Duration) -> SleepOutcome {
         tokio::select! {
-            () = self.shutdown_notify.notified() => true,
-            () = tokio::time::sleep(dur) => self.shutdown_flag.load(Ordering::Acquire),
+            biased;
+            () = self.wait_shutdown() => SleepOutcome::Shutdown,
+            () = self.force_reconnect_notify.notified() => {
+                if self.shutdown_flag.load(Ordering::Acquire) {
+                    SleepOutcome::Shutdown
+                } else {
+                    SleepOutcome::ForceReconnect
+                }
+            }
+            () = tokio::time::sleep(dur) => {
+                if self.shutdown_flag.load(Ordering::Acquire) {
+                    SleepOutcome::Shutdown
+                } else {
+                    SleepOutcome::Elapsed
+                }
+            }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SleepOutcome {
+    Shutdown,
+    ForceReconnect,
+    Elapsed,
+}
+
+/// Continuously drains a child process's piped `stderr` with a fixed 4 KiB buffer so the OS pipe
+/// buffer can never fill up and stall the child on `write(2)`.
+pub(crate) fn spawn_stderr_drain_task(mut stderr: ChildStderr) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    })
 }
 
 fn rpc_priority(req: &RpcRequest) -> OutboundPriority {

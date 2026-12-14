@@ -1635,10 +1635,8 @@ async fn e2e_session_attach_after_head_preserves_config_options_and_agent_name()
 #[derive(Debug)]
 struct ScriptedUpgradeTransport {
     legacy_mode: &'static str,
-    fifo_dir: std::path::PathBuf,
-    shutdown_marker: std::path::PathBuf,
+    shutdown_seen: Arc<std::sync::atomic::AtomicBool>,
     real: LocalProxyTransport,
-    spawn_seq: std::sync::atomic::AtomicU64,
     seen_modes: std::sync::Mutex<Vec<ProxySpawnMode>>,
 }
 
@@ -1651,48 +1649,14 @@ impl ProxyTransportFactory for ScriptedUpgradeTransport {
             guard.push(mode);
         }
         if mode == ProxySpawnMode::Normal {
-            let seq = self
-                .spawn_seq
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let c2s_fifo = self.fifo_dir.join(format!("c2s_{seq}.fifo"));
-            let s2c_fifo = self.fifo_dir.join(format!("s2c_{seq}.fifo"));
             let legacy_mode = self.legacy_mode;
-            let shutdown_marker = self.shutdown_marker.clone();
+            let shutdown_seen = Arc::clone(&self.shutdown_seen);
             return Box::pin(async move {
-                let mkfifo = |path: &Path| -> anyhow::Result<()> {
-                    let status = std::process::Command::new("mkfifo").arg(path).status()?;
-                    anyhow::ensure!(status.success(), "mkfifo {} failed", path.display());
-                    Ok(())
-                };
-                mkfifo(&c2s_fifo)?;
-                mkfifo(&s2c_fifo)?;
-
-                let mut cmd = tokio::process::Command::new("/bin/sh");
-                cmd.arg("-c")
-                    .arg("cat < \"$2\" & p=$!; cat > \"$1\"; kill $p 2>/dev/null || true")
-                    .arg("aera-mock-proxy")
-                    .arg(&c2s_fifo)
-                    .arg(&s2c_fifo)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true);
-                let mut child = cmd.spawn()?;
-                let stdin = child.stdin.take().expect("stdin");
-                let stdout = child.stdout.take().expect("stdout");
+                let (proc, mut server) = ProxyTransportProcess::in_memory(64 * 1024);
 
                 tokio::spawn(async move {
-                    let mut read_opts = tokio::fs::OpenOptions::new();
-                    read_opts.read(true);
-                    let mut write_opts = tokio::fs::OpenOptions::new();
-                    write_opts.write(true);
-                    let (c2s_res, s2c_res) =
-                        tokio::join!(read_opts.open(&c2s_fifo), write_opts.open(&s2c_fifo),);
-                    let (Ok(mut c2s), Ok(mut s2c)) = (c2s_res, s2c_res) else {
-                        return;
-                    };
                     let mut codec = FrameCodec::new();
-                    while let Ok(Some((hdr, payload))) = codec.read_frame(&mut c2s).await {
+                    while let Ok(Some((hdr, payload))) = codec.read_frame(&mut server).await {
                         if hdr.kind != FrameKind::Request {
                             continue;
                         }
@@ -1709,7 +1673,7 @@ impl ProxyTransportFactory for ScriptedUpgradeTransport {
                                     let bytes = serde_json::to_vec(&err).expect("encode err");
                                     let _ = codec
                                         .write_frame(
-                                            &mut s2c,
+                                            &mut server,
                                             FrameKind::Error,
                                             hdr.id,
                                             false,
@@ -1727,7 +1691,7 @@ impl ProxyTransportFactory for ScriptedUpgradeTransport {
                                     let bytes = serde_json::to_vec(&resp).expect("encode ack");
                                     let _ = codec
                                         .write_frame(
-                                            &mut s2c,
+                                            &mut server,
                                             FrameKind::Response,
                                             hdr.id,
                                             false,
@@ -1737,12 +1701,12 @@ impl ProxyTransportFactory for ScriptedUpgradeTransport {
                                 }
                             }
                             RpcRequest::ShutdownDaemon => {
-                                let _ = std::fs::write(&shutdown_marker, b"shutdown");
+                                shutdown_seen.store(true, std::sync::atomic::Ordering::Release);
                                 let bytes =
                                     serde_json::to_vec(&RpcResponse::Ack).expect("encode ack");
                                 let _ = codec
                                     .write_frame(
-                                        &mut s2c,
+                                        &mut server,
                                         FrameKind::Response,
                                         hdr.id,
                                         false,
@@ -1756,11 +1720,7 @@ impl ProxyTransportFactory for ScriptedUpgradeTransport {
                     }
                 });
 
-                Ok(ProxyTransportProcess {
-                    child,
-                    stdin,
-                    stdout,
-                })
+                Ok(proc)
             });
         }
         self.real.spawn_proxy(mode)
@@ -1907,7 +1867,7 @@ async fn e2e_outdated_daemon_and_protocol_mismatch_trigger_shutdown_and_replace_
         ("protocol_mismatch", "e2e-upgrade-protocol"),
     ] {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let shutdown_marker = tmp.path().join("shutdown_seen");
+        let shutdown_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut env_overrides = BTreeMap::new();
         env_overrides.insert(
             "AERA_REMOTE_HOME".to_string(),
@@ -1915,15 +1875,13 @@ async fn e2e_outdated_daemon_and_protocol_mismatch_trigger_shutdown_and_replace_
         );
         let transport = Arc::new(ScriptedUpgradeTransport {
             legacy_mode,
-            fifo_dir: tmp.path().to_path_buf(),
-            shutdown_marker: shutdown_marker.clone(),
+            shutdown_seen: Arc::clone(&shutdown_seen),
             real: LocalProxyTransport {
                 binary_path: aera_remote_bin(),
                 identifier: identifier.to_string(),
                 socket_dir: Some(tmp.path().join("run").join(identifier)),
                 env_overrides,
             },
-            spawn_seq: std::sync::atomic::AtomicU64::new(0),
             seen_modes: std::sync::Mutex::new(Vec::new()),
         });
 
@@ -1939,7 +1897,7 @@ async fn e2e_outdated_daemon_and_protocol_mismatch_trigger_shutdown_and_replace_
             .await
             .expect("client should upgrade and connect");
         assert!(
-            shutdown_marker.exists(),
+            shutdown_seen.load(std::sync::atomic::Ordering::Acquire),
             "{legacy_mode}: expected client to send ShutdownDaemon before replacing"
         );
         let modes = transport.seen_modes.lock().expect("lock").clone();
@@ -1952,4 +1910,357 @@ async fn e2e_outdated_daemon_and_protocol_mismatch_trigger_shutdown_and_replace_
         let _ = client.call(RpcRequest::ShutdownDaemon).await;
         client.shutdown().await;
     }
+}
+
+#[derive(Debug)]
+struct FailOnceTransport {
+    fail_once: std::sync::atomic::AtomicBool,
+    real: LocalProxyTransport,
+}
+
+impl ProxyTransportFactory for FailOnceTransport {
+    fn spawn_proxy(
+        &self,
+        mode: ProxySpawnMode,
+    ) -> futures::future::BoxFuture<'static, anyhow::Result<ProxyTransportProcess>> {
+        if self
+            .fail_once
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Box::pin(async { anyhow::bail!("simulated initial connect failure") });
+        }
+        self.real.spawn_proxy(mode)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_force_reconnect_wakes_backoff_immediately() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let identifier = "e2e-force-reconnect-backoff";
+    let mut env_overrides = BTreeMap::new();
+    env_overrides.insert(
+        "AERA_REMOTE_HOME".to_string(),
+        tmp.path().to_string_lossy().to_string(),
+    );
+    let transport = Arc::new(FailOnceTransport {
+        fail_once: std::sync::atomic::AtomicBool::new(true),
+        real: LocalProxyTransport {
+            binary_path: aera_remote_bin(),
+            identifier: identifier.to_string(),
+            socket_dir: Some(tmp.path().join("run").join(identifier)),
+            env_overrides,
+        },
+    });
+
+    let client = RemoteHostClient::connect(
+        RemoteHostConfig::local_test(identifier),
+        transport,
+        ClientOptions {
+            initial_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(30),
+            ..ClientOptions::default()
+        },
+    )
+    .expect("connect");
+
+    let mut state_rx = client.subscribe_state();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if matches!(&*state_rx.borrow(), ConnectionState::Reconnecting { .. }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected client to enter Reconnecting state"
+        );
+        tokio::time::timeout(Duration::from_secs(1), state_rx.changed())
+            .await
+            .expect("state change")
+            .expect("channel open");
+    }
+
+    let started = std::time::Instant::now();
+    client.force_reconnect();
+    client
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("force_reconnect must wake backoff sleep immediately");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "reconnected in {:?}, should not wait for 30s backoff",
+        started.elapsed()
+    );
+
+    let _ = client.call(RpcRequest::ShutdownDaemon).await;
+    client.shutdown().await;
+}
+
+#[derive(Debug)]
+struct DropFirstPingTransport;
+
+impl ProxyTransportFactory for DropFirstPingTransport {
+    fn spawn_proxy(
+        &self,
+        _mode: ProxySpawnMode,
+    ) -> futures::future::BoxFuture<'static, anyhow::Result<ProxyTransportProcess>> {
+        Box::pin(async move {
+            let (proc, mut server) = ProxyTransportProcess::in_memory(64 * 1024);
+
+            tokio::spawn(async move {
+                let mut read_codec = FrameCodec::new();
+                let mut write_codec = FrameCodec::new();
+                let mut dropped_first_ping = false;
+                while let Ok(Some((hdr, payload))) = read_codec.read_frame(&mut server).await {
+                    match hdr.kind {
+                        FrameKind::Request => {
+                            if let Ok(RpcRequest::Hello { .. }) =
+                                serde_json::from_slice::<RpcRequest>(payload)
+                            {
+                                let resp = RpcResponse::HelloAck {
+                                    daemon_version: DAEMON_VERSION.to_string(),
+                                    daemon_boot_id: 777,
+                                    remote_home: "/tmp".to_string(),
+                                    platform: RemotePlatform::current(),
+                                    active_sessions: Vec::new(),
+                                };
+                                let bytes = serde_json::to_vec(&resp).expect("encode ack");
+                                let _ = write_codec
+                                    .write_frame(
+                                        &mut server,
+                                        FrameKind::Response,
+                                        hdr.id,
+                                        false,
+                                        &bytes,
+                                    )
+                                    .await;
+                            }
+                        }
+                        FrameKind::Ping => {
+                            if !dropped_first_ping {
+                                dropped_first_ping = true;
+                                continue;
+                            }
+                            let _ = write_codec
+                                .write_frame(&mut server, FrameKind::Pong, hdr.id, true, payload)
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            Ok(proc)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_degraded_heartbeat_recovers_to_connected_on_pong() {
+    let transport = Arc::new(DropFirstPingTransport);
+
+    let client = RemoteHostClient::connect(
+        RemoteHostConfig::local_test("e2e-degraded-recover"),
+        transport,
+        ClientOptions {
+            heartbeat_interval: Duration::from_millis(40),
+            heartbeat_timeout: Duration::from_millis(60),
+            max_missed_heartbeats: 3,
+            ..ClientOptions::default()
+        },
+    )
+    .expect("connect");
+
+    client
+        .wait_connected(Duration::from_secs(3))
+        .await
+        .expect("initial connect");
+
+    let mut state_rx = client.subscribe_state();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_degraded = false;
+    let mut recovered = false;
+    while tokio::time::Instant::now() < deadline {
+        if state_rx.changed().await.is_err() {
+            break;
+        }
+        match &*state_rx.borrow() {
+            ConnectionState::Degraded { missed_heartbeats } if *missed_heartbeats == 1 => {
+                saw_degraded = true;
+            }
+            ConnectionState::Connected { daemon_boot_id, .. }
+                if saw_degraded && *daemon_boot_id == 777 =>
+            {
+                recovered = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_degraded, "expected transient Degraded state");
+    assert!(
+        recovered,
+        "expected Degraded state to recover back to Connected on next Pong"
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_acp_detach_after_reconnect_migrates_stream_id_and_cleans_subscription() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("detach_after_reconnect.log");
+    let (cmd, args, env) = mock_agent_command(&log_path);
+    let client = build_client(
+        tmp.path(),
+        "e2e-detach-migrated",
+        ClientOptions {
+            initial_backoff: Duration::from_millis(80),
+            max_backoff: Duration::from_millis(200),
+            ..ClientOptions::default()
+        },
+    );
+    client
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("connected");
+
+    let (session_id, handle, ev_rx) = client
+        .start_session(
+            "mock-agent".to_string(),
+            cmd,
+            args,
+            env,
+            tmp.path().to_string_lossy().to_string(),
+            None,
+            None,
+        )
+        .await
+        .expect("start_session");
+    let _ = wait_for_connected_event(&ev_rx).await;
+    let initial_stream_id = handle.current_stream_id();
+    assert_eq!(client.active_subscription_count(), 1);
+
+    // Force proxy drop and wait for transparent reconnect + stream re-attach.
+    let proxy_pid = client.current_proxy_pid().expect("proxy pid");
+    kill_pid(proxy_pid);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while handle.current_stream_id() == initial_stream_id {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected RemoteSessionHandle stream_id to migrate after reconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_ne!(handle.current_stream_id(), initial_stream_id);
+    assert_eq!(client.active_subscription_count(), 1);
+
+    // Detaching must use the migrated stream_id and clear client subscriptions.
+    client
+        .detach_session(&handle)
+        .await
+        .expect("detach_session with migrated stream_id");
+    assert_eq!(client.active_subscription_count(), 0);
+    drop(ev_rx);
+
+    // A subsequent reconnect must not resurrect the detached subscription.
+    let proxy_pid_2 = client.current_proxy_pid().expect("proxy pid 2");
+    kill_pid(proxy_pid_2);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    client
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("reconnected after detach");
+    assert_eq!(client.active_subscription_count(), 0);
+
+    let _ = client.kill_session(session_id).await;
+    let _ = client.call(RpcRequest::ShutdownDaemon).await;
+    client.shutdown().await;
+}
+
+#[derive(Debug)]
+struct NoisyStderrProxyTransport {
+    binary_path: std::path::PathBuf,
+    identifier: String,
+    socket_dir: std::path::PathBuf,
+    remote_home: std::path::PathBuf,
+}
+
+impl ProxyTransportFactory for NoisyStderrProxyTransport {
+    fn spawn_proxy(
+        &self,
+        mode: ProxySpawnMode,
+    ) -> futures::future::BoxFuture<'static, anyhow::Result<ProxyTransportProcess>> {
+        let bin = self.binary_path.clone();
+        let id = self.identifier.clone();
+        let sock_dir = self.socket_dir.clone();
+        let remote_home = self.remote_home.clone();
+        Box::pin(async move {
+            let mut mode_flag = "";
+            if mode == ProxySpawnMode::Reconnect {
+                mode_flag = "--reconnect";
+            } else if mode == ProxySpawnMode::ReplaceDaemon {
+                mode_flag = "--replace-daemon";
+            }
+            // Write 256 KiB (> 4x macOS 64 KiB pipe buffer) to stderr before exec'ing proxy.
+            // Without continuous stderr draining on the client, this blocks forever on write(2).
+            let script = format!(
+                "dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'x' >&2; \
+                 exec \"$1\" proxy --identifier \"$2\" --socket-dir \"$3\" {mode_flag}"
+            );
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(script)
+                .arg("sh")
+                .arg(&bin)
+                .arg(&id)
+                .arg(&sock_dir)
+                .env("AERA_REMOTE_HOME", &remote_home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn()?;
+            let stdin = child.stdin.take().expect("stdin");
+            let stdout = child.stdout.take().expect("stdout");
+            Ok(ProxyTransportProcess::from_child(child, stdin, stdout))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_noisy_proxy_stderr_does_not_deadlock_connection() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let identifier = "e2e-noisy-stderr";
+    let transport = Arc::new(NoisyStderrProxyTransport {
+        binary_path: aera_remote_bin(),
+        identifier: identifier.to_string(),
+        socket_dir: tmp.path().join("run").join(identifier),
+        remote_home: tmp.path().to_path_buf(),
+    });
+    let client = RemoteHostClient::connect(
+        RemoteHostConfig::local_test(identifier),
+        transport,
+        ClientOptions::default(),
+    )
+    .expect("connect");
+
+    client
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("256 KiB proxy stderr must not deadlock handshake");
+
+    let target = tmp.path().join("saved-on-quit.txt");
+    let sha = client
+        .fs_write_file(
+            target.to_string_lossy().to_string(),
+            None,
+            b"persisted cleanly",
+        )
+        .await
+        .expect("write over noisy-stderr proxy");
+    assert_ne!(sha, [0u8; 32]);
+    assert_eq!(std::fs::read(&target).expect("read"), b"persisted cleanly");
+
+    let _ = client.call(RpcRequest::ShutdownDaemon).await;
+    client.shutdown().await;
 }

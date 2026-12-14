@@ -1052,22 +1052,51 @@ impl AeraApp {
             window_bounds_sub,
             window_bounds_task: None,
             quit_sub: cx.on_app_quit(move |this, cx| {
-                if this.active_remote_project.is_none() && this.multi_buffer.has_dirty_buffers() {
-                    let _ = Arc::make_mut(&mut this.multi_buffer).save_all_dirty_buffers();
+                let mut pending_remote_saves = Vec::new();
+                if this.active_remote_project.is_none() {
+                    if this.multi_buffer.has_dirty_buffers() {
+                        let _ = Arc::make_mut(&mut this.multi_buffer).save_all_dirty_buffers();
+                    }
+                } else if this.multi_buffer.has_dirty_buffers()
+                    && let Some(ProjectBackend::Remote(remote_backend)) =
+                        this.active_project_backend()
+                {
+                    let remote_root = PathBuf::from(&remote_backend.remote_root);
+                    for snap in this.multi_buffer.prepare_external_saves() {
+                        let rel_path = snap.file_path.as_ref();
+                        if this.remote_save_conflicts.contains_key(rel_path) {
+                            continue;
+                        }
+                        let full_path = snap
+                            .full_disk_path
+                            .unwrap_or_else(|| normalize_lexical_path(&remote_root.join(rel_path)));
+                        let expected_sha256 = this.remote_file_hashes.get(rel_path).copied();
+                        pending_remote_saves.push(crate::remote_acp::PendingRemoteSave {
+                            client: Arc::clone(&remote_backend.client),
+                            remote_path: crate::project_backend::path_to_remote_string(&full_path),
+                            content: snap.content,
+                            expected_sha256,
+                        });
+                    }
                 }
                 this.agent_store.update(cx, |store, cx| {
                     store.persist_pending_sessions(cx);
                 });
                 let entries = this.remote_registry.take_all_entries();
-                if !entries.is_empty() {
-                    let _ = crate::remote_acp::spawn_detached_on_tokio(async move {
-                        for entry in entries {
-                            entry.client.shutdown().await;
-                        }
-                    });
-                }
                 let db = db_for_quit.clone();
                 cx.background_executor().spawn(async move {
+                    if !pending_remote_saves.is_empty() || !entries.is_empty() {
+                        let _ = crate::remote_acp::spawn_on_tokio(async move {
+                            crate::remote_acp::flush_remote_saves_and_shutdown(
+                                pending_remote_saves,
+                                entries,
+                                std::time::Duration::from_millis(1500),
+                                std::time::Duration::from_millis(1000),
+                            )
+                            .await;
+                        })
+                        .await;
+                    }
                     if let Some(db) = db {
                         db.flush();
                     }
