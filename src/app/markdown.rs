@@ -8,6 +8,27 @@ impl AeraApp {
     }
 
     pub(super) fn resolve_file_for_preview(&self, rel_path: &str) -> Option<PathBuf> {
+        if self.active_remote_project.is_some() {
+            let trimmed = rel_path.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let remote_home = self
+                .active_remote_project
+                .as_ref()
+                .and_then(|r| self.remote_host_meta.get(&r.host_id))
+                .and_then(|m| m.remote_home.as_deref());
+            let expanded = expand_remote_tilde(trimmed, remote_home);
+            let candidate = Path::new(&expanded);
+            if candidate.is_absolute() {
+                return Some(normalize_lexical_path(candidate));
+            }
+            let remote_root = self.resolved_remote_project_root().map(PathBuf::from);
+            let base = remote_root
+                .as_deref()
+                .or_else(|| self.files.tree.root_dir())?;
+            return Some(normalize_lexical_path(&base.join(candidate)));
+        }
         resolve_project_file_path(
             rel_path,
             self.repo_root.as_deref(),
@@ -98,11 +119,18 @@ impl AeraApp {
             });
 
         let read_path = full_path.clone();
+        let backend = self.active_project_backend();
         cx.spawn(async move |this, cx| {
-            let disk_content = cx
-                .background_executor()
-                .spawn(async move { std::fs::read_to_string(&read_path).ok() })
-                .await;
+            let disk_content = match backend {
+                Some(ref backend) if backend.is_remote() => {
+                    backend.read_file_text(&read_path).await.map(|f| f.text)
+                }
+                _ => {
+                    cx.background_executor()
+                        .spawn(async move { std::fs::read_to_string(&read_path).ok() })
+                        .await
+                }
+            };
 
             let _ = this.update(cx, |app, cx| {
                 if app.slots[idx].markdown_preview_generation != preview_gen
@@ -131,6 +159,7 @@ impl AeraApp {
             .repo_root
             .clone()
             .or_else(|| self.project_path.clone())
+            .or_else(|| self.resolved_remote_project_root().map(PathBuf::from))
             .or_else(|| self.files.tree.root_dir().map(Path::to_path_buf));
         let theme = self.markdown_preview_theme.clone();
         let view = cx.new(|cx| {
@@ -168,6 +197,7 @@ impl AeraApp {
             }
         };
         let (file_watcher, file_watch_task) = if enable_file_watcher
+            && self.active_remote_project.is_none()
             && let Some((watcher, rx)) = SingleFileWatcher::start(&full_path)
         {
             let task = cx.spawn(async move |this, cx| {
@@ -201,10 +231,11 @@ impl AeraApp {
         line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        let remote_root = self.resolved_remote_project_root().map(PathBuf::from);
         let rel_path = relative_display_path(
             path,
             self.repo_root.as_deref(),
-            self.project_path.as_deref(),
+            self.project_path.as_deref().or(remote_root.as_deref()),
             self.files.tree.root_dir(),
         );
         if is_markdown_path(&rel_path) || is_markdown_path(&path.to_string_lossy()) {
@@ -437,13 +468,20 @@ impl AeraApp {
         };
         let path = preview.full_path.clone();
         let preview_gen = self.slots[idx].markdown_preview_generation;
+        let backend = self.active_project_backend();
         cx.spawn(async move |this, cx| {
             let retry_path = path.clone();
-            let mut content = cx
-                .background_executor()
-                .spawn(async move { std::fs::read_to_string(&path).ok() })
-                .await;
-            if content.is_none() {
+            let mut content = match backend {
+                Some(ref backend) if backend.is_remote() => {
+                    backend.read_file_text(&path).await.map(|f| f.text)
+                }
+                _ => {
+                    cx.background_executor()
+                        .spawn(async move { std::fs::read_to_string(&path).ok() })
+                        .await
+                }
+            };
+            if content.is_none() && backend.as_ref().is_none_or(|b| !b.is_remote()) {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(30))
                     .await;

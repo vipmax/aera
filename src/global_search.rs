@@ -3,9 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aera_multibuffer::{
-    DisplayMap, MultiBuffer, MultiBufferTheme, MultiBufferView, ProjectSearchQuery, search_project,
-    update_project_search_files,
+    DisplayMap, MultiBuffer, MultiBufferTheme, MultiBufferView, ProjectSearchQuery,
+    StreamedSearchHit, append_streamed_search_batch, search_project, update_project_search_files,
+    update_streamed_search_files,
 };
+use aera_remote::client::RemoteHostClient;
+use aera_remote::protocol::rpc::RpcRequest;
+use aera_remote::protocol::stream::RemoteSearchStreamEvent;
 use aera_ui::TextInput;
 use aera_ui::text_input::{Down, Newline, Submit, Up};
 use gpui::{
@@ -18,6 +22,8 @@ use crate::app::AeraApp;
 use crate::content::PanelContent;
 use crate::icons::Icon;
 use crate::layout::PanelId;
+use crate::project_backend::{ProjectBackend, path_to_remote_string};
+use crate::remote_acp::{spawn_detached_on_tokio, spawn_on_tokio};
 use crate::widgets::IconButton;
 
 pub struct GlobalSearchState {
@@ -36,7 +42,14 @@ pub struct GlobalSearchState {
     pub search_seq: u64,
     pub last_submitted_query: Option<ProjectSearchQuery>,
     pub search_task: Option<Task<()>>,
+    pub active_remote_search: Option<(Arc<RemoteHostClient>, u64, u64)>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for GlobalSearchState {
+    fn drop(&mut self) {
+        self.cancel_active_remote_search();
+    }
 }
 
 impl std::fmt::Debug for GlobalSearchState {
@@ -141,14 +154,46 @@ impl GlobalSearchState {
             search_seq: 0,
             last_submitted_query: None,
             search_task: None,
+            active_remote_search: None,
             _subscriptions: vec![sub_q, sub_inc, sub_exc, sub_view],
         }
+    }
+
+    pub(crate) fn cancel_active_remote_search(&mut self) {
+        if let Some((client, req_id, stream_id)) = self.active_remote_search.take() {
+            let _ = spawn_detached_on_tokio(async move {
+                client.cancel_search(req_id, stream_id).await;
+            });
+        }
+    }
+}
+
+fn build_remote_search_rpc(
+    root: &std::path::Path,
+    query: &ProjectSearchQuery,
+    update_paths: Option<Vec<String>>,
+) -> RpcRequest {
+    RpcRequest::ProjectSearch {
+        root: path_to_remote_string(root),
+        query: query.query.clone(),
+        case_sensitive: query.case_sensitive,
+        whole_word: query.whole_word,
+        is_regex: query.is_regex,
+        include_pattern: query.include_pattern.clone(),
+        exclude_pattern: query.exclude_pattern.clone(),
+        context_lines: query.context_lines,
+        max_file_size: query.max_file_size,
+        max_matches: query.max_matches,
+        update_paths,
     }
 }
 
 impl AeraApp {
     pub(crate) fn effective_search_root(&self) -> Option<PathBuf> {
-        self.repo_root.clone().or_else(|| self.project_path.clone())
+        self.repo_root
+            .clone()
+            .or_else(|| self.resolved_remote_project_root().map(PathBuf::from))
+            .or_else(|| self.project_path.clone())
     }
 
     pub(crate) fn focused_or_first_editor_panel(
@@ -261,6 +306,7 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(gs) = self.slots[panel_id.index()].global_search.as_mut() {
+            gs.cancel_active_remote_search();
             gs.active = false;
             gs.is_searching = false;
             gs.search_seq = gs.search_seq.wrapping_add(1);
@@ -295,6 +341,9 @@ impl AeraApp {
         let Some(root) = self.effective_search_root() else {
             return;
         };
+        let Some(backend) = self.active_project_backend() else {
+            return;
+        };
         let idx = panel_id.index();
         let Some(gs) = self.slots[idx].global_search.as_mut() else {
             return;
@@ -302,18 +351,100 @@ impl AeraApp {
         if !gs.active || gs.query.is_empty() || gs.is_searching {
             return;
         }
+        gs.cancel_active_remote_search();
         gs.search_seq = gs.search_seq.wrapping_add(1);
         let seq = gs.search_seq;
         let query = gs.query.clone();
         let existing_mb = (*gs.view.read(cx).display_map.multi_buffer).clone();
 
         let task = cx.spawn(async move |this, cx| {
-            let output = cx
-                .background_executor()
-                .spawn(async move {
-                    update_project_search_files(&root, &existing_mb, &changed_paths, &query)
-                })
-                .await;
+            let output = match backend {
+                ProjectBackend::Local(_) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            update_project_search_files(&root, &existing_mb, &changed_paths, &query)
+                        })
+                        .await
+                }
+                ProjectBackend::Remote(remote) => {
+                    let req = build_remote_search_rpc(&root, &query, Some(changed_paths.clone()));
+                    let client = Arc::clone(&remote.client);
+                    let Ok(Ok((req_id, stream_id, rx))) =
+                        spawn_on_tokio(async move { client.project_search_stream(req).await })
+                            .await
+                    else {
+                        return;
+                    };
+                    let mut still_valid = false;
+                    let _ = this.update(cx, |app, _| {
+                        if let Some(gs) = app.slots[idx].global_search.as_mut()
+                            && gs.search_seq == seq
+                            && gs.active
+                        {
+                            gs.active_remote_search =
+                                Some((Arc::clone(&remote.client), req_id, stream_id));
+                            still_valid = true;
+                        }
+                    });
+                    if !still_valid {
+                        let client = Arc::clone(&remote.client);
+                        let _ = spawn_detached_on_tokio(async move {
+                            client.cancel_search(req_id, stream_id).await;
+                        });
+                        return;
+                    }
+
+                    let mut hits = Vec::new();
+                    let mut total_searched = 0usize;
+                    let mut is_truncated = false;
+                    let mut regex_error = None;
+                    while let Ok(ev) = rx.recv().await {
+                        match ev {
+                            RemoteSearchStreamEvent::Batch {
+                                files,
+                                files_searched,
+                            } => {
+                                total_searched += files_searched;
+                                for f in files {
+                                    hits.push(StreamedSearchHit {
+                                        rel_path: f.rel_path,
+                                        text: f.text,
+                                        ranges: f
+                                            .ranges
+                                            .into_iter()
+                                            .map(|r| r.start_line..r.end_line)
+                                            .collect(),
+                                    });
+                                }
+                            }
+                            RemoteSearchStreamEvent::Done {
+                                total_files_searched,
+                                is_truncated: trunc,
+                                regex_error: err,
+                                ..
+                            } => {
+                                total_searched = total_files_searched;
+                                is_truncated = trunc;
+                                regex_error = err;
+                                break;
+                            }
+                        }
+                    }
+                    cx.background_executor()
+                        .spawn(async move {
+                            update_streamed_search_files(
+                                &existing_mb,
+                                &changed_paths,
+                                hits,
+                                &query,
+                                total_searched,
+                                is_truncated,
+                                regex_error,
+                            )
+                        })
+                        .await
+                }
+            };
 
             let _ = this.update(cx, |app, cx| {
                 let Some(gs) = app.slots[idx].global_search.as_mut() else {
@@ -322,6 +453,7 @@ impl AeraApp {
                 if gs.search_seq != seq || !gs.active {
                     return;
                 }
+                gs.active_remote_search = None;
                 gs.has_executed = true;
                 gs.is_truncated = output.is_truncated;
                 gs.total_files_matched = output.total_files_matched;
@@ -350,6 +482,7 @@ impl AeraApp {
         let Some(gs) = self.slots[idx].global_search.as_mut() else {
             return;
         };
+        gs.cancel_active_remote_search();
         gs.search_seq = gs.search_seq.wrapping_add(1);
         let seq = gs.search_seq;
 
@@ -374,6 +507,9 @@ impl AeraApp {
         let Some(root) = self.effective_search_root() else {
             return;
         };
+        let Some(backend) = self.active_project_backend() else {
+            return;
+        };
 
         let Some(gs) = self.slots[idx].global_search.as_mut() else {
             return;
@@ -389,37 +525,213 @@ impl AeraApp {
                     .timer(Duration::from_millis(delay_ms))
                     .await;
             }
-            let q_clone = query.clone();
-            let output = cx
-                .background_executor()
-                .spawn(async move { search_project(&root, &q_clone) })
-                .await;
+            match backend {
+                ProjectBackend::Local(_) => {
+                    let q_clone = query.clone();
+                    let output = cx
+                        .background_executor()
+                        .spawn(async move { search_project(&root, &q_clone) })
+                        .await;
 
-            let _ = this.update(cx, |app, cx| {
-                let Some(gs) = app.slots[idx].global_search.as_mut() else {
-                    return;
-                };
-                if gs.search_seq != seq || !gs.active {
-                    return;
+                    let _ = this.update(cx, |app, cx| {
+                        let Some(gs) = app.slots[idx].global_search.as_mut() else {
+                            return;
+                        };
+                        if gs.search_seq != seq || !gs.active {
+                            return;
+                        }
+                        gs.is_searching = false;
+                        gs.has_executed = true;
+                        gs.is_truncated = output.is_truncated;
+                        gs.total_files_matched = output.total_files_matched;
+                        gs.regex_error = output.regex_error;
+                        gs.last_submitted_query = Some(query);
+
+                        let view = gs.view.clone();
+                        view.update(cx, |v, cx| {
+                            if jump_to_first {
+                                v.reset_display_map(output.display_map, cx);
+                            } else {
+                                v.update_display_map_preserving_state(output.display_map, cx);
+                            }
+                            v.set_external_search_results(output.matches, jump_to_first, cx);
+                        });
+                        cx.notify();
+                    });
                 }
-                gs.is_searching = false;
-                gs.has_executed = true;
-                gs.is_truncated = output.is_truncated;
-                gs.total_files_matched = output.total_files_matched;
-                gs.regex_error = output.regex_error;
-                gs.last_submitted_query = Some(query);
+                ProjectBackend::Remote(remote) => {
+                    let req = build_remote_search_rpc(&root, &query, None);
+                    let client = Arc::clone(&remote.client);
+                    let stream_res =
+                        spawn_on_tokio(async move { client.project_search_stream(req).await })
+                            .await;
+                    let Ok(Ok((req_id, stream_id, rx))) = stream_res else {
+                        let _ = this.update(cx, |app, cx| {
+                            if let Some(gs) = app.slots[idx].global_search.as_mut()
+                                && gs.search_seq == seq
+                            {
+                                gs.is_searching = false;
+                                gs.has_executed = true;
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    };
 
-                let view = gs.view.clone();
-                view.update(cx, |v, cx| {
-                    if jump_to_first {
-                        v.reset_display_map(output.display_map, cx);
-                    } else {
-                        v.update_display_map_preserving_state(output.display_map, cx);
+                    let mut still_valid = false;
+                    let _ = this.update(cx, |app, _| {
+                        if let Some(gs) = app.slots[idx].global_search.as_mut()
+                            && gs.search_seq == seq
+                            && gs.active
+                        {
+                            gs.active_remote_search =
+                                Some((Arc::clone(&remote.client), req_id, stream_id));
+                            still_valid = true;
+                        }
+                    });
+                    if !still_valid {
+                        let client = Arc::clone(&remote.client);
+                        let _ = spawn_detached_on_tokio(async move {
+                            client.cancel_search(req_id, stream_id).await;
+                        });
+                        return;
                     }
-                    v.set_external_search_results(output.matches, jump_to_first, cx);
-                });
-                cx.notify();
-            });
+
+                    let mut accumulated_mb: Option<MultiBuffer> = None;
+                    let mut total_searched = 0usize;
+                    let mut is_first_batch = true;
+                    let mut saw_done = false;
+
+                    while let Ok(ev) = rx.recv().await {
+                        match ev {
+                            RemoteSearchStreamEvent::Batch {
+                                files,
+                                files_searched,
+                            } => {
+                                total_searched += files_searched;
+                                if files.is_empty() {
+                                    continue;
+                                }
+                                let hits: Vec<StreamedSearchHit> = files
+                                    .into_iter()
+                                    .map(|f| StreamedSearchHit {
+                                        rel_path: f.rel_path,
+                                        text: f.text,
+                                        ranges: f
+                                            .ranges
+                                            .into_iter()
+                                            .map(|r| r.start_line..r.end_line)
+                                            .collect(),
+                                    })
+                                    .collect();
+                                let prev_mb = accumulated_mb.take();
+                                let q_clone = query.clone();
+                                let output = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        append_streamed_search_batch(
+                                            prev_mb.as_ref(),
+                                            hits,
+                                            &q_clone,
+                                            total_searched,
+                                            false,
+                                            None,
+                                        )
+                                    })
+                                    .await;
+                                accumulated_mb = Some((*output.display_map.multi_buffer).clone());
+                                let should_jump = jump_to_first && is_first_batch;
+                                is_first_batch = false;
+
+                                let mut keep_going = false;
+                                let _ = this.update(cx, |app, cx| {
+                                    let Some(gs) = app.slots[idx].global_search.as_mut() else {
+                                        return;
+                                    };
+                                    if gs.search_seq != seq || !gs.active {
+                                        return;
+                                    }
+                                    keep_going = true;
+                                    gs.has_executed = true;
+                                    gs.is_truncated = output.is_truncated;
+                                    gs.total_files_matched = output.total_files_matched;
+                                    gs.regex_error.clone_from(&output.regex_error);
+                                    gs.last_submitted_query = Some(query.clone());
+                                    let view = gs.view.clone();
+                                    view.update(cx, |v, cx| {
+                                        if should_jump {
+                                            v.reset_display_map(output.display_map, cx);
+                                        } else {
+                                            v.update_display_map_preserving_state(
+                                                output.display_map,
+                                                cx,
+                                            );
+                                        }
+                                        v.set_external_search_results(
+                                            output.matches,
+                                            should_jump,
+                                            cx,
+                                        );
+                                    });
+                                    cx.notify();
+                                });
+                                if !keep_going {
+                                    return;
+                                }
+                            }
+                            RemoteSearchStreamEvent::Done {
+                                total_files_matched: _,
+                                total_files_searched: _,
+                                is_truncated,
+                                regex_error,
+                            } => {
+                                saw_done = true;
+                                let has_no_results = accumulated_mb.is_none();
+                                let q_clone = query.clone();
+                                let _ = this.update(cx, |app, cx| {
+                                    let Some(gs) = app.slots[idx].global_search.as_mut() else {
+                                        return;
+                                    };
+                                    if gs.search_seq != seq || !gs.active {
+                                        return;
+                                    }
+                                    gs.active_remote_search = None;
+                                    gs.is_searching = false;
+                                    gs.has_executed = true;
+                                    gs.is_truncated |= is_truncated;
+                                    gs.regex_error = regex_error;
+                                    gs.last_submitted_query = Some(q_clone);
+                                    if has_no_results {
+                                        gs.total_files_matched = 0;
+                                        let empty_dm =
+                                            Arc::new(DisplayMap::new(MultiBuffer::new()));
+                                        let view = gs.view.clone();
+                                        view.update(cx, |v, cx| {
+                                            v.reset_display_map(empty_dm, cx);
+                                            v.set_external_search_results(Vec::new(), false, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                });
+                                break;
+                            }
+                        }
+                    }
+
+                    if !saw_done {
+                        let _ = this.update(cx, |app, cx| {
+                            if let Some(gs) = app.slots[idx].global_search.as_mut()
+                                && gs.search_seq == seq
+                            {
+                                gs.active_remote_search = None;
+                                gs.is_searching = false;
+                                gs.has_executed = true;
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+            }
         });
         if let Some(gs) = self.slots[idx].global_search.as_mut() {
             gs.search_task = Some(task);

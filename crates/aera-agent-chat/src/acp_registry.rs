@@ -163,23 +163,34 @@ impl InstalledAgent {
 }
 
 impl ACPRegistryAgentEntry {
-    pub fn current_platform_key() -> &'static str {
-        match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("macos", "aarch64") => "darwin-aarch64",
-            ("macos", "x86_64") => "darwin-x86_64",
-            ("linux", "aarch64") => "linux-aarch64",
-            ("linux", "x86_64") => "linux-x86_64",
-            ("windows", "x86_64") => "windows-x86_64",
-            ("windows", "aarch64") => "windows-aarch64",
+    pub fn platform_key_for(os: &str, arch: &str) -> &'static str {
+        match (os, arch) {
+            ("macos" | "darwin", "aarch64" | "arm64") => "darwin-aarch64",
+            ("macos" | "darwin", "x86_64" | "amd64") => "darwin-x86_64",
+            ("linux", "aarch64" | "arm64") => "linux-aarch64",
+            ("linux", "x86_64" | "amd64") => "linux-x86_64",
+            ("windows", "x86_64" | "amd64") => "windows-x86_64",
+            ("windows", "aarch64" | "arm64") => "windows-aarch64",
             _ => "unknown",
         }
     }
 
-    pub fn current_platform_binary_target(&self) -> Option<&ACPRegistryBinaryTarget> {
+    pub fn current_platform_key() -> &'static str {
+        Self::platform_key_for(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    pub fn binary_target_for_platform(
+        &self,
+        platform_key: &str,
+    ) -> Option<&ACPRegistryBinaryTarget> {
         self.distribution
             .binary
             .as_ref()
-            .and_then(|map| map.get(Self::current_platform_key()))
+            .and_then(|map| map.get(platform_key))
+    }
+
+    pub fn current_platform_binary_target(&self) -> Option<&ACPRegistryBinaryTarget> {
+        self.binary_target_for_platform(Self::current_platform_key())
     }
 
     pub fn is_supported_on_current_platform(&self) -> bool {
@@ -798,5 +809,25 @@ mod tests {
         let installed_claude = claude.to_installed_agent(Some(Path::new("/tmp/claude-acp")));
         assert_eq!(installed_claude.command, "/tmp/claude-acp");
         assert!(!installed_claude.is_npx);
+    }
+
+    #[test]
+    fn platform_key_for_maps_linux_and_darwin_targets() {
+        assert_eq!(
+            ACPRegistryAgentEntry::platform_key_for("linux", "x86_64"),
+            "linux-x86_64"
+        );
+        assert_eq!(
+            ACPRegistryAgentEntry::platform_key_for("linux", "aarch64"),
+            "linux-aarch64"
+        );
+        assert_eq!(
+            ACPRegistryAgentEntry::platform_key_for("macos", "aarch64"),
+            "darwin-aarch64"
+        );
+        assert_eq!(
+            ACPRegistryAgentEntry::platform_key_for("darwin", "arm64"),
+            "darwin-aarch64"
+        );
     }
 }

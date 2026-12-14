@@ -148,6 +148,11 @@ impl EditedFilesSummary {
 /// When not configured on [`crate::ChatView`] or [`crate::AgentSessionStore`], turn-diff
 /// tracking is skipped completely and no `EditedFiles` summary cards are rendered.
 pub trait TurnDiffBackend: Send + Sync {
+    /// Whether `working_dir` must exist on the local filesystem (false for remote SSH backends).
+    fn requires_local_working_dir(&self) -> bool {
+        true
+    }
+
     /// Captures workspace state right before a prompt is sent. Returning `None` skips
     /// backend diffing for that turn (e.g. directory is not tracked by VCS).
     fn capture_snapshot(&self, working_dir: &Path) -> Option<TurnDiffSnapshot>;

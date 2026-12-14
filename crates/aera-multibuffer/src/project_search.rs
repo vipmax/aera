@@ -122,6 +122,13 @@ impl ProjectSearchQuery {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct StreamedSearchHit {
+    pub rel_path: String,
+    pub text: String,
+    pub ranges: Vec<Range<usize>>,
+}
+
 #[derive(Debug)]
 pub struct ProjectSearchOutput {
     pub display_map: Arc<DisplayMap>,
@@ -379,6 +386,157 @@ fn file_passes_filters(rel_path: &str, include_globs: &[Regex], exclude_globs: &
         return false;
     }
     true
+}
+
+fn build_streamed_buffer_and_excerpts(hit: StreamedSearchHit) -> (Buffer, Vec<Excerpt>) {
+    let rel_path: Arc<str> = Arc::from(normalize_rel_str(&hit.rel_path).as_ref());
+    let buf = Buffer::from_disk_text(Arc::clone(&rel_path), hit.text, None, None);
+    let buf_id = buf.id;
+    let excerpts = hit
+        .ranges
+        .into_iter()
+        .enumerate()
+        .map(|(i, range)| {
+            Excerpt::new(
+                buf_id,
+                Arc::clone(&rel_path),
+                FileDiffStatus::Unmodified,
+                range,
+                None,
+                i == 0,
+            )
+        })
+        .collect();
+    (buf, excerpts)
+}
+
+pub fn append_streamed_search_batch(
+    existing: Option<&MultiBuffer>,
+    hits: Vec<StreamedSearchHit>,
+    query: &ProjectSearchQuery,
+    total_files_searched: usize,
+    is_truncated: bool,
+    regex_error: Option<String>,
+) -> ProjectSearchOutput {
+    if let Some(err) = regex_error {
+        return ProjectSearchOutput {
+            display_map: Arc::new(DisplayMap::new(MultiBuffer::new())),
+            matches: Vec::new(),
+            total_files_matched: 0,
+            total_files_searched,
+            is_truncated: false,
+            regex_error: Some(err),
+        };
+    }
+
+    let mut mb = existing.cloned().unwrap_or_else(MultiBuffer::new);
+    for hit in hits {
+        let (buf, excerpts) = build_streamed_buffer_and_excerpts(hit);
+        if !excerpts.is_empty() {
+            mb.add_buffer(buf);
+            for ex in excerpts {
+                mb.add_excerpt(ex);
+            }
+        }
+    }
+
+    let total_files_matched = mb.excerpts.iter().filter(|e| e.is_file_start).count();
+    let display_map = Arc::new(DisplayMap::new(mb));
+    let (matches, matches_truncated) = match LineMatcher::compile(query) {
+        Ok(matcher) => collect_display_matches(&display_map, &matcher, query.max_matches),
+        Err(err) => {
+            return ProjectSearchOutput {
+                display_map,
+                matches: Vec::new(),
+                total_files_matched,
+                total_files_searched,
+                is_truncated: false,
+                regex_error: Some(err),
+            };
+        }
+    };
+
+    ProjectSearchOutput {
+        display_map,
+        matches,
+        total_files_matched,
+        total_files_searched,
+        is_truncated: is_truncated || matches_truncated,
+        regex_error: None,
+    }
+}
+
+pub fn update_streamed_search_files(
+    existing: &MultiBuffer,
+    updated_paths: &[String],
+    hits: Vec<StreamedSearchHit>,
+    query: &ProjectSearchQuery,
+    total_files_searched: usize,
+    is_truncated: bool,
+    regex_error: Option<String>,
+) -> ProjectSearchOutput {
+    if let Some(err) = regex_error {
+        return ProjectSearchOutput {
+            display_map: Arc::new(DisplayMap::new(MultiBuffer::new())),
+            matches: Vec::new(),
+            total_files_matched: 0,
+            total_files_searched,
+            is_truncated: false,
+            regex_error: Some(err),
+        };
+    }
+
+    let mut mb = existing.clone();
+    let mut hit_by_path: std::collections::HashMap<String, StreamedSearchHit> = hits
+        .into_iter()
+        .map(|h| (normalize_rel_str(&h.rel_path).into_owned(), h))
+        .collect();
+
+    for raw_path in updated_paths {
+        let norm = normalize_rel_str(raw_path).into_owned();
+        if let Some(hit) = hit_by_path.remove(&norm) {
+            let (buf, excerpts) = build_streamed_buffer_and_excerpts(hit);
+            if excerpts.is_empty() {
+                mb.replace_file(&norm, Vec::new(), Vec::new());
+            } else {
+                mb.replace_file(&norm, vec![buf], excerpts);
+            }
+        } else {
+            mb.replace_file(&norm, Vec::new(), Vec::new());
+        }
+    }
+
+    for (rel_path, hit) in hit_by_path {
+        let (buf, excerpts) = build_streamed_buffer_and_excerpts(hit);
+        if !excerpts.is_empty() {
+            mb.replace_file(&rel_path, vec![buf], excerpts);
+        }
+    }
+
+    let total_files_matched = mb.excerpts.iter().filter(|e| e.is_file_start).count();
+    let display_map = Arc::new(DisplayMap::new(mb));
+    let (matches, matches_truncated) = match LineMatcher::compile(query) {
+        Ok(matcher) => collect_display_matches(&display_map, &matcher, query.max_matches),
+        Err(err) => {
+            return ProjectSearchOutput {
+                display_map,
+                matches: Vec::new(),
+                total_files_matched,
+                total_files_searched,
+                is_truncated: false,
+                regex_error: Some(err),
+            };
+        }
+    };
+
+    ProjectSearchOutput {
+        display_map,
+        matches,
+        total_files_matched,
+        total_files_searched,
+        is_truncated: is_truncated || matches_truncated,
+        regex_error: None,
+    }
 }
 
 pub fn update_project_search_files(

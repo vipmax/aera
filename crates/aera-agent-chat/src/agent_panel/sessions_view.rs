@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 
 impl AgentPanel {
@@ -72,6 +74,19 @@ impl AgentPanel {
         snippets
     }
 
+    fn remote_live_badge_label(info: &RemoteActiveSessionInfo) -> (&'static str, bool) {
+        if info.status == RemoteSessionLiveStatus::NeedsAttention || info.pending_permissions > 0 {
+            ("Live · Needs approval", true)
+        } else if info.status == RemoteSessionLiveStatus::Connecting {
+            ("Live · Connecting…", true)
+        } else if info.status == RemoteSessionLiveStatus::Streaming {
+            ("Live · Working…", true)
+        } else {
+            ("Live", false)
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_saved_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = if self.sessions_search_open {
             self.sessions_search.read(cx).value().trim().to_lowercase()
@@ -88,17 +103,52 @@ impl AgentPanel {
         let all_saved = store_ref.saved_sessions();
         let total_saved = all_saved.len();
         let show_all = store_ref.show_all_projects_sessions();
+        let project_cwds = store_ref.project_cwds();
 
-        let mut running_by_pid: HashMap<&str, (usize, Option<Arc<Image>>, bool, bool)> =
-            HashMap::with_capacity(store_ref.sessions().len());
+        let mut running_by_pid: HashMap<String, (usize, Option<Arc<Image>>, bool, bool)> =
+            HashMap::with_capacity(store_ref.sessions().len() * 2);
         for s in store_ref.sessions() {
+            let avatar = s.chat.read(cx).avatars.agent_avatar.clone();
+            let streaming = s.is_streaming(cx);
+            let connecting = s.connecting_tick(cx).is_some();
             if let Some(pid) = s.persistent_id.as_deref() {
-                let avatar = s.chat.read(cx).avatars.agent_avatar.clone();
-                let streaming = s.is_streaming(cx);
-                let connecting = s.connecting_tick(cx).is_some();
-                running_by_pid.insert(pid, (s.id, avatar, streaming, connecting));
+                running_by_pid.insert(
+                    pid.to_string(),
+                    (s.id, avatar.clone(), streaming, connecting),
+                );
+            }
+            let model_sid = s.chat.read(cx).model.session_id.0.as_ref();
+            if !model_sid.is_empty() {
+                running_by_pid
+                    .entry(model_sid.to_string())
+                    .or_insert_with(|| (s.id, avatar, streaming, connecting));
             }
         }
+
+        let remote_live_by_pid: HashMap<&str, &RemoteActiveSessionInfo> = store_ref
+            .remote_active_sessions()
+            .filter(|info| !running_by_pid.contains_key(info.session_id.as_str()))
+            .map(|info| (info.session_id.as_str(), info))
+            .collect();
+
+        let saved_ids: HashSet<&str> = all_saved.iter().map(|s| s.id.as_str()).collect();
+        let extra_live_remote: Vec<&RemoteActiveSessionInfo> = store_ref
+            .detached_remote_active_sessions(cx)
+            .into_iter()
+            .filter(|info| {
+                if saved_ids.contains(info.session_id.as_str()) {
+                    return false;
+                }
+                if show_all || project_cwds.is_empty() {
+                    return true;
+                }
+                let saved_meta = store_ref.saved_session_meta(&info.session_id);
+                project_cwds.iter().any(|cwd| {
+                    cwd == &info.storage_key || saved_meta.is_some_and(|m| &m.cwd == cwd)
+                })
+            })
+            .collect();
+        let extra_live_count = extra_live_remote.len();
 
         let worktree_by_path: HashMap<&std::path::Path, &str> = store_ref
             .worktrees()
@@ -119,6 +169,189 @@ impl AgentPanel {
             .gap(px(4.));
 
         let mut rendered_count = 0usize;
+
+        for (ix, info) in extra_live_remote.into_iter().enumerate() {
+            let short_id: String = info.session_id.chars().take(8).collect();
+            let saved_meta = store_ref.saved_session_meta(&info.session_id);
+            let (agent_name, profile_opt) = store_ref.resolve_remote_agent_label(info);
+            let title = saved_meta
+                .and_then(|m| crate::model::clean_saved_session_title(&m.title))
+                .unwrap_or_else(|| format!("{agent_name} · {short_id}"));
+            let host_label = if info.host_label.is_empty() {
+                info.host_id.as_str()
+            } else {
+                info.host_label.as_str()
+            };
+            if !query.is_empty() {
+                let meta_match = Self::contains_icase(&title, &query)
+                    || Self::contains_icase(&agent_name, &query)
+                    || Self::contains_icase(host_label, &query)
+                    || Self::contains_icase(&info.remote_cwd, &query)
+                    || Self::contains_icase(&info.session_id, &query);
+                if !meta_match {
+                    continue;
+                }
+            }
+            rendered_count += 1;
+
+            let mut meta_line = match profile_opt.as_deref() {
+                Some(profile) => format!("{agent_name} ({profile}) · {host_label}"),
+                None => format!("{agent_name} · {host_label}"),
+            };
+            if show_all && !info.remote_cwd.is_empty() {
+                let project = std::path::Path::new(&info.remote_cwd)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&info.remote_cwd);
+                meta_line = format!("{meta_line} · {project}");
+            }
+            let (live_label, is_accent) = Self::remote_live_badge_label(info);
+            let live_color = if is_accent {
+                theme.accent
+            } else {
+                theme.success
+            };
+            let info_for_click = info.clone();
+            let host_id_for_kill = info.host_id.clone();
+            let session_id_for_kill = info.session_id.clone();
+            let is_kill_armed = matches!(
+                &self.armed_session_action,
+                Some(ArmedSessionAction::KillRemote { host_id, session_id })
+                    if host_id == &info.host_id && session_id == &info.session_id
+            );
+
+            list = list.child(
+                div()
+                    .id(("live-remote-session-row", ix))
+                    .group("saved-row")
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_remote_active_session(&info_for_click, window, cx);
+                    }))
+                    .child(Self::render_avatar_with_status(
+                        store_ref.agent_avatar(&info.agent_id),
+                        &info.session_id,
+                        "saved-live-remote-aura",
+                        36.0,
+                        theme.bg,
+                        info.status.is_busy(),
+                        &theme,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted)
+                                    .truncate()
+                                    .child(meta_line),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(10.5))
+                                    .text_color(theme.dim)
+                                    .child(div().font(aera_ui::monospace_font()).child(short_id))
+                                    .child("·")
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(live_color)
+                                            .child(live_label),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id(("kill-live-remote-session", ix))
+                                    .w(px(20.))
+                                    .h(px(20.))
+                                    .rounded(px(5.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .tooltip(move |_, cx| {
+                                        HeaderTooltip::new(
+                                            if is_kill_armed {
+                                                "Click again to stop remote agent"
+                                            } else {
+                                                "Stop Remote Agent"
+                                            },
+                                            cx,
+                                        )
+                                    })
+                                    .when(!is_kill_armed, |b| {
+                                        b.opacity(0.0)
+                                            .group_hover("saved-row", |s| s.opacity(1.0))
+                                            .hover(move |s| s.bg(hover_strong))
+                                    })
+                                    .when(is_kill_armed, |b| {
+                                        b.opacity(1.0)
+                                            .bg(danger_bg)
+                                            .hover(move |s| s.bg(danger_hover_bg))
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.handle_kill_remote_session_click(
+                                            &host_id_for_kill,
+                                            &session_id_for_kill,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        svg()
+                                            .data(CLOSE_SVG)
+                                            .size(px(12.))
+                                            .flex_shrink_0()
+                                            .text_color(if is_kill_armed {
+                                                theme.danger
+                                            } else {
+                                                theme.muted
+                                            }),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+
         for (ix, item) in all_saved.iter().enumerate() {
             let display_title = crate::model::clean_saved_session_title(&item.title);
             let snippet = if query.is_empty() {
@@ -147,6 +380,7 @@ impl AgentPanel {
                         (*sid, avatar.clone(), *streaming, *connecting)
                     });
             let running_session_id = running_info.as_ref().map(|(sid, _, _, _)| *sid);
+            let remote_live = remote_live_by_pid.get(item.id.as_str()).copied();
             let short_id: String = item.id.chars().take(8).collect();
             let mut meta_line = if item.profile.is_empty() || item.profile == "Default" {
                 item.agent_name.clone()
@@ -154,6 +388,17 @@ impl AgentPanel {
                 format!("{} ({})", item.agent_name, item.profile)
             };
             let mut wt_branch_label: Option<String> = None;
+            if let Some(ref hid) = item.remote_host_id {
+                let host_label = store_ref.remote_host_label(hid).unwrap_or(hid.as_str());
+                meta_line = format!("{meta_line} · {host_label}");
+            } else if let Some(info) = remote_live {
+                let host_label = if info.host_label.is_empty() {
+                    info.host_id.as_str()
+                } else {
+                    info.host_label.as_str()
+                };
+                meta_line = format!("{meta_line} · {host_label}");
+            }
             if !item.cwd.is_empty() {
                 let cwd_path = std::path::Path::new(&item.cwd);
                 let wt_branch = worktree_by_path.get(cwd_path).copied().or_else(|| {
@@ -175,9 +420,22 @@ impl AgentPanel {
             }
             let time_line = format!("{short_id} · {}", format_relative_time(item.updated_at));
             let saved_id_for_click = item.id.clone();
+            let remote_live_for_click = remote_live.cloned();
+            let remote_kill_target =
+                remote_live.map(|info| (info.host_id.clone(), info.session_id.clone()));
+            let remote_badge = remote_live.map(Self::remote_live_badge_label);
+            let remote_avatar_info =
+                remote_live.map(|info| (info.session_id.clone(), info.status.is_busy()));
             let id_for_delete = item.id.clone();
             let is_close_armed = running_session_id.is_some_and(|sid| {
                 self.armed_session_action == Some(ArmedSessionAction::CloseRunning(sid))
+            });
+            let is_kill_armed = remote_kill_target.as_ref().is_some_and(|(h, s)| {
+                matches!(
+                    &self.armed_session_action,
+                    Some(ArmedSessionAction::KillRemote { host_id, session_id })
+                        if host_id == h && session_id == s
+                )
             });
             let is_delete_armed = matches!(
                 &self.armed_session_action,
@@ -200,6 +458,10 @@ impl AgentPanel {
                     .gap(px(10.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.armed_session_action = None;
+                        if let Some(ref info) = remote_live_for_click {
+                            this.open_remote_active_session(info, window, cx);
+                            return;
+                        }
                         let target = this
                             .store
                             .read(cx)
@@ -227,6 +489,24 @@ impl AgentPanel {
                             &theme,
                         ))
                     })
+                    .when(
+                        running_session_id.is_none() && remote_avatar_info.is_some(),
+                        |d| {
+                            if let Some((sid, busy)) = remote_avatar_info {
+                                d.child(Self::render_avatar_with_status(
+                                    store_ref.agent_avatar(&item.agent_id),
+                                    sid,
+                                    "saved-remote-aura",
+                                    36.0,
+                                    theme.bg,
+                                    busy,
+                                    &theme,
+                                ))
+                            } else {
+                                d
+                            }
+                        },
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -279,10 +559,26 @@ impl AgentPanel {
                             .child(
                                 div()
                                     .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
                                     .text_size(px(10.5))
                                     .text_color(theme.dim)
-                                    .truncate()
-                                    .child(time_line),
+                                    .child(div().truncate().child(time_line))
+                                    .when_some(remote_badge, |d, (label, is_accent)| {
+                                        let color = if is_accent {
+                                            theme.accent
+                                        } else {
+                                            theme.success
+                                        };
+                                        d.child(div().flex_shrink_0().child("·")).child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(color)
+                                                .child(label),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -335,6 +631,61 @@ impl AgentPanel {
                                                 .size(px(12.))
                                                 .flex_shrink_0()
                                                 .text_color(if is_close_armed {
+                                                    theme.danger
+                                                } else {
+                                                    theme.muted
+                                                }),
+                                        ),
+                                )
+                            })
+                            .when_some(remote_kill_target, |d, (host_id, remote_sid)| {
+                                d.child(
+                                    div()
+                                        .id(("kill-remote-saved-session", ix))
+                                        .w(px(20.))
+                                        .h(px(20.))
+                                        .rounded(px(5.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor(CursorStyle::PointingHand)
+                                        .tooltip(move |_, cx| {
+                                            HeaderTooltip::new(
+                                                if is_kill_armed {
+                                                    "Click again to stop remote agent"
+                                                } else {
+                                                    "Stop Remote Agent"
+                                                },
+                                                cx,
+                                            )
+                                        })
+                                        .when(!is_kill_armed, |b| {
+                                            b.opacity(0.0)
+                                                .group_hover("saved-row", |s| s.opacity(1.0))
+                                                .hover(move |s| s.bg(hover_strong))
+                                        })
+                                        .when(is_kill_armed, |b| {
+                                            b.opacity(1.0)
+                                                .bg(danger_bg)
+                                                .hover(move |s| s.bg(danger_hover_bg))
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.handle_kill_remote_session_click(
+                                                &host_id,
+                                                &remote_sid,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            svg()
+                                                .data(CLOSE_SVG)
+                                                .size(px(12.))
+                                                .flex_shrink_0()
+                                                .text_color(if is_kill_armed {
                                                     theme.danger
                                                 } else {
                                                     theme.muted
@@ -395,8 +746,9 @@ impl AgentPanel {
             );
         }
 
+        let total_badge_count = total_saved + extra_live_count;
         if rendered_count == 0 {
-            let msg = if total_saved == 0 {
+            let msg = if total_badge_count == 0 {
                 "No saved sessions yet"
             } else {
                 "No matching sessions"
@@ -441,7 +793,7 @@ impl AgentPanel {
                                     .text_color(theme.fg)
                                     .child("Sessions"),
                             )
-                            .when(total_saved > 0, |d| {
+                            .when(total_badge_count > 0, |d| {
                                 d.child(
                                     div()
                                         .px(px(6.))
@@ -450,7 +802,7 @@ impl AgentPanel {
                                         .bg(theme.control)
                                         .text_size(px(11.))
                                         .text_color(theme.muted)
-                                        .child(total_saved.to_string()),
+                                        .child(total_badge_count.to_string()),
                                 )
                             }),
                     )
@@ -528,6 +880,7 @@ impl AgentPanel {
                                         this.armed_session_action = None;
                                         this.store.update(cx, |store, cx| {
                                             store.reload_saved_sessions(cx);
+                                            store.request_remote_sessions_refresh(cx);
                                         });
                                     }))
                                     .child(

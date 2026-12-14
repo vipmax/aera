@@ -33,7 +33,7 @@ use crate::interactive_view::{
     InteractiveState, copy_selection_to_clipboard, paste_from_clipboard,
     render_interactive_terminal,
 };
-use crate::pty::{PtyEvent, PtySession};
+use crate::pty::{PtyEvent, PtySession, TerminalCommandSpec};
 use crate::screen::{MouseTrackingMode, TerminalScreen};
 use crate::vt_input::{TermMouseButton, TermMouseEventType, encode_key_event, encode_mouse_event};
 
@@ -78,6 +78,8 @@ pub struct TerminalOptions {
     pub default_display_mode: TerminalDisplayMode,
     pub font_size: f32,
     pub shell: Option<String>,
+    pub command_override: Option<TerminalCommandSpec>,
+    pub display_cwd: Option<String>,
 }
 
 impl Default for TerminalOptions {
@@ -86,6 +88,8 @@ impl Default for TerminalOptions {
             default_display_mode: TerminalDisplayMode::MultiBuffer,
             font_size: 12.0,
             shell: None,
+            command_override: None,
+            display_cwd: None,
         }
     }
 }
@@ -100,6 +104,7 @@ pub struct TerminalPanel {
     pub working_dir: PathBuf,
     pub theme: TerminalTheme,
     pub options: TerminalOptions,
+    spawn_pty: bool,
     pub focus_handle: FocusHandle,
     pub inline_quote_enabled: bool,
     pub pending_inline_focus: Option<FocusHandle>,
@@ -184,6 +189,7 @@ impl TerminalPanel {
             working_dir,
             theme,
             options,
+            spawn_pty,
             focus_handle: cx.focus_handle(),
             inline_quote_enabled: false,
             pending_inline_focus: None,
@@ -412,10 +418,86 @@ impl TerminalPanel {
         self.working_dir = working_dir;
     }
 
+    pub fn set_command_override(
+        &mut self,
+        command_override: Option<TerminalCommandSpec>,
+        display_cwd: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = self.options.command_override != command_override
+            || self.options.display_cwd != display_cwd;
+
+        let default_mode = self.options.default_display_mode;
+        let working_dir = self.working_dir.clone();
+        let spawn_pty = self.spawn_pty;
+
+        for tab in &mut self.tabs {
+            let cmd_changed = tab.command_override != command_override;
+            let cwd_changed = tab.display_cwd != display_cwd;
+            if cwd_changed {
+                tab.display_cwd.clone_from(&display_cwd);
+                changed = true;
+            }
+            if !cmd_changed {
+                if command_override.is_some() {
+                    if tab.display_mode != TerminalDisplayMode::Interactive {
+                        tab.display_mode = TerminalDisplayMode::Interactive;
+                        changed = true;
+                    }
+                    if spawn_pty && tab.interactive_pty.is_none() {
+                        tab.ensure_interactive_started(cx);
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+
+            let was_remote = tab.command_override.is_some();
+            tab.command_override.clone_from(&command_override);
+            changed = true;
+
+            if command_override.is_some() {
+                tab.display_mode = TerminalDisplayMode::Interactive;
+                if spawn_pty {
+                    if tab.interactive_pty.is_some() || tab.interactive_running {
+                        tab.restart_interactive(cx);
+                    } else {
+                        tab.ensure_interactive_started(cx);
+                    }
+                }
+            } else if was_remote {
+                if default_mode == TerminalDisplayMode::MultiBuffer {
+                    tab.stop_interactive();
+                    tab.display_mode = TerminalDisplayMode::MultiBuffer;
+                    if spawn_pty {
+                        tab.ensure_block_session_started(working_dir.clone(), cx);
+                    }
+                } else if spawn_pty && (tab.interactive_pty.is_some() || tab.interactive_running) {
+                    tab.restart_interactive(cx);
+                }
+            }
+        }
+
+        self.options.command_override = command_override;
+        self.options.display_cwd = display_cwd;
+
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub fn create_tab(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let tab = TerminalTab::new_with_options(self.working_dir.clone(), &self.options, cx);
+        let tab = if self.spawn_pty {
+            TerminalTab::new_with_options(self.working_dir.clone(), &self.options, cx)
+        } else {
+            TerminalTab::new_headless(self.working_dir.clone(), &self.options, cx)
+        };
         let id = tab.id;
-        let focus = tab.input_focus.clone();
+        let focus = if tab.is_showing_interactive() {
+            tab.interactive_focus.clone()
+        } else {
+            tab.input_focus.clone()
+        };
         self.tabs.push(tab);
         self.active_tab_id = id;
         if let Some(w) = window {
@@ -464,17 +546,28 @@ impl TerminalPanel {
     }
 
     pub fn toggle_active_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let spawn_pty = self.spawn_pty;
+        let working_dir = self.working_dir.clone();
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        // Remote SSH tabs run exclusively in Interactive PTY mode (BlockTerminalSession is local-only).
+        if tab.command_override.is_some() {
+            return;
+        }
         tab.block_view_state.scroll_state.output_selection_armed = false;
         if tab.display_mode == TerminalDisplayMode::MultiBuffer {
             tab.display_mode = TerminalDisplayMode::Interactive;
-            tab.ensure_interactive_started(cx);
+            if spawn_pty {
+                tab.ensure_interactive_started(cx);
+            }
             let focus = tab.interactive_focus.clone();
             window.focus(&focus, cx);
         } else {
             tab.display_mode = TerminalDisplayMode::MultiBuffer;
+            if spawn_pty {
+                tab.ensure_block_session_started(working_dir, cx);
+            }
             let focus = tab.input_focus.clone();
             window.focus(&focus, cx);
         }
@@ -752,6 +845,9 @@ impl TerminalPanel {
                 ),
         );
 
+        let has_command_override = self
+            .active_tab()
+            .is_some_and(|tab| tab.command_override.is_some());
         let is_interactive = self
             .active_tab()
             .is_some_and(TerminalTab::is_showing_interactive);
@@ -777,26 +873,28 @@ impl TerminalPanel {
                     .items_center()
                     .gap(px(2.0))
                     .flex_shrink_0()
-                    .child(
-                        div()
-                            .id("term-mode-toggle")
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
-                            .hover(|s| s.bg(theme.foreground.alpha(0.08)))
-                            .cursor(CursorStyle::PointingHand)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_active_mode(window, cx);
-                                }),
-                            )
-                            .child(icon_svg(mode_icon, 13.0, theme.foreground.alpha(0.8))),
-                    )
+                    .when(!has_command_override, |el| {
+                        el.child(
+                            div()
+                                .id("term-mode-toggle")
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(5.0))
+                                .hover(|s| s.bg(theme.foreground.alpha(0.08)))
+                                .cursor(CursorStyle::PointingHand)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_active_mode(window, cx);
+                                    }),
+                                )
+                                .child(icon_svg(mode_icon, 13.0, theme.foreground.alpha(0.8))),
+                        )
+                    })
                     .when(is_interactive && !is_running, |el| {
                         el.child(
                             div()

@@ -31,6 +31,7 @@ aera-file-icons = { path = "crates/aera-file-icons" }
 aera-markdown-preview = { path = "crates/aera-markdown-preview" }
 aera-mermaid = { path = "crates/aera-mermaid" }
 aera-multibuffer = { path = "crates/aera-multibuffer" }
+aera-remote = { path = "crates/aera-remote", default-features = false, features = ["client"] }
 aera-syntax = { path = "crates/aera-syntax" }
 aera-terminal = { path = "crates/aera-terminal" }
 aera-text = { path = "crates/aera-text" }
@@ -86,6 +87,7 @@ aera-file-icons = { workspace = true }
 aera-markdown-preview = { workspace = true }
 aera-mermaid = { workspace = true }
 aera-multibuffer = { workspace = true }
+aera-remote = { workspace = true }
 aera-syntax = { workspace = true }
 aera-terminal = { workspace = true }
 aera-text = { workspace = true }

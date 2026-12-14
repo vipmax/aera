@@ -6,7 +6,7 @@
 
 mod acp_client;
 mod acp_mock;
-mod acp_profiles;
+pub mod acp_profiles;
 pub mod acp_registry;
 mod agent_panel;
 mod aura;
@@ -31,10 +31,17 @@ mod ui_tests;
 
 use gpui::App;
 
-pub use acp_client::{AgentSystemPromptConfig, AgentSystemPromptMode};
+pub use acp_client::{
+    AcpAuthMethod, AcpAuthMethodKind, AcpCommand, AcpEvent, AcpLaunchConfig, AcpTransport,
+    AgentSystemPromptConfig, AgentSystemPromptMode, PermissionKind, PermissionOptionChoice,
+    RemoteAcpConnector, acp_session_id, parse_config_options_value,
+    parse_session_notification_json, serialize_prompt_blocks,
+};
+pub use acp_registry::{ACPRegistryAgentEntry, InstalledAgent};
 pub use agent_panel::{
-    AgentPanel, AgentSessionStore, SavedAgentSession, SessionPersistenceCallbacks, WorkInTarget,
-    WorktreeOption,
+    AgentPanel, AgentSessionStore, RemoteActiveSessionInfo, RemoteAgentContext,
+    RemoteSessionKillRequested, RemoteSessionLiveStatus, RemoteSessionsRefreshRequested,
+    SavedAgentSession, SessionPersistenceCallbacks, WorkInTarget, WorktreeOption,
 };
 pub use blocks_ui::build_review_display_map;
 pub use chat_view::{
@@ -45,10 +52,10 @@ pub use chat_view::{
 };
 pub use image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested, ZoomMode};
 pub use model::{
-    AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ImageBlock,
+    AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ConfigOptionValue, ImageBlock,
     PersistedChatSession, PersistedImage, PlanBlock, SavedEditedFilesTurn, SavedUserCheckpoint,
-    TextKind, ThoughtBlock, ToolBadge, ToolCallBlock, ToolDiff, ToolStatus, decode_base64,
-    encode_base64, extract_search_snippet,
+    SessionConfigOption, TextKind, ThoughtBlock, ToolBadge, ToolCallBlock, ToolDiff, ToolStatus,
+    decode_base64, encode_base64, extract_search_snippet,
 };
 pub use quote::{OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks};
 pub use text_input::OpenImageRequested;

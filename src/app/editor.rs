@@ -6,19 +6,29 @@ impl AeraApp {
         let Some(root) = self.repo_root.clone() else {
             return;
         };
+        let Some(backend) = self.active_project_backend() else {
+            return;
+        };
         self.repo_generation = self.repo_generation.wrapping_add(1);
         let generation = self.repo_generation;
         let target = self.branch_popover.comparison_target.clone();
         cx.spawn(async move |this, cx| {
-            let (snapshot, meta) = cx
-                .background_executor()
-                .spawn(async move {
-                    (
-                        crate::git::load_repo_snapshot_for_target(&root, &target),
-                        crate::git::load_branch_metadata(&root),
-                    )
-                })
-                .await;
+            let (snapshot, meta) = if backend.is_remote() {
+                futures::future::join(
+                    backend.load_repo_snapshot_for_target(&root, &target),
+                    backend.load_branch_metadata(&root),
+                )
+                .await
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        (
+                            crate::git::load_repo_snapshot_for_target(&root, &target),
+                            crate::git::load_branch_metadata(&root),
+                        )
+                    })
+                    .await
+            };
             let _ = this.update(cx, |app, cx| {
                 if app.repo_generation != generation {
                     return;
@@ -34,9 +44,10 @@ impl AeraApp {
         if paths.is_empty() {
             return;
         }
-        let Some(base) = self.repo_root.clone().or_else(|| self.project_path.clone()) else {
+        let Some(backend) = self.active_project_backend() else {
             return;
         };
+        let base = backend.root_path_buf();
         let root_gen = self.files.tree.root_generation();
         let collapsed: HashMap<String, bool> = paths
             .iter()
@@ -44,19 +55,40 @@ impl AeraApp {
             .collect();
 
         cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move {
-                    paths
-                        .into_iter()
-                        .map(|rel_path| {
-                            let full_path = base.join(&rel_path);
-                            let buf = load_clean_file_buffer(&full_path, &rel_path);
-                            (rel_path, buf)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await;
+            let loaded: Vec<(
+                String,
+                Option<(
+                    aera_multibuffer::Buffer,
+                    aera_multibuffer::Excerpt,
+                    Option<[u8; 32]>,
+                )>,
+            )> = if backend.is_remote() {
+                let mut out = Vec::with_capacity(paths.len());
+                for rel_path in paths {
+                    let full_path = base.join(&rel_path);
+                    let item = backend.read_file_text(&full_path).await.map(|f| {
+                        let sha = f.sha256;
+                        let (buf, ex) = f.into_buffer_excerpt(&rel_path);
+                        (buf, ex, sha)
+                    });
+                    out.push((rel_path, item));
+                }
+                out
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        paths
+                            .into_iter()
+                            .map(|rel_path| {
+                                let full_path = base.join(&rel_path);
+                                let item = load_clean_file_buffer(&full_path, &rel_path)
+                                    .map(|(buf, ex)| (buf, ex, None));
+                                (rel_path, item)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+            };
 
             let _ = this.update(cx, |app, cx| {
                 if app.files.tree.root_generation() != root_gen {
@@ -77,7 +109,10 @@ impl AeraApp {
                     if has_git_diff {
                         continue;
                     }
-                    if let Some((buffer, mut excerpt)) = loaded_opt {
+                    if let Some((buffer, mut excerpt, sha_opt)) = loaded_opt {
+                        if let Some(sha) = sha_opt {
+                            app.remote_file_hashes.insert(rel_path.clone(), sha);
+                        }
                         excerpt.is_collapsed = collapsed.get(&rel_path).copied().unwrap_or(false);
                         Arc::make_mut(&mut app.multi_buffer).replace_file(
                             &rel_path,
@@ -86,6 +121,7 @@ impl AeraApp {
                         );
                         changed = true;
                     } else {
+                        app.remote_file_hashes.remove(&rel_path);
                         Arc::make_mut(&mut app.multi_buffer).remove_file(&rel_path);
                         app.files.manually_opened.remove(&rel_path);
                         changed = true;
@@ -139,6 +175,10 @@ impl AeraApp {
         if !self.multi_buffer.has_dirty_buffers() {
             return;
         }
+        if self.active_remote_project.is_some() {
+            self.flush_remote_dirty_saves(None, false, cx);
+            return;
+        }
         let (saved_paths, _errors) = Arc::make_mut(&mut self.multi_buffer).save_all_dirty_buffers();
         if saved_paths.is_empty() {
             return;
@@ -153,6 +193,273 @@ impl AeraApp {
         self.refresh_markdown_preview_if_changed(&saved_paths, cx);
         self.refresh_git_files_for_saved_paths(&saved_paths, cx);
         cx.notify();
+    }
+
+    pub(super) fn flush_remote_dirty_saves(
+        &mut self,
+        only_rel_path: Option<&str>,
+        force_overwrite: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.active_project_backend() else {
+            return;
+        };
+        if !backend.is_remote() {
+            return;
+        }
+        let remote_root = backend.root_path_buf();
+        let pending = self.multi_buffer.prepare_external_saves();
+        let root_gen = self.files.tree.root_generation();
+
+        for snap in pending {
+            let rel_path = snap.file_path.to_string();
+            if let Some(filter) = only_rel_path
+                && rel_path != filter
+            {
+                continue;
+            }
+            if !force_overwrite && self.remote_save_conflicts.contains_key(&rel_path) {
+                continue;
+            }
+            if self.remote_save_in_flight.get(&snap.buffer_id) == Some(&snap.version) {
+                continue;
+            }
+            let full_path = snap
+                .full_disk_path
+                .clone()
+                .unwrap_or_else(|| normalize_lexical_path(&remote_root.join(&rel_path)));
+            let expected_sha256 = if force_overwrite {
+                None
+            } else {
+                self.remote_file_hashes.get(&rel_path).copied()
+            };
+
+            self.remote_save_in_flight
+                .insert(snap.buffer_id, snap.version);
+            let backend_clone = backend.clone();
+            let buf_id = snap.buffer_id;
+            let version = snap.version;
+            let content = snap.content;
+            cx.spawn(async move |this, cx| {
+                let res = backend_clone
+                    .write_file_text(&full_path, &content, expected_sha256)
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.remote_save_in_flight.get(&buf_id) == Some(&version) {
+                        app.remote_save_in_flight.remove(&buf_id);
+                    }
+                    if app.files.tree.root_generation() != root_gen {
+                        return;
+                    }
+                    match res {
+                        Ok(sha_opt) => {
+                            if let Some(sha) = sha_opt {
+                                app.remote_file_hashes.insert(rel_path.clone(), sha);
+                            }
+                            app.remote_save_conflicts.remove(&rel_path);
+                            if let Some(saved_rel) = Arc::make_mut(&mut app.multi_buffer)
+                                .mark_buffer_saved_by_id(buf_id, version)
+                            {
+                                app.display_map =
+                                    Arc::new(DisplayMap::from_shared(app.multi_buffer.clone()));
+                                for editor in app.slots.iter().filter_map(|s| s.editor.as_ref()) {
+                                    let dm = app.display_map.clone();
+                                    editor.update(cx, |view, cx| {
+                                        view.update_display_map_preserving_state(dm, cx);
+                                    });
+                                }
+                                let saved = vec![saved_rel.to_string()];
+                                app.refresh_markdown_preview_if_changed(&saved, cx);
+                                app.refresh_git_files_for_saved_paths(&saved, cx);
+                            }
+                        }
+                        Err(WriteFileError::HashConflict { .. }) => {
+                            app.autosave_task = None;
+                            app.remote_save_conflicts.insert(
+                                rel_path.clone(),
+                                RemoteSaveConflict {
+                                    rel_path,
+                                    full_path,
+                                },
+                            );
+                        }
+                        Err(WriteFileError::Other { .. }) => {}
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn resolve_remote_conflict_reload(
+        &mut self,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conflict) = self.remote_save_conflicts.remove(rel_path) else {
+            return;
+        };
+        let Some(backend) = self.active_project_backend() else {
+            return;
+        };
+        let root_gen = self.files.tree.root_generation();
+        let rel_owned = conflict.rel_path;
+        let full_path = conflict.full_path;
+        let collapsed = self.multi_buffer.is_file_collapsed(&rel_owned);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = backend.read_file_text(&full_path).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.files.tree.root_generation() != root_gen {
+                    return;
+                }
+                if let Some(loaded) = loaded {
+                    if let Some(sha) = loaded.sha256 {
+                        app.remote_file_hashes.insert(rel_owned.clone(), sha);
+                    }
+                    let (buffer, mut excerpt) = loaded.into_buffer_excerpt(&rel_owned);
+                    excerpt.is_collapsed = collapsed;
+                    Arc::make_mut(&mut app.multi_buffer).replace_file(
+                        &rel_owned,
+                        vec![buffer],
+                        vec![excerpt],
+                    );
+                    app.refresh_display_map(cx);
+                } else {
+                    app.remote_file_hashes.remove(&rel_owned);
+                    Arc::make_mut(&mut app.multi_buffer).remove_file(&rel_owned);
+                    app.files.manually_opened.remove(&rel_owned);
+                    app.refresh_display_map(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn resolve_remote_conflict_force_overwrite(
+        &mut self,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_save_conflicts.remove(rel_path);
+        self.flush_remote_dirty_saves(Some(rel_path), true, cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_remote_conflict_banner(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if self.remote_save_conflicts.is_empty() {
+            return None;
+        }
+        let theme = self.theme;
+        let mut keys: Vec<&String> = self.remote_save_conflicts.keys().collect();
+        keys.sort();
+        let warn_color = theme.diff_modified_gutter;
+        let danger_color = theme.diff_deleted_gutter;
+
+        let mut list = div()
+            .w_full()
+            .flex_shrink_0()
+            .bg(warn_color.alpha(0.10))
+            .border_b_1()
+            .border_color(warn_color.alpha(0.35))
+            .flex()
+            .flex_col();
+
+        for (idx, key) in keys.into_iter().enumerate() {
+            let rel_for_reload = key.clone();
+            let rel_for_force = key.clone();
+            list = list.child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .when(idx > 0, |el| {
+                        el.border_t_1().border_color(warn_color.alpha(0.2))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(crate::icons::render_icon(Icon::Info, 13.0, warn_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(format!(
+                                        "{key} was modified externally on the remote host"
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id(("remote-conflict-reload", idx))
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.button_bg())
+                                    .border_1()
+                                    .border_color(theme.gutter_foreground.alpha(0.25))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(theme.button_hover_bg()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_remote_conflict_reload(&rel_for_reload, cx);
+                                    }))
+                                    .child("Reload Remote"),
+                            )
+                            .child(
+                                div()
+                                    .id(("remote-conflict-force", idx))
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(danger_color.alpha(0.16))
+                                    .border_1()
+                                    .border_color(danger_color.alpha(0.35))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(danger_color)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(danger_color.alpha(0.25)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_remote_conflict_force_overwrite(
+                                            &rel_for_force,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Force Overwrite"),
+                            ),
+                    ),
+            );
+        }
+
+        Some(list.into_any_element())
     }
 
     pub(super) fn refresh_git_files_for_saved_paths(
@@ -172,7 +479,10 @@ impl AeraApp {
         let Some(root) = self.repo_root.clone() else {
             return;
         };
-        if !root.join(".git").exists() {
+        let Some(backend) = self.active_project_backend() else {
+            return;
+        };
+        if !backend.is_remote() && !root.join(".git").exists() {
             return;
         }
         let generation = self.repo_generation;
@@ -182,18 +492,26 @@ impl AeraApp {
             .collect();
 
         cx.spawn(async move |this, cx| {
-            let updates = cx
-                .background_executor()
-                .spawn(async move {
-                    collapsed_flags
-                        .into_iter()
-                        .map(|(path, collapsed)| {
-                            let diff = crate::git::load_file_diff(&root, &path, collapsed);
-                            (path, diff)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await;
+            let updates = if backend.is_remote() {
+                let mut out = Vec::with_capacity(collapsed_flags.len());
+                for (path, collapsed) in collapsed_flags {
+                    let diff = backend.load_file_diff(&root, &path, collapsed).await;
+                    out.push((path, diff));
+                }
+                out
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        collapsed_flags
+                            .into_iter()
+                            .map(|(path, collapsed)| {
+                                let diff = crate::git::load_file_diff(&root, &path, collapsed);
+                                (path, diff)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+            };
 
             let _ = this.update(cx, |app, cx| {
                 if app.repo_generation != generation
@@ -310,7 +628,16 @@ impl AeraApp {
                 });
             }
         }
-        if self.multi_buffer.has_dirty_buffers() {
+        let has_non_conflicting_dirty =
+            if self.active_remote_project.is_some() && !self.remote_save_conflicts.is_empty() {
+                self.multi_buffer
+                    .dirty_file_paths()
+                    .iter()
+                    .any(|p| !self.remote_save_conflicts.contains_key(p))
+            } else {
+                self.multi_buffer.has_dirty_buffers()
+            };
+        if has_non_conflicting_dirty {
             self.schedule_autosave(cx);
         } else {
             self.autosave_task = None;
@@ -416,20 +743,30 @@ impl AeraApp {
                 let Some(root) = self.repo_root.clone() else {
                     return;
                 };
+                let Some(backend) = self.active_project_backend() else {
+                    return;
+                };
                 self.load_history_commits(false, cx);
                 self.repo_generation = self.repo_generation.wrapping_add(1);
                 let generation = self.repo_generation;
                 let target = self.branch_popover.comparison_target.clone();
                 cx.spawn(async move |this, cx| {
-                    let (snapshot, meta) = cx
-                        .background_executor()
-                        .spawn(async move {
-                            (
-                                crate::git::load_repo_snapshot_for_target(&root, &target),
-                                crate::git::load_branch_metadata(&root),
-                            )
-                        })
-                        .await;
+                    let (snapshot, meta) = if backend.is_remote() {
+                        futures::future::join(
+                            backend.load_repo_snapshot_for_target(&root, &target),
+                            backend.load_branch_metadata(&root),
+                        )
+                        .await
+                    } else {
+                        cx.background_executor()
+                            .spawn(async move {
+                                (
+                                    crate::git::load_repo_snapshot_for_target(&root, &target),
+                                    crate::git::load_branch_metadata(&root),
+                                )
+                            })
+                            .await
+                    };
                     let _ = this.update(cx, |app, cx| {
                         if app.repo_generation != generation {
                             return;
@@ -442,13 +779,15 @@ impl AeraApp {
             }
             RepoWatchEvent::FilesChanged(paths) => {
                 let base_dir = self.repo_root.clone().or_else(|| self.project_path.clone());
+                let is_local = self.active_remote_project.is_none();
                 let paths: Vec<String> = paths
                     .into_iter()
                     .filter(|p| {
                         if self.multi_buffer.is_file_dirty(p) {
                             return false;
                         }
-                        if let Some(ref base) = base_dir
+                        if is_local
+                            && let Some(ref base) = base_dir
                             && self.multi_buffer.should_ignore_self_saved(p, &base.join(p))
                         {
                             return false;
@@ -486,6 +825,9 @@ impl AeraApp {
                     self.reload_repo(cx);
                     return;
                 }
+                let Some(backend) = self.active_project_backend() else {
+                    return;
+                };
                 let generation = self.repo_generation;
                 let collapsed_flags: Vec<(String, bool)> = paths
                     .into_iter()
@@ -496,18 +838,27 @@ impl AeraApp {
                     .collect();
 
                 cx.spawn(async move |this, cx| {
-                    let updates = cx
-                        .background_executor()
-                        .spawn(async move {
-                            collapsed_flags
-                                .into_iter()
-                                .map(|(path, collapsed)| {
-                                    let diff = crate::git::load_file_diff(&root, &path, collapsed);
-                                    (path, diff)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .await;
+                    let updates = if backend.is_remote() {
+                        let mut out = Vec::with_capacity(collapsed_flags.len());
+                        for (path, collapsed) in collapsed_flags {
+                            let diff = backend.load_file_diff(&root, &path, collapsed).await;
+                            out.push((path, diff));
+                        }
+                        out
+                    } else {
+                        cx.background_executor()
+                            .spawn(async move {
+                                collapsed_flags
+                                    .into_iter()
+                                    .map(|(path, collapsed)| {
+                                        let diff =
+                                            crate::git::load_file_diff(&root, &path, collapsed);
+                                        (path, diff)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .await
+                    };
 
                     let _ = this.update(cx, |app, cx| {
                         if app.repo_generation != generation {
@@ -876,10 +1227,22 @@ impl AeraApp {
     }
 
     pub(super) fn terminal_options(&self) -> TerminalOptions {
+        let (command_override, display_cwd) = if let Some(ref remote) = self.active_remote_project {
+            let cmd = self
+                .remote_registry
+                .terminal_ssh_command(&remote.host_id, &remote.remote_path)
+                .map(|(program, args)| TerminalCommandSpec { program, args });
+            let display = Some(format!("{}:{}", remote.host_name, remote.remote_path));
+            (cmd, display)
+        } else {
+            (None, None)
+        };
         TerminalOptions {
             default_display_mode: self.settings.terminal_default_mode.into(),
             font_size: self.settings.terminal_font_size,
             shell: self.settings.terminal_shell_override(),
+            command_override,
+            display_cwd,
         }
     }
 
@@ -997,6 +1360,85 @@ impl AeraApp {
         target_line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(ref remote) = self.active_remote_project {
+            let remote_home = self
+                .remote_host_meta
+                .get(&remote.host_id)
+                .and_then(|m| m.remote_home.as_deref());
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let expanded = expand_remote_tilde(trimmed, remote_home);
+            let remote_root = self.resolved_remote_project_root().map(PathBuf::from);
+            let tree_root = self.files.tree.root_dir().map(Path::to_path_buf);
+            let bases: [Option<&Path>; 2] = [remote_root.as_deref(), tree_root.as_deref()];
+            let candidate_path = Path::new(&expanded);
+            let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
+            if candidate_path.is_absolute() {
+                candidates.push(normalize_lexical_path(candidate_path));
+                if let Some(stripped) = expanded.strip_prefix('/')
+                    && let Some(base) = bases.into_iter().flatten().next()
+                {
+                    candidates.push(normalize_lexical_path(&base.join(stripped)));
+                }
+            } else if let Some(base) = bases.into_iter().flatten().next() {
+                candidates.push(normalize_lexical_path(&base.join(candidate_path)));
+            } else {
+                candidates.push(normalize_lexical_path(candidate_path));
+            }
+            let primary_rel = relative_display_path(
+                &candidates[0],
+                self.repo_root.as_deref(),
+                remote_root.as_deref(),
+                tree_root.as_deref(),
+            );
+            if self
+                .multi_buffer
+                .excerpts
+                .iter()
+                .any(|ex| ex.file_path.as_ref() == primary_rel)
+            {
+                let first = candidates.remove(0);
+                self.open_file_in_multibuffer_at(&first, &primary_rel, target_line, cx);
+                return;
+            }
+            let Some(backend) = self.active_project_backend() else {
+                return;
+            };
+            let root_gen = self.files.tree.root_generation();
+            cx.spawn(async move |this, cx| {
+                let mut found = None;
+                for cand in candidates {
+                    if let Ok(stat) = backend.stat(&cand).await
+                        && stat.exists
+                        && !stat.is_dir
+                    {
+                        found = Some(cand);
+                        break;
+                    }
+                }
+                let Some(full_path) = found else {
+                    return;
+                };
+                let _ = this.update(cx, |app, cx| {
+                    if app.files.tree.root_generation() != root_gen {
+                        return;
+                    }
+                    let remote_root = app.resolved_remote_project_root().map(PathBuf::from);
+                    let rel_path = relative_display_path(
+                        &full_path,
+                        app.repo_root.as_deref(),
+                        remote_root.as_deref(),
+                        app.files.tree.root_dir(),
+                    );
+                    app.open_file_in_multibuffer_at(&full_path, &rel_path, target_line, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+
         let Some(full_path) = resolve_chat_file_path(
             raw_path,
             self.repo_root.as_deref(),
@@ -1077,23 +1519,44 @@ impl AeraApp {
         let root_gen = self.files.tree.root_generation();
         let full_path_buf = full_path.to_path_buf();
         let rel_path_owned = rel_path.to_string();
+        let backend = self.active_project_backend();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move {
-                    load_clean_file_buffer(&full_path_buf, &rel_path_owned)
-                        .map(|res| (rel_path_owned, res))
-                })
-                .await;
+            let loaded: Option<(
+                String,
+                (
+                    aera_multibuffer::Buffer,
+                    aera_multibuffer::Excerpt,
+                    Option<[u8; 32]>,
+                ),
+            )> = match backend {
+                Some(ref backend) if backend.is_remote() => {
+                    backend.read_file_text(&full_path_buf).await.map(|f| {
+                        let sha = f.sha256;
+                        let (buf, ex) = f.into_buffer_excerpt(&rel_path_owned);
+                        (rel_path_owned, (buf, ex, sha))
+                    })
+                }
+                _ => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            load_clean_file_buffer(&full_path_buf, &rel_path_owned)
+                                .map(|(buf, ex)| (rel_path_owned, (buf, ex, None)))
+                        })
+                        .await
+                }
+            };
 
-            let Some((rel_path, (buffer, excerpt))) = loaded else {
+            let Some((rel_path, (buffer, excerpt, sha_opt))) = loaded else {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
                 if app.files.tree.root_generation() != root_gen {
                     return;
+                }
+                if let Some(sha) = sha_opt {
+                    app.remote_file_hashes.insert(rel_path.clone(), sha);
                 }
                 let already = app
                     .multi_buffer
@@ -1120,6 +1583,7 @@ impl AeraApp {
         if self.multi_buffer.is_file_dirty(rel_path) {
             self.flush_dirty_saves(cx);
         }
+        self.remote_save_conflicts.remove(rel_path);
         self.files.manually_opened.remove(rel_path);
         if self.files.tree.selected_file_path.as_deref() == Some(rel_path) {
             self.files.tree.selected_file_path = None;

@@ -228,7 +228,8 @@ impl AgentPanel {
     pub(super) fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let theme = store.theme().clone();
-        let has_sessions = !store.sessions().is_empty();
+        let has_sessions =
+            !store.sessions().is_empty() || !store.detached_remote_active_sessions(cx).is_empty();
         let groups = store.agent_groups();
         let mut installed_cards = Vec::with_capacity(groups.len());
         for (ix, group) in groups.into_iter().enumerate() {
@@ -332,6 +333,8 @@ impl AgentPanel {
                             .justify_center()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.empty_tab = EmptyTab::Sessions;
+                                this.store
+                                    .update(cx, AgentSessionStore::request_remote_sessions_refresh);
                                 cx.notify();
                             }))
                             .child(render_tab_label("Sessions", is_sessions_tab, &theme)),

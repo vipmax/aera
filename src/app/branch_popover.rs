@@ -12,10 +12,26 @@ impl AeraApp {
 
     pub(super) fn sync_agent_store_worktrees(&self, cx: &mut Context<Self>) {
         let repo_name = self.current_project_name_cow();
-        let default_cwd = self.repo_root.as_deref().or(self.project_path.as_deref());
+        let remote_default_cwd = self
+            .active_remote_project
+            .is_some()
+            .then(|| {
+                self.active_project_target()
+                    .map(|t| PathBuf::from(t.storage_key()))
+            })
+            .flatten();
+        let default_cwd = if self.active_remote_project.is_some() {
+            remote_default_cwd.as_deref()
+        } else {
+            self.repo_root.as_deref().or(self.project_path.as_deref())
+        };
+        let host_id_opt = self
+            .active_remote_project
+            .as_ref()
+            .map(|r| r.host_id.as_str());
         let meta_worktrees = &self.branch_popover.metadata.worktrees;
 
-        {
+        if host_id_opt.is_none() {
             let store = self.agent_store.read(cx);
             let worktrees_match = store.worktrees().len() == meta_worktrees.len()
                 && store.worktrees().iter().zip(meta_worktrees).all(|(a, b)| {
@@ -39,12 +55,41 @@ impl AeraApp {
 
         let worktrees: Vec<WorktreeOption> = meta_worktrees
             .iter()
-            .map(|w| WorktreeOption {
-                path: w.path.clone(),
-                branch: w.branch.clone(),
-                is_main: w.is_main,
+            .map(|w| {
+                let path = if let Some(host_id) = host_id_opt {
+                    let raw = crate::project_backend::path_to_remote_string(&w.path);
+                    PathBuf::from(crate::remote_acp::encode_remote_storage_key(host_id, &raw))
+                } else {
+                    w.path.clone()
+                };
+                WorktreeOption {
+                    path,
+                    branch: w.branch.clone(),
+                    is_main: w.is_main,
+                }
             })
             .collect();
+        if host_id_opt.is_some() {
+            let store = self.agent_store.read(cx);
+            let worktrees_match = store.worktrees().len() == worktrees.len()
+                && store.worktrees().iter().zip(&worktrees).all(|(a, b)| {
+                    a.is_main == b.is_main && a.branch == b.branch && a.path == b.path
+                });
+            let work_in_needs_update = match store.work_in_target() {
+                Some(aera_agent_chat::WorkInTarget::Existing(p)) => {
+                    !worktrees.iter().any(|w| w.path == *p) && default_cwd != Some(p.as_path())
+                }
+                None => default_cwd.is_some(),
+                Some(aera_agent_chat::WorkInTarget::NewWorktree) => false,
+            };
+            if worktrees_match
+                && !work_in_needs_update
+                && store.repo_name() == repo_name.as_ref()
+                && store.default_cwd() == default_cwd
+            {
+                return;
+            }
+        }
         let default_cwd = default_cwd.map(Path::to_path_buf);
         let repo_name = repo_name.into_owned();
         self.agent_store.update(cx, |store, cx| {
@@ -53,6 +98,9 @@ impl AeraApp {
     }
 
     pub(super) fn terminal_cwd(&self) -> PathBuf {
+        if let Some(ref remote) = self.active_remote_project {
+            return PathBuf::from(&remote.remote_path);
+        }
         self.project_path
             .clone()
             .or_else(|| self.repo_root.clone())
@@ -60,7 +108,7 @@ impl AeraApp {
     }
 
     pub(super) fn toggle_branch_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.project_popover.open = false;
+        self.project_popover.close();
         self.settings_ui.popup_open = false;
         self.branch_popover.open = !self.branch_popover.open;
         self.branch_popover.worktree_error = None;
@@ -71,14 +119,19 @@ impl AeraApp {
                 .update(cx, |input, cx| input.set_value("", cx));
             let focus = self.branch_popover.filter_input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
-            if let Some(ref root) = self.repo_root {
+            if let Some(ref root) = self.repo_root
+                && let Some(backend) = self.active_project_backend()
+            {
                 let root_clone = root.clone();
                 let generation = self.repo_generation;
                 cx.spawn(async move |this, cx| {
-                    let meta = cx
-                        .background_executor()
-                        .spawn(async move { crate::git::load_branch_metadata(&root_clone) })
-                        .await;
+                    let meta = if backend.is_remote() {
+                        backend.load_branch_metadata(&root_clone).await
+                    } else {
+                        cx.background_executor()
+                            .spawn(async move { crate::git::load_branch_metadata(&root_clone) })
+                            .await
+                    };
                     let _ = this.update(cx, |app, cx| {
                         if app.repo_generation != generation {
                             return;
@@ -117,6 +170,110 @@ impl AeraApp {
     }
 
     pub(super) fn switch_to_worktree(&mut self, wt_path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(ref mut remote) = self.active_remote_project {
+            let wt_str = crate::project_backend::path_to_remote_string(&wt_path);
+            if wt_str.trim().is_empty() {
+                return;
+            }
+            let host_id = remote.host_id.clone();
+            let host_name = remote.host_name.clone();
+            remote.remote_path.clone_from(&wt_str);
+            let storage_key = remote.storage_key();
+            let display_name = remote.display_name();
+
+            self.flush_dirty_saves(cx);
+            self.autosave_task = None;
+            self.branch_popover.open = false;
+            self.branch_popover.new_worktree_open = false;
+            self.branch_popover.worktree_error = None;
+            self.branch_popover.comparison_target = ComparisonTarget::WorkingTree;
+            self.sync_editor_editability(cx);
+            self.changes.search_open = false;
+            self.changes
+                .search_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            self.files.search_open = false;
+            self.files
+                .search_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            self.file_context_menu = None;
+            self.clear_all_markdown_previews();
+            self.commit_diff = None;
+            self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
+            self.history.reset();
+            self.history.search_open = false;
+            self.history
+                .search_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            self.files.manually_opened.clear();
+            self.remote_file_hashes.clear();
+            self.remote_save_conflicts.clear();
+            self.remote_save_in_flight.clear();
+
+            self.set_remote_files_root(wt_path.clone(), cx);
+            self.set_repo_root(Some(wt_path.clone()));
+            Arc::make_mut(&mut self.multi_buffer).base_directory = Some(wt_path.clone());
+            self.repo_generation = self.repo_generation.wrapping_add(1);
+            let generation = self.repo_generation;
+            self.repo_watcher = None;
+            self.watcher_task = None;
+
+            self.agent_store.update(cx, |store, cx| {
+                store.set_remote_project(
+                    Some(aera_agent_chat::RemoteAgentContext {
+                        host_id,
+                        host_label: host_name,
+                        remote_cwd: wt_str,
+                        storage_key,
+                    }),
+                    display_name,
+                    cx,
+                );
+            });
+            self.sync_agent_store_project_backends(cx);
+            self.sync_open_terminals_target(cx);
+
+            if let Some(backend) = self.active_project_backend() {
+                let root_clone = wt_path;
+                let backend_clone = backend;
+                cx.spawn(async move |this, cx| {
+                    let (snapshot, meta) = futures::future::join(
+                        backend_clone.load_repo_snapshot_for_target(
+                            &root_clone,
+                            &ComparisonTarget::WorkingTree,
+                        ),
+                        backend_clone.load_branch_metadata(&root_clone),
+                    )
+                    .await;
+                    let watch_res = backend_clone.start_repo_watcher(root_clone).await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.repo_generation != generation {
+                            return;
+                        }
+                        app.branch_popover.metadata = meta;
+                        app.sync_agent_store_worktrees(cx);
+                        app.apply_repo_snapshot(snapshot, cx);
+                        if app.repo_watcher.is_none()
+                            && let Some((watcher, rx)) = watch_res
+                        {
+                            app.repo_watcher = Some(watcher);
+                            app.watcher_task = Some(cx.spawn(async move |this, cx| {
+                                while let Ok(event) = rx.recv().await {
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.handle_repo_watch_event(event, cx);
+                                    });
+                                }
+                            }));
+                        }
+                    });
+                })
+                .detach();
+            }
+
+            self.load_history_commits(true, cx);
+            cx.notify();
+            return;
+        }
         let resolved = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
         if !resolved.is_dir() {
             return;
@@ -187,7 +344,7 @@ impl AeraApp {
             self.agent_store.update(cx, |store, cx| {
                 store.set_watched_root(Some(resolved), cx);
             });
-            self.repo_watcher = Some(watcher);
+            self.repo_watcher = Some(ProjectWatcherHandle::Local(watcher));
             self.watcher_task = Some(cx.spawn(async move |this, cx| {
                 while let Ok(event) = rx.recv().await {
                     let _ = this.update(cx, |app, cx| {
@@ -205,6 +362,9 @@ impl AeraApp {
 
     pub(super) fn create_new_worktree(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let Some(backend) = self.active_project_backend() else {
             return;
         };
         let branch = self
@@ -237,10 +397,17 @@ impl AeraApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { crate::git::create_worktree(&root, &branch, base.as_deref()) })
-                .await;
+            let res = if backend.is_remote() {
+                backend
+                    .create_worktree(&root, &branch, base.as_deref())
+                    .await
+            } else {
+                cx.background_executor()
+                    .spawn(
+                        async move { crate::git::create_worktree(&root, &branch, base.as_deref()) },
+                    )
+                    .await
+            };
             let _ = this.update(cx, |app, cx| {
                 app.branch_popover.worktree_creating = false;
                 match res {
@@ -267,6 +434,10 @@ impl AeraApp {
         let Some(root) = self.repo_root.clone() else {
             return;
         };
+        let Some(backend) = self.active_project_backend() else {
+            return;
+        };
+        let generation = self.repo_generation;
         let wt_canon = self
             .branch_popover
             .metadata
@@ -293,32 +464,50 @@ impl AeraApp {
         };
 
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { crate::git::remove_worktree(&cmd_root, &wt_path, false) })
-                .await;
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(()) => {
-                    if switching_away && let Some(main_path) = main_wt {
-                        app.switch_to_worktree(main_path, cx);
-                    } else if let Some(ref cur) = app.repo_root {
-                        let cur_clone = cur.clone();
-                        cx.spawn(async move |this, cx| {
-                            let meta = cx
-                                .background_executor()
-                                .spawn(async move { crate::git::load_branch_metadata(&cur_clone) })
-                                .await;
-                            let _ = this.update(cx, |app, cx| {
-                                app.apply_branch_metadata(meta, cx);
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    }
+            let res = if backend.is_remote() {
+                backend.remove_worktree(&cmd_root, &wt_path, false).await
+            } else {
+                cx.background_executor()
+                    .spawn(async move { crate::git::remove_worktree(&cmd_root, &wt_path, false) })
+                    .await
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.repo_generation != generation {
+                    return;
                 }
-                Err(err) => {
-                    app.branch_popover.worktree_error = Some(err);
-                    cx.notify();
+                match res {
+                    Ok(()) => {
+                        if switching_away && let Some(main_path) = main_wt {
+                            app.switch_to_worktree(main_path, cx);
+                        } else if let Some(ref cur) = app.repo_root
+                            && let Some(meta_backend) = app.active_project_backend()
+                        {
+                            let cur_clone = cur.clone();
+                            cx.spawn(async move |this, cx| {
+                                let meta = if meta_backend.is_remote() {
+                                    meta_backend.load_branch_metadata(&cur_clone).await
+                                } else {
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            crate::git::load_branch_metadata(&cur_clone)
+                                        })
+                                        .await
+                                };
+                                let _ = this.update(cx, |app, cx| {
+                                    if app.repo_generation != generation {
+                                        return;
+                                    }
+                                    app.apply_branch_metadata(meta, cx);
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                    Err(err) => {
+                        app.branch_popover.worktree_error = Some(err);
+                        cx.notify();
+                    }
                 }
             });
         })

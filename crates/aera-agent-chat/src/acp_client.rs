@@ -45,27 +45,81 @@ pub struct AgentSystemPromptConfig {
     pub mode: AgentSystemPromptMode,
 }
 
+/// Bridges an `AcpLaunchConfig` onto a remote host daemon via `aera-remote`.
+pub trait RemoteAcpConnector: Send + Sync {
+    fn spawn_remote_connection(
+        &self,
+        config: AcpLaunchConfig,
+        cmd_rx: async_channel::Receiver<AcpCommand>,
+        event_tx: async_channel::Sender<AcpEvent>,
+    ) -> futures::future::BoxFuture<'static, ()>;
+}
+
+#[derive(Clone, Default)]
+pub enum AcpTransport {
+    #[default]
+    Local,
+    Remote(Arc<dyn RemoteAcpConnector>),
+}
+
+impl std::fmt::Debug for AcpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local => f.write_str("AcpTransport::Local"),
+            Self::Remote(_) => f.write_str("AcpTransport::Remote(..)"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AcpLaunchConfig {
+    pub agent_id: Option<String>,
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
+    pub remote_cwd: Option<String>,
     pub resume_session_id: Option<String>,
+    pub attach_session_id: Option<(String, u64)>,
     pub system_prompt: Option<AgentSystemPromptConfig>,
+    pub transport: AcpTransport,
 }
 
 impl AcpLaunchConfig {
     pub fn from_installed(agent: &InstalledAgent, cwd: PathBuf) -> Self {
         Self {
+            agent_id: Some(agent.id.clone()),
             command: agent.command.clone(),
             args: agent.args.clone(),
             env: agent.resolved_env(),
             cwd,
+            remote_cwd: None,
             resume_session_id: None,
+            attach_session_id: None,
             system_prompt: None,
+            transport: AcpTransport::Local,
         }
     }
+}
+
+pub fn parse_session_notification_json(bytes: &[u8]) -> Result<SessionNotification, String> {
+    serde_json::from_slice(bytes).map_err(|e| e.to_string())
+}
+
+pub fn parse_config_options_value(value: &serde_json::Value) -> Vec<SessionConfigOption> {
+    let raw: Vec<AcpSchemaConfigOption> = serde_json::from_value(value.clone()).unwrap_or_default();
+    convert_acp_config_options(&raw)
+}
+
+pub fn serialize_prompt_blocks(blocks: &[ContentBlock]) -> Result<Vec<serde_json::Value>, String> {
+    blocks
+        .iter()
+        .map(|b| serde_json::to_value(b).map_err(|e| e.to_string()))
+        .collect()
+}
+
+pub fn acp_session_id(id: impl Into<String>) -> SessionId {
+    SessionId::new(id.into())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,6 +361,10 @@ pub enum AcpEvent {
     ConfigOptionsUpdated(Vec<SessionConfigOption>),
     TurnFinished {
         stop_reason: String,
+    },
+    SeqUpdated(u64),
+    Reconnecting {
+        attempt: u8,
     },
     Error(String),
     Disconnected,
@@ -670,6 +728,13 @@ pub async fn run_acp_connection(
     cmd_rx: async_channel::Receiver<AcpCommand>,
     event_tx: async_channel::Sender<AcpEvent>,
 ) {
+    if let AcpTransport::Remote(connector) = config.transport.clone() {
+        connector
+            .spawn_remote_connection(config, cmd_rx, event_tx)
+            .await;
+        return;
+    }
+
     let agent_cfg = AcpAgentConfig::new(config.command.clone())
         .args(config.args.clone())
         .envs(config.env.clone());
@@ -1255,12 +1320,16 @@ mod tests {
             let (event_tx, event_rx) = async_channel::unbounded();
             let auth_active = Arc::new(AtomicBool::new(false));
             let config = AcpLaunchConfig {
+                agent_id: None,
                 command: "test".to_string(),
                 args: Vec::new(),
                 env: BTreeMap::new(),
                 cwd: PathBuf::from("/tmp"),
+                remote_cwd: None,
                 resume_session_id: None,
+                attach_session_id: None,
                 system_prompt: None,
+                transport: AcpTransport::Local,
             };
 
             let conn_task = tokio::spawn(async move {
@@ -1424,12 +1493,16 @@ mod tests {
                 let (event_tx, event_rx) = async_channel::unbounded();
                 let auth_active = Arc::new(AtomicBool::new(false));
                 let config = AcpLaunchConfig {
+                    agent_id: None,
                     command: "test".to_string(),
                     args: Vec::new(),
                     env: BTreeMap::new(),
                     cwd: PathBuf::from("/tmp"),
+                    remote_cwd: None,
                     resume_session_id: Some("missing-sess".to_string()),
+                    attach_session_id: None,
                     system_prompt: None,
+                    transport: AcpTransport::Local,
                 };
 
                 let conn_task = tokio::spawn(async move {

@@ -19,8 +19,7 @@ impl AeraApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.project_popover.open = false;
-        self.project_popover.error = None;
+        self.project_popover.close();
         self.branch_popover.open = false;
         self.branch_popover.new_worktree_open = false;
         self.branch_popover.worktree_error = None;

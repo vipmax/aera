@@ -6,7 +6,7 @@ use gpui::{
 
 use super::{
     AgentPanel, ProfileMenuMode, ProfileMenuState, SEARCH_ICON_SVG, SessionContextMenu,
-    SessionListKind, WorkInTarget, WorktreeOption,
+    SessionContextTarget, SessionListKind, WorkInTarget, WorktreeOption,
 };
 
 impl AgentPanel {
@@ -17,9 +17,155 @@ impl AgentPanel {
     ) -> impl IntoElement {
         let theme = self.store.read(cx).theme();
         let hover_bg = theme.hover;
-        let session_id = menu.session_id;
-        let short_id = menu.short_id.clone();
         let position = menu.position;
+
+        let card = match &menu.target {
+            SessionContextTarget::Attached {
+                session_id,
+                short_id,
+                remote_kill,
+            } => {
+                let session_id = *session_id;
+                let short_id = short_id.clone();
+                let remote_kill = remote_kill.clone();
+                div()
+                    .id("agent-session-context-menu")
+                    .w(px(178.))
+                    .p(px(4.))
+                    .rounded(px(8.))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("ctx-copy-session-id")
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(5.))
+                            .text_size(px(12.))
+                            .text_color(theme.fg)
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor(CursorStyle::PointingHand)
+                            .child("Copy Session ID")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    short_id.to_string(),
+                                ));
+                                this.dismiss_context_menu(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-close-session")
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(5.))
+                            .text_size(px(12.))
+                            .text_color(theme.danger)
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor(CursorStyle::PointingHand)
+                            .child("Close Session")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_session(session_id, cx);
+                            })),
+                    )
+                    .when_some(remote_kill, |d, (host_id, remote_sid)| {
+                        d.child(
+                            div()
+                                .id("ctx-stop-remote-session")
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .text_size(px(12.))
+                                .text_color(theme.danger)
+                                .hover(move |s| s.bg(hover_bg))
+                                .cursor(CursorStyle::PointingHand)
+                                .child("Stop Remote Agent")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.kill_remote_session(&host_id, &remote_sid, cx);
+                                })),
+                        )
+                    })
+            }
+            SessionContextTarget::RemoteDetached(info) => {
+                let info_for_open = info.clone();
+                let full_id = info.session_id.clone();
+                let host_id = info.host_id.clone();
+                let remote_sid = info.session_id.clone();
+                div()
+                    .id("agent-session-context-menu")
+                    .w(px(178.))
+                    .p(px(4.))
+                    .rounded(px(8.))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("ctx-attach-remote-session")
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(5.))
+                            .text_size(px(12.))
+                            .text_color(theme.fg)
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor(CursorStyle::PointingHand)
+                            .child("Attach Session")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_remote_active_session(&info_for_open, window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-copy-session-id")
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(5.))
+                            .text_size(px(12.))
+                            .text_color(theme.fg)
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor(CursorStyle::PointingHand)
+                            .child("Copy Session ID")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(full_id.clone()));
+                                this.dismiss_context_menu(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-stop-remote-session")
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(5.))
+                            .text_size(px(12.))
+                            .text_color(theme.danger)
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor(CursorStyle::PointingHand)
+                            .child("Stop Remote Agent")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.kill_remote_session(&host_id, &remote_sid, cx);
+                            })),
+                    )
+            }
+        };
 
         div()
             .id("agent-session-context-backdrop")
@@ -34,59 +180,7 @@ impl AgentPanel {
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| this.dismiss_context_menu(cx)),
             )
-            .child(deferred(
-                anchored().position(position).child(
-                    div()
-                        .id("agent-session-context-menu")
-                        .w(px(168.))
-                        .p(px(4.))
-                        .rounded(px(8.))
-                        .bg(theme.surface)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow_md()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .id("ctx-copy-session-id")
-                                .w_full()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(px(5.))
-                                .text_size(px(12.))
-                                .text_color(theme.fg)
-                                .hover(move |s| s.bg(hover_bg))
-                                .cursor(CursorStyle::PointingHand)
-                                .child("Copy Session ID")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        short_id.to_string(),
-                                    ));
-                                    this.dismiss_context_menu(cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("ctx-close-session")
-                                .w_full()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(px(5.))
-                                .text_size(px(12.))
-                                .text_color(theme.danger)
-                                .hover(move |s| s.bg(hover_bg))
-                                .cursor(CursorStyle::PointingHand)
-                                .child("Close Session")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_session(session_id, cx);
-                                })),
-                        ),
-                ),
-            ))
+            .child(deferred(anchored().position(position).child(card)))
     }
 
     pub(super) fn render_sessions_popover(

@@ -1,5 +1,31 @@
 use super::*;
 
+fn merge_history_commits(
+    prev: &[GitCommit],
+    new_commits: Vec<GitCommit>,
+    query_empty: bool,
+) -> (Arc<[GitCommit]>, bool, Option<Arc<GraphLayout>>) {
+    let has_more = new_commits.len() >= HISTORY_BATCH_SIZE;
+    let keep: Vec<bool> = {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(prev.len() + new_commits.len());
+        seen.extend(prev.iter().map(|c| c.hash.as_str()));
+        new_commits
+            .iter()
+            .map(|c| seen.insert(c.hash.as_str()))
+            .collect()
+    };
+    let mut merged = Vec::with_capacity(prev.len() + new_commits.len());
+    merged.extend(prev.iter().cloned());
+    for (commit, should_keep) in new_commits.into_iter().zip(keep) {
+        if should_keep {
+            merged.push(commit);
+        }
+    }
+    let merged: Arc<[GitCommit]> = Arc::from(merged);
+    let layout = query_empty.then(|| Arc::new(build_graph_layout(Arc::clone(&merged), true)));
+    (merged, has_more, layout)
+}
+
 impl AeraApp {
     pub(super) fn load_history_commits(&mut self, clear_immediately: bool, cx: &mut Context<Self>) {
         self.history.load_generation = self.history.load_generation.wrapping_add(1);
@@ -11,7 +37,8 @@ impl AeraApp {
             self.history.has_more = true;
         }
 
-        let Some(root) = self.repo_root.clone() else {
+        let (Some(root), Some(backend)) = (self.repo_root.clone(), self.active_project_backend())
+        else {
             self.history.commits = Arc::from([]);
             self.history.graph_layout = Arc::new(GraphLayout::default());
             self.history.is_loading = false;
@@ -27,19 +54,29 @@ impl AeraApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let (commits, graph_layout) = cx
-                .background_executor()
-                .spawn(async move {
-                    let commits: Arc<[GitCommit]> =
-                        Arc::from(read_commits(&root, HISTORY_BATCH_SIZE, 0));
-                    let layout = Arc::new(calculate_graph_rows_with_search(
-                        Arc::clone(&commits),
-                        &query,
-                        Some(&root),
-                    ));
-                    (commits, layout)
-                })
-                .await;
+            let (commits, graph_layout) = if backend.is_remote() {
+                let commits: Arc<[GitCommit]> =
+                    Arc::from(backend.read_commits(&root, HISTORY_BATCH_SIZE, 0).await);
+                let layout = Arc::new(
+                    backend
+                        .search_graph_commits(&root, Arc::clone(&commits), &query)
+                        .await,
+                );
+                (commits, layout)
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        let commits: Arc<[GitCommit]> =
+                            Arc::from(read_commits(&root, HISTORY_BATCH_SIZE, 0));
+                        let layout = Arc::new(calculate_graph_rows_with_search(
+                            Arc::clone(&commits),
+                            &query,
+                            Some(&root),
+                        ));
+                        (commits, layout)
+                    })
+                    .await
+            };
 
             let _ = this.update(cx, |app, cx| {
                 if app.history.load_generation != load_gen {
@@ -62,6 +99,9 @@ impl AeraApp {
         let Some(root) = self.repo_root.clone() else {
             return;
         };
+        let Some(backend) = self.active_project_backend() else {
+            return;
+        };
 
         self.history.is_loading_more = true;
         let load_gen = self.history.load_generation;
@@ -70,34 +110,17 @@ impl AeraApp {
         let query_empty = self.history.search_input.read(cx).value().trim().is_empty();
 
         cx.spawn(async move |this, cx| {
-            let (merged, has_more, layout) = cx
-                .background_executor()
-                .spawn(async move {
-                    let new_commits = read_commits(&root, HISTORY_BATCH_SIZE, skip);
-                    let has_more = new_commits.len() >= HISTORY_BATCH_SIZE;
-
-                    let keep: Vec<bool> = {
-                        let mut seen: HashSet<&str> =
-                            HashSet::with_capacity(prev.len() + new_commits.len());
-                        seen.extend(prev.iter().map(|c| c.hash.as_str()));
-                        new_commits
-                            .iter()
-                            .map(|c| seen.insert(c.hash.as_str()))
-                            .collect()
-                    };
-                    let mut merged = Vec::with_capacity(prev.len() + new_commits.len());
-                    merged.extend(prev.iter().cloned());
-                    for (commit, should_keep) in new_commits.into_iter().zip(keep) {
-                        if should_keep {
-                            merged.push(commit);
-                        }
-                    }
-                    let merged: Arc<[GitCommit]> = Arc::from(merged);
-                    let layout = query_empty
-                        .then(|| Arc::new(build_graph_layout(Arc::clone(&merged), true)));
-                    (merged, has_more, layout)
-                })
-                .await;
+            let (merged, has_more, layout) = if backend.is_remote() {
+                let new_commits = backend.read_commits(&root, HISTORY_BATCH_SIZE, skip).await;
+                merge_history_commits(&prev, new_commits, query_empty)
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        let new_commits = read_commits(&root, HISTORY_BATCH_SIZE, skip);
+                        merge_history_commits(&prev, new_commits, query_empty)
+                    })
+                    .await
+            };
 
             let _ = this.update(cx, |app, cx| {
                 if app.history.load_generation != load_gen {
@@ -132,6 +155,7 @@ impl AeraApp {
 
         let commits = Arc::clone(&self.history.commits);
         let root = self.repo_root.clone();
+        let backend = self.active_project_backend();
         let query_owned = query.to_string();
         let load_gen = self.history.load_generation;
 
@@ -139,16 +163,21 @@ impl AeraApp {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(250))
                 .await;
-            let layout = cx
-                .background_executor()
-                .spawn(async move {
-                    Arc::new(calculate_graph_rows_with_search(
-                        commits,
-                        &query_owned,
-                        root.as_deref(),
-                    ))
-                })
-                .await;
+            let layout = if let (Some(r), Some(b)) = (&root, backend)
+                && b.is_remote()
+            {
+                Arc::new(b.search_graph_commits(r, commits, &query_owned).await)
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        Arc::new(calculate_graph_rows_with_search(
+                            commits,
+                            &query_owned,
+                            root.as_deref(),
+                        ))
+                    })
+                    .await
+            };
             let _ = this.update(cx, |app, cx| {
                 if app.history.load_generation != load_gen {
                     return;
@@ -219,6 +248,9 @@ impl AeraApp {
         let Some(root) = self.repo_root.clone() else {
             return;
         };
+        let Some(backend) = self.active_project_backend() else {
+            return;
+        };
 
         self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
         let diff_gen = self.commit_diff_generation;
@@ -227,10 +259,13 @@ impl AeraApp {
         let target_file_owned = target_file.map(ToOwned::to_owned);
 
         cx.spawn(async move |this, cx| {
-            let snapshot = cx
-                .background_executor()
-                .spawn(async move { crate::git::load_commit_diff_snapshot(&root, &hash) })
-                .await;
+            let snapshot = if backend.is_remote() {
+                backend.load_commit_diff_snapshot(&root, &hash).await
+            } else {
+                cx.background_executor()
+                    .spawn(async move { crate::git::load_commit_diff_snapshot(&root, &hash) })
+                    .await
+            };
 
             let _ = this.update(cx, |app, cx| {
                 if app.commit_diff_generation != diff_gen {
@@ -304,28 +339,32 @@ impl AeraApp {
         let commit_owned = commit.clone();
         let hash = commit.hash.clone();
         let root = self.repo_root.clone();
+        let backend = self.active_project_backend();
 
         self.history.popover = Some(CommitDetailPopoverState {
             commit: commit_owned,
             anchor,
             files: Vec::new(),
-            is_loading_files: root.is_some(),
+            is_loading_files: root.is_some() && backend.is_some(),
             copied_hash: false,
             copied_message: false,
             scroll_handle: gpui::ScrollHandle::new(),
         });
         cx.notify();
 
-        let Some(root) = root else {
+        let (Some(root), Some(backend)) = (root, backend) else {
             return;
         };
 
         cx.spawn(async move |this, cx| {
             let hash_for_bg = hash.clone();
-            let files = cx
-                .background_executor()
-                .spawn(async move { read_commit_files(&root, &hash_for_bg) })
-                .await;
+            let files = if backend.is_remote() {
+                backend.read_commit_files(&root, &hash_for_bg).await
+            } else {
+                cx.background_executor()
+                    .spawn(async move { read_commit_files(&root, &hash_for_bg) })
+                    .await
+            };
 
             let _ = this.update(cx, |app, cx| {
                 if let Some(ref mut popover) = app.history.popover

@@ -452,6 +452,16 @@ impl<'a> IntoIterator for &'a ExcerptList {
     }
 }
 
+/// Snapshot of a dirty full-file buffer prepared for asynchronous external saving (e.g. remote host).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedDirtySave {
+    pub buffer_id: BufferId,
+    pub file_path: Arc<str>,
+    pub full_disk_path: Option<PathBuf>,
+    pub version: u64,
+    pub content: String,
+}
+
 /// Continuous virtual document composing multiple file diff excerpts into a single canvas.
 #[derive(Debug, Clone, Default)]
 pub struct MultiBuffer {
@@ -768,6 +778,52 @@ impl MultiBuffer {
             self.version = self.version.wrapping_add(1);
         }
         (saved_paths, errors)
+    }
+
+    /// Collects dirty full-file buffers with their current `version` and serialized text
+    /// for asynchronous saving outside the local filesystem.
+    pub fn prepare_external_saves(&self) -> Vec<PreparedDirtySave> {
+        let mut out = Vec::with_capacity(self.dirty_buffers.len());
+        for &id in &self.dirty_buffers {
+            let Some(buf) = self.buffer(id) else {
+                continue;
+            };
+            if !buf.is_dirty || !buf.is_full_file {
+                continue;
+            }
+            out.push(PreparedDirtySave {
+                buffer_id: id,
+                file_path: Arc::clone(&buf.file_path),
+                full_disk_path: buf.full_disk_path.clone(),
+                version: buf.version,
+                content: buf.full_text_for_save(),
+            });
+        }
+        out
+    }
+
+    /// Marks `id` as saved if it is still dirty and at `expected_version`.
+    /// Returns the buffer file path when cleared; returns `None` if further edits occurred in flight.
+    pub fn mark_buffer_saved_by_id(
+        &mut self,
+        id: BufferId,
+        expected_version: u64,
+    ) -> Option<Arc<str>> {
+        let should_mark = self
+            .buffers
+            .get(&id)
+            .is_some_and(|b| b.is_dirty && b.version == expected_version);
+        if !should_mark {
+            return None;
+        }
+        let buf_arc = self.buffers.get_mut(&id)?;
+        let buf = Arc::make_mut(buf_arc);
+        let file_path = Arc::clone(&buf.file_path);
+        buf.mark_saved(None);
+        self.dirty_buffers.remove(&id);
+        self.record_self_save_arc(&file_path, None);
+        self.version = self.version.wrapping_add(1);
+        Some(file_path)
     }
 
     /// Returns whether all excerpts for `file_path` are currently collapsed.
@@ -2740,5 +2796,59 @@ mod tests {
                 chunk.capacity()
             );
         }
+    }
+
+    #[test]
+    fn external_save_respects_version_guard_across_inflight_edits() {
+        let mut mb = MultiBuffer::new();
+        let buf = Buffer::from_disk_text(
+            "src/lib.rs",
+            "fn one() {}\n".to_string(),
+            Some(PathBuf::from("/srv/app/src/lib.rs")),
+            None,
+        );
+        let buf_id = mb.add_buffer(buf);
+        mb.add_excerpt(Excerpt::new(
+            buf_id,
+            "src/lib.rs",
+            FileDiffStatus::Unmodified,
+            0..1,
+            None,
+            true,
+        ));
+
+        mb.replace_buffer_range(
+            buf_id,
+            BufferPoint::new(0, 0),
+            BufferPoint::new(0, 0),
+            "// hi\n",
+        );
+        let prepared = mb.prepare_external_saves();
+        assert_eq!(prepared.len(), 1);
+        let snap = &prepared[0];
+        assert_eq!(snap.content, "// hi\nfn one() {}\n");
+
+        // User edits again while async upload is in flight -> stale version must NOT clear dirty flag.
+        mb.replace_buffer_range(
+            buf_id,
+            BufferPoint::new(0, 0),
+            BufferPoint::new(0, 0),
+            "// v2\n",
+        );
+        assert!(
+            mb.mark_buffer_saved_by_id(snap.buffer_id, snap.version)
+                .is_none()
+        );
+        assert!(mb.has_dirty_buffers());
+
+        // Next save at current version clears dirty flag cleanly.
+        let prepared2 = mb.prepare_external_saves();
+        assert_eq!(prepared2.len(), 1);
+        assert_eq!(
+            mb.mark_buffer_saved_by_id(prepared2[0].buffer_id, prepared2[0].version)
+                .as_deref(),
+            Some("src/lib.rs")
+        );
+        assert!(!mb.has_dirty_buffers());
     }
 }

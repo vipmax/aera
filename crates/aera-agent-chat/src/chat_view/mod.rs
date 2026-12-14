@@ -672,6 +672,8 @@ pub(crate) struct AcpRuntimeState {
     pub(crate) is_acp: bool,
     pub(crate) is_connecting: bool,
     pub(crate) connecting_tick: u8,
+    pub(crate) last_seq: u64,
+    pub(crate) reconnecting_attempt: Option<u8>,
     pub(crate) pending_replay_clear: bool,
     pub(crate) replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
     pub(crate) active_prompt_task: Option<gpui::Task<()>>,
@@ -1146,6 +1148,18 @@ impl ChatView {
         if removed_zoom || removed_timer {
             cx.notify();
         }
+    }
+
+    pub fn acp_last_seq(&self) -> u64 {
+        self.acp.last_seq
+    }
+
+    pub fn acp_reconnecting_attempt(&self) -> Option<u8> {
+        self.acp.reconnecting_attempt
+    }
+
+    pub fn has_pending_permission(&self) -> bool {
+        self.queue.pending_permission.is_some()
     }
 
     pub fn with_theme(mut self, theme: ChatTheme) -> Self {

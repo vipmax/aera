@@ -400,10 +400,14 @@ impl ChatView {
                     )),
                 })
                 .collect();
-            if let (Some(backend), Some(dir)) = (
-                self.turn_diff.backend.clone(),
-                self.turn_diff.working_dir.clone().filter(|d| d.exists()),
-            ) {
+            let backend_opt = self.turn_diff.backend.clone();
+            let dir_opt = backend_opt.as_ref().and_then(|b| {
+                self.turn_diff
+                    .working_dir
+                    .clone()
+                    .filter(|d| !b.requires_local_working_dir() || d.exists())
+            });
+            if let (Some(backend), Some(dir)) = (backend_opt, dir_opt) {
                 self.turn_diff.generation = self.turn_diff.generation.wrapping_add(1);
                 let diff_gen = self.turn_diff.generation;
                 self.turn_diff.live_in_flight = false;
@@ -463,10 +467,14 @@ impl ChatView {
                 .collect::<Vec<_>>()
                 .join("\n");
             self.model.bump_mock_context_usage();
-            if let (Some(backend), Some(dir)) = (
-                self.turn_diff.backend.clone(),
-                self.turn_diff.working_dir.clone().filter(|d| d.exists()),
-            ) {
+            let backend_opt = self.turn_diff.backend.clone();
+            let dir_opt = backend_opt.as_ref().and_then(|b| {
+                self.turn_diff
+                    .working_dir
+                    .clone()
+                    .filter(|d| !b.requires_local_working_dir() || d.exists())
+            });
+            if let (Some(backend), Some(dir)) = (backend_opt, dir_opt) {
                 self.turn_diff.generation = self.turn_diff.generation.wrapping_add(1);
                 let diff_gen = self.turn_diff.generation;
                 self.turn_diff.live_in_flight = false;

@@ -17,8 +17,9 @@ use aera_multibuffer::{
     DisplayMap, FileDiffStatus, MultiBuffer, MultiBufferEvent, MultiBufferTheme, MultiBufferView,
 };
 use aera_terminal::{
-    LINE_HEIGHT as TERMINAL_LINE_HEIGHT, TerminalInlineQuoteBlock, TerminalInlineQuoteSlot,
-    TerminalOptions, TerminalPanel, TerminalPanelEvent, TerminalQuoteHighlightRange, TerminalTheme,
+    LINE_HEIGHT as TERMINAL_LINE_HEIGHT, TerminalCommandSpec, TerminalInlineQuoteBlock,
+    TerminalInlineQuoteSlot, TerminalOptions, TerminalPanel, TerminalPanelEvent,
+    TerminalQuoteHighlightRange, TerminalTheme,
 };
 use aera_ui::{SubmitPrompt, TextInput};
 use gpui::{
@@ -54,6 +55,10 @@ use crate::markdown_preview::{
     render_markdown_preview_header_extra, resolve_project_file_path,
 };
 use crate::panel::{EventHandler, PanelEvent, PanelView};
+use crate::project_backend::{
+    LocalProjectBackend, ProjectBackend, ProjectTarget, ProjectWatcherHandle, RemoteProjectBackend,
+    RemoteTurnDiffBackend, WriteFileError, expand_remote_tilde, normalize_lexical_path,
+};
 use crate::settings::{
     AppSettings, DockBounceMode, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT,
     TerminalModeSetting, YamlSettingsBundle, chat_theme_from, markdown_preview_theme_from,
@@ -189,6 +194,12 @@ struct ReviewState {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct RemoteSaveConflict {
+    pub(crate) rel_path: String,
+    pub(crate) full_path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct SettingsStatusMessage {
     pub(crate) text: String,
     pub(crate) is_error: bool,
@@ -284,10 +295,35 @@ pub(crate) struct SettingsUiState {
 
 pub(crate) struct ProjectPopoverState {
     pub(crate) recent_projects: Vec<String>,
+    pub(crate) recent_project_mru: Vec<String>,
     pub(crate) open: bool,
+    pub(crate) tab: ProjectPopoverTab,
+    pub(crate) recent_filter_input: Entity<TextInput>,
     pub(crate) path_input: Entity<TextInput>,
+    pub(crate) remote_path_input: Entity<TextInput>,
+    pub(crate) selected_host_id: Option<String>,
+    pub(crate) agents_drawer_host_id: Option<String>,
+    pub(crate) ssh_config_candidates: Vec<aera_remote::client::SshConfigHostEntry>,
+    pub(crate) add_host_open: bool,
+    pub(crate) editing_host_id: Option<String>,
+    pub(crate) host_name_input: Entity<TextInput>,
+    pub(crate) host_target_input: Entity<TextInput>,
+    pub(crate) host_port_input: Entity<TextInput>,
+    pub(crate) host_identity_input: Entity<TextInput>,
+    pub(crate) host_cwd_input: Entity<TextInput>,
+    pub(crate) host_auto_sync_profiles: bool,
+    pub(crate) host_upload_over_ssh: bool,
     pub(crate) error: Option<String>,
     pub(crate) scroll_handle: gpui::ScrollHandle,
+    pub(crate) remote_browser: RemoteFolderBrowserState,
+}
+
+impl ProjectPopoverState {
+    pub(crate) fn close(&mut self) {
+        self.open = false;
+        self.error = None;
+        self.remote_browser.close();
+    }
 }
 
 pub(crate) struct BranchPopoverState {
@@ -327,6 +363,15 @@ pub struct AeraApp {
     pub(crate) agent_store: Entity<AgentSessionStore>,
     pub(crate) slots: PanelSlots,
     pub(crate) project_path: Option<PathBuf>,
+    pub(crate) active_remote_project: Option<crate::remote_acp::RemoteProjectTarget>,
+    pub(crate) remote_registry: Arc<crate::remote_acp::SharedRemoteHosts>,
+    pub(crate) remote_hosts: Vec<crate::storage::RemoteHostRecord>,
+    pub(crate) remote_projects: Vec<crate::storage::RemoteProjectRecord>,
+    pub(crate) remote_host_meta: HashMap<String, crate::remote_acp::HostUiMeta>,
+    pub(crate) remote_host_watcher_tasks: HashMap<String, gpui::Task<()>>,
+    pub(crate) remote_file_hashes: HashMap<String, [u8; 32]>,
+    pub(crate) remote_save_conflicts: HashMap<String, RemoteSaveConflict>,
+    pub(crate) remote_save_in_flight: HashMap<aera_multibuffer::BufferId, u64>,
     pub(crate) project_popover: ProjectPopoverState,
     pub(crate) branch_popover: BranchPopoverState,
     pub(crate) repo_root: Option<PathBuf>,
@@ -349,7 +394,7 @@ pub struct AeraApp {
     history: HistoryState,
     pub(crate) changes: ChangesPanelState,
     pub(crate) files: FilesPanelState,
-    repo_watcher: Option<RepoWatcher>,
+    repo_watcher: Option<ProjectWatcherHandle>,
     watcher_task: Option<gpui::Task<()>>,
     #[cfg(test)]
     disable_live_file_watcher: bool,
@@ -372,12 +417,30 @@ mod files_panel;
 mod history_panel;
 mod markdown;
 mod project_popover;
+mod remote;
+mod remote_browser;
 mod review;
+
+use remote::ProjectPopoverTab;
+use remote_browser::RemoteFolderBrowserState;
 mod settings_panel;
 #[cfg(test)]
 mod tests;
 mod toolbar;
 mod updates;
+
+fn local_worktree_creator(base_root: &Path) -> Result<WorktreeOption, String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_secs() % 100_000);
+    let branch = format!("agent-{ts}");
+    let path = crate::git::create_worktree(base_root, &branch, None)?;
+    Ok(WorktreeOption {
+        path,
+        branch,
+        is_main: false,
+    })
+}
 
 impl AeraApp {
     pub fn new(
@@ -388,8 +451,24 @@ impl AeraApp {
     ) -> Self {
         let initial_settings = startup.agent_settings;
         let mut recent_projects = startup.recent_projects;
+        let remote_hosts = startup.remote_hosts;
+        let remote_projects = startup.remote_projects;
+        let remote_registry = Arc::new(crate::remote_acp::SharedRemoteHosts::default());
+        remote_registry.set_saved_hosts(&remote_hosts);
         let settings = AppSettings::from_json_str(startup.app_settings_json.as_deref());
-        let saved_current = if settings.restore_last_project {
+        let startup_remote_key = if settings.restore_last_project {
+            startup
+                .current_project
+                .as_deref()
+                .filter(|raw| {
+                    crate::remote_acp::parse_remote_storage_key(raw)
+                        .is_some_and(|(hid, _)| remote_hosts.iter().any(|h| h.id == hid))
+                })
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let saved_current = if settings.restore_last_project && startup_remote_key.is_none() {
             startup
                 .current_project
                 .map(PathBuf::from)
@@ -397,13 +476,51 @@ impl AeraApp {
         } else {
             None
         };
-        let project_path = saved_current.or_else(|| std::env::current_dir().ok());
+        let project_path = if startup_remote_key.is_some() {
+            None
+        } else {
+            saved_current.or_else(|| std::env::current_dir().ok())
+        };
         if let Some(ref p) = project_path {
             let s = p.to_string_lossy().to_string();
             recent_projects.retain(|item| item != &s);
             recent_projects.insert(0, s);
             recent_projects.truncate(20);
         }
+        let mut recent_project_mru: Vec<String> = Vec::new();
+        for key in startup.recent_project_mru {
+            let valid = if crate::remote_acp::parse_remote_storage_key(&key).is_some() {
+                remote_projects.iter().any(|rp| {
+                    crate::remote_acp::encode_remote_storage_key(&rp.host_id, &rp.remote_path)
+                        == key
+                })
+            } else {
+                recent_projects.iter().any(|lp| lp == &key)
+            };
+            if valid && !recent_project_mru.iter().any(|existing| existing == &key) {
+                recent_project_mru.push(key);
+            }
+        }
+        for lp in &recent_projects {
+            if !recent_project_mru.iter().any(|existing| existing == lp) {
+                recent_project_mru.push(lp.clone());
+            }
+        }
+        for rp in &remote_projects {
+            let key = crate::remote_acp::encode_remote_storage_key(&rp.host_id, &rp.remote_path);
+            if !recent_project_mru.iter().any(|existing| existing == &key) {
+                recent_project_mru.push(key);
+            }
+        }
+        if let Some(ref remote_key) = startup_remote_key {
+            recent_project_mru.retain(|k| k != remote_key);
+            recent_project_mru.insert(0, remote_key.clone());
+        } else if let Some(ref p) = project_path {
+            let key = p.to_string_lossy().to_string();
+            recent_project_mru.retain(|k| k != &key);
+            recent_project_mru.insert(0, key);
+        }
+        recent_project_mru.truncate(60);
 
         let db_for_agent_setting = db.clone();
         let session_db_for_store = db.clone();
@@ -421,28 +538,31 @@ impl AeraApp {
                 Some(std::sync::Arc::new(crate::git::GitTurnDiffBackend)),
                 cx,
             );
+            store.set_remote_connector(Some(Arc::new(
+                crate::remote_acp::AeraRemoteConnector::new(Arc::clone(&remote_registry)),
+            )));
+            let labels: std::collections::BTreeMap<String, String> = remote_hosts
+                .iter()
+                .map(|h| (h.id.clone(), h.name.clone()))
+                .collect();
+            store.set_remote_host_labels(labels, cx);
             store.set_file_icon_providers(
                 Some(Arc::new(aera_file_icons::render_file_icon)),
                 Some(Arc::new(aera_file_icons::paint_file_icon)),
                 cx,
             );
-            store.set_worktree_creator(|base_root| {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(1, |d| d.as_secs() % 100_000);
-                let branch = format!("agent-{ts}");
-                let path = crate::git::create_worktree(base_root, &branch, None)?;
-                Ok(WorktreeOption {
-                    path,
-                    branch,
-                    is_main: false,
-                })
-            });
+            store.set_worktree_creator(local_worktree_creator);
             let db_for_load = session_db_for_store.clone();
+            let db_for_by_id = session_db_for_store.clone();
             let db_for_items = session_db_for_store.clone();
             let db_for_search = session_db_for_store.clone();
             let db_for_save = session_db_for_store.clone();
             let db_for_delete = session_db_for_store;
+            store.set_saved_session_by_id_loader(move |id| {
+                db_for_by_id
+                    .as_ref()
+                    .and_then(|db| db.load_agent_session_by_id(id))
+            });
             store.set_session_persistence(
                 SessionPersistenceCallbacks {
                     load: Arc::new(move |cwds| {
@@ -517,6 +637,20 @@ impl AeraApp {
             },
         )
         .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, _: &aera_agent_chat::RemoteSessionsRefreshRequested, cx| {
+                this.refresh_all_connected_remote_sessions(cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::RemoteSessionKillRequested, cx| {
+                this.kill_remote_host_session(ev.host_id.clone(), ev.session_id.clone(), cx);
+            },
+        )
+        .detach();
 
         let repo_root = project_path.as_deref().and_then(crate::git::find_repo_root);
         let canonical_repo_root = repo_root
@@ -579,7 +713,7 @@ impl AeraApp {
             agent_store.update(cx, |store, cx| {
                 store.set_watched_root(Some(watch_root), cx);
             });
-            repo_watcher = Some(watcher);
+            repo_watcher = Some(ProjectWatcherHandle::Local(watcher));
             watcher_task = Some(cx.spawn(async move |this, cx| {
                 while let Ok(event) = rx.recv().await {
                     let _ = this.update(cx, |app, cx| {
@@ -651,12 +785,79 @@ impl AeraApp {
             .detach();
         }
 
+        let recent_filter_input =
+            cx.new(|cx| TextInput::new("Filter projects...", cx).with_compact(true));
+        observe_text_notify(&recent_filter_input, cx);
+        cx.subscribe(&recent_filter_input, |this, _, _: &SubmitPrompt, cx| {
+            this.submit_first_filtered_recent_project(cx);
+        })
+        .detach();
+
         let project_path_input = cx.new(|cx| TextInput::new("~/path/to/project or /Users/...", cx));
         observe_text_notify(&project_path_input, cx);
         cx.subscribe(&project_path_input, |this, _, _: &SubmitPrompt, cx| {
             this.submit_project_path(cx);
         })
         .detach();
+
+        let remote_path_input = cx.new(|cx| TextInput::new("/path/on/server or ~/project", cx));
+        observe_text_notify(&remote_path_input, cx);
+        cx.subscribe(&remote_path_input, |this, _, _: &SubmitPrompt, cx| {
+            this.submit_remote_folder(cx);
+        })
+        .detach();
+
+        let host_name_input =
+            cx.new(|cx| TextInput::new("Display name (e.g. gpu-box)", cx).with_compact(true));
+        observe_text_notify(&host_name_input, cx);
+        cx.subscribe(&host_name_input, |this, _, _: &SubmitPrompt, cx| {
+            this.submit_add_host_form(cx);
+        })
+        .detach();
+        let host_target_input =
+            cx.new(|cx| TextInput::new("SSH target (user@host or alias)", cx).with_compact(true));
+        observe_text_notify(&host_target_input, cx);
+        cx.subscribe(&host_target_input, |this, _, _: &SubmitPrompt, cx| {
+            this.submit_add_host_form(cx);
+        })
+        .detach();
+        let host_port_input =
+            cx.new(|cx| TextInput::new("Port (default 22)", cx).with_compact(true));
+        observe_text_notify(&host_port_input, cx);
+        cx.subscribe(&host_port_input, |this, _, _: &SubmitPrompt, cx| {
+            this.submit_add_host_form(cx);
+        })
+        .detach();
+        let host_identity_input =
+            cx.new(|cx| TextInput::new("Identity file (optional)", cx).with_compact(true));
+        observe_text_notify(&host_identity_input, cx);
+        cx.subscribe(&host_identity_input, |this, _, _: &SubmitPrompt, cx| {
+            this.submit_add_host_form(cx);
+        })
+        .detach();
+        let host_cwd_input =
+            cx.new(|cx| TextInput::new("Default remote path (optional)", cx).with_compact(true));
+        observe_text_notify(&host_cwd_input, cx);
+        cx.subscribe(&host_cwd_input, |this, _, _: &SubmitPrompt, cx| {
+            this.submit_add_host_form(cx);
+        })
+        .detach();
+
+        let mut remote_host_meta = HashMap::new();
+        for rec in &remote_hosts {
+            remote_host_meta.insert(
+                rec.id.clone(),
+                crate::remote_acp::HostUiMeta {
+                    sync_mode: if rec.auto_sync_profiles {
+                        aera_remote::protocol::profile::ProfileSyncMode::BidirectionalSync
+                    } else {
+                        aera_remote::protocol::profile::ProfileSyncMode::RemoteOnly
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        let default_selected_host_id = remote_hosts.first().map(|h| h.id.clone());
 
         let branch_filter_input = cx.new(|cx| TextInput::new("Filter branches...", cx));
         observe_text_notify(&branch_filter_input, cx);
@@ -763,12 +964,42 @@ impl AeraApp {
             agent_store,
             slots: PanelSlots::default(),
             project_path,
+            active_remote_project: None,
+            remote_registry,
+            remote_hosts,
+            remote_projects,
+            remote_host_meta,
+            remote_host_watcher_tasks: HashMap::new(),
+            remote_file_hashes: HashMap::new(),
+            remote_save_conflicts: HashMap::new(),
+            remote_save_in_flight: HashMap::new(),
             project_popover: ProjectPopoverState {
                 recent_projects,
                 open: false,
+                tab: if recent_project_mru.is_empty() {
+                    ProjectPopoverTab::Local
+                } else {
+                    ProjectPopoverTab::Recent
+                },
+                recent_project_mru,
+                recent_filter_input,
                 path_input: project_path_input,
+                remote_path_input,
+                selected_host_id: default_selected_host_id,
+                agents_drawer_host_id: None,
+                ssh_config_candidates: Vec::new(),
+                add_host_open: false,
+                editing_host_id: None,
+                host_name_input,
+                host_target_input,
+                host_port_input,
+                host_identity_input,
+                host_cwd_input,
+                host_auto_sync_profiles: true,
+                host_upload_over_ssh: false,
                 error: None,
                 scroll_handle: gpui::ScrollHandle::new(),
+                remote_browser: RemoteFolderBrowserState::default(),
             },
             branch_popover: BranchPopoverState {
                 metadata: GitBranchMetadata::default(),
@@ -821,14 +1052,51 @@ impl AeraApp {
             window_bounds_sub,
             window_bounds_task: None,
             quit_sub: cx.on_app_quit(move |this, cx| {
-                if this.multi_buffer.has_dirty_buffers() {
-                    let _ = Arc::make_mut(&mut this.multi_buffer).save_all_dirty_buffers();
+                let mut pending_remote_saves = Vec::new();
+                if this.active_remote_project.is_none() {
+                    if this.multi_buffer.has_dirty_buffers() {
+                        let _ = Arc::make_mut(&mut this.multi_buffer).save_all_dirty_buffers();
+                    }
+                } else if this.multi_buffer.has_dirty_buffers()
+                    && let Some(ProjectBackend::Remote(remote_backend)) =
+                        this.active_project_backend()
+                {
+                    let remote_root = PathBuf::from(&remote_backend.remote_root);
+                    for snap in this.multi_buffer.prepare_external_saves() {
+                        let rel_path = snap.file_path.as_ref();
+                        if this.remote_save_conflicts.contains_key(rel_path) {
+                            continue;
+                        }
+                        let full_path = snap
+                            .full_disk_path
+                            .unwrap_or_else(|| normalize_lexical_path(&remote_root.join(rel_path)));
+                        let expected_sha256 = this.remote_file_hashes.get(rel_path).copied();
+                        pending_remote_saves.push(crate::remote_acp::PendingRemoteSave {
+                            client: Arc::clone(&remote_backend.client),
+                            remote_path: crate::project_backend::path_to_remote_string(&full_path),
+                            content: snap.content,
+                            expected_sha256,
+                        });
+                    }
                 }
                 this.agent_store.update(cx, |store, cx| {
                     store.persist_pending_sessions(cx);
                 });
+                let entries = this.remote_registry.take_all_entries();
                 let db = db_for_quit.clone();
                 cx.background_executor().spawn(async move {
+                    if !pending_remote_saves.is_empty() || !entries.is_empty() {
+                        let _ = crate::remote_acp::spawn_on_tokio(async move {
+                            crate::remote_acp::flush_remote_saves_and_shutdown(
+                                pending_remote_saves,
+                                entries,
+                                std::time::Duration::from_millis(1500),
+                                std::time::Duration::from_millis(1000),
+                            )
+                            .await;
+                        })
+                        .await;
+                    }
                     if let Some(db) = db {
                         db.flush();
                     }
@@ -838,7 +1106,9 @@ impl AeraApp {
             update_badge_dismissed: false,
             update_generation: 0,
         };
-        if app.repo_root.is_some() {
+        if let Some(remote_key) = startup_remote_key {
+            app.restore_startup_remote_project_if_any(Some(&remote_key), cx);
+        } else if app.repo_root.is_some() {
             app.load_history_commits(true, cx);
         }
         app.sync_panel_entities(cx);
@@ -939,12 +1209,39 @@ impl AeraApp {
             agent_store,
             slots: PanelSlots::default(),
             project_path: Some(project_dir.clone()),
+            active_remote_project: None,
+            remote_registry: Arc::default(),
+            remote_hosts: Vec::new(),
+            remote_projects: Vec::new(),
+            remote_host_meta: HashMap::new(),
+            remote_host_watcher_tasks: HashMap::new(),
+            remote_file_hashes: HashMap::new(),
+            remote_save_conflicts: HashMap::new(),
+            remote_save_in_flight: HashMap::new(),
             project_popover: ProjectPopoverState {
                 recent_projects: Vec::new(),
+                recent_project_mru: Vec::new(),
                 open: false,
+                tab: ProjectPopoverTab::Local,
+                recent_filter_input: cx
+                    .new(|cx| TextInput::new("Filter...", cx).with_compact(true)),
                 path_input: cx.new(|cx| TextInput::new("Path...", cx)),
+                remote_path_input: cx.new(|cx| TextInput::new("Remote path...", cx)),
+                selected_host_id: None,
+                agents_drawer_host_id: None,
+                ssh_config_candidates: Vec::new(),
+                add_host_open: false,
+                editing_host_id: None,
+                host_name_input: cx.new(|cx| TextInput::new("Name...", cx)),
+                host_target_input: cx.new(|cx| TextInput::new("Target...", cx)),
+                host_port_input: cx.new(|cx| TextInput::new("Port...", cx)),
+                host_identity_input: cx.new(|cx| TextInput::new("Key...", cx)),
+                host_cwd_input: cx.new(|cx| TextInput::new("Cwd...", cx)),
+                host_auto_sync_profiles: true,
+                host_upload_over_ssh: false,
                 error: None,
                 scroll_handle: gpui::ScrollHandle::new(),
+                remote_browser: RemoteFolderBrowserState::default(),
             },
             branch_popover: BranchPopoverState {
                 metadata: GitBranchMetadata::default(),
@@ -1004,9 +1301,118 @@ impl AeraApp {
         app
     }
 
+    pub(crate) fn active_project_target(&self) -> Option<ProjectTarget> {
+        if let Some(ref remote) = self.active_remote_project {
+            return Some(ProjectTarget::Remote {
+                host_id: aera_remote::protocol::rpc::RemoteHostId(remote.host_id.clone()),
+                remote_path: remote.remote_path.clone(),
+            });
+        }
+        self.project_path
+            .clone()
+            .or_else(|| self.repo_root.clone())
+            .map(ProjectTarget::Local)
+    }
+
+    pub(crate) fn resolved_remote_project_root(&self) -> Option<String> {
+        let remote = self.active_remote_project.as_ref()?;
+        let home = self
+            .remote_host_meta
+            .get(&remote.host_id)
+            .and_then(|m| m.remote_home.as_deref());
+        Some(expand_remote_tilde(&remote.remote_path, home))
+    }
+
+    pub(crate) fn active_project_backend(&self) -> Option<ProjectBackend> {
+        if let Some(ref remote) = self.active_remote_project {
+            let client = self.remote_registry.get_client(&remote.host_id)?;
+            let remote_root = self
+                .resolved_remote_project_root()
+                .unwrap_or_else(|| remote.remote_path.clone());
+            return Some(ProjectBackend::Remote(Arc::new(RemoteProjectBackend {
+                host_id: aera_remote::protocol::rpc::RemoteHostId(remote.host_id.clone()),
+                remote_root,
+                client,
+            })));
+        }
+        let root = self
+            .repo_root
+            .clone()
+            .or_else(|| self.project_path.clone())?;
+        Some(ProjectBackend::Local(LocalProjectBackend { root }))
+    }
+
     pub(crate) fn set_repo_root(&mut self, root: Option<PathBuf>) {
-        self.canonical_repo_root = root.as_deref().and_then(|p| std::fs::canonicalize(p).ok());
+        self.canonical_repo_root = if self.active_remote_project.is_some() {
+            root.clone()
+        } else {
+            root.as_deref().and_then(|p| std::fs::canonicalize(p).ok())
+        };
         self.repo_root = root;
+    }
+
+    pub(crate) fn sync_agent_store_project_backends(&self, cx: &mut Context<Self>) {
+        if let Some(ref remote) = self.active_remote_project {
+            let client_opt = self.remote_registry.get_client(&remote.host_id);
+            let default_repo_root = self
+                .repo_root
+                .as_deref()
+                .map(crate::project_backend::path_to_remote_string)
+                .or_else(|| self.resolved_remote_project_root())
+                .unwrap_or_else(|| remote.remote_path.clone());
+            let host_id = remote.host_id.clone();
+            self.agent_store.update(cx, |store, cx| {
+                if let Some(client) = client_opt {
+                    store.set_turn_diff_backend(
+                        Some(Arc::new(RemoteTurnDiffBackend {
+                            default_repo_root,
+                            client: Arc::clone(&client),
+                        })),
+                        cx,
+                    );
+                    let prefix = format!("remote://{host_id}");
+                    store.set_worktree_creator(move |base_root| {
+                        let raw_base = crate::project_backend::path_to_remote_string(base_root);
+                        let base_str = raw_base
+                            .strip_prefix(&prefix)
+                            .unwrap_or(&raw_base)
+                            .to_string();
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(1, |d| d.as_secs() % 100_000);
+                        let branch = format!("agent-{ts}");
+                        let client_clone = Arc::clone(&client);
+                        let branch_clone = branch.clone();
+                        let created_path = futures::executor::block_on(
+                            crate::remote_acp::spawn_on_tokio(async move {
+                                client_clone
+                                    .git_create_worktree(base_str, branch_clone, None)
+                                    .await
+                            }),
+                        )
+                        .map_err(|err| err.to_string())?
+                        .map_err(|err| err.message)?;
+                        let storage_key =
+                            crate::remote_acp::encode_remote_storage_key(&host_id, &created_path);
+                        Ok(WorktreeOption {
+                            path: PathBuf::from(storage_key),
+                            branch,
+                            is_main: false,
+                        })
+                    });
+                } else {
+                    store.set_turn_diff_backend(None, cx);
+                    store.set_worktree_creator(|_| {
+                        Err("Connect to the remote host before creating a worktree.".to_string())
+                    });
+                }
+            });
+        } else {
+            self.agent_store.update(cx, |store, cx| {
+                store.set_turn_diff_backend(Some(Arc::new(crate::git::GitTurnDiffBackend)), cx);
+                store.set_worktree_creator(local_worktree_creator);
+            });
+        }
     }
 
     pub(crate) fn save_settings(&self) {
@@ -1237,12 +1643,18 @@ impl Render for AeraApp {
                         this.close_image_viewer(Some(window), cx);
                         cx.stop_propagation();
                     } else if this.project_popover.open {
-                        let had_focus = this
-                            .project_popover
-                            .path_input
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window);
+                        let had_focus = [
+                            &this.project_popover.recent_filter_input,
+                            &this.project_popover.path_input,
+                            &this.project_popover.remote_path_input,
+                            &this.project_popover.host_name_input,
+                            &this.project_popover.host_target_input,
+                            &this.project_popover.host_port_input,
+                            &this.project_popover.host_identity_input,
+                            &this.project_popover.host_cwd_input,
+                        ]
+                        .into_iter()
+                        .any(|input| input.read(cx).focus_handle(cx).is_focused(window));
                         this.close_project_popover(cx);
                         if had_focus {
                             window.focus(&this.focus_handle, cx);

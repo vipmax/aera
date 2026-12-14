@@ -394,12 +394,16 @@ fn test_acp_connected_with_different_session_id_isolates_and_clears_previous_ses
         v.acp.is_acp = true;
         v.acp.is_connecting = true;
         v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
+            agent_id: None,
             command: "test".to_string(),
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: std::path::PathBuf::from("/tmp"),
+            remote_cwd: None,
             resume_session_id: Some("old-sess".to_string()),
+            attach_session_id: None,
             system_prompt: None,
+            transport: crate::acp_client::AcpTransport::Local,
         });
         v
     });
@@ -503,12 +507,16 @@ fn test_acp_disconnected_shows_reconnect_banner_and_retries_on_click(cx: &mut Te
         v.acp.is_connecting = true;
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
+            agent_id: None,
             command: "nonexistent-aera-test-agent".to_string(),
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: std::path::PathBuf::from("/tmp"),
+            remote_cwd: None,
             resume_session_id: None,
+            attach_session_id: None,
             system_prompt: None,
+            transport: crate::acp_client::AcpTransport::Local,
         });
         v
     });
@@ -561,12 +569,16 @@ fn test_acp_disconnected_submit_enqueues_and_reconnects_then_dispatches(cx: &mut
         v.acp.is_acp = true;
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
+            agent_id: None,
             command: "nonexistent-aera-test-agent".to_string(),
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: std::path::PathBuf::from("/tmp"),
+            remote_cwd: None,
             resume_session_id: None,
+            attach_session_id: None,
             system_prompt: None,
+            transport: crate::acp_client::AcpTransport::Local,
         });
         v
     });
@@ -736,12 +748,16 @@ fn test_acp_closed_cmd_tx_on_send_recovers_streaming_state_and_shows_reconnect(
         v.acp.is_acp = true;
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
+            agent_id: None,
             command: "nonexistent-aera-test-agent".to_string(),
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: std::path::PathBuf::from("/tmp"),
+            remote_cwd: None,
             resume_session_id: None,
+            attach_session_id: None,
             system_prompt: None,
+            transport: crate::acp_client::AcpTransport::Local,
         });
         v
     });
@@ -867,12 +883,16 @@ fn test_acp_resume_session_load_error_populates_banner_without_mutating_items(
         v.acp.pending_replay_clear = true;
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
+            agent_id: None,
             command: "nonexistent-aera-test-agent".to_string(),
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: std::path::PathBuf::from("/tmp"),
+            remote_cwd: None,
             resume_session_id: Some("saved-sess".to_string()),
+            attach_session_id: None,
             system_prompt: None,
+            transport: crate::acp_client::AcpTransport::Local,
         });
         v
     });

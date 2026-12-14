@@ -548,6 +548,8 @@ fn restore_saved_acp_session_preserves_turn_diff_backend(cx: &mut TestAppContext
         message_count: 1,
         prompt_count: 1,
         items_json: "[]".to_string(),
+        remote_host_id: None,
+        last_seq: 0,
     };
 
     window.update(|window, cx| {
@@ -615,6 +617,8 @@ fn store_set_layout_widths_propagates_to_open_and_new_sessions(cx: &mut TestAppC
             message_count: 1,
             prompt_count: 1,
             items_json: "[]".to_string(),
+            remote_host_id: None,
+            last_seq: 0,
         };
         let restored_id = store.update(cx, |store, cx| {
             store.restore_saved_session(&saved, window, cx)
@@ -680,6 +684,8 @@ fn store_set_smooth_scroll_propagates_to_open_new_and_restored_sessions(cx: &mut
             message_count: 1,
             prompt_count: 1,
             items_json: r#"[{"author":"User","markdown":"hello"}]"#.to_string(),
+            remote_host_id: None,
+            last_seq: 0,
         };
         let restored_id = store.update(cx, |store, cx| {
             store.restore_saved_session(&saved, window, cx)
@@ -794,6 +800,8 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
             items_json: newer_json,
             created_at: 2000,
             updated_at: 2000,
+            remote_host_id: None,
+            last_seq: 0,
         },
         SavedAgentSession {
             id: "older-id".to_string(),
@@ -807,6 +815,8 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
             items_json: older_json,
             created_at: 1000,
             updated_at: 1000,
+            remote_host_id: None,
+            last_seq: 0,
         },
     ]));
     let save_calls = Arc::new(AtomicUsize::new(0));
@@ -1172,6 +1182,8 @@ fn store_does_not_overwrite_saved_session_on_mismatched_acp_session_id(cx: &mut 
         items_json: orig_json.clone(),
         created_at: 1000,
         updated_at: 1000,
+        remote_host_id: None,
+        last_seq: 0,
     }]));
     let save_calls = Arc::new(AtomicUsize::new(0));
     let saved_for_load = Arc::clone(&saved_store);
@@ -1739,4 +1751,205 @@ fn all_agents_avatar_applies_globally_allows_overrides_and_resets_cleanly(cx: &m
     });
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+fn detached_remote_sessions_surface_in_panel_attach_dedup_and_kill(cx: &mut TestAppContext) {
+    use crate::acp_client::{AcpCommand, AcpEvent, AcpLaunchConfig, RemoteAcpConnector};
+    use futures::future::BoxFuture;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct RecordingConnector {
+        launches: Arc<Mutex<Vec<AcpLaunchConfig>>>,
+    }
+
+    impl RemoteAcpConnector for RecordingConnector {
+        fn spawn_remote_connection(
+            &self,
+            config: AcpLaunchConfig,
+            _cmd_rx: async_channel::Receiver<AcpCommand>,
+            event_tx: async_channel::Sender<AcpEvent>,
+        ) -> BoxFuture<'static, ()> {
+            let attached_sid = config
+                .attach_session_id
+                .as_ref()
+                .map_or_else(|| "rsess-attached".to_string(), |(id, _)| id.clone());
+            self.launches.lock().expect("lock launches").push(config);
+            Box::pin(async move {
+                let _ = event_tx
+                    .send(AcpEvent::Connected {
+                        session_id: crate::acp_session_id(attached_sid),
+                        agent_name: Some("Google Antigravity".to_string()),
+                        config_options: Vec::new(),
+                    })
+                    .await;
+            })
+        }
+    }
+
+    cx.update(crate::init);
+
+    let connector = Arc::new(RecordingConnector::default());
+    let refresh_events = Arc::new(Mutex::new(0usize));
+    let kill_events = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let refresh_c = Arc::clone(&refresh_events);
+    let kill_c = Arc::clone(&kill_events);
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.set_remote_connector(Some(connector.clone()));
+        s.set_saved_session_by_id_loader(|id| {
+            (id == "rsess-saved").then(|| SavedAgentSession {
+                id: "rsess-saved".to_string(),
+                agent_id: "antigravity".to_string(),
+                agent_name: "Google Antigravity".to_string(),
+                profile: "Default".to_string(),
+                cwd: "remote://agy~/flow".to_string(),
+                title: "Saved remote task".to_string(),
+                message_count: 2,
+                prompt_count: 1,
+                items_json: "[]".to_string(),
+                created_at: 100,
+                updated_at: 200,
+                remote_host_id: Some("agy".to_string()),
+                last_seq: 17,
+            })
+        });
+        s
+    });
+
+    let _subs = cx.update(|cx| {
+        (
+            cx.subscribe(&store, move |_, _: &RemoteSessionsRefreshRequested, _| {
+                *refresh_c.lock().expect("refresh lock") += 1;
+            }),
+            cx.subscribe(&store, move |_, ev: &RemoteSessionKillRequested, _| {
+                kill_c
+                    .lock()
+                    .expect("kill lock")
+                    .push((ev.host_id.clone(), ev.session_id.clone()));
+            }),
+        )
+    });
+
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    // Seed two detached live remote sessions: one in SQLite cross-project cache, one unsaved.
+    window.update(|_, cx| {
+        store.update(cx, |store, cx| {
+            store.set_remote_active_sessions(
+                "agy",
+                vec![
+                    RemoteActiveSessionInfo {
+                        session_id: "rsess-saved".to_string(),
+                        host_id: "agy".to_string(),
+                        host_label: "agy".to_string(),
+                        agent_id: "antigravity".to_string(),
+                        agent_name: Some("Google Antigravity".to_string()),
+                        remote_cwd: "/root/flow".to_string(),
+                        storage_key: "remote://agy~/flow".to_string(),
+                        status: RemoteSessionLiveStatus::Idle,
+                        head_seq: 20,
+                        pending_permissions: 0,
+                    },
+                    RemoteActiveSessionInfo {
+                        session_id: "rsess-unsaved".to_string(),
+                        host_id: "agy".to_string(),
+                        host_label: "agy".to_string(),
+                        agent_id: "codex".to_string(),
+                        agent_name: Some("Codex".to_string()),
+                        remote_cwd: "/root/other".to_string(),
+                        storage_key: "remote://agy/root/other".to_string(),
+                        status: RemoteSessionLiveStatus::Streaming,
+                        head_seq: 5,
+                        pending_permissions: 0,
+                    },
+                ],
+                cx,
+            );
+            assert_eq!(store.detached_remote_active_sessions(cx).len(), 2);
+            // Busy status should sort before Idle.
+            assert_eq!(
+                store.detached_remote_active_sessions(cx)[0].session_id,
+                "rsess-unsaved"
+            );
+        });
+    });
+
+    // Rendering the empty picker should surface the detached remote rows.
+    window.run_until_parked();
+    window.update(|window, _cx| {
+        window.refresh();
+    });
+    assert!(
+        window.debug_bounds("running-remote-session-0").is_some(),
+        "detached remote session row should render in RUNNING list"
+    );
+
+    window.update(|window, cx| {
+        // Attach to the saved remote session: uses saved `last_seq = 17` and deduplicates from detached list.
+        let saved_info = store
+            .read(cx)
+            .remote_active_session("rsess-saved")
+            .cloned()
+            .expect("saved info");
+        panel.update(cx, |panel, cx| {
+            panel.open_remote_active_session(&saved_info, window, cx);
+        });
+        assert!(panel.read(cx).is_in_session());
+        assert_eq!(store.read(cx).detached_remote_active_sessions(cx).len(), 1);
+
+        // Attach to the unsaved remote session: uses `after_seq = 0`.
+        let unsaved_info = store
+            .read(cx)
+            .remote_active_session("rsess-unsaved")
+            .cloned()
+            .expect("unsaved info");
+        panel.update(cx, |panel, cx| {
+            panel.open_remote_active_session(&unsaved_info, window, cx);
+        });
+        assert_eq!(store.read(cx).detached_remote_active_sessions(cx).len(), 0);
+    });
+    cx.run_until_parked();
+
+    let launches = connector.launches.lock().expect("launches").clone();
+    assert_eq!(launches.len(), 2);
+    let saved_launch = launches
+        .iter()
+        .find(|c| c.attach_session_id == Some(("rsess-saved".to_string(), 17)))
+        .expect("saved session should delta-attach from last_seq = 17");
+    assert_eq!(saved_launch.resume_session_id, None);
+    assert!(
+        launches
+            .iter()
+            .any(|c| c.attach_session_id == Some(("rsess-unsaved".to_string(), 0))),
+        "unsaved session should attach from after_seq = 0"
+    );
+
+    // Closing an attached remote tab requests a remote session refresh so it re-surfaces as detached.
+    let sid_to_close = panel.read_with(cx, |p, _| p.active_session_id().expect("active"));
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| panel.close_session(sid_to_close, cx));
+    });
+    assert!(*refresh_events.lock().expect("refresh count") >= 1);
+    assert_eq!(
+        store.read_with(cx, |s, cx| s.detached_remote_active_sessions(cx).len()),
+        1
+    );
+
+    // Killing a remote session removes it and emits RemoteSessionKillRequested.
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.kill_remote_session("agy", "rsess-saved", cx);
+        });
+    });
+    assert_eq!(
+        store.read_with(cx, |s, _| s.remote_active_sessions().count()),
+        1
+    );
+    assert_eq!(
+        *kill_events.lock().expect("kills"),
+        vec![("agy".to_string(), "rsess-saved".to_string())]
+    );
 }

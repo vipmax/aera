@@ -20,13 +20,19 @@ impl AeraApp {
         if dirs.is_empty() {
             return;
         }
+        let Some(backend) = self.active_project_backend() else {
+            return;
+        };
         let root_gen = self.files.tree.root_generation();
         let root_dir = self.files.tree.root_dir().map(Path::to_path_buf);
         cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move { load_directories_batch(dirs, root_dir.as_deref()) })
-                .await;
+            let loaded = if backend.is_remote() {
+                backend.read_dirs_batch(dirs, root_dir).await
+            } else {
+                cx.background_executor()
+                    .spawn(async move { load_directories_batch(dirs, root_dir.as_deref()) })
+                    .await
+            };
             let _ = this.update(cx, |app, cx| {
                 app.files.tree.apply_loaded_dirs(root_gen, loaded);
                 cx.notify();
@@ -38,6 +44,15 @@ impl AeraApp {
     pub(super) fn set_files_root(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         self.files.search_task = None;
         if let Some(root_to_load) = self.files.tree.set_root(dir) {
+            self.spawn_load_file_dirs(vec![root_to_load], cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_remote_files_root(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.files.search_task = None;
+        if let Some(root_to_load) = self.files.tree.set_remote_root(dir) {
             self.spawn_load_file_dirs(vec![root_to_load], cx);
         } else {
             cx.notify();
@@ -84,6 +99,9 @@ impl AeraApp {
         debounce: bool,
         cx: &mut Context<Self>,
     ) {
+        let Some(backend) = self.active_project_backend() else {
+            return;
+        };
         self.files.search_task = Some(cx.spawn(async move |this, cx| {
             if debounce {
                 cx.background_executor()
@@ -91,12 +109,15 @@ impl AeraApp {
                     .await;
             }
             let search_gen = req.search_gen;
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    search_project_files(&req.root_dir, &req.query_lower, &req.cached_dirs)
-                })
-                .await;
+            let result = if backend.is_remote() {
+                backend.search_files(req).await
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        search_project_files(&req.root_dir, &req.query_lower, &req.cached_dirs)
+                    })
+                    .await
+            };
             let _ = this.update(cx, |app, cx| {
                 app.files
                     .tree
