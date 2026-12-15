@@ -1,6 +1,7 @@
 use super::{
-    CachedCode, CachedLine, FileDiffStatus, HeaderAction, ShapeCache, can_preview_excerpt,
-    clamp_finite_f32, clamp_finite_f64, header_right_layout, helpers::initial_lexer_state_for_row,
+    CachedCode, CachedLine, FileDiffStatus, HEADER_HEIGHT, HeaderAction, ShapeCache,
+    can_preview_excerpt, clamp_finite_f32, clamp_finite_f64, header_right_layout,
+    helpers::{initial_lexer_state_for_row, sticky_header_state},
     hit_test_header_action_x,
 };
 use crate::display::{DisplayMap, InlineQuoteBlock};
@@ -181,4 +182,74 @@ fn header_action_hit_testing_handles_markdown_and_regular_files() {
         hit_test_header_action_x(18.0, true, false, 0.0),
         Some(HeaderAction::Close)
     );
+}
+
+#[test]
+fn sticky_header_state_pushes_up_across_multi_hunk_file() {
+    let mut mb = MultiBuffer::new();
+    let buf_a = Buffer::from_disk_lines(
+        "a.rs",
+        (1..=10).map(|i| format!("a_{i}")).collect(),
+        true,
+        None,
+        None,
+    );
+    let buf_b = Buffer::from_disk_lines(
+        "b.rs",
+        (1..=4).map(|i| format!("b_{i}")).collect(),
+        true,
+        None,
+        None,
+    );
+    let id_a = mb.add_buffer(buf_a);
+    let id_b = mb.add_buffer(buf_b);
+    // File A has two hunks: excerpt 0 (has_header=true) and excerpt 1 (has_header=false)
+    mb.add_excerpt(Excerpt::new(
+        id_a,
+        "a.rs",
+        FileDiffStatus::Modified,
+        0..3,
+        None,
+        true,
+    ));
+    mb.add_excerpt(Excerpt::new(
+        id_a,
+        "a.rs",
+        FileDiffStatus::Modified,
+        6..9,
+        None,
+        false,
+    ));
+    // File B starts at excerpt 2 (has_header=true)
+    mb.add_excerpt(Excerpt::new(
+        id_b,
+        "b.rs",
+        FileDiffStatus::Modified,
+        0..4,
+        None,
+        true,
+    ));
+
+    let dm = DisplayMap::new(mb);
+    assert!(dm.excerpt_locations[0].has_header);
+    assert!(!dm.excerpt_locations[1].has_header);
+    assert!(dm.excerpt_locations[2].has_header);
+
+    let line_h = 22.0_f32;
+    let file_b_header_y = dm.y_for_line(
+        dm.excerpt_locations[2].display_range.start,
+        line_h,
+        HEADER_HEIGHT,
+    );
+
+    // Scrolled into the second hunk of a.rs well before b.rs header: sticky header stays at y=0
+    let scroll_mid = file_b_header_y - f64::from(HEADER_HEIGHT) - 10.0;
+    assert_eq!(sticky_header_state(&dm, scroll_mid, line_h), Some((0, 0.0)));
+
+    // Scrolled close enough that b.rs header enters the sticky header zone: a.rs header pushes up
+    let scroll_push = file_b_header_y - f64::from(HEADER_HEIGHT) + 12.0;
+    let (excerpt_idx, offset_y) =
+        sticky_header_state(&dm, scroll_push, line_h).expect("sticky header active");
+    assert_eq!(excerpt_idx, 0);
+    assert!((offset_y - (-12.0)).abs() < 0.01);
 }

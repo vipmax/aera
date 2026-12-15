@@ -505,8 +505,11 @@ pub(super) fn sticky_header_state(
     }
 
     let mut sticky_offset_y = 0.0_f32;
-    if let Some(next_loc) = display_map.excerpt_locations.get(header_loc_idx + 1)
-        && next_loc.has_header
+    if let Some(next_loc) = display_map
+        .excerpt_locations
+        .iter()
+        .skip(first_loc_idx + 1)
+        .find(|loc| loc.has_header)
     {
         let next_header_top =
             display_map.y_for_line(next_loc.display_range.start, line_height, HEADER_HEIGHT)
