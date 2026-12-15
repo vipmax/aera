@@ -15,13 +15,14 @@ env:
 
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@v4
+      - name: Configure local Cargo target dir
+        run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE%/*}/_cargo_target" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
