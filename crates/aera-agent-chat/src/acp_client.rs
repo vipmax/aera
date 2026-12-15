@@ -3,10 +3,10 @@
 //! Uses `agent_client_protocol::Client::v1()` over `AcpAgent` (stdio JSON-RPC)
 //! and bridges commands/events with GPUI via `async_channel`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -74,6 +74,7 @@ impl std::fmt::Debug for AcpTransport {
 #[derive(Debug, Clone)]
 pub struct AcpLaunchConfig {
     pub agent_id: Option<String>,
+    pub agent_version: Option<String>,
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -87,8 +88,10 @@ pub struct AcpLaunchConfig {
 
 impl AcpLaunchConfig {
     pub fn from_installed(agent: &InstalledAgent, cwd: PathBuf) -> Self {
+        let version = agent.version.trim();
         Self {
             agent_id: Some(agent.id.clone()),
+            agent_version: (!version.is_empty()).then(|| version.to_string()),
             command: agent.command.clone(),
             args: agent.args.clone(),
             env: agent.resolved_env(),
@@ -99,6 +102,24 @@ impl AcpLaunchConfig {
             system_prompt: None,
             transport: AcpTransport::Local,
         }
+    }
+
+    /// Applies any provider-specific profile launch flags and default environment
+    /// variables declared in [`crate::acp_profiles::ProfileSpec`] to this config.
+    pub fn resolve_profile_launch(&mut self) {
+        crate::acp_profiles::apply_launch_spec(
+            self.agent_id.as_deref(),
+            &self.command,
+            &mut self.args,
+            &mut self.env,
+        );
+    }
+
+    fn into_local_agent_config(mut self) -> AcpAgentConfig {
+        self.resolve_profile_launch();
+        AcpAgentConfig::new(self.command)
+            .args(self.args)
+            .envs(self.env)
     }
 }
 
@@ -192,6 +213,59 @@ fn json_value_text(value: &serde_json::Value) -> String {
         return msg.to_string();
     }
     value.to_string()
+}
+
+const MAX_STDERR_LINES: usize = 20;
+const MAX_STDERR_BYTES: usize = 2048;
+const MAX_STDERR_LINE_CHARS: usize = 400;
+
+fn push_stderr_line(buf: &Mutex<VecDeque<String>>, raw_line: &str) {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let truncated: String = if trimmed.chars().count() > MAX_STDERR_LINE_CHARS {
+        let mut s: String = trimmed.chars().take(MAX_STDERR_LINE_CHARS).collect();
+        s.push_str("...");
+        s
+    } else {
+        trimmed.to_string()
+    };
+    let Ok(mut guard) = buf.lock() else {
+        return;
+    };
+    guard.push_back(truncated);
+    while guard.len() > MAX_STDERR_LINES {
+        guard.pop_front();
+    }
+    let mut total_bytes: usize = guard.iter().map(String::len).sum();
+    while total_bytes > MAX_STDERR_BYTES && guard.len() > 1 {
+        if let Some(removed) = guard.pop_front() {
+            total_bytes = total_bytes.saturating_sub(removed.len());
+        } else {
+            break;
+        }
+    }
+}
+
+fn take_stderr_tail(buf: &Mutex<VecDeque<String>>) -> Option<String> {
+    let mut guard = buf.lock().ok()?;
+    if guard.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = guard.drain(..).collect();
+    Some(lines.join("\n"))
+}
+
+fn format_acp_connection_error(
+    err: &agent_client_protocol::Error,
+    stderr_tail: Option<&str>,
+) -> String {
+    let base = format!("ACP connection error: {}", format_acp_error(err));
+    match stderr_tail.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tail) => format!("{base}\n\nStderr:\n{tail}"),
+        None => base,
+    }
 }
 
 pub(crate) fn format_acp_error(err: &agent_client_protocol::Error) -> String {
@@ -735,18 +809,20 @@ pub async fn run_acp_connection(
         return;
     }
 
-    let agent_cfg = AcpAgentConfig::new(config.command.clone())
-        .args(config.args.clone())
-        .envs(config.env.clone());
+    let agent_cfg = config.clone().into_local_agent_config();
     let auth_active = Arc::new(AtomicBool::new(false));
     let auth_active_dbg = Arc::clone(&auth_active);
     let dbg_tx = event_tx.clone();
+    let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+    let stderr_tail_dbg = Arc::clone(&stderr_tail);
     let agent = AcpAgent::new(agent_cfg).with_debug(move |line, direction| {
-        if direction == LineDirection::Stderr
-            && auth_active_dbg.load(Ordering::Relaxed)
-            && let Some(url) = extract_first_http_url(line)
-        {
-            let _ = dbg_tx.try_send(AcpEvent::AuthUrl(url));
+        if direction == LineDirection::Stderr {
+            push_stderr_line(&stderr_tail_dbg, line);
+            if auth_active_dbg.load(Ordering::Relaxed)
+                && let Some(url) = extract_first_http_url(line)
+            {
+                let _ = dbg_tx.try_send(AcpEvent::AuthUrl(url));
+            }
         }
     });
 
@@ -853,10 +929,11 @@ pub async fn run_acp_connection(
         .await;
 
     if let Err(err) = result {
+        let tail = take_stderr_tail(&stderr_tail);
         let _ = event_tx
-            .send(AcpEvent::Error(format!(
-                "ACP connection error: {}",
-                format_acp_error(&err)
+            .send(AcpEvent::Error(format_acp_connection_error(
+                &err,
+                tail.as_deref(),
             )))
             .await;
     }
@@ -981,6 +1058,90 @@ mod tests {
     use agent_client_protocol::{ByteStreams, Client};
     use futures::{AsyncReadExt, Stream as _};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt as _, BufReader};
+
+    #[test]
+    fn resolves_local_antigravity_cli_gemini_dir_from_profile_spec() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "GEMINI_HOME".to_string(),
+            "/Users/alice/aera/profiles/antigravity-acp-work".to_string(),
+        );
+        let mut cfg = AcpLaunchConfig {
+            agent_id: Some("antigravity-acp-work".to_string()),
+            agent_version: Some("1.5.29".to_string()),
+            command: "/Users/alice/aera/bin/antigravity-acp/1.5.29/antigravity".to_string(),
+            args: vec!["acp".to_string(), "--process-per-session".to_string()],
+            env: env.clone(),
+            cwd: PathBuf::from("/Users/alice/repo"),
+            remote_cwd: None,
+            resume_session_id: None,
+            attach_session_id: None,
+            system_prompt: None,
+            transport: AcpTransport::Local,
+        };
+        cfg.resolve_profile_launch();
+        assert_eq!(
+            cfg.args,
+            vec![
+                "acp".to_string(),
+                "--process-per-session".to_string(),
+                "--gemini-dir".to_string(),
+                "/Users/alice/aera/profiles/antigravity-acp-work".to_string(),
+            ]
+        );
+        assert_eq!(
+            cfg.env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let mut legacy_cfg = AcpLaunchConfig {
+            agent_id: Some("antigravity-acp".to_string()),
+            agent_version: Some("1.5.2".to_string()),
+            command: "/Users/alice/aera/bin/antigravity-acp/1.5.2/agy_acp_server.par".to_string(),
+            args: Vec::new(),
+            env,
+            cwd: PathBuf::from("/Users/alice/repo"),
+            remote_cwd: None,
+            resume_session_id: None,
+            attach_session_id: None,
+            system_prompt: None,
+            transport: AcpTransport::Local,
+        };
+        legacy_cfg.resolve_profile_launch();
+        assert_eq!(legacy_cfg.args, Vec::<String>::new());
+        assert!(
+            !legacy_cfg
+                .env
+                .contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        );
+    }
+
+    #[test]
+    fn captures_bounded_stderr_tail_and_formats_connection_error() {
+        let buf = Mutex::new(VecDeque::new());
+        push_stderr_line(&buf, "  \n ");
+        assert!(take_stderr_tail(&buf).is_none());
+
+        for idx in 0..25 {
+            push_stderr_line(&buf, &format!("stderr {idx}"));
+        }
+        let tail = take_stderr_tail(&buf).expect("non-empty tail");
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), MAX_STDERR_LINES);
+        assert_eq!(lines.first().copied(), Some("stderr 5"));
+        assert_eq!(lines.last().copied(), Some("stderr 24"));
+
+        let err = agent_client_protocol::Error::internal_error().data("incoming_transport_closed");
+        let formatted = format_acp_connection_error(&err, Some(&tail));
+        assert!(
+            formatted
+                .starts_with("ACP connection error: Internal error: incoming_transport_closed")
+        );
+        assert!(formatted.contains("\n\nStderr:\nstderr 5"));
+        assert!(formatted.contains("stderr 24"));
+    }
 
     #[test]
     fn resolve_acp_system_prompt_ignores_empty_or_whitespace() {
@@ -1321,6 +1482,7 @@ mod tests {
             let auth_active = Arc::new(AtomicBool::new(false));
             let config = AcpLaunchConfig {
                 agent_id: None,
+                agent_version: None,
                 command: "test".to_string(),
                 args: Vec::new(),
                 env: BTreeMap::new(),
@@ -1494,6 +1656,7 @@ mod tests {
                 let auth_active = Arc::new(AtomicBool::new(false));
                 let config = AcpLaunchConfig {
                     agent_id: None,
+                    agent_version: None,
                     command: "test".to_string(),
                     args: Vec::new(),
                     env: BTreeMap::new(),

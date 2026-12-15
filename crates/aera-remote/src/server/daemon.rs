@@ -15,7 +15,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
-use crate::protocol::rpc::{RemoteError, RemoteErrorCode, RemotePlatform, RpcRequest, RpcResponse};
+use crate::protocol::rpc::{
+    RemoteError, RemoteErrorCode, RemotePlatform, RemoteSessionStatus, RpcRequest, RpcResponse,
+};
 use crate::protocol::stream::{RemoteRepoWatchEvent, StreamEventTag, encode_stream_event};
 use crate::protocol::{DAEMON_VERSION, FILE_CHUNK_SIZE, FrameCodec, FrameKind, PROTOCOL_VERSION};
 use crate::server::acp_supervisor::{
@@ -73,11 +75,24 @@ struct ServerOutboundFrame {
     payload: Bytes,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum IdempotencyScope {
+    SessionStart,
+    SendPrompt(String),
+    PermissionReply(String, u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct IdempotencyCacheKey {
+    scope: IdempotencyScope,
+    key: u64,
+}
+
 /// Fixed-capacity LRU-like ring cache for idempotent RPC deduplication.
 #[derive(Debug)]
 struct IdempotencyRing<const N: usize> {
-    order: VecDeque<u64>,
-    entries: HashMap<u64, Result<RpcResponse, RemoteError>>,
+    order: VecDeque<IdempotencyCacheKey>,
+    entries: HashMap<IdempotencyCacheKey, Result<RpcResponse, RemoteError>>,
 }
 
 impl<const N: usize> Default for IdempotencyRing<N> {
@@ -90,15 +105,26 @@ impl<const N: usize> Default for IdempotencyRing<N> {
 }
 
 impl<const N: usize> IdempotencyRing<N> {
-    fn get(&self, key: u64) -> Option<Result<RpcResponse, RemoteError>> {
+    fn get(&self, scope: IdempotencyScope, key: u64) -> Option<Result<RpcResponse, RemoteError>> {
         if key == 0 {
             return None;
         }
-        self.entries.get(&key).cloned()
+        let cache_key = IdempotencyCacheKey { scope, key };
+        self.entries.get(&cache_key).cloned()
     }
 
-    fn insert(&mut self, key: u64, value: Result<RpcResponse, RemoteError>) {
-        if key == 0 || self.entries.contains_key(&key) {
+    fn insert(
+        &mut self,
+        scope: IdempotencyScope,
+        key: u64,
+        value: Result<RpcResponse, RemoteError>,
+    ) {
+        if key == 0 {
+            return;
+        }
+        let cache_key = IdempotencyCacheKey { scope, key };
+        if let Some(existing) = self.entries.get_mut(&cache_key) {
+            *existing = value;
             return;
         }
         if self.order.len() >= N
@@ -106,8 +132,8 @@ impl<const N: usize> IdempotencyRing<N> {
         {
             self.entries.remove(&oldest);
         }
-        self.order.push_back(key);
-        self.entries.insert(key, value);
+        self.order.push_back(cache_key.clone());
+        self.entries.insert(cache_key, value);
     }
 }
 
@@ -661,8 +687,43 @@ impl ProxyConnection {
                 resume_session_id,
                 system_prompt,
             } => {
-                if let Some(cached) = self.check_idempotency(idempotency_key) {
-                    return cached;
+                if let Some(cached) =
+                    self.check_idempotency(IdempotencyScope::SessionStart, idempotency_key)
+                {
+                    match cached {
+                        Ok(RpcResponse::SessionStarted {
+                            ref session_id,
+                            stream_id,
+                        }) => {
+                            if let Some(session) = self.daemon.supervisor.get_session(session_id)
+                                && session.status() != RemoteSessionStatus::Exited
+                            {
+                                let same_conn_stream = self
+                                    .active_streams
+                                    .lock()
+                                    .is_ok_and(|g| g.contains_key(&stream_id));
+                                if same_conn_stream {
+                                    return cached;
+                                }
+                                let fresh_stream_id =
+                                    self.daemon.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                                let (ev_tx, ev_rx) = async_channel::unbounded();
+                                if session.attach_subscriber(fresh_stream_id, 0, ev_tx).is_ok() {
+                                    self.spawn_stream_pumper(
+                                        fresh_stream_id,
+                                        session_id.clone(),
+                                        ev_rx,
+                                    );
+                                    return Ok(RpcResponse::SessionStarted {
+                                        session_id: session_id.clone(),
+                                        stream_id: fresh_stream_id,
+                                    });
+                                }
+                            }
+                        }
+                        err @ Err(_) => return err,
+                        Ok(_) => {}
+                    }
                 }
                 let stream_id = self.daemon.next_stream_id.fetch_add(1, Ordering::Relaxed);
                 let (ev_tx, ev_rx) = async_channel::unbounded();
@@ -689,7 +750,11 @@ impl ProxyConnection {
                     session_id: session.session_id.clone(),
                     stream_id,
                 });
-                self.store_idempotency(idempotency_key, outcome.clone());
+                self.store_idempotency(
+                    IdempotencyScope::SessionStart,
+                    idempotency_key,
+                    outcome.clone(),
+                );
                 outcome
             }
             RpcRequest::SessionAttach {
@@ -736,7 +801,10 @@ impl ProxyConnection {
                 session_id,
                 blocks_json,
             } => {
-                if let Some(cached) = self.check_idempotency(idempotency_key) {
+                if let Some(cached) = self.check_idempotency(
+                    IdempotencyScope::SendPrompt(session_id.clone()),
+                    idempotency_key,
+                ) {
                     return cached;
                 }
                 let session = self
@@ -760,7 +828,11 @@ impl ProxyConnection {
                         )
                     })?;
                 let outcome = Ok(RpcResponse::Ack);
-                self.store_idempotency(idempotency_key, outcome.clone());
+                self.store_idempotency(
+                    IdempotencyScope::SendPrompt(session_id),
+                    idempotency_key,
+                    outcome.clone(),
+                );
                 outcome
             }
             RpcRequest::SessionCancel { session_id } => {
@@ -836,7 +908,10 @@ impl ProxyConnection {
                 permission_req_id,
                 option_id,
             } => {
-                if let Some(cached) = self.check_idempotency(idempotency_key) {
+                if let Some(cached) = self.check_idempotency(
+                    IdempotencyScope::PermissionReply(session_id.clone(), permission_req_id),
+                    idempotency_key,
+                ) {
                     return cached;
                 }
                 let session = self
@@ -852,7 +927,11 @@ impl ProxyConnection {
                 let outcome = session
                     .reply_permission(permission_req_id, option_id)
                     .map(|()| RpcResponse::Ack);
-                self.store_idempotency(idempotency_key, outcome.clone());
+                self.store_idempotency(
+                    IdempotencyScope::PermissionReply(session_id, permission_req_id),
+                    idempotency_key,
+                    outcome.clone(),
+                );
                 outcome
             }
             RpcRequest::SessionKill { session_id } => {
@@ -1346,17 +1425,26 @@ impl ProxyConnection {
         }
     }
 
-    fn check_idempotency(&self, key: u64) -> Option<Result<RpcResponse, RemoteError>> {
+    fn check_idempotency(
+        &self,
+        scope: IdempotencyScope,
+        key: u64,
+    ) -> Option<Result<RpcResponse, RemoteError>> {
         self.daemon
             .idempotency_cache
             .lock()
             .ok()
-            .and_then(|g| g.get(key))
+            .and_then(|g| g.get(scope, key))
     }
 
-    fn store_idempotency(&self, key: u64, outcome: Result<RpcResponse, RemoteError>) {
+    fn store_idempotency(
+        &self,
+        scope: IdempotencyScope,
+        key: u64,
+        outcome: Result<RpcResponse, RemoteError>,
+    ) {
         if let Ok(mut g) = self.daemon.idempotency_cache.lock() {
-            g.insert(key, outcome);
+            g.insert(scope, key, outcome);
         }
     }
 

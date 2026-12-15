@@ -2200,6 +2200,9 @@ impl AeraApp {
                             .iter()
                             .find(|s| s.agent_id == entry.id);
                         let is_installed = status.is_some_and(|s| s.installed);
+                        let installed_version = status.and_then(|s| s.version.as_deref());
+                        let needs_update =
+                            is_installed && installed_version.is_some_and(|v| v != entry.version);
                         let is_installing =
                             meta.installing_agent_id.as_deref() == Some(entry.id.as_str());
                         let host_install = host_id.to_string();
@@ -2222,7 +2225,7 @@ impl AeraApp {
                                     .whitespace_nowrap()
                                     .child(format!("{} (v{})", entry.name, entry.version)),
                             )
-                            .child(if is_installed {
+                            .child(if is_installed && !needs_update {
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(theme.diff_added_gutter)
@@ -2233,29 +2236,50 @@ impl AeraApp {
                                     )
                                     .into_any_element()
                             } else {
+                                let action_label = match (needs_update, is_installing) {
+                                    (true, true) => "Updating...",
+                                    (true, false) => "Update",
+                                    (false, true) => "Installing...",
+                                    (false, false) => "Install",
+                                };
                                 div()
-                                    .id(("drawer-install-agent", ix))
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme.accent.alpha(0.18))
-                                    .text_size(px(10.0))
-                                    .text_color(theme.foreground)
-                                    .cursor(CursorStyle::PointingHand)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !is_installing {
-                                            this.install_remote_agent(
-                                                host_install.clone(),
-                                                &entry_install,
-                                                cx,
-                                            );
-                                        }
-                                    }))
-                                    .child(if is_installing {
-                                        "Installing..."
-                                    } else {
-                                        "Install"
-                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when_some(
+                                        needs_update
+                                            .then(|| installed_version.map(str::to_string))
+                                            .flatten(),
+                                        |row, old_ver| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.gutter_foreground)
+                                                    .child(format!("v{old_ver}")),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("drawer-install-agent", ix))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.accent.alpha(0.18))
+                                            .text_size(px(10.0))
+                                            .text_color(theme.foreground)
+                                            .cursor(CursorStyle::PointingHand)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !is_installing {
+                                                    this.install_remote_agent(
+                                                        host_install.clone(),
+                                                        &entry_install,
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .child(action_label),
+                                    )
                                     .into_any_element()
                             })
                     }),

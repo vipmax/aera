@@ -395,6 +395,7 @@ fn test_acp_connected_with_different_session_id_isolates_and_clears_previous_ses
         v.acp.is_connecting = true;
         v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
             agent_id: None,
+            agent_version: None,
             command: "test".to_string(),
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -508,6 +509,7 @@ fn test_acp_disconnected_shows_reconnect_banner_and_retries_on_click(cx: &mut Te
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
             agent_id: None,
+            agent_version: None,
             command: "nonexistent-aera-test-agent".to_string(),
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -570,6 +572,7 @@ fn test_acp_disconnected_submit_enqueues_and_reconnects_then_dispatches(cx: &mut
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
             agent_id: None,
+            agent_version: None,
             command: "nonexistent-aera-test-agent".to_string(),
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -749,6 +752,7 @@ fn test_acp_closed_cmd_tx_on_send_recovers_streaming_state_and_shows_reconnect(
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
             agent_id: None,
+            agent_version: None,
             command: "nonexistent-aera-test-agent".to_string(),
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -884,6 +888,7 @@ fn test_acp_resume_session_load_error_populates_banner_without_mutating_items(
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
             agent_id: None,
+            agent_version: None,
             command: "nonexistent-aera-test-agent".to_string(),
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -945,5 +950,56 @@ fn test_acp_resume_session_load_error_populates_banner_without_mutating_items(
         });
         window.draw(cx).clear(cx);
         assert!(view.read(cx).acp.disconnect_error.is_none());
+    });
+}
+
+#[gpui::test]
+fn test_acp_remote_connector_early_exit_clears_loading_state(cx: &mut TestAppContext) {
+    use crate::acp_client::{AcpLaunchConfig, AcpTransport, RemoteAcpConnector};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct SilentDropConnector;
+
+    impl RemoteAcpConnector for SilentDropConnector {
+        fn spawn_remote_connection(
+            &self,
+            _config: AcpLaunchConfig,
+            _cmd_rx: async_channel::Receiver<AcpCommand>,
+            _event_tx: async_channel::Sender<AcpEvent>,
+        ) -> futures::future::BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let cfg = AcpLaunchConfig {
+        agent_id: Some("antigravity-acp".to_string()),
+        agent_version: None,
+        command: "antigravity".to_string(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        cwd: std::path::PathBuf::from("remote://agy/root/flow"),
+        remote_cwd: Some("/root/flow".to_string()),
+        resume_session_id: None,
+        attach_session_id: None,
+        system_prompt: None,
+        transport: AcpTransport::Remote(Arc::new(SilentDropConnector)),
+    };
+
+    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new_acp(cfg, window, cx));
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.acp.is_connecting, "Loading state must not hang forever");
+        assert!(v.acp.is_disconnected());
+        assert!(
+            !v.model.items.is_empty(),
+            "error block should explain early exit"
+        );
     });
 }

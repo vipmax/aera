@@ -51,10 +51,30 @@ pub fn sync_rule_for_agent(root_agent_id: &str) -> ProfileSyncRule {
             exclude_globs: &["sessions/**", "log/**"],
             max_file_bytes: DEFAULT_MAX_PROFILE_FILE_BYTES,
         },
-        "antigravity-acp" | "gemini" => ProfileSyncRule {
+        "antigravity-acp" | "antigravity" | "gemini" => ProfileSyncRule {
             root_agent_id: "antigravity-acp",
-            include_globs: &["*.json", "settings.json"],
-            exclude_globs: &["brain/**", "cache/**", "*.sock", "*.db*"],
+            include_globs: &[
+                "*.json",
+                "settings.json",
+                "antigravity-oauth-token",
+                "jetski-standalone-oauth-token",
+                "antigravity-cli/antigravity-oauth-token",
+                "antigravity-cli/settings.json",
+            ],
+            exclude_globs: &[
+                "brain/**",
+                "cache/**",
+                "conversations/**",
+                "crashes/**",
+                "log/**",
+                "logs/**",
+                "builtin/**",
+                "presence/**",
+                "annotations/**",
+                "implicit/**",
+                "*.sock",
+                "*.db*",
+            ],
             max_file_bytes: DEFAULT_MAX_PROFILE_FILE_BYTES,
         },
         _ => ProfileSyncRule {
@@ -211,10 +231,26 @@ mod tests {
         let ag = sync_rule_for_agent("antigravity-acp");
         assert!(matches_sync_rule(&ag, "oauth_creds.json", 512));
         assert!(matches_sync_rule(&ag, "settings.json", 512));
+        assert!(matches_sync_rule(
+            &ag,
+            "antigravity-cli/antigravity-oauth-token",
+            1768
+        ));
+        assert!(matches_sync_rule(
+            &ag,
+            "jetski-standalone-oauth-token",
+            1768
+        ));
         assert!(!matches_sync_rule(&ag, "brain/conv/transcript.json", 512));
+        assert!(!matches_sync_rule(&ag, "conversations/abc.meta", 128));
+        assert!(!matches_sync_rule(&ag, "log/acp-server.log", 128));
         assert!(!matches_sync_rule(&ag, "cache/tokens.json", 512));
         assert!(!matches_sync_rule(&ag, "aera.db", 512));
         assert!(!matches_sync_rule(&ag, "daemon.sock", 0));
+
+        let ag_alias = sync_rule_for_agent("antigravity");
+        assert_eq!(ag_alias.root_agent_id, "antigravity-acp");
+        assert!(!matches_sync_rule(&ag_alias, "conversations/123.meta", 64));
     }
 
     #[test]

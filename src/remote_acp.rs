@@ -523,10 +523,19 @@ impl RemoteAcpConnector for AeraRemoteConnector {
     ) -> BoxFuture<'static, ()> {
         let registry = Arc::clone(&self.registry);
         Box::pin(async move {
-            let _ = spawn_on_tokio(async move {
+            let fallback_tx = event_tx.clone();
+            if let Err(err) = spawn_on_tokio(async move {
                 drive_remote_acp(registry, config, cmd_rx, event_tx).await;
             })
-            .await;
+            .await
+            {
+                let _ = fallback_tx
+                    .send(AcpEvent::Error(format!(
+                        "Remote ACP connection task failed: {err}"
+                    )))
+                    .await;
+                let _ = fallback_tx.send(AcpEvent::Disconnected).await;
+            }
         })
     }
 }
@@ -553,7 +562,7 @@ fn prepare_remote_env_and_profile(
         {
             remote_env.insert(key.clone(), format!("~/.aera/profiles/{profile_id}"));
             if detected_profile.is_none() {
-                let root_id = infer_root_agent_from_env_key(key).unwrap_or(&fallback_root);
+                let root_id = acp_profiles::root_agent_for_env_key(key).unwrap_or(&fallback_root);
                 detected_profile = Some((profile_id, local_dir, root_id.to_string()));
             }
             continue;
@@ -613,13 +622,23 @@ fn extract_profile_mapping(
     None
 }
 
-fn infer_root_agent_from_env_key(key: &str) -> Option<&'static str> {
-    match key {
-        "GEMINI_HOME" => Some("antigravity"),
-        "CLAUDE_CONFIG_DIR" => Some("claude-code-acp"),
-        "CODEX_HOME" => Some("codex-acp"),
-        _ => None,
-    }
+fn resolve_remote_launch_config(
+    config: &mut AcpLaunchConfig,
+    remote_command: String,
+    prepared_env: &BTreeMap<String, String>,
+    remote_home: Option<&str>,
+) {
+    config.command = remote_command;
+    config.env = prepared_env
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                crate::project_backend::expand_remote_tilde(v, remote_home),
+            )
+        })
+        .collect();
+    config.resolve_profile_launch();
 }
 
 fn derive_agent_id(config: &AcpLaunchConfig) -> String {
@@ -655,9 +674,44 @@ fn looks_like_local_host_binary(command: &str, local_home: Option<&Path>) -> boo
     false
 }
 
+fn validate_remote_probed_command(
+    status: &RemoteInstalledAgentStatus,
+    cmd_basename: &str,
+    local_version: Option<&str>,
+    root_agent_id: &str,
+    host_name: &str,
+) -> Option<Result<String, String>> {
+    if !status.installed {
+        return None;
+    }
+    let remote_cmd = status.command.as_ref()?;
+    let remote_basename = Path::new(remote_cmd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(remote_cmd.as_str());
+    if let (Some(lver), Some(rver)) = (
+        local_version.map(str::trim).filter(|s| !s.is_empty()),
+        status
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) && lver != rver
+        && !cmd_basename.is_empty()
+        && !remote_basename.is_empty()
+        && remote_basename != cmd_basename
+    {
+        return Some(Err(format!(
+            "Agent '{root_agent_id}' on remote host '{host_name}' is version {rver} ('{remote_basename}'), which is incompatible with local version {lver} ('{cmd_basename}'). Open Project Picker -> Remote -> Host Agents to update it."
+        )));
+    }
+    Some(Ok(remote_cmd.clone()))
+}
+
 async fn resolve_remote_command(
     client: &RemoteHostClient,
     local_command: &str,
+    local_version: Option<&str>,
     root_agent_id: &str,
     local_home: Option<&Path>,
     host_name: &str,
@@ -693,10 +747,14 @@ async fn resolve_remote_command(
         .await
     {
         for status in installed {
-            if status.installed
-                && let Some(remote_cmd) = status.command
-            {
-                return Ok(remote_cmd);
+            if let Some(res) = validate_remote_probed_command(
+                &status,
+                &cmd_basename,
+                local_version,
+                root_agent_id,
+                host_name,
+            ) {
+                return res;
             }
         }
     }
@@ -712,7 +770,7 @@ async fn resolve_remote_command(
 
 async fn drive_remote_acp(
     registry: Arc<SharedRemoteHosts>,
-    config: AcpLaunchConfig,
+    mut config: AcpLaunchConfig,
     cmd_rx: async_channel::Receiver<AcpCommand>,
     event_tx: async_channel::Sender<AcpEvent>,
 ) {
@@ -791,6 +849,7 @@ async fn drive_remote_acp(
         let remote_command = match resolve_remote_command(
             &client,
             &config.command,
+            config.agent_version.as_deref(),
             &root_agent_id,
             local_home.as_deref(),
             &host_name,
@@ -805,6 +864,14 @@ async fn drive_remote_acp(
             }
         };
 
+        let remote_home = client.remote_home();
+        resolve_remote_launch_config(
+            &mut config,
+            remote_command,
+            &prepared_env.env,
+            remote_home.as_deref(),
+        );
+
         let sys_prompt = config.system_prompt.as_ref().map(|sp| RemoteSystemPrompt {
             text: sp.text.clone(),
             mode: match sp.mode {
@@ -816,9 +883,9 @@ async fn drive_remote_acp(
         match client
             .start_session(
                 agent_id.clone(),
-                remote_command,
+                config.command.clone(),
                 config.args.clone(),
-                prepared_env.env.clone(),
+                config.env.clone(),
                 remote_cwd,
                 config.resume_session_id.clone(),
                 sys_prompt,
@@ -1303,7 +1370,7 @@ mod tests {
             Some((
                 "antigravity-work".to_string(),
                 local_profiles.join("antigravity-work"),
-                "antigravity".to_string(),
+                "antigravity-acp".to_string(),
             ))
         );
     }
@@ -1371,5 +1438,96 @@ mod tests {
             );
             assert_eq!(client.state(), ConnectionState::Disconnected);
         });
+    }
+
+    #[test]
+    fn validate_remote_probed_command_rejects_incompatible_entrypoint_version() {
+        let old_remote = RemoteInstalledAgentStatus {
+            agent_id: "antigravity-acp".to_string(),
+            installed: true,
+            version: Some("1.5.2".to_string()),
+            command: Some(
+                "/root/.aera/agent-bins/antigravity-acp/1.5.2/agy_acp_server.par".to_string(),
+            ),
+        };
+        let err = validate_remote_probed_command(
+            &old_remote,
+            "antigravity",
+            Some("1.5.29"),
+            "antigravity-acp",
+            "agy",
+        )
+        .expect("installed result")
+        .expect_err("must reject incompatible binary entrypoint");
+        assert!(err.contains("1.5.2"));
+        assert!(err.contains("1.5.29"));
+        assert!(err.contains("Host Agents"));
+
+        let matching_remote = RemoteInstalledAgentStatus {
+            agent_id: "antigravity-acp".to_string(),
+            installed: true,
+            version: Some("1.5.29".to_string()),
+            command: Some("/root/.aera/agent-bins/antigravity-acp/1.5.29/antigravity".to_string()),
+        };
+        assert_eq!(
+            validate_remote_probed_command(
+                &matching_remote,
+                "antigravity",
+                Some("1.5.29"),
+                "antigravity-acp",
+                "agy",
+            ),
+            Some(Ok(
+                "/root/.aera/agent-bins/antigravity-acp/1.5.29/antigravity".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn resolve_remote_launch_config_expands_remote_home_and_applies_profile_spec() {
+        let mut prepared_env = BTreeMap::new();
+        prepared_env.insert(
+            "GEMINI_HOME".to_string(),
+            "~/.aera/profiles/antigravity-acp-work".to_string(),
+        );
+        let mut cfg = AcpLaunchConfig {
+            agent_id: Some("antigravity-acp-work".to_string()),
+            agent_version: Some("1.5.29".to_string()),
+            command: "/Users/alice/aera/bin/antigravity-acp/1.5.29/antigravity".to_string(),
+            args: vec!["acp".to_string(), "--process-per-session".to_string()],
+            env: BTreeMap::new(),
+            cwd: PathBuf::from("remote://gpu-box/srv/repo"),
+            remote_cwd: Some("/srv/repo".to_string()),
+            resume_session_id: None,
+            attach_session_id: None,
+            system_prompt: None,
+            transport: aera_agent_chat::AcpTransport::Local,
+        };
+        resolve_remote_launch_config(
+            &mut cfg,
+            "/home/ubuntu/.aera/agent-bins/antigravity-acp/1.5.29/antigravity".to_string(),
+            &prepared_env,
+            Some("/home/ubuntu"),
+        );
+
+        assert_eq!(
+            cfg.env.get("GEMINI_HOME").map(String::as_str),
+            Some("/home/ubuntu/.aera/profiles/antigravity-acp-work")
+        );
+        assert_eq!(
+            cfg.env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            cfg.args,
+            vec![
+                "acp".to_string(),
+                "--process-per-session".to_string(),
+                "--gemini-dir".to_string(),
+                "/home/ubuntu/.aera/profiles/antigravity-acp-work".to_string(),
+            ]
+        );
     }
 }

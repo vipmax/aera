@@ -2198,6 +2198,7 @@ impl AgentSessionStore {
             } else {
                 AcpLaunchConfig {
                     agent_id: Some(saved.agent_id.clone()),
+                    agent_version: None,
                     command: saved.agent_id.clone(),
                     args: Vec::new(),
                     env: BTreeMap::new(),
@@ -2372,6 +2373,7 @@ impl AgentSessionStore {
         } else {
             AcpLaunchConfig {
                 agent_id: Some(info.agent_id.clone()),
+                agent_version: None,
                 command: info.agent_id.clone(),
                 args: Vec::new(),
                 env: BTreeMap::new(),

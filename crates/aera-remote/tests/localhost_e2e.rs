@@ -672,6 +672,108 @@ async fn e2e_idempotency_key_deduplicates_send_prompt() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_separate_clients_and_stale_session_start_idempotency_never_hang() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("multi_client_idemp.log");
+    let (cmd, args, env) = mock_agent_command(&log_path);
+
+    // Client 1 starts a session with automatic randomized idempotency key and kills it.
+    let client1 = build_client(tmp.path(), "e2e-idemp-restart", ClientOptions::default());
+    client1
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("client1 connected");
+    let key1 = client1.next_idempotency_key();
+    let (sid1, _h1, rx1) = client1
+        .start_session(
+            "mock-agent".to_string(),
+            cmd.clone(),
+            args.clone(),
+            env.clone(),
+            tmp.path().to_string_lossy().to_string(),
+            None,
+            None,
+        )
+        .await
+        .expect("client1 start_session");
+    let _ = wait_for_connected_event(&rx1).await;
+    client1.kill_session(&sid1).await.expect("kill sid1");
+    client1.shutdown().await;
+
+    // Client 2 (fresh RemoteHostClient against the same live daemon) gets a distinct seed and works.
+    let client2 = build_client(tmp.path(), "e2e-idemp-restart", ClientOptions::default());
+    client2
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("client2 connected");
+    let key2 = client2.next_idempotency_key();
+    assert_ne!(
+        key1, key2,
+        "separate clients must seed distinct idempotency keys"
+    );
+
+    let (sid2, _h2, rx2) = client2
+        .start_session(
+            "mock-agent".to_string(),
+            cmd.clone(),
+            args.clone(),
+            env.clone(),
+            tmp.path().to_string_lossy().to_string(),
+            None,
+            None,
+        )
+        .await
+        .expect("client2 start_session");
+    assert_ne!(sid1, sid2);
+    let _ = wait_for_connected_event(&rx2).await;
+
+    // Even if a legacy client sends identical `idempotency_key = 1`, once the previous session
+    // exits the daemon must start a fresh session rather than returning the dead session.
+    let legacy_req = |cmd_path: &str, cmd_args: &[String], cmd_env: &BTreeMap<String, String>| {
+        RpcRequest::SessionStart {
+            idempotency_key: 1,
+            agent_id: "mock-agent".to_string(),
+            command: cmd_path.to_string(),
+            args: cmd_args.to_vec(),
+            env: cmd_env.clone(),
+            remote_cwd: tmp.path().to_string_lossy().to_string(),
+            resume_session_id: None,
+            system_prompt: None,
+        }
+    };
+    let resp_a = client2
+        .call(legacy_req(&cmd, &args, &env))
+        .await
+        .expect("legacy SessionStart 1");
+    let sid_a = match resp_a {
+        RpcResponse::SessionStarted { session_id, .. } => session_id,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    client2
+        .kill_session(&sid_a)
+        .await
+        .expect("kill legacy sid_a");
+
+    let resp_b = client2
+        .call(legacy_req(&cmd, &args, &env))
+        .await
+        .expect("legacy SessionStart after kill");
+    let sid_b = match resp_b {
+        RpcResponse::SessionStarted { session_id, .. } => session_id,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_ne!(
+        sid_a, sid_b,
+        "stale exited SessionStart idempotency entry must not block starting a new session"
+    );
+
+    let _ = client2.kill_session(&sid2).await;
+    let _ = client2.kill_session(&sid_b).await;
+    let _ = client2.call(RpcRequest::ShutdownDaemon).await;
+    client2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_daemon_crash_returns_exit_90_and_server_restarted_state() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let socket_dir = tmp.path().join("run").join("e2e-crash");

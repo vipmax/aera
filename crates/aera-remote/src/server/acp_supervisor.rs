@@ -1,6 +1,6 @@
 //! Server-side ACP agent supervisor, local FS tool execution, and parked permissions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -417,6 +417,16 @@ async fn run_supervised_acp(
     config: SupervisorLaunchConfig,
     cmd_rx: async_channel::Receiver<LocalAcpCommand>,
 ) {
+    for (key, val) in &config.env {
+        let trimmed = val.trim();
+        if !trimmed.is_empty()
+            && (key.ends_with("_HOME")
+                || key.ends_with("_DIR")
+                || trimmed.contains("/.aera/profiles/"))
+        {
+            let _ = std::fs::create_dir_all(trimmed);
+        }
+    }
     let launch_args =
         normalize_agent_launch_args(&config.command, &config.args, is_effective_root());
     let agent_cfg = AcpAgentConfig::new(config.command.clone())
@@ -426,15 +436,19 @@ async fn run_supervised_acp(
     let auth_active = Arc::new(AtomicBool::new(false));
     let auth_active_dbg = Arc::clone(&auth_active);
     let session_dbg = Arc::clone(&session);
+    let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+    let stderr_tail_dbg = Arc::clone(&stderr_tail);
     let agent = AcpAgent::new(agent_cfg).with_debug(move |line, direction| {
-        if direction == LineDirection::Stderr
-            && auth_active_dbg.load(Ordering::Relaxed)
-            && let Some(url) = extract_first_http_url(line)
-        {
-            session_dbg.emit_json(
-                StreamEventTag::AcpLifecycle,
-                &AcpLifecyclePayload::AuthUrl { url },
-            );
+        if direction == LineDirection::Stderr {
+            push_stderr_line(&stderr_tail_dbg, line);
+            if auth_active_dbg.load(Ordering::Relaxed)
+                && let Some(url) = extract_first_http_url(line)
+            {
+                session_dbg.emit_json(
+                    StreamEventTag::AcpLifecycle,
+                    &AcpLifecyclePayload::AuthUrl { url },
+                );
+            }
         }
     });
 
@@ -539,10 +553,11 @@ async fn run_supervised_acp(
         .await;
 
     if let Err(err) = result {
+        let tail = take_stderr_tail(&stderr_tail);
         session.emit_json(
             StreamEventTag::AcpLifecycle,
             &AcpLifecyclePayload::Error {
-                message: format!("ACP connection error: {}", format_acp_error(&err)),
+                message: format_acp_connection_error(&err, tail.as_deref()),
             },
         );
     }
@@ -1059,6 +1074,59 @@ fn json_value_text(value: &serde_json::Value) -> String {
     value.to_string()
 }
 
+const MAX_STDERR_LINES: usize = 20;
+const MAX_STDERR_BYTES: usize = 2048;
+const MAX_STDERR_LINE_CHARS: usize = 400;
+
+fn push_stderr_line(buf: &Mutex<VecDeque<String>>, raw_line: &str) {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let truncated: String = if trimmed.chars().count() > MAX_STDERR_LINE_CHARS {
+        let mut s: String = trimmed.chars().take(MAX_STDERR_LINE_CHARS).collect();
+        s.push_str("...");
+        s
+    } else {
+        trimmed.to_string()
+    };
+    let Ok(mut guard) = buf.lock() else {
+        return;
+    };
+    guard.push_back(truncated);
+    while guard.len() > MAX_STDERR_LINES {
+        guard.pop_front();
+    }
+    let mut total_bytes: usize = guard.iter().map(String::len).sum();
+    while total_bytes > MAX_STDERR_BYTES && guard.len() > 1 {
+        if let Some(removed) = guard.pop_front() {
+            total_bytes = total_bytes.saturating_sub(removed.len());
+        } else {
+            break;
+        }
+    }
+}
+
+fn take_stderr_tail(buf: &Mutex<VecDeque<String>>) -> Option<String> {
+    let mut guard = buf.lock().ok()?;
+    if guard.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = guard.drain(..).collect();
+    Some(lines.join("\n"))
+}
+
+fn format_acp_connection_error(
+    err: &agent_client_protocol::Error,
+    stderr_tail: Option<&str>,
+) -> String {
+    let base = format!("ACP connection error: {}", format_acp_error(err));
+    match stderr_tail.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tail) => format!("{base}\n\nStderr:\n{tail}"),
+        None => base,
+    }
+}
+
 fn format_acp_error(err: &agent_client_protocol::Error) -> String {
     let base = if err.message.is_empty() {
         err.code.value().to_string()
@@ -1210,5 +1278,30 @@ mod tests {
             ),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn captures_bounded_stderr_tail_and_formats_connection_error() {
+        let buf = Mutex::new(VecDeque::new());
+        push_stderr_line(&buf, "   ");
+        assert!(take_stderr_tail(&buf).is_none());
+
+        for idx in 0..25 {
+            push_stderr_line(&buf, &format!("line {idx}"));
+        }
+        let tail = take_stderr_tail(&buf).expect("non-empty tail");
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), MAX_STDERR_LINES);
+        assert_eq!(lines.first().copied(), Some("line 5"));
+        assert_eq!(lines.last().copied(), Some("line 24"));
+
+        let err = agent_client_protocol::Error::internal_error().data("incoming_transport_closed");
+        let formatted = format_acp_connection_error(&err, Some(&tail));
+        assert!(
+            formatted
+                .starts_with("ACP connection error: Internal error: incoming_transport_closed")
+        );
+        assert!(formatted.contains("\n\nStderr:\nline 5"));
+        assert!(formatted.contains("line 24"));
     }
 }

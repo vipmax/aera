@@ -385,6 +385,7 @@ pub struct RemoteHostClient {
     subscriptions: Arc<Mutex<HashMap<u64, ActiveSubscription>>>,
     early_stream_events: Arc<Mutex<HashMap<u64, VecDeque<IncomingStreamMsg>>>>,
     last_hello_sessions: Mutex<Vec<RemoteSessionSummary>>,
+    last_remote_home: Mutex<Option<String>>,
     current_proxy_pid: AtomicU32,
     server_restarted_count: AtomicU64,
     shutdown_flag: AtomicBool,
@@ -414,6 +415,20 @@ impl Drop for RemoteHostClient {
     }
 }
 
+fn seed_idempotency_key() -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    static CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_nanos() as u64);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(nanos);
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(seq);
+    hasher.finish().max(1)
+}
+
 impl RemoteHostClient {
     pub fn connect(
         config: RemoteHostConfig,
@@ -433,13 +448,14 @@ impl RemoteHostClient {
             state_tx,
             state_rx,
             next_req_id: AtomicU64::new(1),
-            next_idempotency_key: AtomicU64::new(1),
+            next_idempotency_key: AtomicU64::new(seed_idempotency_key()),
             queues: OutboundQueues::new(),
             pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
             pending_pongs: Arc::new(Mutex::new(HashMap::new())),
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
             early_stream_events: Arc::new(Mutex::new(HashMap::new())),
             last_hello_sessions: Mutex::new(Vec::new()),
+            last_remote_home: Mutex::new(None),
             current_proxy_pid: AtomicU32::new(0),
             server_restarted_count: AtomicU64::new(0),
             shutdown_flag: AtomicBool::new(false),
@@ -479,8 +495,26 @@ impl RemoteHostClient {
     }
 
     #[must_use]
+    pub fn remote_home(&self) -> Option<String> {
+        if let Ok(guard) = self.last_remote_home.lock()
+            && let Some(ref home) = *guard
+        {
+            return Some(home.clone());
+        }
+        match self.state() {
+            ConnectionState::Connected { remote_home, .. } => Some(remote_home),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn next_idempotency_key(&self) -> u64 {
-        self.next_idempotency_key.fetch_add(1, Ordering::Relaxed)
+        loop {
+            let next = self.next_idempotency_key.fetch_add(1, Ordering::Relaxed);
+            if next != 0 {
+                return next;
+            }
+        }
     }
 
     #[must_use]
@@ -1794,6 +1828,9 @@ impl RemoteHostClient {
 
                     if let Ok(mut guard) = self.last_hello_sessions.lock() {
                         *guard = active_sessions;
+                    }
+                    if let Ok(mut guard) = self.last_remote_home.lock() {
+                        *guard = Some(remote_home.clone());
                     }
                     has_connected_once = true;
                     prev_boot_id = Some(daemon_boot_id);

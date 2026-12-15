@@ -5,9 +5,182 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::acp_registry::default_aera_dir;
+
+/// CLI directory flag specification for agents that require an explicit flag
+/// instead of reading the profile directory from environment variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliDirFlag {
+    pub flag: &'static str,
+    pub aliases: &'static [&'static str],
+    pub binaries: &'static [&'static str],
+}
+
+impl CliDirFlag {
+    /// Returns `true` if `command`'s basename matches one of the target CLI binaries.
+    #[must_use]
+    pub fn matches_binary(&self, command: &str) -> bool {
+        Path::new(command)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                self.binaries
+                    .iter()
+                    .any(|bin| name.eq_ignore_ascii_case(bin))
+            })
+    }
+
+    /// Returns `true` if `args` already provides any flag alias (either `--flag val` or `--flag=val`).
+    #[must_use]
+    pub fn is_present(&self, args: &[String]) -> bool {
+        args.iter().any(|arg| {
+            self.aliases.iter().any(|alias| {
+                arg == alias
+                    || arg
+                        .strip_prefix(alias)
+                        .is_some_and(|rest| rest.starts_with('='))
+            })
+        })
+    }
+}
+
+/// Declarative profile specification for a known ACP agent provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileSpec {
+    pub root_agent_id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub dir_env_key: &'static str,
+    pub extra_env: &'static [(&'static str, &'static str)],
+    pub cli_dir_flag: Option<CliDirFlag>,
+}
+
+const KNOWN_PROFILES: &[ProfileSpec] = &[
+    ProfileSpec {
+        root_agent_id: "antigravity-acp",
+        aliases: &[
+            "antigravity-acp",
+            "antigravity",
+            "agy",
+            "gemini",
+            "gemini-cli",
+        ],
+        dir_env_key: "GEMINI_HOME",
+        extra_env: &[
+            ("AGY_ACP_FORCE_FILE_STORAGE", "1"),
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
+        ],
+        cli_dir_flag: Some(CliDirFlag {
+            flag: "--gemini-dir",
+            aliases: &["--gemini-dir", "--gemini_dir"],
+            binaries: &["antigravity", "antigravity.exe"],
+        }),
+    },
+    ProfileSpec {
+        root_agent_id: "claude-code-acp",
+        aliases: &["claude-code-acp", "claude-acp", "claude"],
+        dir_env_key: "CLAUDE_CONFIG_DIR",
+        extra_env: &[],
+        cli_dir_flag: None,
+    },
+    ProfileSpec {
+        root_agent_id: "codex-acp",
+        aliases: &["codex-acp", "codex"],
+        dir_env_key: "CODEX_HOME",
+        extra_env: &[],
+        cli_dir_flag: None,
+    },
+];
+
+impl ProfileSpec {
+    /// Finds the profile spec whose alias matches `agent_id` (exact or `<alias>-...` prefix,
+    /// preferring the longest matching alias).
+    #[must_use]
+    pub fn for_agent(agent_id: &str) -> Option<&'static Self> {
+        Self::match_alias(agent_id).map(|(spec, _)| spec)
+    }
+
+    /// Finds the profile spec associated with the given profile directory environment key.
+    #[must_use]
+    pub fn for_env_key(key: &str) -> Option<&'static Self> {
+        KNOWN_PROFILES.iter().find(|spec| spec.dir_env_key == key)
+    }
+
+    /// Finds the profile spec whose CLI binary matches `command`.
+    #[must_use]
+    pub fn for_binary(command: &str) -> Option<&'static Self> {
+        KNOWN_PROFILES.iter().find(|spec| {
+            spec.cli_dir_flag
+                .is_some_and(|cli| cli.matches_binary(command))
+        })
+    }
+
+    /// Applies profile CLI flags and required default environment variables for `command`.
+    pub fn apply_to_launch(
+        &self,
+        command: &str,
+        args: &mut Vec<String>,
+        env: &mut BTreeMap<String, String>,
+    ) {
+        let Some(cli) = self.cli_dir_flag.filter(|cli| cli.matches_binary(command)) else {
+            return;
+        };
+        for &(key, val) in self.extra_env {
+            env.entry(key.to_string())
+                .or_insert_with(|| val.to_string());
+        }
+        if !cli.is_present(args)
+            && let Some(dir) = env
+                .get(self.dir_env_key)
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+        {
+            args.push(cli.flag.to_string());
+            args.push(dir.to_string());
+        }
+    }
+
+    fn match_exact(agent_id: &str) -> Option<&'static Self> {
+        KNOWN_PROFILES
+            .iter()
+            .find(|spec| spec.aliases.contains(&agent_id))
+    }
+
+    fn match_alias(agent_id: &str) -> Option<(&'static Self, &'static str)> {
+        KNOWN_PROFILES
+            .iter()
+            .flat_map(|spec| spec.aliases.iter().map(move |&alias| (spec, alias)))
+            .filter(|&(_, alias)| {
+                agent_id == alias
+                    || agent_id
+                        .strip_prefix(alias)
+                        .is_some_and(|rest| rest.starts_with('-'))
+            })
+            .max_by_key(|&(_, alias)| alias.len())
+    }
+}
+
+/// Returns the canonical root agent ID associated with a known profile directory env key.
+#[must_use]
+pub fn root_agent_for_env_key(key: &str) -> Option<&'static str> {
+    ProfileSpec::for_env_key(key).map(|spec| spec.root_agent_id)
+}
+
+/// Applies the matching [`ProfileSpec`] launch adjustments for `agent_id` / `command`.
+pub fn apply_launch_spec(
+    agent_id: Option<&str>,
+    command: &str,
+    args: &mut Vec<String>,
+    env: &mut BTreeMap<String, String>,
+) {
+    let spec = agent_id
+        .and_then(ProfileSpec::for_agent)
+        .or_else(|| ProfileSpec::for_binary(command));
+    if let Some(spec) = spec {
+        spec.apply_to_launch(command, args, env);
+    }
+}
 
 pub fn base_profiles_dir() -> PathBuf {
     default_aera_dir().join("profiles")
@@ -15,23 +188,13 @@ pub fn base_profiles_dir() -> PathBuf {
 
 /// Known profile environment templates for standard AI agent providers.
 pub fn known_profile_template(agent_id: &str) -> Option<BTreeMap<String, String>> {
+    let spec = ProfileSpec::match_exact(agent_id)?;
     let mut map = BTreeMap::new();
-    match agent_id {
-        "antigravity-acp" | "antigravity" | "agy" | "gemini" | "gemini-cli" => {
-            map.insert("GEMINI_HOME".into(), "~/aera/profiles/${id}".into());
-            map.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
-            Some(map)
-        }
-        "claude" | "claude-code-acp" | "claude-acp" => {
-            map.insert("CLAUDE_CONFIG_DIR".into(), "~/aera/profiles/${id}".into());
-            Some(map)
-        }
-        "codex" | "codex-acp" => {
-            map.insert("CODEX_HOME".into(), "~/aera/profiles/${id}".into());
-            Some(map)
-        }
-        _ => None,
+    map.insert(spec.dir_env_key.into(), "~/aera/profiles/${id}".into());
+    for &(key, val) in spec.extra_env {
+        map.insert(key.into(), val.into());
     }
+    Some(map)
 }
 
 pub fn generic_profile_template() -> BTreeMap<String, String> {
@@ -76,22 +239,8 @@ pub fn root_agent_id(agent_id: &str, profile: Option<&str>) -> String {
         }
     }
 
-    let known_keys = [
-        "antigravity-acp",
-        "claude-code-acp",
-        "antigravity",
-        "gemini-cli",
-        "claude-acp",
-        "codex-acp",
-        "claude",
-        "gemini",
-        "codex",
-        "agy",
-    ];
-    for key in known_keys {
-        if agent_id == key || agent_id.starts_with(&format!("{key}-")) {
-            return key.to_string();
-        }
+    if let Some((_, matched_alias)) = ProfileSpec::match_alias(agent_id) {
+        return matched_alias.to_string();
     }
 
     agent_id.to_string()
@@ -168,6 +317,11 @@ mod tests {
             env.get("AGY_ACP_FORCE_FILE_STORAGE").map(String::as_str),
             Some("1")
         );
+        assert_eq!(
+            env.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
 
         let claude_env = profile_environment("claude-code-acp", "claude-code-acp-work");
         assert_eq!(
@@ -200,5 +354,80 @@ mod tests {
             Some(target.to_string_lossy().as_ref())
         );
         let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn profile_spec_resolves_env_keys_and_launch_overrides() {
+        assert_eq!(
+            root_agent_for_env_key("GEMINI_HOME"),
+            Some("antigravity-acp")
+        );
+        assert_eq!(
+            root_agent_for_env_key("CLAUDE_CONFIG_DIR"),
+            Some("claude-code-acp")
+        );
+        assert_eq!(root_agent_for_env_key("CODEX_HOME"), Some("codex-acp"));
+        assert_eq!(root_agent_for_env_key("UNKNOWN_HOME"), None);
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "GEMINI_HOME".to_string(),
+            "/Users/alice/aera/profiles/antigravity-acp-work".to_string(),
+        );
+        let mut args = vec!["acp".to_string(), "--process-per-session".to_string()];
+        let mut launch_env = env.clone();
+        apply_launch_spec(
+            Some("antigravity-acp-work"),
+            "/Users/alice/aera/bin/antigravity-acp/1.5.29/antigravity",
+            &mut args,
+            &mut launch_env,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "acp",
+                "--process-per-session",
+                "--gemini-dir",
+                "/Users/alice/aera/profiles/antigravity-acp-work",
+            ]
+        );
+        assert_eq!(
+            launch_env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let mut explicit_args = vec!["acp".to_string(), "--gemini_dir=/custom".to_string()];
+        let mut explicit_env = env.clone();
+        apply_launch_spec(
+            None,
+            "/Users/alice/aera/bin/antigravity-acp/1.5.29/antigravity",
+            &mut explicit_args,
+            &mut explicit_env,
+        );
+        assert_eq!(explicit_args, vec!["acp", "--gemini_dir=/custom"]);
+
+        let mut legacy_args = Vec::new();
+        let mut legacy_env = env.clone();
+        apply_launch_spec(
+            Some("antigravity-acp"),
+            "/Users/alice/aera/bin/antigravity-acp/1.5.2/agy_acp_server.par",
+            &mut legacy_args,
+            &mut legacy_env,
+        );
+        assert_eq!(legacy_args, Vec::<String>::new());
+        assert!(!legacy_env.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
+
+        let mut claude_args = Vec::new();
+        let mut claude_env = env;
+        apply_launch_spec(
+            Some("claude-code-acp"),
+            "/Users/alice/aera/bin/claude-code-acp/1.0.0/claude-code-acp",
+            &mut claude_args,
+            &mut claude_env,
+        );
+        assert_eq!(claude_args, Vec::<String>::new());
+        assert!(!claude_env.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
     }
 }

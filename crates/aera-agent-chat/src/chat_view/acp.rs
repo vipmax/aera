@@ -72,6 +72,7 @@ impl ChatView {
             .spawn(run_acp_connection(config, cmd_rx, event_tx));
 
         let ui_task = cx.spawn(async move |this, cx| {
+            let mut active = true;
             while let Ok(first) = event_rx.recv().await {
                 let updated = this.update(cx, |view, cx| {
                     view.handle_acp_event(first, cx);
@@ -80,8 +81,24 @@ impl ChatView {
                     }
                 });
                 if updated.is_err() {
+                    active = false;
                     break;
                 }
+            }
+            if active {
+                let _ = this.update(cx, |view, cx| {
+                    if view.acp.is_connecting || view.acp.cmd_tx.is_some() {
+                        if view.acp.is_connecting {
+                            view.handle_acp_event(
+                                AcpEvent::Error(
+                                    "Agent connection closed before finishing startup.".to_string(),
+                                ),
+                                cx,
+                            );
+                        }
+                        view.handle_acp_event(AcpEvent::Disconnected, cx);
+                    }
+                });
             }
         });
 

@@ -493,13 +493,35 @@ fn read_entrypoint_marker(ver_dir: &Path) -> Option<PathBuf> {
     is_executable_file(&candidate).then_some(candidate)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum VersionSegment {
+    Num(u64),
+    Text(String),
+}
+
+fn parse_version_key(raw: &str) -> Vec<VersionSegment> {
+    raw.trim()
+        .trim_start_matches('v')
+        .split(['.', '-', '_', '+'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            if let Ok(num) = part.parse::<u64>() {
+                VersionSegment::Num(num)
+            } else {
+                VersionSegment::Text(part.to_ascii_lowercase())
+            }
+        })
+        .collect()
+}
+
 fn find_latest_installed_binary(
     agent_root: &Path,
     agent_id: &str,
     preferred_cmd: Option<&str>,
 ) -> Option<(String, PathBuf)> {
     let entries = fs::read_dir(agent_root).ok()?;
-    let mut version_dirs: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    let mut version_dirs: Vec<(Vec<VersionSegment>, std::time::SystemTime, String, PathBuf)> =
+        Vec::new();
     for entry in entries.flatten() {
         let ver_dir = entry.path();
         if !ver_dir.is_dir() {
@@ -510,11 +532,20 @@ fn find_latest_installed_binary(
             continue;
         };
         let modified = ver_meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        version_dirs.push((modified, version, ver_dir));
+        version_dirs.push((parse_version_key(&version), modified, version, ver_dir));
     }
-    version_dirs.sort_by_key(|dir_entry| Reverse((dir_entry.0, dir_entry.1.clone())));
+    version_dirs
+        .sort_by_key(|dir_entry| Reverse((dir_entry.0.clone(), dir_entry.1, dir_entry.2.clone())));
 
-    for (_, version, ver_dir) in version_dirs {
+    if let Some(pref) = preferred_cmd.map(str::trim).filter(|s| !s.is_empty()) {
+        for (_, _, version, ver_dir) in &version_dirs {
+            if let Some(path) = find_executable(ver_dir, pref).filter(|p| is_executable_file(p)) {
+                return Some((version.clone(), path));
+            }
+        }
+    }
+
+    for (_, _, version, ver_dir) in version_dirs {
         if let Some(exe) = resolve_installed_executable(&ver_dir, agent_id, preferred_cmd) {
             return Some((version, exe));
         }
@@ -710,6 +741,45 @@ mod tests {
         assert_eq!(
             res[0].command.as_deref(),
             Some(exe.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn probe_prefers_numeric_latest_version_and_matching_preferred_cmd() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let old_dir = tmp.path().join("antigravity-acp").join("1.5.2");
+        let new_dir = tmp.path().join("antigravity-acp").join("1.5.29");
+        let newest_dir = tmp.path().join("antigravity-acp").join("1.10.0");
+
+        let old_bin = old_dir.join("agy_acp_server.par");
+        let new_bin = new_dir.join("antigravity");
+        let newest_bin = newest_dir.join("antigravity");
+        make_exec(&old_bin);
+        make_exec(&new_bin);
+        make_exec(&newest_bin);
+
+        let installer = RemoteAgentInstaller::new(tmp.path().to_path_buf());
+        let mut prefs = BTreeMap::new();
+        prefs.insert("antigravity-acp".to_string(), "antigravity".to_string());
+        let probed = installer.probe_installed_with_prefs(&["antigravity-acp".to_string()], &prefs);
+        assert_eq!(probed.len(), 1);
+        assert!(probed[0].installed);
+        assert_eq!(probed[0].version.as_deref(), Some("1.10.0"));
+        assert_eq!(
+            probed[0].command.as_deref(),
+            Some(newest_bin.to_string_lossy().as_ref())
+        );
+
+        // When only 1.5.2 is installed, probe still discovers it so UI can offer Update.
+        fs::remove_dir_all(&new_dir).expect("remove 1.5.29");
+        fs::remove_dir_all(&newest_dir).expect("remove 1.10.0");
+        let fallback =
+            installer.probe_installed_with_prefs(&["antigravity-acp".to_string()], &prefs);
+        assert!(fallback[0].installed);
+        assert_eq!(fallback[0].version.as_deref(), Some("1.5.2"));
+        assert_eq!(
+            fallback[0].command.as_deref(),
+            Some(old_bin.to_string_lossy().as_ref())
         );
     }
 }
