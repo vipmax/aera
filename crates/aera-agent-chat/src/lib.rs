@@ -39,9 +39,10 @@ pub use acp_client::{
 };
 pub use acp_registry::{ACPRegistryAgentEntry, InstalledAgent};
 pub use agent_panel::{
-    AgentPanel, AgentSessionStore, RemoteActiveSessionInfo, RemoteAgentContext,
-    RemoteSessionKillRequested, RemoteSessionLiveStatus, RemoteSessionsRefreshRequested,
-    SavedAgentSession, SessionPersistenceCallbacks, WorkInTarget, WorktreeOption,
+    AgentPanel, AgentSessionStore, ProjectOption, ProjectSelectionRequested,
+    RemoteActiveSessionInfo, RemoteAgentContext, RemoteSessionKillRequested,
+    RemoteSessionLiveStatus, RemoteSessionsRefreshRequested, SavedAgentSession,
+    SessionPersistenceCallbacks, WorkInTarget, WorktreeOption,
 };
 pub use blocks_ui::build_review_display_map;
 pub use chat_view::{

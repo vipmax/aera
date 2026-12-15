@@ -3002,3 +3002,102 @@ fn toggling_agent_chat_smooth_scroll_updates_store_and_open_sessions(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn agent_store_project_selection_updates_launch_target_without_changing_app_project(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, init};
+    use std::process::Command;
+
+    cx.update(init);
+
+    let base = std::env::temp_dir().join(format!(
+        "aera-app-project-switch-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let proj_one = base.join("project-one");
+    let proj_two = base.join("project-two");
+    std::fs::create_dir_all(&proj_one).expect("proj_one");
+    std::fs::create_dir_all(&proj_two).expect("proj_two");
+    let canonical_one = std::fs::canonicalize(&proj_one).unwrap_or_else(|_| proj_one.clone());
+    let canonical_two = std::fs::canonicalize(&proj_two).unwrap_or_else(|_| proj_two.clone());
+
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .expect("run git")
+                .success(),
+            "git {args:?} failed"
+        );
+    };
+    run_git(&canonical_two, &["init", "-b", "feature/agent-target"]);
+    run_git(
+        &canonical_two,
+        &["config", "user.email", "test@example.com"],
+    );
+    run_git(&canonical_two, &["config", "user.name", "Test"]);
+    std::fs::write(canonical_two.join("README.md"), "# Two\n").expect("write readme");
+    run_git(&canonical_two, &["add", "README.md"]);
+    run_git(&canonical_two, &["commit", "-m", "init"]);
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(canonical_one.clone(), window, cx);
+        app.open_project(canonical_one.clone(), cx);
+        app.open_project(canonical_two.clone(), cx);
+        app.open_project(canonical_one.clone(), cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let one_key = canonical_one.to_string_lossy().to_string();
+    let two_key = canonical_two.to_string_lossy().to_string();
+    app.read_with(cx, |app, cx| {
+        let store = app.agent_store.read(cx);
+        assert_eq!(store.project_label().as_ref(), "project-one");
+        assert!(store.recent_projects().iter().any(|p| p.key == two_key));
+    });
+
+    app.update(cx, |app, cx| {
+        app.agent_store.update(cx, |store, cx| {
+            store.request_select_project(two_key.clone(), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, cx| {
+        assert_eq!(
+            app.project_path.as_deref(),
+            Some(canonical_one.as_path()),
+            "selecting an agent project must NOT change the open workspace project"
+        );
+        let store = app.agent_store.read(cx);
+        assert_eq!(store.active_project_key(), Some(two_key.as_str()));
+        assert_eq!(store.project_label().as_ref(), "project-two");
+        assert_eq!(store.default_cwd(), Some(canonical_two.as_path()));
+        assert_eq!(store.work_in_label().as_ref(), "feature/agent-target");
+    });
+
+    // Selecting the active workspace project again clears the launch override.
+    app.update(cx, |app, cx| {
+        app.agent_store.update(cx, |store, cx| {
+            store.request_select_project(one_key.clone(), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.project_path.as_deref(), Some(canonical_one.as_path()));
+        let store = app.agent_store.read(cx);
+        assert_eq!(store.active_project_key(), Some(one_key.as_str()));
+        assert_eq!(store.project_label().as_ref(), "project-one");
+        assert_eq!(store.default_cwd(), Some(canonical_one.as_path()));
+    });
+
+    let _ = std::fs::remove_dir_all(&base);
+}

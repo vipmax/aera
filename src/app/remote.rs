@@ -220,11 +220,40 @@ impl AeraApp {
         }
         cx.notify();
 
+        let (step_tx, step_rx) = async_channel::unbounded::<String>();
+        let hid_for_steps = host_id.clone();
+        let step_task = cx.spawn(async move |this, cx| {
+            while let Ok(step) = step_rx.recv().await {
+                let ok = this.update(cx, |app, cx| {
+                    let meta = app
+                        .remote_host_meta
+                        .entry(hid_for_steps.clone())
+                        .or_default();
+                    if matches!(meta.state, ConnectionState::Connecting { .. }) {
+                        meta.status_step = Some(step.clone());
+                        meta.state = ConnectionState::Connecting { step };
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
         let registry = Arc::clone(&self.remote_registry);
         let hid = host_id.clone();
         cx.spawn(async move |this, cx| {
-            let result =
-                spawn_on_tokio(async move { registry.ensure_connected(&hid, |_| {}).await }).await;
+            let result = spawn_on_tokio(async move {
+                let tx = step_tx;
+                registry
+                    .ensure_connected(&hid, move |step| {
+                        let _ = tx.try_send(step.to_string());
+                    })
+                    .await
+            })
+            .await;
+            step_task.await;
 
             let _ = this.update(cx, |app, cx| {
                 match result {
@@ -911,6 +940,7 @@ impl AeraApp {
             db.save_recent_project_mru(self.project_popover.recent_project_mru.clone());
             db.save_current_project(storage_key);
         }
+        self.sync_agent_store_projects(cx);
 
         let already_connected = self.remote_registry.get_client(&host_id).is_some_and(|c| {
             !matches!(
@@ -1290,6 +1320,7 @@ impl AeraApp {
             }
         }
         self.sync_remote_host_labels(cx);
+        self.sync_agent_store_projects(cx);
         cx.notify();
     }
 
@@ -1309,6 +1340,7 @@ impl AeraApp {
                 db.save_recent_project_mru(self.project_popover.recent_project_mru.clone());
             }
         }
+        self.sync_agent_store_projects(cx);
         cx.notify();
     }
 

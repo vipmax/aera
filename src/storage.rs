@@ -9,8 +9,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use aera_agent_chat::{
-    ChatBlockItem, PersistedChatSession, SavedAgentSession, decode_base64, encode_base64,
-    extract_search_snippet,
+    PersistedChatSession, SavedAgentSession, decode_base64, encode_base64, extract_search_snippet,
 };
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -1125,9 +1124,13 @@ fn decode_session_json(items_json: String, data_type: &str, data: Option<&[u8]>)
     }
 }
 
-fn extract_items_search_text(items: &[ChatBlockItem]) -> String {
+fn extract_items_search_text(session: &PersistedChatSession) -> String {
     let mut out = String::new();
-    for item in items {
+    for item in session
+        .items
+        .iter()
+        .chain(session.collapsed_groups.values().flatten())
+    {
         item.append_search_text(&mut out);
     }
     out
@@ -1143,7 +1146,7 @@ fn prepare_session_payload(items_json: &str) -> Result<PreparedSessionPayload> {
         });
     };
 
-    let search_text = extract_items_search_text(&session.items);
+    let search_text = extract_items_search_text(&session);
     let mut seen_blobs = HashSet::new();
     let mut seen_refs = HashSet::new();
     let mut images = Vec::new();
@@ -1269,7 +1272,7 @@ struct StoredPanel {
 mod tests {
     use super::*;
     use aera_agent_chat::model::AuthorRole;
-    use aera_agent_chat::{BlockKind, ImageBlock, PersistedImage, TextKind};
+    use aera_agent_chat::{BlockKind, ChatBlockItem, ImageBlock, PersistedImage, TextKind};
 
     #[test]
     fn empty_database_returns_none() {
@@ -1463,6 +1466,7 @@ mod tests {
                 .with_turn_bounds(true, true),
             ],
             checkpoints: HashMap::new(),
+            ..Default::default()
         })
         .expect("serialize search items");
         let sess = SavedAgentSession {
@@ -1518,6 +1522,7 @@ mod tests {
                 .with_turn_bounds(false, true),
             ],
             checkpoints: HashMap::new(),
+            ..Default::default()
         };
         SavedAgentSession {
             id: id.to_string(),

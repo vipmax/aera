@@ -24,6 +24,56 @@ pub const FILE_CHUNK_SIZE: usize = 64 * 1024; // 64 KiB chunks (prevents head-of
 /// Exit code returned by `aera-remote proxy --reconnect` when the daemon is dead.
 pub const EXIT_CODE_SERVER_NOT_RUNNING: i32 = 90;
 
+/// Extracts the `SemVer` core/pre-release portion before `+build_metadata`.
+#[must_use]
+pub fn daemon_version_core(version: &str) -> &str {
+    version.trim().split('+').next().unwrap_or("")
+}
+
+/// Returns `true` when `installed` matches `expected` on protocol/app version, ignoring `+git_sha`
+/// build metadata so dev builds on newer commits stay compatible with the matching release tag.
+#[must_use]
+pub fn is_compatible_daemon_version(installed: &str, expected: &str) -> bool {
+    let installed_core = daemon_version_core(installed);
+    let expected_core = daemon_version_core(expected);
+    !installed_core.is_empty() && installed_core == expected_core
+}
+
+fn parse_version_banner(banner: &str) -> Option<(&str, &str)> {
+    let mut protocol = None;
+    let mut version = None;
+    for token in banner.split_whitespace() {
+        if let Some(p) = token.strip_prefix("protocol=") {
+            protocol = Some(p);
+        } else if let Some(v) = token.strip_prefix("version=") {
+            version = Some(v);
+        }
+    }
+    match (protocol, version) {
+        (Some(p), Some(v)) if !p.is_empty() && !v.is_empty() => Some((p, v)),
+        _ => None,
+    }
+}
+
+/// Compares two `aera-remote version` banners (`protocol=<P> version=<V>`), ignoring `+git_sha`
+/// build metadata while still requiring identical `protocol` and `SemVer` core.
+#[must_use]
+pub fn is_compatible_version_banner(installed_banner: &str, expected_banner: &str) -> bool {
+    let installed_trimmed = installed_banner.trim();
+    let expected_trimmed = expected_banner.trim();
+    if installed_trimmed.is_empty() || expected_trimmed.is_empty() {
+        return false;
+    }
+    if let (Some((inst_proto, inst_ver)), Some((exp_proto, exp_ver))) = (
+        parse_version_banner(installed_trimmed),
+        parse_version_banner(expected_trimmed),
+    ) {
+        inst_proto == exp_proto && is_compatible_daemon_version(inst_ver, exp_ver)
+    } else {
+        installed_trimmed == expected_trimmed
+    }
+}
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {
@@ -339,5 +389,30 @@ mod tests {
             .await
             .expect("clean eof");
         assert!(eof.is_none());
+    }
+
+    #[test]
+    fn daemon_version_compatibility_ignores_build_sha_only() {
+        assert!(is_compatible_daemon_version(
+            "0.0.2+26ffa5ee7af8",
+            "0.0.2+0ce2d9cc5232"
+        ));
+        assert!(is_compatible_version_banner(
+            "protocol=1 version=0.0.2+26ffa5ee7af8",
+            "protocol=1 version=0.0.2+0ce2d9cc5232"
+        ));
+        assert!(!is_compatible_version_banner(
+            "protocol=2 version=0.0.2+26ffa5ee7af8",
+            "protocol=1 version=0.0.2+0ce2d9cc5232"
+        ));
+        assert!(!is_compatible_version_banner(
+            "protocol=1 version=0.0.1+26ffa5ee7af8",
+            "protocol=1 version=0.0.2+0ce2d9cc5232"
+        ));
+        assert!(!is_compatible_daemon_version(
+            "0.0.0-legacy",
+            "0.0.2+0ce2d9cc5232"
+        ));
+        assert!(!is_compatible_daemon_version("", "0.0.2+0ce2d9cc5232"));
     }
 }

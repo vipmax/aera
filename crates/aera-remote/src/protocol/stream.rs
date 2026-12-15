@@ -181,6 +181,8 @@ pub struct ReplayCompletePayload {
     pub agent_name: Option<String>,
     #[serde(default)]
     pub config_options: Vec<RemoteConfigOption>,
+    #[serde(default)]
+    pub is_streaming: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

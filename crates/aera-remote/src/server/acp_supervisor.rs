@@ -159,12 +159,17 @@ impl ManagedAcpSession {
         }
         let agent_name = self.agent_name.lock().ok().and_then(|g| g.clone());
         let config_options = self.config_options.lock().map_or_default(|g| g.clone());
+        let is_streaming = matches!(
+            self.status(),
+            RemoteSessionStatus::Streaming | RemoteSessionStatus::NeedsAttention
+        );
         let _ = tx.try_send(SupervisorStreamItem::ReplayComplete(
             ReplayCompletePayload {
                 after_seq,
                 head_seq,
                 agent_name,
                 config_options,
+                is_streaming,
             },
         ));
         subs.insert(stream_id, tx);

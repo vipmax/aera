@@ -675,6 +675,7 @@ pub(crate) struct AcpRuntimeState {
     pub(crate) last_seq: u64,
     pub(crate) reconnecting_attempt: Option<u8>,
     pub(crate) pending_replay_clear: bool,
+    pub(crate) awaiting_attach_replay: bool,
     pub(crate) replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
     pub(crate) active_prompt_task: Option<gpui::Task<()>>,
     pub(crate) mock_stream_task: Option<gpui::Task<()>>,

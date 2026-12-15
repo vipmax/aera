@@ -436,6 +436,7 @@ pub enum AcpEvent {
     TurnFinished {
         stop_reason: String,
     },
+    StreamingChanged(bool),
     SeqUpdated(u64),
     Reconnecting {
         attempt: u8,

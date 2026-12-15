@@ -442,6 +442,54 @@ fn local_worktree_creator(base_root: &Path) -> Result<WorktreeOption, String> {
     })
 }
 
+fn install_agent_store_project_resolvers(
+    store: &mut AgentSessionStore,
+    remote_registry: &Arc<crate::remote_acp::SharedRemoteHosts>,
+) {
+    let registry_for_diff = Arc::clone(remote_registry);
+    store.set_turn_diff_backend_resolver(move |remote_ctx| {
+        if let Some(ctx) = remote_ctx {
+            let client = registry_for_diff.get_client(&ctx.host_id)?;
+            Some(Arc::new(RemoteTurnDiffBackend {
+                default_repo_root: ctx.remote_cwd.clone(),
+                client,
+            }))
+        } else {
+            Some(Arc::new(crate::git::GitTurnDiffBackend))
+        }
+    });
+
+    let registry_for_wt = Arc::clone(remote_registry);
+    store.set_worktree_creator(move |base_root| {
+        let raw_base = crate::project_backend::path_to_remote_string(base_root);
+        if let Some((host_id, base_str)) = crate::remote_acp::parse_remote_storage_key(&raw_base) {
+            let Some(client) = registry_for_wt.get_client(&host_id) else {
+                return Err("Connect to the remote host before creating a worktree.".to_string());
+            };
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_secs() % 100_000);
+            let branch = format!("agent-{ts}");
+            let branch_clone = branch.clone();
+            let created_path =
+                futures::executor::block_on(crate::remote_acp::spawn_on_tokio(async move {
+                    client
+                        .git_create_worktree(base_str, branch_clone, None)
+                        .await
+                }))
+                .map_err(|err| err.to_string())?
+                .map_err(|err| err.message)?;
+            let storage_key = crate::remote_acp::encode_remote_storage_key(&host_id, &created_path);
+            return Ok(WorktreeOption {
+                path: PathBuf::from(storage_key),
+                branch,
+                is_main: false,
+            });
+        }
+        local_worktree_creator(base_root)
+    });
+}
+
 impl AeraApp {
     pub fn new(
         db: Option<AppDatabase>,
@@ -551,7 +599,7 @@ impl AeraApp {
                 Some(Arc::new(aera_file_icons::paint_file_icon)),
                 cx,
             );
-            store.set_worktree_creator(local_worktree_creator);
+            install_agent_store_project_resolvers(&mut store, &remote_registry);
             let db_for_load = session_db_for_store.clone();
             let db_for_by_id = session_db_for_store.clone();
             let db_for_items = session_db_for_store.clone();
@@ -639,6 +687,13 @@ impl AeraApp {
         .detach();
         cx.subscribe(
             &agent_store,
+            |this, _, ev: &aera_agent_chat::ProjectSelectionRequested, cx| {
+                this.handle_project_selection_requested(ev, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
             |this, _, _: &aera_agent_chat::RemoteSessionsRefreshRequested, cx| {
                 this.refresh_all_connected_remote_sessions(cx);
             },
@@ -648,6 +703,13 @@ impl AeraApp {
             &agent_store,
             |this, _, ev: &aera_agent_chat::RemoteSessionKillRequested, cx| {
                 this.kill_remote_host_session(ev.host_id.clone(), ev.session_id.clone(), cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::ProjectSelectionRequested, cx| {
+                this.handle_project_selection_requested(ev, cx);
             },
         )
         .detach();
@@ -1110,7 +1172,10 @@ impl AeraApp {
             app.restore_startup_remote_project_if_any(Some(&remote_key), cx);
         } else if app.repo_root.is_some() {
             app.load_history_commits(true, cx);
+        } else {
+            app.sync_agent_store_worktrees(cx);
         }
+        app.sync_agent_store_projects(cx);
         app.sync_panel_entities(cx);
         app.spawn_startup_update_check(cx);
         app
@@ -1163,6 +1228,13 @@ impl AeraApp {
             &agent_store,
             |this, _, ev: &aera_agent_chat::AgentAttentionRequested, cx| {
                 this.handle_agent_attention_requested(*ev, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::ProjectSelectionRequested, cx| {
+                this.handle_project_selection_requested(ev, cx);
             },
         )
         .detach();
@@ -1351,6 +1423,21 @@ impl AeraApp {
         self.repo_root = root;
     }
 
+    pub(crate) fn handle_project_selection_requested(
+        &mut self,
+        ev: &aera_agent_chat::ProjectSelectionRequested,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            aera_agent_chat::ProjectSelectionRequested::Select(key) => {
+                self.select_agent_launch_project(key, cx);
+            }
+            aera_agent_chat::ProjectSelectionRequested::BrowseLocal => {
+                Self::browse_agent_launch_project_folder(cx);
+            }
+        }
+    }
+
     pub(crate) fn sync_agent_store_project_backends(&self, cx: &mut Context<Self>) {
         if let Some(ref remote) = self.active_remote_project {
             let client_opt = self.remote_registry.get_client(&remote.host_id);
@@ -1360,57 +1447,22 @@ impl AeraApp {
                 .map(crate::project_backend::path_to_remote_string)
                 .or_else(|| self.resolved_remote_project_root())
                 .unwrap_or_else(|| remote.remote_path.clone());
-            let host_id = remote.host_id.clone();
             self.agent_store.update(cx, |store, cx| {
                 if let Some(client) = client_opt {
                     store.set_turn_diff_backend(
                         Some(Arc::new(RemoteTurnDiffBackend {
                             default_repo_root,
-                            client: Arc::clone(&client),
+                            client,
                         })),
                         cx,
                     );
-                    let prefix = format!("remote://{host_id}");
-                    store.set_worktree_creator(move |base_root| {
-                        let raw_base = crate::project_backend::path_to_remote_string(base_root);
-                        let base_str = raw_base
-                            .strip_prefix(&prefix)
-                            .unwrap_or(&raw_base)
-                            .to_string();
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(1, |d| d.as_secs() % 100_000);
-                        let branch = format!("agent-{ts}");
-                        let client_clone = Arc::clone(&client);
-                        let branch_clone = branch.clone();
-                        let created_path = futures::executor::block_on(
-                            crate::remote_acp::spawn_on_tokio(async move {
-                                client_clone
-                                    .git_create_worktree(base_str, branch_clone, None)
-                                    .await
-                            }),
-                        )
-                        .map_err(|err| err.to_string())?
-                        .map_err(|err| err.message)?;
-                        let storage_key =
-                            crate::remote_acp::encode_remote_storage_key(&host_id, &created_path);
-                        Ok(WorktreeOption {
-                            path: PathBuf::from(storage_key),
-                            branch,
-                            is_main: false,
-                        })
-                    });
                 } else {
                     store.set_turn_diff_backend(None, cx);
-                    store.set_worktree_creator(|_| {
-                        Err("Connect to the remote host before creating a worktree.".to_string())
-                    });
                 }
             });
         } else {
             self.agent_store.update(cx, |store, cx| {
                 store.set_turn_diff_backend(Some(Arc::new(crate::git::GitTurnDiffBackend)), cx);
-                store.set_worktree_creator(local_worktree_creator);
             });
         }
     }

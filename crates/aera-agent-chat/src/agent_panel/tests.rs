@@ -1953,3 +1953,179 @@ fn detached_remote_sessions_surface_in_panel_attach_dedup_and_kill(cx: &mut Test
         vec![("agy".to_string(), "rsess-saved".to_string())]
     );
 }
+
+#[gpui::test]
+fn project_picker_pill_lists_projects_and_emits_selection_requests(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    cx.update(crate::init);
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.set_recent_projects(
+            Some("/tmp/alpha".to_string()),
+            vec![
+                ProjectOption {
+                    key: "/tmp/alpha".to_string(),
+                    name: "alpha".to_string(),
+                    subtitle: "/tmp/alpha".to_string(),
+                    remote_host_label: None,
+                },
+                ProjectOption {
+                    key: "remote://dev/srv/beta".to_string(),
+                    name: "beta".to_string(),
+                    subtitle: "/srv/beta".to_string(),
+                    remote_host_label: Some("dev".to_string()),
+                },
+            ],
+            cx,
+        );
+        s
+    });
+
+    assert_eq!(
+        store.read_with(cx, |s, _| s.project_label().into_owned()),
+        "alpha"
+    );
+    assert!(store.read_with(cx, |s, _| s.project_picker_enabled()));
+
+    // Identical sync must not emit a spurious store notification.
+    let notify_count = Arc::new(AtomicUsize::new(0));
+    let notify_c = Arc::clone(&notify_count);
+    let _obs = cx.update(|cx| {
+        cx.observe(&store, move |_, _| {
+            notify_c.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    cx.update(|cx| {
+        store.update(cx, |s, cx| {
+            s.set_recent_projects(
+                Some("/tmp/alpha".to_string()),
+                vec![
+                    ProjectOption {
+                        key: "/tmp/alpha".to_string(),
+                        name: "alpha".to_string(),
+                        subtitle: "/tmp/alpha".to_string(),
+                        remote_host_label: None,
+                    },
+                    ProjectOption {
+                        key: "remote://dev/srv/beta".to_string(),
+                        name: "beta".to_string(),
+                        subtitle: "/srv/beta".to_string(),
+                        remote_host_label: Some("dev".to_string()),
+                    },
+                ],
+                cx,
+            );
+        });
+    });
+    assert_eq!(notify_count.load(Ordering::Relaxed), 0);
+
+    let events = Arc::new(Mutex::new(Vec::<ProjectSelectionRequested>::new()));
+    let events_c = Arc::clone(&events);
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&store, move |_, ev: &ProjectSelectionRequested, _| {
+            events_c.lock().expect("lock events").push(ev.clone());
+        })
+    });
+
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    panel.update_in(window, |p, window, cx| {
+        p.open_project_menu(gpui::point(gpui::px(40.), gpui::px(40.)), window, cx);
+        assert!(p.project_menu.is_some());
+        assert!(
+            !p.project_search_open,
+            "project search must start collapsed by default"
+        );
+        p.toggle_project_search(window, cx);
+        assert!(p.project_search_open);
+        p.toggle_project_search(window, cx);
+        assert!(!p.project_search_open);
+    });
+
+    cx.update(|cx| {
+        store.update(cx, |s, cx| {
+            s.request_select_project("remote://dev/srv/beta".to_string(), cx);
+            s.request_browse_local_project(cx);
+        });
+    });
+
+    assert_eq!(
+        *events.lock().expect("events"),
+        vec![
+            ProjectSelectionRequested::Select("remote://dev/srv/beta".to_string()),
+            ProjectSelectionRequested::BrowseLocal,
+        ]
+    );
+}
+
+#[gpui::test]
+fn launch_project_override_does_not_overwrite_workspace_worktrees(cx: &mut gpui::TestAppContext) {
+    cx.update(crate::init);
+
+    let base = std::env::temp_dir().join(format!(
+        "aera-launch-proj-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let ws_dir = base.join("ws");
+    let other_dir = base.join("other");
+    std::fs::create_dir_all(&ws_dir).expect("ws_dir");
+    std::fs::create_dir_all(&other_dir).expect("other_dir");
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.set_project_worktrees(
+            "ws".to_string(),
+            Some(ws_dir.clone()),
+            vec![WorktreeOption {
+                path: ws_dir.clone(),
+                branch: "main".to_string(),
+                is_main: true,
+            }],
+            cx,
+        );
+        s
+    });
+
+    cx.update(|cx| {
+        store.update(cx, |s, cx| {
+            s.set_launch_project(
+                other_dir.to_string_lossy().to_string(),
+                "other".to_string(),
+                Some(other_dir.clone()),
+                vec![WorktreeOption {
+                    path: other_dir.clone(),
+                    branch: "dev".to_string(),
+                    is_main: true,
+                }],
+                None,
+                cx,
+            );
+        });
+    });
+
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.project_label().as_ref(), "other");
+        assert_eq!(s.work_in_label().as_ref(), "dev");
+        assert_eq!(s.default_cwd(), Some(other_dir.as_path()));
+        assert_eq!(s.workspace_repo_name(), "ws");
+        assert_eq!(s.workspace_default_cwd(), Some(ws_dir.as_path()));
+    });
+
+    let resolved = cx.update(|cx| store.update(cx, AgentSessionStore::resolve_launch_cwd));
+    assert_eq!(resolved, other_dir);
+
+    cx.update(|cx| {
+        store.update(cx, AgentSessionStore::clear_launch_project);
+    });
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.project_label().as_ref(), "ws");
+        assert_eq!(s.work_in_label().as_ref(), "main");
+        assert_eq!(s.default_cwd(), Some(ws_dir.as_path()));
+    });
+
+    let _ = std::fs::remove_dir_all(&base);
+}

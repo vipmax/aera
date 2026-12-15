@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
 use super::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ChatSessionModel, ListOp,
     PersistedChatSession, SavedEditedFilesTurn, SavedUserCheckpoint, SavedUserTurnImages,
-    ToolBadge, ToolDiff, decode_persisted_image, strip_injected_system_instructions,
+    ToolBadge, ToolDiff, ToolStatus, decode_persisted_image, strip_injected_system_instructions,
 };
 
 #[derive(Serialize)]
@@ -13,6 +13,10 @@ struct PersistedChatSessionRef<'a> {
     items: Vec<&'a ChatBlockItem>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     checkpoints: &'a HashMap<i32, crate::turn_diff::TurnCheckpoint>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    collapsed_groups: &'a HashMap<i32, Vec<ChatBlockItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_msg_key: Option<&'a str>,
 }
 
 impl ChatSessionModel {
@@ -22,9 +26,15 @@ impl ChatSessionModel {
             .iter()
             .filter(|item| !item.is_loading())
             .collect();
+        let active_msg_key = self
+            .is_streaming
+            .then_some(self.active_msg_key.as_deref())
+            .flatten();
         let snapshot = PersistedChatSessionRef {
             items: persistable,
             checkpoints: &self.checkpoints,
+            collapsed_groups: &self.collapsed_groups,
+            active_msg_key,
         };
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "[]".to_string())
     }
@@ -60,9 +70,31 @@ impl ChatSessionModel {
             }
             true
         });
+
+        let collapsed_group_ids: HashSet<i32> = session
+            .items
+            .iter()
+            .filter(|item| item.kind() == BlockKind::ToolGroup && !item.expanded)
+            .map(|item| item.group_id)
+            .collect();
+        session.collapsed_groups.retain(|&gid, children| {
+            if !collapsed_group_ids.contains(&gid) {
+                return false;
+            }
+            children.retain(|child| !child.is_loading());
+            for child in children.iter_mut() {
+                child.group_id = gid;
+            }
+            !children.is_empty()
+        });
+
         let mut max_id = 0u64;
         let mut max_group = 0i32;
-        for item in &mut session.items {
+        for item in session
+            .items
+            .iter_mut()
+            .chain(session.collapsed_groups.values_mut().flatten())
+        {
             max_id = max_id.max(item.id);
             max_group = max_group.max(item.group_id);
             match &mut item.payload {
@@ -101,6 +133,7 @@ impl ChatSessionModel {
             }
         }
         self.items = session.items;
+        self.collapsed_groups = session.collapsed_groups;
         self.checkpoints = session.checkpoints;
         self.next_turn_id = 1;
         self.normalize_turn_ids_monotonically();
@@ -110,6 +143,7 @@ impl ChatSessionModel {
         self.next_thought_seq = self
             .items
             .iter()
+            .chain(self.collapsed_groups.values().flatten())
             .filter_map(|i| {
                 i.tool_id()
                     .strip_prefix("__aera_thought_")
@@ -119,7 +153,122 @@ impl ChatSessionModel {
             .unwrap_or(0);
         self.is_streaming = false;
         self.loading_placeholder_idx = None;
+        self.reset_turn_streaming_state();
+        self.rebuild_tool_and_group_indices();
+        self.resume_trailing_agent_turn_state(session.active_msg_key);
         ListOp::Reset(self.items.len())
+    }
+
+    fn resume_trailing_agent_turn_state(&mut self, persisted_msg_key: Option<String>) {
+        let Some(last) = self.items.last() else {
+            return;
+        };
+        if last.author != AuthorRole::Agent {
+            return;
+        }
+        let tail_turn_id = last.turn_id;
+        self.current_turn_id = tail_turn_id;
+        self.current_turn_role = Some(AuthorRole::Agent);
+
+        let turn_range = self.turn_slice_range(tail_turn_id);
+        let Some(last_content_idx) = (turn_range.start..turn_range.end)
+            .rev()
+            .find(|&idx| self.items[idx].kind() != BlockKind::EditedFiles)
+        else {
+            return;
+        };
+
+        let last_kind = self.items[last_content_idx].kind();
+        let last_group_id = self.items[last_content_idx].group_id;
+
+        if last_kind == BlockKind::ToolGroup
+            || (last_kind == BlockKind::ToolCall && last_group_id > 0)
+        {
+            let Some(header_idx) = (turn_range.start..=last_content_idx).rev().find(|&idx| {
+                self.items[idx].kind() == BlockKind::ToolGroup
+                    && self.items[idx].group_id == last_group_id
+            }) else {
+                return;
+            };
+            self.active_group_id = Some(last_group_id);
+            self.active_group_header_idx = Some(header_idx);
+            self.active_group_counts.clear();
+
+            let mut counts: Vec<(String, usize)> = Vec::new();
+            let mut bump = |cat: &str| {
+                if let Some((_, count)) = counts.iter_mut().find(|(c, _)| c == cat) {
+                    *count += 1;
+                } else {
+                    counts.push((cat.to_string(), 1));
+                }
+            };
+
+            let mut last_thought: Option<(String, bool)> = None;
+            if let Some(children) = self.collapsed_groups.get(&last_group_id) {
+                for child in children {
+                    if let Some(tool) = child.as_tool_call() {
+                        bump(tool.badge.group_label());
+                        last_thought = active_in_progress_thought(tool);
+                    }
+                }
+            } else if self.items[header_idx].expanded {
+                for item in &self.items[(header_idx + 1)..=last_content_idx] {
+                    if item.kind() != BlockKind::ToolCall || item.group_id != last_group_id {
+                        break;
+                    }
+                    if let Some(tool) = item.as_tool_call() {
+                        bump(tool.badge.group_label());
+                        last_thought = active_in_progress_thought(tool);
+                    }
+                }
+            }
+
+            if counts.is_empty() {
+                counts = parse_group_counts_from_title(self.items[header_idx].tool_title());
+            }
+            self.active_group_counts = counts;
+
+            if let Some((thought_id, title_locked)) = last_thought {
+                self.active_thought_id = Some(thought_id);
+                self.active_thought_group_id = Some(last_group_id);
+                self.active_thought_title_locked = title_locked;
+            }
+            return;
+        }
+
+        if last_kind == BlockKind::Plan {
+            self.active_plan_idx = Some(last_content_idx);
+            return;
+        }
+
+        if is_markdown_message_block(&self.items[last_content_idx]) {
+            let mut run_start = last_content_idx;
+            while run_start > turn_range.start
+                && is_markdown_message_block(&self.items[run_start - 1])
+            {
+                run_start -= 1;
+            }
+            let tail_len = (last_content_idx + 1 - run_start).min(2);
+            let tail_start = last_content_idx + 1 - tail_len;
+            let mut buf = String::new();
+            for (offset, item) in self.items[tail_start..=last_content_idx].iter().enumerate() {
+                if offset > 0 {
+                    buf.push_str("\n\n");
+                }
+                push_item_markdown_source(item, &mut buf);
+            }
+            if !buf.is_empty() {
+                self.active_msg_key =
+                    Some(persisted_msg_key.unwrap_or_else(|| format!("turn-{tail_turn_id}")));
+                self.active_msg_start_idx = Some(tail_start);
+                self.active_msg_len = tail_len;
+                self.active_markdown_buf = buf;
+                self.active_tail_is_open_code = self.items[last_content_idx]
+                    .as_code()
+                    .is_some_and(|code| !code.fence_closed);
+                self.active_code_had_trailing_nl = false;
+            }
+        }
     }
 
     pub fn tool_diffs_snapshot(&self) -> Vec<Vec<ToolDiff>> {
@@ -969,5 +1118,90 @@ impl ChatSessionModel {
             }
         }
         ops
+    }
+}
+
+fn active_in_progress_thought(tool: &super::ToolCallBlock) -> Option<(String, bool)> {
+    if tool.badge == ToolBadge::Think
+        && tool.status == ToolStatus::InProgress
+        && tool.tool_id.starts_with("__aera_thought_")
+    {
+        let (_, locked) = super::acp_reducer::thought_title_from_prefix(&tool.detail);
+        Some((tool.tool_id.to_string(), locked))
+    } else {
+        None
+    }
+}
+
+fn parse_group_counts_from_title(title: &str) -> Vec<(String, usize)> {
+    let inner = title
+        .strip_prefix("Worked (")
+        .or_else(|| title.strip_prefix("Working ("))
+        .or_else(|| title.strip_prefix("worked ("))
+        .or_else(|| title.strip_prefix("working ("))
+        .and_then(|rest| rest.strip_suffix(')'));
+    let Some(inner) = inner else {
+        return Vec::new();
+    };
+    let mut counts = Vec::new();
+    for part in inner.split(',') {
+        let mut words = part.split_whitespace();
+        let Some(num_str) = words.next() else {
+            continue;
+        };
+        let Some(cat_str) = words.next() else {
+            continue;
+        };
+        let Ok(count) = num_str.parse::<usize>() else {
+            continue;
+        };
+        if count == 0 {
+            continue;
+        }
+        let cat = match cat_str {
+            "shell" | "shells" => "shell",
+            "read" | "reads" => "read",
+            "edit" | "edits" => "edit",
+            "search" | "searches" => "search",
+            "think" | "thinks" => "think",
+            "fetch" | "fetches" => "fetch",
+            "tool" | "tools" => "tool",
+            other => other,
+        };
+        counts.push((cat.to_string(), count));
+    }
+    counts
+}
+
+fn is_markdown_message_block(item: &ChatBlockItem) -> bool {
+    matches!(
+        item.payload,
+        BlockPayload::Text { .. } | BlockPayload::Code(_) | BlockPayload::ThematicBreak
+    )
+}
+
+fn push_item_markdown_source(item: &ChatBlockItem, out: &mut String) {
+    match &item.payload {
+        BlockPayload::Text {
+            markdown,
+            raw_override,
+            ..
+        } => {
+            out.push_str(raw_override.as_deref().unwrap_or(markdown));
+        }
+        BlockPayload::Code(code) => {
+            out.push_str("```");
+            out.push_str(&code.lang);
+            out.push('\n');
+            out.push_str(&code.code);
+            if code.fence_closed {
+                if !code.code.is_empty() && !code.code.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("```");
+            }
+        }
+        BlockPayload::ThematicBreak => out.push_str("---"),
+        _ => {}
     }
 }

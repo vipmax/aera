@@ -1,5 +1,13 @@
 use super::*;
 
+fn pill_menu_anchor(bounds: Bounds<Pixels>, ev: &gpui::ClickEvent) -> Point<Pixels> {
+    if bounds.size.width > px(0.) {
+        Point::new(bounds.origin.x, bounds.bottom() + px(4.))
+    } else {
+        Point::new(ev.position().x, ev.position().y + px(10.))
+    }
+}
+
 impl AgentPanel {
     #[allow(clippy::needless_pass_by_value)]
     pub(super) fn render_agent_group_card(
@@ -15,6 +23,9 @@ impl AgentPanel {
         let pill_bounds = Rc::new(Cell::new(Bounds::default()));
         let pill_bounds_canvas = Rc::clone(&pill_bounds);
         let pill_bounds_click = Rc::clone(&pill_bounds);
+        let project_bounds = Rc::new(Cell::new(Bounds::default()));
+        let project_bounds_canvas = Rc::clone(&project_bounds);
+        let project_bounds_click = Rc::clone(&project_bounds);
         let work_bounds = Rc::new(Cell::new(Bounds::default()));
         let work_bounds_canvas = Rc::clone(&work_bounds);
         let work_bounds_click = Rc::clone(&work_bounds);
@@ -23,6 +34,8 @@ impl AgentPanel {
         let avatar = store_ref.agent_avatar(&group.selected.id);
         let hover_strong = theme.hover_strong;
         let fg_color = theme.fg;
+        let show_project_pill = store_ref.project_picker_enabled();
+        let project_label = SharedString::from(store_ref.project_label().into_owned());
         let has_worktrees = !store_ref.worktrees().is_empty();
         let is_new_worktree = matches!(store_ref.work_in_target(), Some(WorkInTarget::NewWorktree));
         let work_in_label = SharedString::from(format!("Work in: {}", store_ref.work_in_label()));
@@ -113,15 +126,8 @@ impl AgentPanel {
                                     .on_click(cx.listener(
                                         move |this, ev: &gpui::ClickEvent, _, cx| {
                                             cx.stop_propagation();
-                                            let b = pill_bounds_click.get();
-                                            let anchor = if b.size.width > px(0.) {
-                                                Point::new(b.origin.x, b.bottom() + px(4.))
-                                            } else {
-                                                Point::new(
-                                                    ev.position().x,
-                                                    ev.position().y + px(10.),
-                                                )
-                                            };
+                                            let anchor =
+                                                pill_menu_anchor(pill_bounds_click.get(), ev);
                                             this.open_profile_menu(
                                                 root_id_for_pill.clone(),
                                                 anchor,
@@ -145,6 +151,64 @@ impl AgentPanel {
                                             .text_color(theme.muted),
                                     ),
                             )
+                            .when(show_project_pill, |row| {
+                                row.child(
+                                    div()
+                                        .id(("agent-project-pill", ix))
+                                        .relative()
+                                        .px(px(6.))
+                                        .py(px(2.5))
+                                        .rounded(px(6.))
+                                        .hover(move |s| s.bg(hover_strong).text_color(fg_color))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted)
+                                        .child(
+                                            canvas(
+                                                move |bounds, _, _| {
+                                                    project_bounds_canvas.set(bounds);
+                                                },
+                                                |_, (), _, _| {},
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, ev: &gpui::ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                let anchor = pill_menu_anchor(
+                                                    project_bounds_click.get(),
+                                                    ev,
+                                                );
+                                                this.open_project_menu(anchor, window, cx);
+                                            },
+                                        ))
+                                        .child(
+                                            svg()
+                                                .data(FOLDER_SVG)
+                                                .size(px(12.))
+                                                .flex_shrink_0()
+                                                .text_color(theme.muted),
+                                        )
+                                        .child(
+                                            div().max_w(px(140.)).truncate().child(project_label),
+                                        )
+                                        .child(
+                                            svg()
+                                                .data(CHEVRON_DOWN_SVG)
+                                                .size(px(10.))
+                                                .flex_shrink_0()
+                                                .text_color(theme.muted),
+                                        ),
+                                )
+                            })
                             .when(has_worktrees, |row| {
                                 let work_in_icon_color = if is_new_worktree {
                                     theme.accent
@@ -183,15 +247,8 @@ impl AgentPanel {
                                         .on_click(cx.listener(
                                             move |this, ev: &gpui::ClickEvent, window, cx| {
                                                 cx.stop_propagation();
-                                                let b = work_bounds_click.get();
-                                                let anchor = if b.size.width > px(0.) {
-                                                    Point::new(b.origin.x, b.bottom() + px(4.))
-                                                } else {
-                                                    Point::new(
-                                                        ev.position().x,
-                                                        ev.position().y + px(10.),
-                                                    )
-                                                };
+                                                let anchor =
+                                                    pill_menu_anchor(work_bounds_click.get(), ev);
                                                 this.open_work_in_menu(anchor, window, cx);
                                             },
                                         ))
@@ -411,6 +468,9 @@ impl AgentPanel {
             })
             .when_some(self.work_in_menu, |d, anchor| {
                 d.child(self.render_work_in_menu(anchor, cx))
+            })
+            .when_some(self.project_menu, |d, anchor| {
+                d.child(self.render_project_menu(anchor, cx))
             })
     }
 }

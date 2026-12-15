@@ -1080,9 +1080,11 @@ async fn drive_remote_acp(
                                 }
                             }
                             StreamEventTag::ReplayComplete => {
+                                let mut replay_is_streaming = false;
                                 if let Ok(replay) =
                                     serde_json::from_slice::<ReplayCompletePayload>(&payload)
                                 {
+                                    replay_is_streaming = replay.is_streaming;
                                     if !has_explicit_agent_name
                                         && let Some(name) = replay.agent_name
                                     {
@@ -1104,6 +1106,11 @@ async fn drive_remote_acp(
                                             agent_name: cached_agent_name.clone(),
                                             config_options: cached_config_options.clone(),
                                         })
+                                        .await;
+                                }
+                                if is_attach && replay_is_streaming {
+                                    let _ = event_tx
+                                        .send(AcpEvent::StreamingChanged(true))
                                         .await;
                                 }
                             }

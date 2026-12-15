@@ -1,4 +1,4 @@
-//! Remote `aera-remote` daemon probing and deployment (download or SSH upload + SHA-256).
+//! Remote `aera-remote` daemon probing and deployment (local `reqwest` fetch + SSH upload + SHA-256).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,9 +12,15 @@ use tokio::io::AsyncWriteExt as _;
 use crate::client::ssh_transport::{SshControlMaster, posix_single_quote};
 use crate::protocol::FILE_CHUNK_SIZE;
 use crate::protocol::rpc::{RemoteArch, RemoteOs, RemotePlatform};
-use crate::protocol::{APP_VERSION, DAEMON_VERSION, PROTOCOL_VERSION};
+use crate::protocol::{
+    APP_VERSION, DAEMON_VERSION, PROTOCOL_VERSION, is_compatible_version_banner,
+};
 
 pub const DEFAULT_RELEASE_REPO_URL: &str = "https://github.com/vipmax/aera";
+
+const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const LOCAL_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCAL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[must_use]
 pub fn default_release_base_url() -> String {
@@ -49,9 +55,7 @@ pub struct DaemonBootstrap;
 /// Where the freshly installed remote binary came from; drives local cache bookkeeping
 /// once the remote has verified the installed version.
 enum InstallSource {
-    /// The remote host fetched the release itself; nothing local to cache.
-    RemoteDownload,
-    /// Release bytes downloaded locally; cached only after the remote verifies them.
+    /// Release bytes downloaded locally via `reqwest`; cached only after the remote verifies them.
     LocalDownload(Vec<u8>),
     /// An existing local file (override, sibling build, versioned cache, dev fallback).
     LocalFile(PathBuf),
@@ -82,15 +86,14 @@ impl DaemonBootstrap {
                 echo NONE; \
             fi";
 
-        let mut cmd = master.command(probe_script, false);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
-            .await
-            .context("timed out probing remote host")?
-            .context("failed running remote probe over SSH")?;
+        let cmd = master.command(probe_script, false);
+        let out = run_ssh_command_with_timeout(
+            cmd,
+            REMOTE_PROBE_TIMEOUT,
+            "timed out probing remote host",
+            "failed running remote probe over SSH",
+        )
+        .await?;
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -130,24 +133,10 @@ impl DaemonBootstrap {
             on_status("Uploading aera-remote binary over SSH...");
             upload_binary_to_remote(master, &local_bin, &info.bin_path).await?;
             InstallSource::LocalFile(local_bin)
-        } else if !opts.upload_binary_over_ssh
-            && let Some(ref base_url) = opts.release_base_url
-        {
-            on_status("Downloading aera-remote release on remote host...");
-            if download_release_on_remote(master, platform, base_url, &info.bin_path)
-                .await
-                .is_ok()
-            {
-                InstallSource::RemoteDownload
-            } else {
-                on_status("Remote download failed; fetching locally and uploading via SSH...");
-                let local_bytes = download_release_bytes_locally(platform, base_url).await?;
-                upload_bytes_to_remote(master, &local_bytes, &info.bin_path).await?;
-                InstallSource::LocalDownload(local_bytes)
-            }
         } else if let Some(ref base_url) = opts.release_base_url {
-            on_status("Fetching release locally and uploading aera-remote via SSH...");
+            on_status("Downloading aera-remote release...");
             let local_bytes = download_release_bytes_locally(platform, base_url).await?;
+            on_status("Uploading aera-remote binary over SSH...");
             upload_bytes_to_remote(master, &local_bytes, &info.bin_path).await?;
             InstallSource::LocalDownload(local_bytes)
         } else if let Some(fallback_bin) =
@@ -210,7 +199,7 @@ pub fn parse_probe_output(stdout: &str, expected_banner: &str) -> anyhow::Result
     let installed_version = (ver_raw != "NONE" && !ver_raw.is_empty()).then(|| ver_raw.to_string());
     let matches_expected = installed_version
         .as_deref()
-        .is_some_and(|v| v == expected_banner.trim());
+        .is_some_and(|v| is_compatible_version_banner(v, expected_banner));
     let bin_path = format!("{remote_home}/.aera/bin/aera-remote");
 
     Ok(RemoteDaemonInfo {
@@ -438,77 +427,21 @@ async fn upload_bytes_to_remote(
     Ok(())
 }
 
-async fn download_release_on_remote(
-    master: &SshControlMaster,
-    platform: RemotePlatform,
-    base_url: &str,
-    remote_bin_path: &str,
-) -> anyhow::Result<()> {
-    let triple = DaemonBootstrap::target_triple(platform);
-    let base = base_url.trim_end_matches('/');
-    let archive_url = format!("{base}/aera-remote-{triple}.tar.gz");
-    let sha_url = format!("{archive_url}.sha256");
-
-    let q_dest = posix_single_quote(remote_bin_path);
-    let q_archive_url = posix_single_quote(&archive_url);
-    let q_sha_url = posix_single_quote(&sha_url);
-
-    let script = format!(
-        "set -eu; \
-         dest={q_dest}; \
-         dir=$(dirname \"$dest\"); \
-         mkdir -p \"$dir\"; \
-         work=$(mktemp -d \"$dir/.bootstrap.XXXXXX\"); \
-         trap 'rm -rf \"$work\"' EXIT; \
-         if command -v curl >/dev/null 2>&1; then \
-             curl -fsSL {q_archive_url} -o \"$work/pkg.tar.gz\"; \
-             curl -fsSL {q_sha_url} -o \"$work/pkg.sha256\"; \
-         elif command -v wget >/dev/null 2>&1; then \
-             wget -qO \"$work/pkg.tar.gz\" {q_archive_url}; \
-             wget -qO \"$work/pkg.sha256\" {q_sha_url}; \
-         else \
-             echo 'neither curl nor wget found on remote host' >&2; \
-             exit 1; \
-         fi; \
-         expected=$(awk '{{print tolower($1)}}' \"$work/pkg.sha256\"); \
-         if command -v sha256sum >/dev/null 2>&1; then \
-             got=$(sha256sum \"$work/pkg.tar.gz\" | awk '{{print tolower($1)}}'); \
-         elif command -v shasum >/dev/null 2>&1; then \
-             got=$(shasum -a 256 \"$work/pkg.tar.gz\" | awk '{{print tolower($1)}}'); \
-         else \
-             echo 'no sha256 verifier on remote host' >&2; \
-             exit 1; \
-         fi; \
-         if [ \"$got\" != \"$expected\" ]; then \
-             echo \"checksum mismatch: $got != $expected\" >&2; \
-             exit 1; \
-         fi; \
-         tar -xzf \"$work/pkg.tar.gz\" -C \"$work\"; \
-         bin=$(find \"$work\" -type f -name aera-remote | head -n 1); \
-         test -n \"$bin\"; \
-         chmod 755 \"$bin\"; \
-         mv -f \"$bin\" \"$dest\""
-    );
-
-    let mut cmd = master.command(&script, false);
+async fn run_ssh_command_with_timeout(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+    timeout_context: &str,
+    exec_context: &str,
+) -> anyhow::Result<std::process::Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let out = tokio::time::timeout(Duration::from_secs(90), cmd.output())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().with_context(|| exec_context.to_string())?;
+    tokio::time::timeout(timeout, child.wait_with_output())
         .await
-        .context("timed out downloading release on remote host")?
-        .context("failed executing remote download script")?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!(
-            "remote release download failed ({}): {}",
-            out.status,
-            stderr.trim()
-        );
-    }
-    Ok(())
+        .with_context(|| timeout_context.to_string())?
+        .with_context(|| exec_context.to_string())
 }
 
 async fn download_release_bytes_locally(
@@ -521,7 +454,8 @@ async fn download_release_bytes_locally(
     let sha_url = format!("{url}.sha256");
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
+        .connect_timeout(LOCAL_DOWNLOAD_CONNECT_TIMEOUT)
+        .timeout(LOCAL_DOWNLOAD_TIMEOUT)
         .user_agent("aera/0.1")
         .build()?;
 
@@ -579,6 +513,18 @@ mod tests {
         assert_eq!(info_mac.platform.arch, RemoteArch::Aarch64);
         assert_eq!(info_mac.installed_version, None);
         assert!(!info_mac.matches_expected);
+
+        let same_release_other_sha = format!(
+            "Linux\nx86_64\n/root\nprotocol={PROTOCOL_VERSION} version={APP_VERSION}+deadbeef1234\n"
+        );
+        let info_compat =
+            parse_probe_output(&same_release_other_sha, &expected).expect("parse compat");
+        assert!(info_compat.matches_expected);
+
+        let old_release =
+            format!("Linux\nx86_64\n/root\nprotocol={PROTOCOL_VERSION} version=0.0.0-legacy\n");
+        let info_old = parse_probe_output(&old_release, &expected).expect("parse old");
+        assert!(!info_old.matches_expected);
     }
 
     #[test]
@@ -643,5 +589,69 @@ mod tests {
         });
         let dest = tmp.path().join(versioned_cache_filename(platform, "1.2.3"));
         assert_eq!(std::fs::read(dest).expect("read cache"), payload);
+    }
+
+    #[tokio::test]
+    async fn download_release_bytes_locally_verifies_sha256_via_reqwest() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let payload = b"fake-aera-remote-binary";
+        let sha = sha256_bytes_hex(payload);
+        let sha_body = format!("{sha}  aera-remote-x86_64-unknown-linux-musl\n");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).await.expect("read req");
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body: &[u8] = if first_line.contains(".sha256 ") {
+                    sha_body.as_bytes()
+                } else {
+                    payload
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream
+                    .write_all(header.as_bytes())
+                    .await
+                    .expect("write hdr");
+                stream.write_all(body).await.expect("write body");
+            }
+        });
+
+        let platform = RemotePlatform {
+            os: RemoteOs::Linux,
+            arch: RemoteArch::X86_64,
+        };
+        let base_url = format!("http://{addr}");
+        let downloaded = download_release_bytes_locally(platform, &base_url)
+            .await
+            .expect("download ok");
+        assert_eq!(downloaded, payload);
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn run_ssh_command_with_timeout_reaps_timed_out_child() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("sleep 30");
+        let err = run_ssh_command_with_timeout(
+            cmd,
+            Duration::from_millis(50),
+            "timed out test command",
+            "failed test command",
+        )
+        .await
+        .expect_err("expected timeout");
+        assert!(err.to_string().contains("timed out test command"));
     }
 }

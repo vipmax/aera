@@ -1003,3 +1003,141 @@ fn test_acp_remote_connector_early_exit_clears_loading_state(cx: &mut TestAppCon
         );
     });
 }
+
+#[gpui::test]
+fn test_remote_delta_attach_mid_turn_continues_existing_tool_group_and_streaming_state(
+    cx: &mut TestAppContext,
+) {
+    use crate::acp_client::{AcpLaunchConfig, AcpTransport, RemoteAcpConnector};
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+        ToolCall, ToolCallStatus, ToolKind,
+    };
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct ScriptedDeltaAttachConnector {
+        event_tx_slot: Arc<std::sync::Mutex<Option<async_channel::Sender<AcpEvent>>>>,
+    }
+
+    impl RemoteAcpConnector for ScriptedDeltaAttachConnector {
+        fn spawn_remote_connection(
+            &self,
+            _config: AcpLaunchConfig,
+            _cmd_rx: async_channel::Receiver<AcpCommand>,
+            event_tx: async_channel::Sender<AcpEvent>,
+        ) -> futures::future::BoxFuture<'static, ()> {
+            *self.event_tx_slot.lock().expect("lock tx") = Some(event_tx);
+            Box::pin(async {})
+        }
+    }
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let mut pre = ChatSessionModel::default();
+    let _ = pre.begin_user_and_agent_turn("что за проект");
+    pre.apply_acp_notification(SessionNotification::new(
+        SessionId::new("rsess-1"),
+        SessionUpdate::ToolCall(
+            ToolCall::new("sh-1", "ls -la")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+    let saved_items = pre.serialize_items();
+
+    let tx_slot = Arc::new(std::sync::Mutex::new(None));
+    let connector = Arc::new(ScriptedDeltaAttachConnector {
+        event_tx_slot: Arc::clone(&tx_slot),
+    });
+    let cfg = AcpLaunchConfig {
+        agent_id: Some("antigravity-acp".to_string()),
+        agent_version: None,
+        command: "antigravity".to_string(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        cwd: std::path::PathBuf::from("remote://agy/root/flow"),
+        remote_cwd: Some("/root/flow".to_string()),
+        resume_session_id: None,
+        attach_session_id: Some(("rsess-1".to_string(), 5)),
+        system_prompt: None,
+        transport: AcpTransport::Remote(connector),
+    };
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ChatView::new_acp(cfg, window, cx).with_restored_items("rsess-1", &saved_items)
+    });
+    cx.run_until_parked();
+
+    let event_tx = tx_slot
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("connector started");
+
+    // Simulate delta replay from remote daemon while the turn is still streaming.
+    for (seq, i) in (6u64..=9).zip(1..=4) {
+        let _ = event_tx.try_send(AcpEvent::SeqUpdated(seq));
+        let _ = event_tx.try_send(AcpEvent::Notification(SessionNotification::new(
+            SessionId::new("rsess-1"),
+            SessionUpdate::ToolCall(
+                ToolCall::new(format!("rd-{i}"), format!("Read file_{i}.py"))
+                    .kind(ToolKind::Read)
+                    .status(ToolCallStatus::Completed),
+            ),
+        )));
+    }
+    let _ = event_tx.try_send(AcpEvent::Connected {
+        session_id: SessionId::new("rsess-1"),
+        agent_name: Some("Antigravity ACP Server".to_string()),
+        config_options: Vec::new(),
+    });
+    let _ = event_tx.try_send(AcpEvent::StreamingChanged(true));
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.model.is_streaming);
+        assert_eq!(v.acp_last_seq(), 9);
+        let groups: Vec<_> = v
+            .model
+            .items
+            .iter()
+            .filter(|b| b.kind() == crate::model::BlockKind::ToolGroup)
+            .collect();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].tool_title(), "Worked (1 shell, 4 reads)");
+    });
+
+    // Final assistant text + TurnFinished arrive live on the same turn.
+    let _ = event_tx.try_send(AcpEvent::SeqUpdated(10));
+    let _ = event_tx.try_send(AcpEvent::Notification(SessionNotification::new(
+        SessionId::new("rsess-1"),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "Это 4MQTT Flow.",
+        )))),
+    )));
+    let _ = event_tx.try_send(AcpEvent::TurnFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.model.is_streaming);
+        let groups: Vec<_> = v
+            .model
+            .items
+            .iter()
+            .filter(|b| b.kind() == crate::model::BlockKind::ToolGroup)
+            .collect();
+        assert_eq!(groups.len(), 1);
+        let reply = v.model.items.last().expect("reply");
+        assert_eq!(reply.turn_id, groups[0].turn_id);
+        assert!(!reply.is_first_in_turn);
+        assert_eq!(v.model.counts().1, 5);
+    });
+}

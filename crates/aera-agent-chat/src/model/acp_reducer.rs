@@ -856,6 +856,82 @@ impl ChatSessionModel {
         }
     }
 
+    fn finalize_tool_snapshot_on_update(
+        &mut self,
+        tool_id: &str,
+        item: &ChatBlockItem,
+        completed: bool,
+    ) {
+        if !completed {
+            return;
+        }
+        if item.as_tool_call().is_some_and(|t| t.diffs.is_empty())
+            && let Some(slot) = self.pending_edit_snapshots.get(tool_id)
+        {
+            self.pending_snapshot_ops
+                .push(PendingSnapshotOp::CaptureAfter {
+                    tool_id: tool_id.to_string(),
+                    path: slot.path().to_path_buf(),
+                });
+        } else {
+            self.pending_edit_snapshots.remove(tool_id);
+        }
+    }
+
+    fn apply_duplicate_tool_call_update(
+        &mut self,
+        tool_id: &str,
+        status: ToolStatus,
+        resolved_title: &str,
+        detail: &str,
+        tool_diffs: &[ToolDiff],
+        ops: &mut Vec<ListOp>,
+    ) -> bool {
+        let completed = status == ToolStatus::Completed;
+        let update_item = |item: &mut ChatBlockItem| {
+            let Some(tool) = item.as_tool_call_mut() else {
+                return false;
+            };
+            tool.status = status;
+            if !resolved_title.is_empty() {
+                tool.title = resolved_title.into();
+            }
+            if !detail.is_empty() {
+                tool.detail = detail.to_string();
+            }
+            if tool.diffs.is_empty() && !tool_diffs.is_empty() {
+                tool.diffs = tool_diffs.to_vec();
+            }
+            tool.bump_revision();
+            true
+        };
+
+        if let Some(&idx) = self.tool_index_by_id.get(tool_id)
+            && let Some(item) = self.items.get_mut(idx)
+            && update_item(item)
+        {
+            let snapshot_item = self.items[idx].clone();
+            self.finalize_tool_snapshot_on_update(tool_id, &snapshot_item, completed);
+            ops.push(ListOp::Remeasure(idx..idx + 1));
+            return true;
+        }
+
+        let mut matched_item: Option<ChatBlockItem> = None;
+        for children in self.collapsed_groups.values_mut() {
+            if let Some(item) = children.iter_mut().find(|c| c.tool_id() == tool_id)
+                && update_item(item)
+            {
+                matched_item = Some(item.clone());
+                break;
+            }
+        }
+        if let Some(snapshot_item) = matched_item {
+            self.finalize_tool_snapshot_on_update(tool_id, &snapshot_item, completed);
+            return true;
+        }
+        false
+    }
+
     pub fn apply_acp_notification(&mut self, notif: SessionNotification) -> Vec<ListOp> {
         let mut ops = Vec::new();
         match notif.update {
@@ -1172,6 +1248,18 @@ impl ChatSessionModel {
                     tc.raw_input.as_ref(),
                     tc.raw_output.as_ref(),
                 );
+                if !tool_id.is_empty()
+                    && self.apply_duplicate_tool_call_update(
+                        &tool_id,
+                        status,
+                        &resolved_title,
+                        &detail,
+                        &tool_diffs,
+                        &mut ops,
+                    )
+                {
+                    return ops;
+                }
                 if badge == ToolBadge::Edit && tool_diffs.is_empty() {
                     if let Some(pos) = self
                         .pending_fs_writes
@@ -1223,40 +1311,21 @@ impl ChatSessionModel {
                     && let Some(item) = self.items.get_mut(idx)
                 {
                     apply_tool_update_fields(item, update.fields);
-                    if completed {
-                        if item.as_tool_call().is_some_and(|t| t.diffs.is_empty())
-                            && let Some(slot) = self.pending_edit_snapshots.get(&tool_id)
-                        {
-                            self.pending_snapshot_ops
-                                .push(PendingSnapshotOp::CaptureAfter {
-                                    tool_id: tool_id.clone(),
-                                    path: slot.path().to_path_buf(),
-                                });
-                        } else {
-                            self.pending_edit_snapshots.remove(&tool_id);
-                        }
-                    }
+                    let snapshot_item = self.items[idx].clone();
+                    self.finalize_tool_snapshot_on_update(&tool_id, &snapshot_item, completed);
                     ops.push(ListOp::Remeasure(idx..idx + 1));
                     return ops;
                 }
+                let mut matched_item: Option<ChatBlockItem> = None;
                 for children in self.collapsed_groups.values_mut() {
                     if let Some(item) = children.iter_mut().find(|c| c.tool_id() == tool_id) {
                         apply_tool_update_fields(item, update.fields);
-                        if completed {
-                            if item.as_tool_call().is_some_and(|t| t.diffs.is_empty())
-                                && let Some(slot) = self.pending_edit_snapshots.get(&tool_id)
-                            {
-                                self.pending_snapshot_ops
-                                    .push(PendingSnapshotOp::CaptureAfter {
-                                        tool_id: tool_id.clone(),
-                                        path: slot.path().to_path_buf(),
-                                    });
-                            } else {
-                                self.pending_edit_snapshots.remove(&tool_id);
-                            }
-                        }
+                        matched_item = Some(item.clone());
                         break;
                     }
+                }
+                if let Some(snapshot_item) = matched_item {
+                    self.finalize_tool_snapshot_on_update(&tool_id, &snapshot_item, completed);
                 }
             }
             SessionUpdate::Plan(plan) => {
@@ -1456,7 +1525,7 @@ fn item_matches_parsed_block(existing: &ChatBlockItem, block: &ParsedBlock) -> b
 
 /// Extracts the thought title from the first non-empty line only and reports whether
 /// that line is already newline-terminated (so subsequent chunks cannot change the title).
-fn thought_title_from_prefix(buf: &str) -> (String, bool) {
+pub(super) fn thought_title_from_prefix(buf: &str) -> (String, bool) {
     let trimmed_start = buf.trim_start();
     if trimmed_start.is_empty() {
         return ("Thought Process".to_string(), false);

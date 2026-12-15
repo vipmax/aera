@@ -1598,6 +1598,7 @@ fn restore_items_normalizes_non_monotonic_turn_ids_and_remaps_checkpoints() {
                 .with_turn_bounds(true, true),
         ],
         checkpoints,
+        ..Default::default()
     };
     let corrupted_payload =
         serde_json::to_string(&corrupted_session).expect("serialize corrupted payload");
@@ -1688,6 +1689,7 @@ fn normalize_turn_ids_monotonically_updates_collapsed_groups_and_handles_i32_max
             .with_turn_bounds(true, true),
         ],
         checkpoints: HashMap::new(),
+        ..Default::default()
     };
     let json = serde_json::to_string(&max_session).expect("serialize max turn_id");
     let mut restored = ChatSessionModel::default();
@@ -2094,4 +2096,204 @@ fn turn_has_mutating_tool_calls_excludes_read_search_think_fetch_mode() {
     ));
     assert!(model.tool_may_modify_files("t-exec"));
     assert!(model.turn_has_mutating_tool_calls(turn_id));
+}
+
+#[test]
+fn collapsed_tool_group_roundtrips_and_continues_on_delta_notifications() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, TextContent, ToolCall, ToolCallUpdate,
+        ToolCallUpdateFields, ToolKind,
+    };
+
+    let sid = SessionId::new("s-delta-group");
+    let mut model = ChatSessionModel::default();
+    let _ = model.begin_user_and_agent_turn("ку");
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "Привет!",
+        )))),
+    ));
+    model.finish_acp_turn("end_turn");
+
+    let _ = model.begin_user_and_agent_turn("что за проект");
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("sh-1", "ls -la")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::InProgress),
+        ),
+    ));
+
+    let json = model.serialize_items();
+    let mut restored = ChatSessionModel::default();
+    let _ = restored.restore_items(&json);
+
+    let group_idx = restored
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("restored tool group");
+    assert_eq!(restored.items[group_idx].tool_title(), "Worked (1 shell)");
+    assert_eq!(restored.counts().1, 1);
+
+    // Expanding and re-collapsing restored group must preserve its child tool call.
+    let _ = restored.toggle_expanded(group_idx);
+    assert_eq!(restored.items[group_idx + 1].tool_id(), "sh-1");
+    let _ = restored.toggle_expanded(group_idx);
+
+    // Delta notifications from the resumed turn must merge into the existing turn and ToolGroup.
+    restored.is_streaming = true;
+    restored.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "sh-1",
+            ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+        )),
+    ));
+    for i in 1..=4 {
+        restored.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::ToolCall(
+                ToolCall::new(format!("rd-{i}"), format!("read file_{i}.rs"))
+                    .kind(ToolKind::Read)
+                    .status(ToolCallStatus::Completed),
+            ),
+        ));
+    }
+    restored.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "Это 4MQTT Flow.",
+        )))),
+    ));
+    restored.finish_acp_turn("end_turn");
+
+    let tool_groups: Vec<&ChatBlockItem> = restored
+        .items
+        .iter()
+        .filter(|b| b.kind() == BlockKind::ToolGroup)
+        .collect();
+    assert_eq!(
+        tool_groups.len(),
+        1,
+        "must merge into one ToolGroup instead of splitting into two"
+    );
+    assert_eq!(tool_groups[0].tool_title(), "Worked (1 shell, 4 reads)");
+    assert!(tool_groups[0].is_first_in_turn);
+    assert!(!tool_groups[0].is_last_in_turn);
+
+    let reply_block = restored.items.last().expect("reply block");
+    assert_eq!(reply_block.turn_id, tool_groups[0].turn_id);
+    assert!(!reply_block.is_first_in_turn);
+    assert!(reply_block.is_last_in_turn);
+
+    let _ = restored.toggle_expanded(group_idx);
+    let expanded_ids: Vec<&str> = restored
+        .items
+        .iter()
+        .filter(|b| b.kind() == BlockKind::ToolCall)
+        .map(ChatBlockItem::tool_id)
+        .collect();
+    assert_eq!(expanded_ids, vec!["sh-1", "rd-1", "rd-2", "rd-3", "rd-4"]);
+    assert_eq!(
+        restored.items[group_idx + 1]
+            .as_tool_call()
+            .expect("sh-1")
+            .status,
+        ToolStatus::Completed
+    );
+}
+
+#[test]
+fn legacy_snapshot_without_collapsed_groups_resumes_group_counts_on_delta() {
+    use agent_client_protocol::v1::schema::{SessionId, ToolCall, ToolCallStatus, ToolKind};
+
+    let legacy_json = serde_json::to_string(&PersistedChatSession {
+        items: vec![
+            ChatBlockItem::text(1, 1, AuthorRole::User, TextKind::Paragraph, "what?", None)
+                .with_turn_bounds(true, true),
+            ChatBlockItem::tool_group(2, 2, 1, "Worked (1 shell)").with_turn_bounds(true, true),
+        ],
+        ..Default::default()
+    })
+    .expect("serialize legacy");
+
+    let mut restored = ChatSessionModel::default();
+    let _ = restored.restore_items(&legacy_json);
+    restored.apply_acp_notification(SessionNotification::new(
+        SessionId::new("s-legacy"),
+        SessionUpdate::ToolCall(
+            ToolCall::new("rd-1", "read Cargo.toml")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+
+    let groups: Vec<&ChatBlockItem> = restored
+        .items
+        .iter()
+        .filter(|b| b.kind() == BlockKind::ToolGroup)
+        .collect();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].tool_title(), "Worked (1 shell, 1 read)");
+    assert_eq!(groups[0].turn_id, 2);
+}
+
+#[test]
+fn restore_items_continues_mid_markdown_and_duplicate_tool_call_updates_in_place() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, TextContent, ToolCall, ToolCallStatus, ToolKind,
+    };
+
+    let sid = SessionId::new("s-mid-md");
+    let mut model = ChatSessionModel::default();
+    let _ = model.begin_user_and_agent_turn("explain");
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("sh-dup", "ls")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::InProgress),
+        ),
+    ));
+    // Duplicate ToolCall with same tool_call_id must update in-place without duplicating count.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("sh-dup", "ls -la")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+    assert_eq!(model.counts().1, 1);
+
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "Это **4MQTT",
+        )))),
+    ));
+
+    let json = model.serialize_items();
+    let mut restored = ChatSessionModel::default();
+    let _ = restored.restore_items(&json);
+    restored.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            " Flow**!",
+        )))),
+    ));
+    restored.finish_acp_turn("end_turn");
+
+    let agent_items: Vec<&ChatBlockItem> = restored
+        .items
+        .iter()
+        .filter(|b| b.author == AuthorRole::Agent)
+        .collect();
+    assert_eq!(agent_items.len(), 2);
+    assert_eq!(agent_items[0].turn_id, agent_items[1].turn_id);
+    assert_eq!(agent_items[0].tool_title(), "Worked (1 shell)");
+    assert_eq!(agent_items[1].raw_text(), "Это **4MQTT Flow**!");
 }

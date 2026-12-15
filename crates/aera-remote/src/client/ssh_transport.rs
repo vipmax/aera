@@ -148,7 +148,8 @@ impl SshControlMaster {
         cmd.arg(&self.config.ssh_target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
 
         matches!(
             tokio::time::timeout(SSH_CHECK_TIMEOUT, cmd.status()).await,
@@ -166,7 +167,8 @@ impl SshControlMaster {
             .arg(&self.config.ssh_target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         let _ = tokio::time::timeout(Duration::from_secs(1), exit_cmd.status()).await;
 
         if let Some(task) = self.stderr_drain_task.take() {

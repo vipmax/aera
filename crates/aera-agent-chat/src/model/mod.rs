@@ -109,6 +109,18 @@ impl ToolBadge {
             Self::Edit | Self::Delete | Self::Move | Self::Run | Self::Tool
         )
     }
+
+    pub const fn group_label(self) -> &'static str {
+        match self {
+            Self::Run => "shell",
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Search => "search",
+            Self::Think => "think",
+            Self::Fetch => "fetch",
+            Self::Delete | Self::Move | Self::Mode | Self::Tool => "tool",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -753,6 +765,10 @@ pub struct PersistedChatSession {
     pub items: Vec<ChatBlockItem>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub checkpoints: HashMap<i32, crate::turn_diff::TurnCheckpoint>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub collapsed_groups: HashMap<i32, Vec<ChatBlockItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_msg_key: Option<String>,
 }
 
 impl PersistedChatSession {
@@ -764,7 +780,7 @@ impl PersistedChatSession {
             .ok()
             .map(|items| Self {
                 items,
-                checkpoints: HashMap::new(),
+                ..Default::default()
             })
     }
 }
@@ -1220,57 +1236,68 @@ pub fn extract_search_snippet(items_json: &str, query_lower: &str) -> Option<Str
         return None;
     }
     let session = PersistedChatSession::from_json(items_json)?;
-    for item in &session.items {
+    for item in session
+        .items
+        .iter()
+        .chain(session.collapsed_groups.values().flatten())
+    {
         if item.is_loading() {
             continue;
         }
-        match &item.payload {
-            BlockPayload::Text {
-                markdown,
-                raw_override,
-                ..
-            } => {
-                if let Some(snippet) = snippet_from_text(markdown, query_lower) {
-                    return Some(snippet);
-                }
-                if let Some(raw) = raw_override
-                    && let Some(snippet) = snippet_from_text(raw, query_lower)
-                {
-                    return Some(snippet);
-                }
-            }
-            BlockPayload::Code(code) => {
-                if let Some(snippet) = snippet_from_text(&code.code, query_lower) {
-                    return Some(snippet);
-                }
-            }
-            BlockPayload::ToolGroup { title } => {
-                if let Some(snippet) = snippet_from_text(title, query_lower) {
-                    return Some(snippet);
-                }
-            }
-            BlockPayload::ToolCall(tool) => {
-                if let Some(snippet) = snippet_from_text(&tool.title, query_lower) {
-                    return Some(snippet);
-                }
-            }
-            BlockPayload::Thought(thought) => {
-                if let Some(snippet) = snippet_from_text(&thought.title, query_lower) {
-                    return Some(snippet);
-                }
-            }
-            BlockPayload::Plan(plan) => {
-                for line in &plan.lines {
-                    if let Some(snippet) = snippet_from_text(&line.text, query_lower) {
-                        return Some(snippet);
-                    }
-                }
-            }
-            BlockPayload::Image(_)
-            | BlockPayload::EditedFiles(_)
-            | BlockPayload::ThematicBreak
-            | BlockPayload::Loading => {}
+        if let Some(snippet) = item_search_snippet(item, query_lower) {
+            return Some(snippet);
         }
+    }
+    None
+}
+
+fn item_search_snippet(item: &ChatBlockItem, query_lower: &str) -> Option<String> {
+    match &item.payload {
+        BlockPayload::Text {
+            markdown,
+            raw_override,
+            ..
+        } => {
+            if let Some(snippet) = snippet_from_text(markdown, query_lower) {
+                return Some(snippet);
+            }
+            if let Some(raw) = raw_override
+                && let Some(snippet) = snippet_from_text(raw, query_lower)
+            {
+                return Some(snippet);
+            }
+        }
+        BlockPayload::Code(code) => {
+            if let Some(snippet) = snippet_from_text(&code.code, query_lower) {
+                return Some(snippet);
+            }
+        }
+        BlockPayload::ToolGroup { title } => {
+            if let Some(snippet) = snippet_from_text(title, query_lower) {
+                return Some(snippet);
+            }
+        }
+        BlockPayload::ToolCall(tool) => {
+            if let Some(snippet) = snippet_from_text(&tool.title, query_lower) {
+                return Some(snippet);
+            }
+        }
+        BlockPayload::Thought(thought) => {
+            if let Some(snippet) = snippet_from_text(&thought.title, query_lower) {
+                return Some(snippet);
+            }
+        }
+        BlockPayload::Plan(plan) => {
+            for line in &plan.lines {
+                if let Some(snippet) = snippet_from_text(&line.text, query_lower) {
+                    return Some(snippet);
+                }
+            }
+        }
+        BlockPayload::Image(_)
+        | BlockPayload::EditedFiles(_)
+        | BlockPayload::ThematicBreak
+        | BlockPayload::Loading => {}
     }
     None
 }

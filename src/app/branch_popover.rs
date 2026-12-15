@@ -33,11 +33,15 @@ impl AeraApp {
 
         if host_id_opt.is_none() {
             let store = self.agent_store.read(cx);
-            let worktrees_match = store.worktrees().len() == meta_worktrees.len()
-                && store.worktrees().iter().zip(meta_worktrees).all(|(a, b)| {
-                    a.is_main == b.is_main && a.branch == b.branch && a.path == b.path
-                });
-            let work_in_needs_update = match store.work_in_target() {
+            let worktrees_match = store.workspace_worktrees().len() == meta_worktrees.len()
+                && store
+                    .workspace_worktrees()
+                    .iter()
+                    .zip(meta_worktrees)
+                    .all(|(a, b)| {
+                        a.is_main == b.is_main && a.branch == b.branch && a.path == b.path
+                    });
+            let work_in_needs_update = match store.workspace_work_in_target() {
                 Some(aera_agent_chat::WorkInTarget::Existing(p)) => {
                     !meta_worktrees.iter().any(|w| w.path == *p) && default_cwd != Some(p.as_path())
                 }
@@ -46,8 +50,8 @@ impl AeraApp {
             };
             if worktrees_match
                 && !work_in_needs_update
-                && store.repo_name() == repo_name.as_ref()
-                && store.default_cwd() == default_cwd
+                && store.workspace_repo_name() == repo_name.as_ref()
+                && store.workspace_default_cwd() == default_cwd
             {
                 return;
             }
@@ -71,11 +75,15 @@ impl AeraApp {
             .collect();
         if host_id_opt.is_some() {
             let store = self.agent_store.read(cx);
-            let worktrees_match = store.worktrees().len() == worktrees.len()
-                && store.worktrees().iter().zip(&worktrees).all(|(a, b)| {
-                    a.is_main == b.is_main && a.branch == b.branch && a.path == b.path
-                });
-            let work_in_needs_update = match store.work_in_target() {
+            let worktrees_match = store.workspace_worktrees().len() == worktrees.len()
+                && store
+                    .workspace_worktrees()
+                    .iter()
+                    .zip(&worktrees)
+                    .all(|(a, b)| {
+                        a.is_main == b.is_main && a.branch == b.branch && a.path == b.path
+                    });
+            let work_in_needs_update = match store.workspace_work_in_target() {
                 Some(aera_agent_chat::WorkInTarget::Existing(p)) => {
                     !worktrees.iter().any(|w| w.path == *p) && default_cwd != Some(p.as_path())
                 }
@@ -84,8 +92,8 @@ impl AeraApp {
             };
             if worktrees_match
                 && !work_in_needs_update
-                && store.repo_name() == repo_name.as_ref()
-                && store.default_cwd() == default_cwd
+                && store.workspace_repo_name() == repo_name.as_ref()
+                && store.workspace_default_cwd() == default_cwd
             {
                 return;
             }

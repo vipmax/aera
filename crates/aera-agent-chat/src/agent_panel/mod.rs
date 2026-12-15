@@ -26,6 +26,7 @@ use aera_ui::{SubmitPrompt, TextInput};
 pub(super) const SEARCH_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>"#;
 pub(super) const REFRESH_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.75h-2.75"/></svg>"#;
 pub(super) const PERSON_CIRCLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="6.2" r="2"/><path d="M4.5 12.6a4.2 4.2 0 0 1 7 0"/></svg>"#;
+pub(super) const FOLDER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3l1.35 1.5h5.15A1.25 1.25 0 0 1 14 5.75v6A1.25 1.25 0 0 1 12.75 13H3.25A1.25 1.25 0 0 1 2 11.75z"/></svg>"#;
 pub(super) const PLUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.25V12.75"/><path d="M3.25 8H12.75"/></svg>"#;
 pub(super) const ARROW_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.2V3.8"/><path d="M4.3 7.5L8 3.8L11.7 7.5"/></svg>"#;
 pub(super) const GIT_BRANCH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13.5V8.5L4 4.5"/><path d="M4 7.5V4.5H7"/><path d="M9.7 6.8L12 4.5"/><path d="M9 4.5H12V7.5"/></svg>"#;
@@ -186,13 +187,19 @@ pub struct AgentPanel {
     pub(super) profile_menu: Option<ProfileMenuState>,
     pub(super) profile_name_input: Entity<TextInput>,
     pub(super) work_in_menu: Option<Point<Pixels>>,
+    pub(super) work_in_search_open: bool,
     pub(super) work_in_filter: Entity<TextInput>,
     pub(super) work_in_scroll: ScrollHandle,
+    pub(super) project_menu: Option<Point<Pixels>>,
+    pub(super) project_search_open: bool,
+    pub(super) project_filter: Entity<TextInput>,
+    pub(super) project_scroll: ScrollHandle,
     selector_bounds: Rc<Cell<Bounds<Pixels>>>,
     _search_sub: Subscription,
     _sessions_search_sub: Subscription,
     _profile_sub: Subscription,
     _work_in_sub: Subscription,
+    _project_sub: Subscription,
     _store_sub: Subscription,
     _store_menu_sub: Subscription,
 }
@@ -292,6 +299,16 @@ impl AgentPanel {
             }
         });
 
+        let project_filter = cx.new(|cx| TextInput::new("Filter projects…", cx));
+        let mut last_project_rev = project_filter.read(cx).content_revision();
+        let project_sub = cx.observe(&project_filter, move |_, input, cx| {
+            let rev = input.read(cx).content_revision();
+            if rev != last_project_rev {
+                last_project_rev = rev;
+                cx.notify();
+            }
+        });
+
         Self {
             store,
             self_handle: cx.weak_entity(),
@@ -315,13 +332,19 @@ impl AgentPanel {
             profile_menu: None,
             profile_name_input,
             work_in_menu: None,
+            work_in_search_open: false,
             work_in_filter,
             work_in_scroll: ScrollHandle::new(),
+            project_menu: None,
+            project_search_open: false,
+            project_filter,
+            project_scroll: ScrollHandle::new(),
             selector_bounds: Rc::new(Cell::new(Bounds::default())),
             _search_sub: search_sub,
             _sessions_search_sub: sessions_search_sub,
             _profile_sub: profile_sub,
             _work_in_sub: work_in_sub,
+            _project_sub: project_sub,
             _store_sub: sub,
             _store_menu_sub: store_menu_sub,
         }
@@ -795,6 +818,9 @@ impl AgentPanel {
     ) {
         self.sessions_popover = None;
         self.work_in_menu = None;
+        self.work_in_search_open = false;
+        self.project_menu = None;
+        self.project_search_open = false;
         let id = self.store.update(cx, |store, cx| {
             let cwd = store.resolve_launch_cwd(cx);
             store.launch_acp_agent(agent, cwd, window, cx)
@@ -821,6 +847,10 @@ impl AgentPanel {
         {
             self.profile_menu = None;
         } else {
+            self.work_in_menu = None;
+            self.work_in_search_open = false;
+            self.project_menu = None;
+            self.project_search_open = false;
             self.profile_menu = Some(ProfileMenuState {
                 root_id,
                 anchor,

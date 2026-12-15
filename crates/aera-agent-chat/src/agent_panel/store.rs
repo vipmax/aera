@@ -103,7 +103,9 @@ pub struct AgentSession {
     pub(super) activity_seq: u64,
     pub(super) last_seen_msg_count: usize,
     pub last_persisted_count: usize,
+    pub last_persisted_tool_count: usize,
     pub last_persisted_revision: u64,
+    pub last_persisted_seq: u64,
     pub chat: Entity<ChatView>,
 }
 
@@ -194,6 +196,39 @@ pub enum WorkInTarget {
     Existing(PathBuf),
     NewWorktree,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectOption {
+    /// Unique identifier (`path` for local, `remote://<host_id><remote_path>` for remote).
+    pub key: String,
+    /// Display name (e.g., `"aera"`).
+    pub name: String,
+    /// Subtitle path/location (e.g., `"~/dev/aera"` or `"/home/user/aera"`).
+    pub subtitle: String,
+    /// Optional remote host label for remote projects (`None` for local).
+    pub remote_host_label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectSelectionRequested {
+    /// Switch the agent launch target to an existing recent project identified by [`ProjectOption::key`].
+    Select(String),
+    /// Open the OS folder picker to choose a local project directory for launching an agent.
+    BrowseLocal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LaunchProjectState {
+    key: String,
+    repo_name: String,
+    default_cwd: Option<PathBuf>,
+    worktrees: Vec<WorktreeOption>,
+    work_in: Option<WorkInTarget>,
+    remote_context: Option<RemoteAgentContext>,
+}
+
+type TurnDiffBackendResolverFn =
+    Arc<dyn Fn(Option<&RemoteAgentContext>) -> Option<Arc<dyn TurnDiffBackend>> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteAgentContext {
@@ -289,8 +324,13 @@ pub struct AgentSessionStore {
     pub(super) default_cwd: Option<PathBuf>,
     worktrees: Vec<WorktreeOption>,
     pub(super) work_in: Option<WorkInTarget>,
+    project_picker_enabled: bool,
+    active_project_key: Option<String>,
+    recent_projects: Vec<ProjectOption>,
+    launch_project: Option<LaunchProjectState>,
     on_create_worktree: Option<CreateWorktreeFn>,
     turn_diff_backend: Option<Arc<dyn TurnDiffBackend>>,
+    turn_diff_backend_resolver: Option<TurnDiffBackendResolverFn>,
     watched_root: Option<PathBuf>,
     file_icon_renderer: Option<RenderFileIconFn>,
     file_icon_painter: Option<aera_multibuffer::PaintFileIconFn>,
@@ -337,6 +377,7 @@ impl EventEmitter<OpenImageViewerRequested> for AgentSessionStore {}
 impl EventEmitter<AgentAttentionRequested> for AgentSessionStore {}
 impl EventEmitter<RemoteSessionsRefreshRequested> for AgentSessionStore {}
 impl EventEmitter<RemoteSessionKillRequested> for AgentSessionStore {}
+impl EventEmitter<ProjectSelectionRequested> for AgentSessionStore {}
 
 impl AgentSessionStore {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -397,8 +438,13 @@ impl AgentSessionStore {
             default_cwd: None,
             worktrees: Vec::new(),
             work_in: None,
+            project_picker_enabled: false,
+            active_project_key: None,
+            recent_projects: Vec::new(),
+            launch_project: None,
             on_create_worktree: None,
             turn_diff_backend: None,
+            turn_diff_backend_resolver: None,
             watched_root: None,
             file_icon_renderer: None,
             file_icon_painter: None,
@@ -851,6 +897,7 @@ impl AgentSessionStore {
             self.work_in = next_cwd.map(WorkInTarget::Existing);
         }
         if cwd_changed {
+            self.launch_project = None;
             self.reload_saved_sessions(cx);
         }
         cx.notify();
@@ -861,13 +908,36 @@ impl AgentSessionStore {
         backend: Option<Arc<dyn TurnDiffBackend>>,
         cx: &mut Context<Self>,
     ) {
+        let workspace_host_id = self.remote_context.as_ref().map(|c| c.host_id.as_str());
         for sess in &self.sessions {
-            let b = backend.clone();
-            sess.chat
-                .update(cx, |chat, cx| chat.set_turn_diff_backend(b, cx));
+            if sess.remote_host_id.as_deref() == workspace_host_id {
+                let b = backend.clone();
+                sess.chat
+                    .update(cx, |chat, cx| chat.set_turn_diff_backend(b, cx));
+            }
         }
         self.turn_diff_backend = backend;
         cx.notify();
+    }
+
+    pub fn set_turn_diff_backend_resolver(
+        &mut self,
+        resolver: impl Fn(Option<&RemoteAgentContext>) -> Option<Arc<dyn TurnDiffBackend>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.turn_diff_backend_resolver = Some(Arc::new(resolver));
+    }
+
+    fn resolve_turn_diff_backend(
+        &self,
+        remote_ctx: Option<&RemoteAgentContext>,
+    ) -> Option<Arc<dyn TurnDiffBackend>> {
+        if let Some(ref resolver) = self.turn_diff_backend_resolver {
+            return resolver(remote_ctx);
+        }
+        self.turn_diff_backend.clone()
     }
 
     pub fn set_watched_root(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -909,10 +979,10 @@ impl AgentSessionStore {
 
     pub(super) fn project_cwds(&self) -> Vec<String> {
         let mut cwds = Vec::new();
-        if let Some(ref cwd) = self.default_cwd {
+        if let Some(cwd) = self.default_cwd() {
             cwds.push(cwd.to_string_lossy().to_string());
         }
-        for wt in &self.worktrees {
+        for wt in self.worktrees() {
             let s = wt.path.to_string_lossy().to_string();
             if !cwds.contains(&s) {
                 cwds.push(s);
@@ -993,6 +1063,7 @@ impl AgentSessionStore {
             is_auth_required,
             sid_mismatch,
             msg_count,
+            tool_count,
             metadata_rev,
             chat_sid,
             chat_last_seq,
@@ -1005,6 +1076,7 @@ impl AgentSessionStore {
                 view.acp.is_auth_required(),
                 sess.has_mismatched_acp_session_id(view),
                 view.model.non_loading_item_count(),
+                view.model.counts().1,
                 view.model.metadata_revision,
                 view.model.session_id.0.clone(),
                 view.acp_last_seq(),
@@ -1022,7 +1094,9 @@ impl AgentSessionStore {
                 sess.updated_at = now;
                 sess.last_seen_msg_count = 0;
                 sess.last_persisted_count = 0;
+                sess.last_persisted_tool_count = 0;
                 sess.last_persisted_revision = 0;
+                sess.last_persisted_seq = 0;
                 if chat_last_seq > sess.last_seq {
                     sess.last_seq = chat_last_seq;
                 }
@@ -1071,7 +1145,9 @@ impl AgentSessionStore {
             let first_save = sess.last_persisted_count == 0;
             let finished_update = !is_streaming
                 && (msg_count != sess.last_persisted_count
-                    || metadata_rev != sess.last_persisted_revision);
+                    || tool_count != sess.last_persisted_tool_count
+                    || metadata_rev != sess.last_persisted_revision
+                    || chat_last_seq > sess.last_persisted_seq);
             sess.persistent_id.is_some() && (first_save || finished_update)
         };
         if activity_bumped {
@@ -1093,7 +1169,16 @@ impl AgentSessionStore {
             return;
         };
 
-        let (title, message_count, prompt_count, items_json, agent_id, metadata_rev, chat_last_seq) = {
+        let (
+            title,
+            message_count,
+            tool_count,
+            prompt_count,
+            items_json,
+            agent_id,
+            metadata_rev,
+            chat_last_seq,
+        ) = {
             let view = sess.chat.read(cx);
             if sess.has_mismatched_acp_session_id(view) {
                 return;
@@ -1116,6 +1201,7 @@ impl AgentSessionStore {
             (
                 sess.title(cx).to_string(),
                 message_count,
+                view.model.counts().1,
                 prompt_count,
                 view.model.serialize_items(),
                 view.avatars.agent_id.clone(),
@@ -1125,7 +1211,9 @@ impl AgentSessionStore {
         };
 
         let has_changes = message_count != sess.last_persisted_count
-            || metadata_rev != sess.last_persisted_revision;
+            || tool_count != sess.last_persisted_tool_count
+            || metadata_rev != sess.last_persisted_revision
+            || chat_last_seq > sess.last_persisted_seq;
         let updated_at = if has_changes {
             unix_now_secs()
         } else {
@@ -1151,7 +1239,9 @@ impl AgentSessionStore {
 
         self.sessions[ix].updated_at = updated_at;
         self.sessions[ix].last_persisted_count = message_count;
+        self.sessions[ix].last_persisted_tool_count = tool_count;
         self.sessions[ix].last_persisted_revision = metadata_rev;
+        self.sessions[ix].last_persisted_seq = last_seq;
         if let Some(cb) = &self.session_persistence {
             (cb.save)(&record);
         }
@@ -1185,7 +1275,9 @@ impl AgentSessionStore {
         let count = model.items.iter().filter(|item| !item.is_loading()).count();
         count > 0
             && (count != sess.last_persisted_count
-                || model.metadata_revision != sess.last_persisted_revision)
+                || model.counts().1 != sess.last_persisted_tool_count
+                || model.metadata_revision != sess.last_persisted_revision
+                || view.acp_last_seq() > sess.last_persisted_seq)
     }
 
     pub fn persist_pending_sessions(&mut self, cx: &mut Context<Self>) {
@@ -1230,9 +1322,103 @@ impl AgentSessionStore {
             self.work_in = default_cwd.map(WorkInTarget::Existing);
         }
         if cwd_changed {
+            self.launch_project = None;
+        }
+        if cwd_changed && self.launch_project.is_none() {
             self.reload_saved_sessions(cx);
         }
         cx.notify();
+    }
+
+    pub fn set_launch_project(
+        &mut self,
+        key: String,
+        repo_name: String,
+        default_cwd: Option<PathBuf>,
+        worktrees: Vec<WorktreeOption>,
+        remote_context: Option<RemoteAgentContext>,
+        cx: &mut Context<Self>,
+    ) {
+        let work_in = default_cwd.clone().map(WorkInTarget::Existing);
+        let next = LaunchProjectState {
+            key,
+            repo_name,
+            default_cwd,
+            worktrees,
+            work_in,
+            remote_context,
+        };
+        if self.launch_project.as_ref() == Some(&next) {
+            return;
+        }
+        self.launch_project = Some(next);
+        self.reload_saved_sessions(cx);
+        cx.notify();
+    }
+
+    pub fn update_launch_project_worktrees(
+        &mut self,
+        key: &str,
+        repo_name: String,
+        default_cwd: Option<PathBuf>,
+        worktrees: Vec<WorktreeOption>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref mut lp) = self.launch_project else {
+            return;
+        };
+        if lp.key != key {
+            return;
+        }
+        let cwd_changed = lp.default_cwd != default_cwd;
+        let work_in_needs_update = match &lp.work_in {
+            Some(WorkInTarget::Existing(p)) => {
+                !worktrees.iter().any(|w| &w.path == p)
+                    && default_cwd.as_deref() != Some(p.as_path())
+            }
+            None => default_cwd.is_some(),
+            Some(WorkInTarget::NewWorktree) => false,
+        };
+        if !cwd_changed
+            && !work_in_needs_update
+            && lp.repo_name == repo_name
+            && lp.worktrees == worktrees
+        {
+            return;
+        }
+        lp.repo_name = repo_name;
+        lp.default_cwd.clone_from(&default_cwd);
+        lp.worktrees = worktrees;
+        if work_in_needs_update {
+            lp.work_in = default_cwd.map(WorkInTarget::Existing);
+        }
+        if cwd_changed {
+            self.reload_saved_sessions(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_launch_project(&mut self, cx: &mut Context<Self>) {
+        if self.launch_project.take().is_some() {
+            self.reload_saved_sessions(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn workspace_repo_name(&self) -> &str {
+        &self.repo_name
+    }
+
+    pub fn workspace_default_cwd(&self) -> Option<&Path> {
+        self.default_cwd.as_deref()
+    }
+
+    pub fn workspace_worktrees(&self) -> &[WorktreeOption] {
+        &self.worktrees
+    }
+
+    pub fn workspace_work_in_target(&self) -> Option<&WorkInTarget> {
+        self.work_in.as_ref()
     }
 
     pub fn set_worktree_creator(
@@ -1243,16 +1429,87 @@ impl AgentSessionStore {
     }
 
     pub fn set_work_in(&mut self, target: Option<WorkInTarget>, cx: &mut Context<Self>) {
-        self.work_in = target;
+        if let Some(ref mut lp) = self.launch_project {
+            lp.work_in = target;
+        } else {
+            self.work_in = target;
+        }
         cx.notify();
     }
 
     pub fn work_in_target(&self) -> Option<&WorkInTarget> {
-        self.work_in.as_ref()
+        self.launch_project
+            .as_ref()
+            .map_or(self.work_in.as_ref(), |lp| lp.work_in.as_ref())
     }
 
     pub fn worktrees(&self) -> &[WorktreeOption] {
-        &self.worktrees
+        self.launch_project
+            .as_ref()
+            .map_or(self.worktrees.as_slice(), |lp| lp.worktrees.as_slice())
+    }
+
+    /// Configures the project picker shown on agent cards.
+    pub fn set_recent_projects(
+        &mut self,
+        active_key: Option<String>,
+        projects: Vec<ProjectOption>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_picker_enabled
+            && self.active_project_key == active_key
+            && self.recent_projects == projects
+        {
+            return;
+        }
+        self.project_picker_enabled = true;
+        self.active_project_key = active_key;
+        self.recent_projects = projects;
+        cx.notify();
+    }
+
+    pub fn project_picker_enabled(&self) -> bool {
+        self.project_picker_enabled
+            || !self.recent_projects.is_empty()
+            || self.default_cwd().is_some()
+            || !self.repo_name().is_empty()
+    }
+
+    pub fn active_project_key(&self) -> Option<&str> {
+        self.launch_project
+            .as_ref()
+            .map(|lp| lp.key.as_str())
+            .or(self.active_project_key.as_deref())
+    }
+
+    pub fn recent_projects(&self) -> &[ProjectOption] {
+        &self.recent_projects
+    }
+
+    pub fn project_label(&self) -> Cow<'_, str> {
+        if let Some(key) = self.active_project_key()
+            && let Some(project) = self.recent_projects.iter().find(|p| p.key == key)
+        {
+            return Cow::Borrowed(project.name.as_str());
+        }
+        if !self.repo_name().is_empty() {
+            return Cow::Borrowed(self.repo_name());
+        }
+        if let Some(cwd) = self.default_cwd()
+            && let Some(name) = cwd.file_name().map(|n| n.to_string_lossy())
+            && !name.is_empty()
+        {
+            return name;
+        }
+        Cow::Borrowed("Open Project")
+    }
+
+    pub fn request_select_project(&mut self, key: String, cx: &mut Context<Self>) {
+        cx.emit(ProjectSelectionRequested::Select(key));
+    }
+
+    pub fn request_browse_local_project(&mut self, cx: &mut Context<Self>) {
+        cx.emit(ProjectSelectionRequested::BrowseLocal);
     }
 
     pub(super) fn session_location_label(&self, session: &AgentSession) -> Option<String> {
@@ -1277,18 +1534,31 @@ impl AgentSessionStore {
     }
 
     pub fn repo_name(&self) -> &str {
-        &self.repo_name
+        self.launch_project
+            .as_ref()
+            .map_or(self.repo_name.as_str(), |lp| lp.repo_name.as_str())
     }
 
     pub fn default_cwd(&self) -> Option<&Path> {
-        self.default_cwd.as_deref()
+        self.launch_project
+            .as_ref()
+            .map_or(self.default_cwd.as_deref(), |lp| lp.default_cwd.as_deref())
+    }
+
+    pub fn active_remote_context(&self) -> Option<&RemoteAgentContext> {
+        self.launch_project
+            .as_ref()
+            .map_or(self.remote_context.as_ref(), |lp| {
+                lp.remote_context.as_ref()
+            })
     }
 
     pub fn work_in_label(&self) -> Cow<'_, str> {
-        match &self.work_in {
+        let worktrees = self.worktrees();
+        let repo_name = self.repo_name();
+        match self.work_in_target() {
             Some(WorkInTarget::NewWorktree) => Cow::Borrowed("New worktree"),
-            Some(WorkInTarget::Existing(p)) => self
-                .worktrees
+            Some(WorkInTarget::Existing(p)) => worktrees
                 .iter()
                 .find(|w| w.path == *p)
                 .map(|w| Cow::Borrowed(w.branch.as_str()))
@@ -1298,12 +1568,12 @@ impl AgentSessionStore {
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or(Cow::Borrowed("HEAD")),
-            None => self.worktrees.first().map_or_else(
+            None => worktrees.first().map_or_else(
                 || {
-                    if self.repo_name.is_empty() {
+                    if repo_name.is_empty() {
                         Cow::Borrowed("current")
                     } else {
-                        Cow::Borrowed(self.repo_name.as_str())
+                        Cow::Borrowed(repo_name)
                     }
                 },
                 |w| Cow::Borrowed(w.branch.as_str()),
@@ -1312,14 +1582,14 @@ impl AgentSessionStore {
     }
 
     pub fn resolve_launch_cwd(&mut self, cx: &mut Context<Self>) -> PathBuf {
-        let fallback = self
-            .default_cwd
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-        match &self.work_in {
+        let fallback = self.default_cwd().map_or_else(
+            || std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            Path::to_path_buf,
+        );
+        match self.work_in_target().cloned() {
             Some(WorkInTarget::NewWorktree) => {
                 let base = self
-                    .worktrees
+                    .worktrees()
                     .iter()
                     .find(|w| w.is_main)
                     .map_or_else(|| fallback.clone(), |w| w.path.clone());
@@ -1327,15 +1597,22 @@ impl AgentSessionStore {
                     && let Ok(created) = creator(&base)
                 {
                     let path = created.path.clone();
-                    self.worktrees.push(created);
-                    self.work_in = Some(WorkInTarget::Existing(path.clone()));
+                    if let Some(ref mut lp) = self.launch_project {
+                        lp.worktrees.push(created);
+                        lp.work_in = Some(WorkInTarget::Existing(path.clone()));
+                    } else {
+                        self.worktrees.push(created);
+                        self.work_in = Some(WorkInTarget::Existing(path.clone()));
+                    }
                     cx.notify();
                     return path;
                 }
                 fallback
             }
-            Some(WorkInTarget::Existing(p)) if self.remote_context.is_some() || p.is_dir() => {
-                p.clone()
+            Some(WorkInTarget::Existing(p))
+                if self.active_remote_context().is_some() || p.is_dir() =>
+            {
+                p
             }
             _ => fallback,
         }
@@ -1788,6 +2065,23 @@ impl AgentSessionStore {
         }
     }
 
+    fn resolve_session_relative_path(&self, session_id: usize, raw_path: &str) -> String {
+        let Some(sess) = self.get(session_id) else {
+            return raw_path.to_string();
+        };
+        if sess.remote_host_id.is_some() || sess.cwd.as_os_str().is_empty() {
+            return raw_path.to_string();
+        }
+        if self.default_cwd.as_deref() == Some(sess.cwd.as_path()) {
+            return raw_path.to_string();
+        }
+        let trimmed = raw_path.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("~/") && Path::new(trimmed).is_relative() {
+            return sess.cwd.join(trimmed).to_string_lossy().into_owned();
+        }
+        raw_path.to_string()
+    }
+
     fn attachchat_subscriptions(
         &mut self,
         id: usize,
@@ -1885,11 +2179,16 @@ impl AgentSessionStore {
         let sub_img = cx.subscribe(chat, |_, _, ev: &OpenImageViewerRequested, cx| {
             cx.emit(ev.clone());
         });
-        let sub_md = cx.subscribe(chat, |_, _, ev: &PreviewMarkdownRequested, cx| {
-            cx.emit(ev.clone());
+        let sub_md = cx.subscribe(chat, move |store, _, ev: &PreviewMarkdownRequested, cx| {
+            let path = store.resolve_session_relative_path(id, &ev.path);
+            cx.emit(PreviewMarkdownRequested { path });
         });
-        let sub_file = cx.subscribe(chat, |_, _, ev: &OpenFileRequested, cx| {
-            cx.emit(ev.clone());
+        let sub_file = cx.subscribe(chat, move |store, _, ev: &OpenFileRequested, cx| {
+            let path = store.resolve_session_relative_path(id, &ev.path);
+            cx.emit(OpenFileRequested {
+                path,
+                line: ev.line,
+            });
         });
         let sub_attention = cx.subscribe(chat, |_, _, ev: &AgentAttentionRequested, cx| {
             cx.emit(*ev);
@@ -1924,8 +2223,9 @@ impl AgentSessionStore {
         let avatar_size = self.saved_avatar_size();
         let chat_theme = self.theme.clone();
         let layout_widths = self.layout_widths;
-        let cwd = self.default_cwd.clone().unwrap_or_default();
+        let cwd = self.default_cwd().map_or_default(Path::to_path_buf);
         let chat_cwd = (!cwd.as_os_str().is_empty()).then(|| cwd.clone());
+        let turn_diff_backend = self.resolve_turn_diff_backend(None);
         let chat = cx.new(|cx| {
             ChatView::new(window, cx)
                 .with_titlebar(false)
@@ -1935,7 +2235,7 @@ impl AgentSessionStore {
                 .with_external_image_viewer(self.external_image_viewer)
                 .with_working_dir(chat_cwd)
                 .with_watched_root(self.watched_root.clone())
-                .with_turn_diff_backend(self.turn_diff_backend.clone())
+                .with_turn_diff_backend(turn_diff_backend)
                 .with_file_icon_providers(
                     self.file_icon_renderer.clone(),
                     self.file_icon_painter.clone(),
@@ -1972,7 +2272,9 @@ impl AgentSessionStore {
             activity_seq,
             last_seen_msg_count: 0,
             last_persisted_count: 0,
+            last_persisted_tool_count: 0,
             last_persisted_revision: 0,
+            last_persisted_seq: 0,
             chat,
         });
         cx.notify();
@@ -1987,7 +2289,7 @@ impl AgentSessionStore {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
-        if let Some(ctx) = self.remote_context.clone()
+        if let Some(ctx) = self.active_remote_context().cloned()
             && self.remote_connector.is_some()
         {
             let prefix = format!("remote://{}", ctx.host_id);
@@ -2081,6 +2383,21 @@ impl AgentSessionStore {
         let layout_widths = self.layout_widths;
         let agent_id_str = agent.id.clone();
         let agent_label_str = agent.name.clone();
+        let remote_ctx_for_backend = remote_host_id.as_ref().map(|hid| RemoteAgentContext {
+            host_id: hid.clone(),
+            host_label: remote_host_label.clone().unwrap_or_else(|| hid.clone()),
+            remote_cwd: launch_cfg
+                .remote_cwd
+                .clone()
+                .unwrap_or_else(|| cwd.to_string_lossy().into_owned()),
+            storage_key: cwd.to_string_lossy().into_owned(),
+        });
+        let turn_diff_backend = self.resolve_turn_diff_backend(remote_ctx_for_backend.as_ref());
+        let watched_root = if remote_host_id.is_some() {
+            None
+        } else {
+            self.watched_root.clone()
+        };
         let chat = cx.new(|cx| {
             ChatView::new_acp(launch_cfg, window, cx)
                 .with_titlebar(false)
@@ -2088,8 +2405,8 @@ impl AgentSessionStore {
                 .with_layout_widths(layout_widths)
                 .with_smooth_scroll(self.smooth_scroll_enabled)
                 .with_external_image_viewer(self.external_image_viewer)
-                .with_watched_root(self.watched_root.clone())
-                .with_turn_diff_backend(self.turn_diff_backend.clone())
+                .with_watched_root(watched_root)
+                .with_turn_diff_backend(turn_diff_backend)
                 .with_file_icon_providers(
                     self.file_icon_renderer.clone(),
                     self.file_icon_painter.clone(),
@@ -2126,7 +2443,9 @@ impl AgentSessionStore {
             activity_seq,
             last_seen_msg_count: 0,
             last_persisted_count: 0,
+            last_persisted_tool_count: 0,
             last_persisted_revision: 0,
+            last_persisted_seq: 0,
             chat,
         });
         cx.notify();
@@ -2236,6 +2555,24 @@ impl AgentSessionStore {
                 .map_or_else(|| saved.agent_name.clone(), |a| a.name.clone());
             let sid = saved.id.clone();
             let json = restored_json;
+            let remote_ctx_for_backend = saved.remote_host_id.as_ref().map(|hid| {
+                let r_cwd = launch_cfg
+                    .remote_cwd
+                    .clone()
+                    .unwrap_or_else(|| saved.cwd.clone());
+                RemoteAgentContext {
+                    host_id: hid.clone(),
+                    host_label: self.remote_host_label(hid).unwrap_or(hid).to_string(),
+                    remote_cwd: r_cwd,
+                    storage_key: saved.cwd.clone(),
+                }
+            });
+            let turn_diff_backend = self.resolve_turn_diff_backend(remote_ctx_for_backend.as_ref());
+            let watched_root = if saved.remote_host_id.is_some() {
+                None
+            } else {
+                self.watched_root.clone()
+            };
             cx.new(|cx| {
                 ChatView::new_acp(launch_cfg, window, cx)
                     .with_titlebar(false)
@@ -2243,8 +2580,8 @@ impl AgentSessionStore {
                     .with_layout_widths(layout_widths)
                     .with_smooth_scroll(self.smooth_scroll_enabled)
                     .with_external_image_viewer(self.external_image_viewer)
-                    .with_watched_root(self.watched_root.clone())
-                    .with_turn_diff_backend(self.turn_diff_backend.clone())
+                    .with_watched_root(watched_root)
+                    .with_turn_diff_backend(turn_diff_backend)
                     .with_file_icon_providers(
                         self.file_icon_renderer.clone(),
                         self.file_icon_painter.clone(),
@@ -2268,6 +2605,7 @@ impl AgentSessionStore {
             let agent_id_str = saved.agent_id.clone();
             let agent_label_str = saved.agent_name.clone();
             let chat_cwd = (!cwd.as_os_str().is_empty()).then(|| cwd.clone());
+            let turn_diff_backend = self.resolve_turn_diff_backend(None);
             cx.new(|cx| {
                 ChatView::new(window, cx)
                     .with_titlebar(false)
@@ -2277,7 +2615,7 @@ impl AgentSessionStore {
                     .with_external_image_viewer(self.external_image_viewer)
                     .with_working_dir(chat_cwd)
                     .with_watched_root(self.watched_root.clone())
-                    .with_turn_diff_backend(self.turn_diff_backend.clone())
+                    .with_turn_diff_backend(turn_diff_backend)
                     .with_file_icon_providers(
                         self.file_icon_renderer.clone(),
                         self.file_icon_painter.clone(),
@@ -2297,7 +2635,10 @@ impl AgentSessionStore {
             })
         };
 
-        let initial_rev = chat.read(cx).model.metadata_revision;
+        let (initial_rev, initial_tool_count) = {
+            let model = &chat.read(cx).model;
+            (model.metadata_revision, model.counts().1)
+        };
         self.attachchat_subscriptions(id, agent_id_for_sub, &chat, cx);
 
         let activity_seq = self.bump_activity_seq();
@@ -2321,7 +2662,9 @@ impl AgentSessionStore {
             activity_seq,
             last_seen_msg_count: saved.message_count,
             last_persisted_count: saved.message_count,
+            last_persisted_tool_count: initial_tool_count,
             last_persisted_revision: initial_rev,
+            last_persisted_seq: saved.last_seq,
             chat,
         });
         cx.notify();
@@ -2454,7 +2797,9 @@ impl AgentSessionStore {
             activity_seq,
             last_seen_msg_count: 0,
             last_persisted_count: 0,
+            last_persisted_tool_count: 0,
             last_persisted_revision: 0,
+            last_persisted_seq: 0,
             chat,
         });
         cx.notify();

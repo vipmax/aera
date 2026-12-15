@@ -11,6 +11,7 @@ impl ChatView {
             (!config.cwd.as_os_str().is_empty()).then(|| config.cwd.clone())
         };
         let is_resuming = config.resume_session_id.is_some();
+        let is_attaching = config.attach_session_id.is_some();
         let initial_seq = config.attach_session_id.as_ref().map_or(0, |(_, seq)| *seq);
 
         let mut view = Self::init_common(
@@ -31,6 +32,7 @@ impl ChatView {
                     last_seq: initial_seq,
                     reconnecting_attempt: None,
                     pending_replay_clear: is_resuming,
+                    awaiting_attach_replay: is_attaching,
                     replay_buffer: Vec::new(),
                     active_prompt_task: None,
                     mock_stream_task: None,
@@ -64,6 +66,7 @@ impl ChatView {
             .last_seq
             .max(config.attach_session_id.as_ref().map_or(0, |(_, seq)| *seq));
         self.acp.pending_replay_clear = config.resume_session_id.is_some();
+        self.acp.awaiting_attach_replay = config.attach_session_id.is_some();
         self.acp.replay_buffer.clear();
         self.model.status_text = "Connecting…".to_string();
 
@@ -342,6 +345,7 @@ impl ChatView {
             } => {
                 self.acp.is_connecting = false;
                 self.acp.pending_replay_clear = false;
+                self.acp.awaiting_attach_replay = false;
                 self.acp.replay_buffer.clear();
                 self.model.status_text = "Authentication required".to_string();
                 let pending = self
@@ -404,6 +408,7 @@ impl ChatView {
                 self.acp.auth = None;
                 self.acp.disconnect_error = None;
                 self.acp.pending_replay_clear = false;
+                self.acp.awaiting_attach_replay = false;
                 if let Some(cfg) = self.acp.launch_config.as_mut() {
                     cfg.resume_session_id = Some(session_id.0.to_string());
                 }
@@ -659,6 +664,10 @@ impl ChatView {
                     self.acp.replay_buffer.push(notif);
                     return;
                 }
+                if self.acp.awaiting_attach_replay && is_streaming_session_update(&notif.update) {
+                    self.model.is_streaming = true;
+                    self.model.status_text = "Streaming…".to_string();
+                }
                 let live_diff_trigger = !self.turn_diff.external_watcher_active
                     && self.should_trigger_live_diff(&notif.update);
                 let ops = self.model.apply_acp_notification(notif);
@@ -721,6 +730,13 @@ impl ChatView {
                 self.finalize_turn_diff_with_attention(prev_turn, drain_queue, notify_on_idle, cx);
                 self.sync_input_placeholder(cx);
             }
+            AcpEvent::StreamingChanged(streaming) => {
+                self.model.is_streaming = streaming;
+                if streaming {
+                    self.model.status_text = "Streaming…".to_string();
+                }
+                self.sync_input_placeholder(cx);
+            }
             AcpEvent::SeqUpdated(seq) => {
                 self.acp.last_seq = self.acp.last_seq.max(seq);
                 return;
@@ -732,6 +748,7 @@ impl ChatView {
             AcpEvent::Error(err) => {
                 let was_resuming_saved = self.acp.is_connecting && self.acp.pending_replay_clear;
                 self.acp.pending_replay_clear = false;
+                self.acp.awaiting_attach_replay = false;
                 self.acp.replay_buffer.clear();
                 if let Some(auth) = self.acp.auth.as_mut() {
                     self.acp.is_connecting = false;
@@ -778,6 +795,7 @@ impl ChatView {
                 let had_tx = self.acp.cmd_tx.take().is_some();
                 self.acp.is_connecting = false;
                 self.acp.pending_replay_clear = false;
+                self.acp.awaiting_attach_replay = false;
                 self.acp.replay_buffer.clear();
                 if let Some(auth) = self.acp.auth.as_mut() {
                     let was_authenticating = auth.is_authenticating;
@@ -913,5 +931,24 @@ impl ChatView {
                 }
             });
         }));
+    }
+}
+
+fn is_streaming_session_update(update: &SessionUpdate) -> bool {
+    match update {
+        SessionUpdate::AgentMessageChunk(_)
+        | SessionUpdate::AgentThoughtChunk(_)
+        | SessionUpdate::ToolCall(_)
+        | SessionUpdate::ToolCallUpdate(_) => true,
+        SessionUpdate::Plan(plan) => {
+            plan.entries.is_empty()
+                || !plan.entries.iter().all(|e| {
+                    matches!(
+                        e.status,
+                        agent_client_protocol::v1::schema::PlanEntryStatus::Completed
+                    )
+                })
+        }
+        _ => false,
     }
 }

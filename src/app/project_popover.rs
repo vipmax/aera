@@ -313,6 +313,7 @@ impl AeraApp {
         }
 
         self.persist_projects();
+        self.sync_agent_store_projects(cx);
         cx.notify();
     }
 
@@ -324,6 +325,7 @@ impl AeraApp {
             .recent_project_mru
             .retain(|item| item != path);
         self.persist_projects();
+        self.sync_agent_store_projects(cx);
         cx.notify();
     }
 
@@ -430,6 +432,252 @@ impl AeraApp {
 
     fn total_recent_projects_count(&self) -> usize {
         self.project_popover.recent_projects.len() + self.remote_projects.len()
+    }
+
+    pub(crate) fn sync_agent_store_projects(&self, cx: &mut Context<Self>) {
+        let active_key = if let Some(ref remote) = self.active_remote_project {
+            Some(remote.storage_key())
+        } else {
+            self.project_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+        };
+        let home = std::env::var("HOME").ok();
+        let entries = self.unified_recent_projects("");
+        let mut projects = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                UnifiedRecentProject::Local { path, name } => {
+                    let subtitle = if let Some(ref h) = home
+                        && let Some(rest) = path.strip_prefix(h)
+                    {
+                        format!("~{rest}")
+                    } else {
+                        path.clone()
+                    };
+                    projects.push(aera_agent_chat::ProjectOption {
+                        key: path,
+                        name,
+                        subtitle,
+                        remote_host_label: None,
+                    });
+                }
+                UnifiedRecentProject::Remote {
+                    host_name,
+                    remote_path,
+                    storage_key,
+                    name,
+                    ..
+                } => {
+                    projects.push(aera_agent_chat::ProjectOption {
+                        key: storage_key,
+                        name,
+                        subtitle: remote_path,
+                        remote_host_label: Some(host_name),
+                    });
+                }
+            }
+        }
+        self.agent_store.update(cx, |store, cx| {
+            store.set_recent_projects(active_key, projects, cx);
+        });
+    }
+
+    pub(crate) fn select_agent_launch_project(&mut self, key: &str, cx: &mut Context<Self>) {
+        let workspace_key = self
+            .active_project_target()
+            .map(|t| t.storage_key())
+            .or_else(|| {
+                self.project_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+            });
+        if workspace_key.as_deref() == Some(key) {
+            self.agent_store.update(cx, |store, cx| {
+                store.clear_launch_project(cx);
+            });
+            return;
+        }
+
+        if let Some((host_id, remote_path)) = crate::remote_acp::parse_remote_storage_key(key) {
+            let Some(host_rec) = self.remote_hosts.iter().find(|h| h.id == host_id).cloned() else {
+                return;
+            };
+            let display_name = crate::remote_acp::remote_path_display_name(&remote_path);
+            let ctx = aera_agent_chat::RemoteAgentContext {
+                host_id: host_id.clone(),
+                host_label: host_rec.name,
+                remote_cwd: remote_path.clone(),
+                storage_key: key.to_string(),
+            };
+            self.agent_store.update(cx, |store, cx| {
+                store.set_launch_project(
+                    key.to_string(),
+                    display_name.clone(),
+                    Some(PathBuf::from(key)),
+                    Vec::new(),
+                    Some(ctx),
+                    cx,
+                );
+            });
+
+            if let Some(client) = self.remote_registry.get_client(&host_id) {
+                let remote_home = self
+                    .remote_host_meta
+                    .get(&host_id)
+                    .and_then(|m| m.remote_home.as_deref());
+                let resolved_root = expand_remote_tilde(&remote_path, remote_home);
+                let host_id_bg = host_id.clone();
+                let key_bg = key.to_string();
+                let name_bg = display_name;
+                let backend = ProjectBackend::Remote(Arc::new(RemoteProjectBackend {
+                    host_id: aera_remote::protocol::rpc::RemoteHostId(host_id),
+                    remote_root: resolved_root.clone(),
+                    client,
+                }));
+                cx.spawn(async move |this, cx| {
+                    let meta = backend
+                        .load_branch_metadata(Path::new(&resolved_root))
+                        .await;
+                    let worktrees: Vec<WorktreeOption> = meta
+                        .worktrees
+                        .into_iter()
+                        .map(|w| {
+                            let raw = crate::project_backend::path_to_remote_string(&w.path);
+                            let wt_key =
+                                crate::remote_acp::encode_remote_storage_key(&host_id_bg, &raw);
+                            WorktreeOption {
+                                path: PathBuf::from(wt_key),
+                                branch: w.branch,
+                                is_main: w.is_main,
+                            }
+                        })
+                        .collect();
+                    let _ = this.update(cx, |app, cx| {
+                        app.agent_store.update(cx, |store, cx| {
+                            store.update_launch_project_worktrees(
+                                &key_bg,
+                                name_bg,
+                                Some(PathBuf::from(&key_bg)),
+                                worktrees,
+                                cx,
+                            );
+                        });
+                    });
+                })
+                .detach();
+            } else {
+                self.connect_remote_host(host_id, cx);
+            }
+            return;
+        }
+
+        let raw_path = PathBuf::from(key);
+        let resolved = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+        if !resolved.is_dir() {
+            return;
+        }
+        let resolved_key = resolved.to_string_lossy().to_string();
+        if workspace_key.as_deref() == Some(resolved_key.as_str()) {
+            self.agent_store.update(cx, |store, cx| {
+                store.clear_launch_project(cx);
+            });
+            return;
+        }
+        let name = resolved
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| resolved_key.clone());
+        let repo_root = crate::git::find_repo_root(&resolved);
+        let initial_cwd = repo_root.clone().unwrap_or_else(|| resolved.clone());
+
+        self.agent_store.update(cx, |store, cx| {
+            store.set_launch_project(
+                resolved_key.clone(),
+                name.clone(),
+                Some(initial_cwd),
+                Vec::new(),
+                None,
+                cx,
+            );
+        });
+
+        if let Some(root) = repo_root {
+            let key_bg = resolved_key;
+            let name_bg = name;
+            cx.spawn(async move |this, cx| {
+                let root_bg = root.clone();
+                let meta = cx
+                    .background_executor()
+                    .spawn(async move { crate::git::load_branch_metadata(&root_bg) })
+                    .await;
+                let worktrees: Vec<WorktreeOption> = meta
+                    .worktrees
+                    .into_iter()
+                    .map(|w| WorktreeOption {
+                        path: w.path,
+                        branch: w.branch,
+                        is_main: w.is_main,
+                    })
+                    .collect();
+                let _ = this.update(cx, |app, cx| {
+                    app.agent_store.update(cx, |store, cx| {
+                        store.update_launch_project_worktrees(
+                            &key_bg,
+                            name_bg,
+                            Some(root),
+                            worktrees,
+                            cx,
+                        );
+                    });
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn browse_agent_launch_project_folder(cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Agent Project Folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+                    if !resolved.is_dir() {
+                        return;
+                    }
+                    let path_str = resolved.to_string_lossy().to_string();
+                    app.project_popover
+                        .recent_projects
+                        .retain(|item| item != &path_str);
+                    app.project_popover
+                        .recent_projects
+                        .insert(0, path_str.clone());
+                    app.project_popover.recent_projects.truncate(20);
+                    app.project_popover
+                        .recent_project_mru
+                        .retain(|item| item != &path_str);
+                    app.project_popover
+                        .recent_project_mru
+                        .insert(0, path_str.clone());
+                    app.project_popover.recent_project_mru.truncate(60);
+                    if let Some(db) = &app.db {
+                        db.save_recent_projects(app.project_popover.recent_projects.clone());
+                        db.save_recent_project_mru(app.project_popover.recent_project_mru.clone());
+                    }
+                    app.sync_agent_store_projects(cx);
+                    app.select_agent_launch_project(&path_str, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     pub(super) fn render_project_popover(

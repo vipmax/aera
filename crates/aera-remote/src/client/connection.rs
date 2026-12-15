@@ -29,7 +29,7 @@ use crate::protocol::stream::{
 };
 use crate::protocol::{
     EXIT_CODE_SERVER_NOT_RUNNING, FILE_CHUNK_SIZE, FrameCodec, FrameKind, MAX_FRAME_PAYLOAD,
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, is_compatible_daemon_version,
 };
 
 const MAX_EARLY_STREAM_BUFFERS: usize = 64;
@@ -1792,7 +1792,10 @@ impl RemoteHostClient {
                 })) => {
                     if !has_connected_once
                         && !attempted_daemon_upgrade
-                        && daemon_version != crate::protocol::DAEMON_VERSION
+                        && !is_compatible_daemon_version(
+                            &daemon_version,
+                            crate::protocol::DAEMON_VERSION,
+                        )
                     {
                         attempted_daemon_upgrade = true;
                         let _ = tokio::time::timeout(
