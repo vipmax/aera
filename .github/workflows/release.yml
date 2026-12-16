@@ -82,7 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           : > SHA256SUMS.txt
-          for f in Aera-*.dmg Aera-*.tar.gz aera-remote-*; do
+          for f in Aera-${{ steps.meta.outputs.version }}-*.dmg Aera-${{ steps.meta.outputs.version }}-*.tar.gz aera-remote-*; do
             [[ "$f" == *.sha256 ]] && continue
             shasum -a 256 "$f" >> SHA256SUMS.txt
           done
@@ -104,7 +104,7 @@ jobs:
             > xattr -cr /Applications/Aera.app
             > ```
           files: |
-            dist/Aera-*.dmg
-            dist/Aera-*.tar.gz
+            dist/Aera-${{ steps.meta.outputs.version }}-*.dmg
+            dist/Aera-${{ steps.meta.outputs.version }}-*.tar.gz
             dist/aera-remote-*
             dist/SHA256SUMS.txt
