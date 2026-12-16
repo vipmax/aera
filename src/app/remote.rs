@@ -1436,6 +1436,31 @@ impl AeraApp {
         (running, needs_approval)
     }
 
+    pub(crate) fn remote_host_status_color(&self, host_id: &str) -> gpui::Rgba {
+        let theme = self.theme;
+        let Some(meta) = self.remote_host_meta.get(host_id) else {
+            return theme.gutter_foreground;
+        };
+        match &meta.state {
+            ConnectionState::Connected { .. } => theme.diff_added_gutter,
+            ConnectionState::Connecting { .. } => theme.accent,
+            ConnectionState::Degraded { .. }
+            | ConnectionState::Reconnecting { .. }
+            | ConnectionState::ServerRestarted => theme.diff_modified_gutter,
+            ConnectionState::Failed { .. } => theme.diff_deleted_gutter,
+            ConnectionState::Disconnected => theme.gutter_foreground,
+        }
+    }
+
+    pub(crate) fn is_remote_host_connected(&self, host_id: &str) -> bool {
+        self.remote_host_meta.get(host_id).is_some_and(|meta| {
+            matches!(
+                meta.state,
+                ConnectionState::Connected { .. } | ConnectionState::Degraded { .. }
+            )
+        })
+    }
+
     pub(crate) fn remote_host_status_summary(&self, host_id: &str) -> (String, gpui::Rgba, bool) {
         let theme = self.theme;
         let Some(meta) = self.remote_host_meta.get(host_id) else {

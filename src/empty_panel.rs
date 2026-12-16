@@ -288,17 +288,17 @@ impl RenderOnce for EmptyPanel {
         };
 
         div()
+            .id(("empty-panel", self.slot.index()))
             .size_full()
             .min_h_0()
-            .overflow_hidden()
+            .overflow_y_scroll()
             .bg(self.theme.panel_bg())
             .flex()
             .flex_col()
             .items_center()
-            .justify_center()
             .px_3()
             .py_4()
-            .child(body)
+            .child(body.my_auto())
     }
 }
 

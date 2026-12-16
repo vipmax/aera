@@ -135,6 +135,7 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         self.history.context_menu = None;
+        self.projects_panel.context_menu = None;
         self.file_context_menu = Some(FileContextMenuState {
             full_path,
             rel_path,

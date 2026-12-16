@@ -435,6 +435,8 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         self.history.popover = None;
+        self.file_context_menu = None;
+        self.projects_panel.context_menu = None;
         self.history.context_menu = Some(CommitContextMenuState {
             commit: commit.clone(),
             position,

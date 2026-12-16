@@ -7,6 +7,7 @@ use crate::icons::Icon;
 /// The kinds of content that can be assigned to a panel slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelContent {
+    Projects,
     Changes,
     Files,
     History,
@@ -18,7 +19,8 @@ pub enum PanelContent {
 
 impl PanelContent {
     /// Every kind of content, in display order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
+        Self::Projects,
         Self::Changes,
         Self::Files,
         Self::History,
@@ -39,6 +41,7 @@ impl PanelContent {
     /// Stable string key used when persisting panel state.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Projects => "projects",
             Self::Changes => "changes",
             Self::Files => "files",
             Self::History => "history",
@@ -52,6 +55,7 @@ impl PanelContent {
     /// Parses a key produced by [`Self::as_str`].
     pub fn from_key(key: &str) -> Option<Self> {
         match key {
+            "projects" => Some(Self::Projects),
             "changes" => Some(Self::Changes),
             "files" => Some(Self::Files),
             "history" => Some(Self::History),
@@ -65,6 +69,7 @@ impl PanelContent {
 
     pub const fn title(self) -> &'static str {
         match self {
+            Self::Projects => "Projects",
             Self::Changes => "Changes",
             Self::Files => "Files",
             Self::History => "History",
@@ -77,6 +82,7 @@ impl PanelContent {
 
     pub const fn description(self) -> &'static str {
         match self {
+            Self::Projects => "Projects & active or recent agent sessions",
             Self::Changes => "Git modified files & diff status",
             Self::Files => "Project file tree & workspace explorer",
             Self::History => "Git commit history & visual graph",
@@ -89,6 +95,7 @@ impl PanelContent {
 
     pub const fn icon(self) -> Icon {
         match self {
+            Self::Projects => Icon::FolderOpen,
             Self::Changes => Icon::Changes,
             Self::Files => Icon::Files,
             Self::History => Icon::History,
@@ -101,6 +108,7 @@ impl PanelContent {
 
     pub fn accent_color(self) -> Rgba {
         rgb(match self {
+            Self::Projects => 0xEAB308,
             Self::Changes => 0xF97316,
             Self::Files => 0x14B8A6,
             Self::History => 0x6366F1,

@@ -364,64 +364,63 @@ pub fn compute_hunk_lines_from_slices(
     (lines, added, deleted)
 }
 
-/// Computes a unified [`DiffHunk`] with word-level diff highlights and `(added, deleted)` counts.
-pub fn compute_diff_hunk(old_text: Option<&str>, new_text: &str) -> (DiffHunk, usize, usize) {
-    let Some(old_str) = old_text else {
-        let mut flat_text = String::with_capacity(new_text.len());
-        let mut metas = Vec::new();
-        for (i, t) in new_text.lines().enumerate() {
-            push_flat_line(
-                &mut flat_text,
-                &mut metas,
-                DiffLineKind::Added,
-                t,
-                None,
-                Some(i + 1),
-            );
+fn next_hunk_group_end(raw_hunks: &[imara_diff::Hunk], group_start: usize) -> usize {
+    let mut group_end = group_start + 1;
+    while group_end < raw_hunks.len() {
+        let prev = &raw_hunks[group_end - 1];
+        let next = &raw_hunks[group_end];
+        let old_gap = (next.before.start as usize).saturating_sub(prev.before.end as usize);
+        let new_gap = (next.after.start as usize).saturating_sub(prev.after.end as usize);
+        if old_gap <= 2 * HUNK_CONTEXT_LINES && new_gap <= 2 * HUNK_CONTEXT_LINES {
+            group_end += 1;
+        } else {
+            break;
         }
-        let added = metas.len();
-        return (
-            DiffHunk::from_flat(1..1, 1..(added + 1), Arc::from(flat_text), metas),
-            added,
-            0,
-        );
-    };
-
-    if old_str == new_text {
-        return (DiffHunk::empty(), 0, 0);
     }
+    group_end
+}
 
-    let (prefix_bytes, mid_old, mid_new) =
-        prune_common_line_bounds(old_str, new_text, HUNK_CONTEXT_LINES);
-    if mid_old == mid_new {
-        return (DiffHunk::empty(), 0, 0);
-    }
-    let prefix_lines = old_str[..prefix_bytes].match_indices('\n').count();
-
-    let (input, diff) = compute_imara_diff(mid_old, mid_new);
-    let hunks: Vec<_> = diff.hunks().collect();
-    if hunks.is_empty() {
-        return (DiffHunk::empty(), 0, 0);
-    }
-
+fn group_context_bounds(
+    input: &InternedInput<&str>,
+    group: &[imara_diff::Hunk],
+) -> (usize, usize, usize, usize) {
     let old_total = input.before.len();
     let new_total = input.after.len();
-    let first = &hunks[0];
-    let last = &hunks[hunks.len() - 1];
+    let first = &group[0];
+    let last = &group[group.len() - 1];
 
-    let ctx_start_old = (first.before.start as usize).saturating_sub(HUNK_CONTEXT_LINES);
-    let ctx_start_new = (first.after.start as usize).saturating_sub(HUNK_CONTEXT_LINES);
-    let ctx_end_old = (last.before.end as usize + HUNK_CONTEXT_LINES).min(old_total);
-    let ctx_end_new = (last.after.end as usize + HUNK_CONTEXT_LINES).min(new_total);
+    let lead = (first.before.start as usize)
+        .min(first.after.start as usize)
+        .min(HUNK_CONTEXT_LINES);
+    let trail = (old_total.saturating_sub(last.before.end as usize))
+        .min(new_total.saturating_sub(last.after.end as usize))
+        .min(HUNK_CONTEXT_LINES);
 
-    let mut flat_text = String::new();
-    let mut metas = Vec::new();
+    let ctx_start_old = first.before.start as usize - lead;
+    let ctx_start_new = first.after.start as usize - lead;
+    let ctx_end_old = last.before.end as usize + trail;
+    let ctx_end_new = last.after.end as usize + trail;
+    (ctx_start_old, ctx_start_new, ctx_end_old, ctx_end_new)
+}
+
+fn build_hunk_from_group(
+    input: &InternedInput<&str>,
+    group: &[imara_diff::Hunk],
+    prefix_lines: usize,
+) -> (DiffHunk, usize, usize) {
+    let (ctx_start_old, ctx_start_new, ctx_end_old, ctx_end_new) =
+        group_context_bounds(input, group);
+
+    let added_lines: usize = group.iter().map(|h| h.after.len()).sum();
+    let line_cap = (ctx_end_old - ctx_start_old) + added_lines;
+    let mut flat_text = String::with_capacity(line_cap.saturating_mul(32));
+    let mut metas = Vec::with_capacity(line_cap);
     let mut added = 0usize;
     let mut deleted = 0usize;
     let mut cur_old = ctx_start_old;
     let mut cur_new = ctx_start_new;
 
-    for hunk in &hunks {
+    for hunk in group {
         let b_start = hunk.before.start as usize;
         let b_end = hunk.before.end as usize;
         let a_start = hunk.after.start as usize;
@@ -490,9 +489,120 @@ pub fn compute_diff_hunk(old_text: Option<&str>, new_text: &str) -> (DiffHunk, u
     (hunk, added, deleted)
 }
 
+/// Computes separate unified [`DiffHunk`]s (with 3 lines of context around each change group,
+/// hiding longer unchanged gaps between distant edits), plus total `(added, deleted)` counts.
+pub fn compute_diff_hunks(old_text: Option<&str>, new_text: &str) -> (Vec<DiffHunk>, usize, usize) {
+    let Some(old_str) = old_text else {
+        let mut flat_text = String::with_capacity(new_text.len());
+        let mut metas = Vec::new();
+        for (i, t) in new_text.lines().enumerate() {
+            push_flat_line(
+                &mut flat_text,
+                &mut metas,
+                DiffLineKind::Added,
+                t,
+                None,
+                Some(i + 1),
+            );
+        }
+        let added = metas.len();
+        if added == 0 {
+            return (Vec::new(), 0, 0);
+        }
+        return (
+            vec![DiffHunk::from_flat(
+                1..1,
+                1..(added + 1),
+                Arc::from(flat_text),
+                metas,
+            )],
+            added,
+            0,
+        );
+    };
+
+    if old_str == new_text {
+        return (Vec::new(), 0, 0);
+    }
+
+    let (prefix_bytes, mid_old, mid_new) =
+        prune_common_line_bounds(old_str, new_text, HUNK_CONTEXT_LINES);
+    if mid_old == mid_new {
+        return (Vec::new(), 0, 0);
+    }
+    let prefix_lines = old_str[..prefix_bytes].match_indices('\n').count();
+
+    let (input, diff) = compute_imara_diff(mid_old, mid_new);
+    let raw_hunks: Vec<_> = diff.hunks().collect();
+    if raw_hunks.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+
+    let mut result = Vec::new();
+    let mut total_added = 0usize;
+    let mut total_deleted = 0usize;
+    let mut group_start = 0usize;
+    while group_start < raw_hunks.len() {
+        let group_end = next_hunk_group_end(&raw_hunks, group_start);
+        let (hunk, added, deleted) =
+            build_hunk_from_group(&input, &raw_hunks[group_start..group_end], prefix_lines);
+        total_added += added;
+        total_deleted += deleted;
+        result.push(hunk);
+        group_start = group_end;
+    }
+
+    (result, total_added, total_deleted)
+}
+
+/// Computes a unified [`DiffHunk`] with word-level diff highlights and `(added, deleted)` counts.
+pub fn compute_diff_hunk(old_text: Option<&str>, new_text: &str) -> (DiffHunk, usize, usize) {
+    let Some(old_str) = old_text else {
+        let mut flat_text = String::with_capacity(new_text.len());
+        let mut metas = Vec::new();
+        for (i, t) in new_text.lines().enumerate() {
+            push_flat_line(
+                &mut flat_text,
+                &mut metas,
+                DiffLineKind::Added,
+                t,
+                None,
+                Some(i + 1),
+            );
+        }
+        let added = metas.len();
+        return (
+            DiffHunk::from_flat(1..1, 1..(added + 1), Arc::from(flat_text), metas),
+            added,
+            0,
+        );
+    };
+
+    if old_str == new_text {
+        return (DiffHunk::empty(), 0, 0);
+    }
+
+    let (prefix_bytes, mid_old, mid_new) =
+        prune_common_line_bounds(old_str, new_text, HUNK_CONTEXT_LINES);
+    if mid_old == mid_new {
+        return (DiffHunk::empty(), 0, 0);
+    }
+    let prefix_lines = old_str[..prefix_bytes].match_indices('\n').count();
+
+    let (input, diff) = compute_imara_diff(mid_old, mid_new);
+    let hunks: Vec<_> = diff.hunks().collect();
+    if hunks.is_empty() {
+        return (DiffHunk::empty(), 0, 0);
+    }
+
+    build_hunk_from_group(&input, &hunks, prefix_lines)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{compute_diff_hunk, compute_hunk_lines_from_slices, diff_line_counts};
+    use super::{
+        compute_diff_hunk, compute_diff_hunks, compute_hunk_lines_from_slices, diff_line_counts,
+    };
     use crate::DiffLineKind;
 
     #[test]
@@ -576,5 +686,78 @@ mod tests {
             .filter(|l| l.kind != DiffLineKind::Deleted)
             .count();
         assert_eq!(non_deleted, new.len());
+    }
+
+    #[test]
+    fn compute_diff_hunks_splits_distant_edits_and_hides_unchanged_gap() {
+        use std::fmt::Write;
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 1..=60 {
+            let _ = writeln!(old, "line {i}");
+            if i == 10 {
+                new.push_str("line 10 edited\nline 10 extra\n");
+            } else if i == 50 {
+                new.push_str("line 50 edited\n");
+            } else {
+                let _ = writeln!(new, "line {i}");
+            }
+        }
+
+        let (hunks, added, deleted) = compute_diff_hunks(Some(&old), &new);
+        assert_eq!((added, deleted), (3, 2));
+        assert_eq!(
+            hunks.len(),
+            2,
+            "distant edits must split into separate hunks"
+        );
+        assert_eq!(hunks[0].old_range, 7..14);
+        assert_eq!(hunks[0].new_range, 7..15);
+        assert_eq!(hunks[1].old_range, 47..54);
+        assert_eq!(hunks[1].new_range, 48..55);
+
+        // Unchanged lines between 14..46 must not be included in either hunk.
+        for hunk in &hunks {
+            for line in hunk.lines() {
+                assert_ne!(line.text, "line 25");
+                assert_ne!(line.text, "line 30");
+            }
+        }
+    }
+
+    #[test]
+    fn compute_diff_hunks_merges_edits_within_double_context() {
+        use std::fmt::Write;
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 1..=30 {
+            let _ = writeln!(old, "line {i}");
+            if i == 10 || i == 17 {
+                // 6 unchanged lines between 10 and 17 (lines 11..=16) -> must merge into 1 hunk.
+                let _ = writeln!(new, "line {i} edited");
+            } else {
+                let _ = writeln!(new, "line {i}");
+            }
+        }
+        let (hunks, added, deleted) = compute_diff_hunks(Some(&old), &new);
+        assert_eq!((added, deleted), (2, 2));
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].old_range, 7..21);
+        assert_eq!(hunks[0].new_range, 7..21);
+
+        // 7 unchanged lines between 10 and 18 (lines 11..=17) -> must split into 2 hunks.
+        let mut new_split = String::new();
+        for i in 1..=30 {
+            if i == 10 || i == 18 {
+                let _ = writeln!(new_split, "line {i} edited");
+            } else {
+                let _ = writeln!(new_split, "line {i}");
+            }
+        }
+        let (split_hunks, added2, deleted2) = compute_diff_hunks(Some(&old), &new_split);
+        assert_eq!((added2, deleted2), (2, 2));
+        assert_eq!(split_hunks.len(), 2);
+        assert_eq!(split_hunks[0].old_range, 7..14);
+        assert_eq!(split_hunks[1].old_range, 15..22);
     }
 }

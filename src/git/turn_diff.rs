@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::diff::parse_diff_git_header;
-use super::{Command, DiffLineKind, HashSet, Path, PathBuf, Stdio, Write};
+use super::{Command, HashSet, Path, PathBuf, Stdio, Write};
 
 const HASH_OBJECT_CHUNK: usize = 200;
 /// Cap each `git cat-file --batch*` stdin payload to 4 KiB (~95 SHA lines),
@@ -570,6 +570,72 @@ pub(super) fn parse_raw_and_numstat_z(
     (entries, numstat)
 }
 
+struct GitPatchPrinter<'a>(&'a imara_diff::Interner<&'a str>);
+
+impl imara_diff::UnifiedDiffPrinter for GitPatchPrinter<'_> {
+    fn display_header(
+        &self,
+        mut f: impl std::fmt::Write,
+        start_before: u32,
+        start_after: u32,
+        len_before: u32,
+        len_after: u32,
+    ) -> std::fmt::Result {
+        let old_start = if len_before == 0 {
+            start_before
+        } else {
+            start_before + 1
+        };
+        let new_start = if len_after == 0 {
+            start_after
+        } else {
+            start_after + 1
+        };
+        writeln!(
+            f,
+            "@@ -{old_start},{len_before} +{new_start},{len_after} @@"
+        )
+    }
+
+    fn display_context_token(
+        &self,
+        mut f: impl std::fmt::Write,
+        token: imara_diff::Token,
+    ) -> std::fmt::Result {
+        let line = self.0[token];
+        write!(f, " {line}")?;
+        if !line.ends_with('\n') {
+            writeln!(f, "\n\\ No newline at end of file")?;
+        }
+        Ok(())
+    }
+
+    fn display_hunk(
+        &self,
+        mut f: impl std::fmt::Write,
+        before: &[imara_diff::Token],
+        after: &[imara_diff::Token],
+    ) -> std::fmt::Result {
+        if let Some(&last) = before.last() {
+            for &token in before {
+                write!(f, "-{}", self.0[token])?;
+            }
+            if !self.0[last].ends_with('\n') {
+                writeln!(f, "\n\\ No newline at end of file")?;
+            }
+        }
+        if let Some(&last) = after.last() {
+            for &token in after {
+                write!(f, "+{}", self.0[token])?;
+            }
+            if !self.0[last].ends_with('\n') {
+                writeln!(f, "\n\\ No newline at end of file")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn build_text_file_patch(
     file_path: &str,
     old_bytes: Option<&[u8]>,
@@ -650,27 +716,25 @@ fn build_text_file_patch(
             if old_str == new_str {
                 return (0, 0, String::new());
             }
-            let (hunk, adds, dels) = aera_multibuffer::compute_diff_hunk(Some(old_str), new_str);
-            if hunk.is_empty() {
+            let input = imara_diff::InternedInput::new(old_str, new_str);
+            let mut diff = imara_diff::Diff::compute(imara_diff::Algorithm::Histogram, &input);
+            diff.postprocess_lines(&input);
+            let adds = diff.count_additions() as usize;
+            let dels = diff.count_removals() as usize;
+            if adds == 0 && dels == 0 {
                 return (0, 0, String::new());
             }
             let mut patch = format!(
-                "diff --git a/{file_path} b/{file_path}\n--- a/{file_path}\n+++ b/{file_path}\n@@ -{},{} +{},{} @@\n",
-                hunk.old_range.start,
-                hunk.old_range.len(),
-                hunk.new_range.start,
-                hunk.new_range.len(),
+                "diff --git a/{file_path} b/{file_path}\n--- a/{file_path}\n+++ b/{file_path}\n",
             );
-            for line in hunk.lines() {
-                match line.kind {
-                    DiffLineKind::Added => patch.push('+'),
-                    DiffLineKind::Deleted => patch.push('-'),
-                    DiffLineKind::Unchanged => patch.push(' '),
-                    DiffLineKind::Header => {}
-                }
-                patch.push_str(line.text);
-                patch.push('\n');
-            }
+            let printer = GitPatchPrinter(&input.interner);
+            let _ = std::fmt::Write::write_fmt(
+                &mut patch,
+                format_args!(
+                    "{}",
+                    diff.unified_diff(&printer, imara_diff::UnifiedDiffConfig::default(), &input)
+                ),
+            );
             (adds, dels, patch)
         }
         (None, None) => (0, 0, String::new()),

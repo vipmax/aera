@@ -383,6 +383,8 @@ fn files_tree_eye_button_opens_markdown_preview(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.activate_window();
+        let focus = app.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
         window.draw(cx).clear(cx);
     });
 
@@ -1902,6 +1904,8 @@ fn editor_empty_state_renders_when_empty_and_clears_when_file_opens(cx: &mut gpu
 
     cx.update(|window, cx| {
         window.activate_window();
+        let focus = app.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
         window.draw(cx).clear(cx);
     });
 
@@ -1991,6 +1995,8 @@ fn updates_ui_badge_and_settings_card_reflect_update_states(cx: &mut gpui::TestA
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.activate_window();
+        let focus = app.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
         window.draw(cx).clear(cx);
     });
 
@@ -2764,6 +2770,8 @@ fn dragging_divider_rapidly_across_occluded_empty_editor_resizes_and_releases(
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.activate_window();
+        let focus = app.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
         window.draw(cx).clear(cx);
     });
 
@@ -3100,4 +3108,525 @@ fn agent_store_project_selection_updates_launch_target_without_changing_app_proj
     });
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
+fn projects_panel_groups_sessions_paginates_and_opens_target_project(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::projects_panel::ProjectAgentTarget;
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_agent_chat::SavedAgentSession;
+
+    cx.update(init);
+
+    let base = std::env::temp_dir().join(format!(
+        "aera-projects-panel-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let proj_one = base.join("alpha-proj");
+    let proj_two = base.join("beta-proj");
+    std::fs::create_dir_all(&proj_one).expect("proj_one");
+    std::fs::create_dir_all(&proj_two).expect("proj_two");
+    let canonical_one = std::fs::canonicalize(&proj_one).unwrap_or_else(|_| proj_one.clone());
+    let canonical_two = std::fs::canonicalize(&proj_two).unwrap_or_else(|_| proj_two.clone());
+    let one_key = canonical_one.to_string_lossy().to_string();
+    let two_key = canonical_two.to_string_lossy().to_string();
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(canonical_one.clone(), window, cx);
+        app.open_project(canonical_two.clone(), cx);
+        app.open_project(canonical_one.clone(), cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let running_two_id = cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_project(canonical_two.clone(), cx);
+            let panel_id = app.ensure_agent_panel_visible(cx);
+            let agent_panel = app.slots[panel_id].agent.clone().expect("agent panel");
+            agent_panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+            let sid = agent_panel
+                .read(cx)
+                .active_session_id()
+                .expect("launched mock session");
+            // Switch workspace back to project one so project two becomes background.
+            app.open_project(canonical_one.clone(), cx);
+            app.projects_panel.saved_sessions_cache = (1..=7)
+                .map(|i| SavedAgentSession {
+                    id: format!("saved-{i}"),
+                    agent_id: "claude".to_string(),
+                    agent_name: "Claude".to_string(),
+                    profile: "Default".to_string(),
+                    cwd: one_key.clone(),
+                    title: format!("Session {i}"),
+                    message_count: 2,
+                    prompt_count: 1,
+                    items_json: String::new(),
+                    created_at: i * 10,
+                    updated_at: i * 10,
+                    remote_host_id: None,
+                    last_seq: 1,
+                })
+                .collect();
+            app.projects_panel.saved_sessions_loaded = true;
+            sid
+        })
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let target_kind_and_session = app.read_with(cx, |app, cx| {
+        let groups = app.build_projects_tree(cx);
+        assert_eq!(groups.len(), 2);
+
+        let g_one = groups.iter().find(|g| g.key == one_key).expect("proj one");
+        assert!(g_one.is_current);
+        assert_eq!(g_one.agents.len(), 5);
+        assert_eq!(g_one.remaining_saved_count, 2);
+        let times: Vec<i64> = g_one.agents.iter().map(|a| a.last_turn_at).collect();
+        assert_eq!(times, vec![70, 60, 50, 40, 30]);
+
+        let g_two = groups.iter().find(|g| g.key == two_key).expect("proj two");
+        assert!(!g_two.is_current);
+        assert_eq!(g_two.agents.len(), 1);
+        assert_eq!(
+            g_two.agents[0].target,
+            ProjectAgentTarget::Running(running_two_id)
+        );
+        (g_two.kind.clone(), g_two.agents[0].target.clone())
+    });
+
+    app.update(cx, |app, cx| {
+        app.show_more_saved_sessions(&one_key, 0, cx);
+    });
+    app.read_with(cx, |app, cx| {
+        let groups = app.build_projects_tree(cx);
+        let g_one = groups.iter().find(|g| g.key == one_key).expect("proj one");
+        assert_eq!(g_one.agents.len(), 7);
+        assert_eq!(g_one.remaining_saved_count, 0);
+    });
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_project_agent_session(
+                &target_kind_and_session.0,
+                target_kind_and_session.1.clone(),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.project_path.as_deref(), Some(canonical_two.as_path()));
+        assert_eq!(
+            app.workspace.panel(PanelId::Left).content,
+            Some(PanelContent::Projects),
+            "clicking a session must not overwrite the Projects panel"
+        );
+        let agent_slot = PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Agent))
+            .expect("agent panel visible");
+        assert!(app.workspace.panel(agent_slot).visible);
+        let agent_panel = app.slots[agent_slot].agent.as_ref().expect("agent entity");
+        assert_eq!(
+            agent_panel.read(cx).active_session_id(),
+            Some(running_two_id)
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
+fn projects_panel_opens_session_in_last_focused_agent_panel(cx: &mut gpui::TestAppContext) {
+    use super::projects_panel::{ProjectAgentTarget, ProjectNodeKind};
+    use super::{AeraApp, PanelContent, PanelEvent, PanelId, init};
+    use gpui::Modifiers;
+
+    cx.update(init);
+
+    let base = std::env::temp_dir().join(format!(
+        "aera-app-focused-agent-panel-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&base).expect("base dir");
+    let canonical = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(canonical.clone(), window, cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
+        app.select_panel_content(PanelId::Right, PanelContent::Agent, cx);
+        app.last_focused_agent_panel = None;
+        app
+    });
+    cx.run_until_parked();
+
+    let (sess_one, sess_two) = cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let s1 = app
+                .agent_store
+                .update(cx, |store, cx| store.launch_mock_agent(window, cx));
+            let s2 = app
+                .agent_store
+                .update(cx, |store, cx| store.launch_mock_agent(window, cx));
+            (s1, s2)
+        })
+    });
+    cx.run_until_parked();
+
+    let kind = ProjectNodeKind::Local {
+        path: canonical.to_string_lossy().to_string(),
+    };
+
+    // With no prior focus, Projects picks the first visible Agent panel (Center).
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_project_agent_session(
+                &kind,
+                ProjectAgentTarget::Running(sess_one),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, cx| {
+        assert_eq!(
+            app.slots[PanelId::Center]
+                .agent
+                .as_ref()
+                .expect("center agent")
+                .read(cx)
+                .active_session_id(),
+            Some(sess_one)
+        );
+        assert_eq!(
+            app.slots[PanelId::Right]
+                .agent
+                .as_ref()
+                .expect("right agent")
+                .read(cx)
+                .active_session_id(),
+            None
+        );
+    });
+
+    // Click inside the Right Agent panel body so capture_any_mouse_down tracks focus.
+    let right_bounds = cx
+        .debug_bounds("panel-2")
+        .expect("right agent panel bounds");
+    cx.simulate_click(
+        gpui::point(
+            right_bounds.origin.x + gpui::px(8.0),
+            right_bounds.origin.y + gpui::px(40.0),
+        ),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.last_focused_agent_panel, Some(PanelId::Right));
+    });
+
+    // Now opening a session from Projects must target the Right panel, leaving Center untouched.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_project_agent_session(
+                &kind,
+                ProjectAgentTarget::Running(sess_two),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, cx| {
+        assert_eq!(
+            app.slots[PanelId::Center]
+                .agent
+                .as_ref()
+                .expect("center agent")
+                .read(cx)
+                .active_session_id(),
+            Some(sess_one)
+        );
+        assert_eq!(
+            app.slots[PanelId::Right]
+                .agent
+                .as_ref()
+                .expect("right agent")
+                .read(cx)
+                .active_session_id(),
+            Some(sess_two)
+        );
+    });
+
+    // Clearing Right clears last_focused_agent_panel and falls back to Center.
+    app.update(cx, |app, cx| {
+        app.handle_panel_event(PanelEvent::ClearContent(PanelId::Right), cx);
+        assert_eq!(app.last_focused_agent_panel, None);
+        assert_eq!(app.ensure_agent_panel_visible(cx), PanelId::Center);
+    });
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
+fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_agent_chat::SessionPersistenceCallbacks;
+    use gpui::Modifiers;
+    use std::sync::{Arc, Mutex};
+
+    cx.update(init);
+    let base = std::env::temp_dir().join(format!(
+        "aera-projects-ctx-menu-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let raw_repo = base.join("repo-ctx");
+    std::fs::create_dir_all(&raw_repo).expect("create repo");
+    let repo = std::fs::canonicalize(&raw_repo).unwrap_or(raw_repo);
+    let repo_key = repo.to_string_lossy().to_string();
+
+    let deleted_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let deleted_ref = Arc::clone(&deleted_ids);
+
+    let (app, cx) =
+        cx.add_window_view(|window, cx| AeraApp::new_for_test(repo.clone(), window, cx));
+    cx.run_until_parked();
+
+    let (running_sid, running_copy_id) = cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.agent_store.update(cx, |store, cx| {
+                store.set_session_persistence(
+                    SessionPersistenceCallbacks {
+                        load: Arc::new(|_| Vec::new()),
+                        load_items: Arc::new(|_| None),
+                        search_snippets: Arc::new(|_, _| Vec::new()),
+                        save: Arc::new(|_| {}),
+                        delete: Arc::new(move |id| {
+                            deleted_ref
+                                .lock()
+                                .expect("lock deleted")
+                                .push(id.to_string());
+                        }),
+                    },
+                    cx,
+                );
+            });
+            app.open_project(repo.clone(), cx);
+            app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+            app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
+            let sid = app
+                .agent_store
+                .update(cx, |store, cx| store.launch_mock_agent(window, cx));
+            let (copy_id, chat) = {
+                let store = app.agent_store.read(cx);
+                let sess = store.get(sid).expect("mock session");
+                (
+                    sess.persistent_id.clone().expect("mock persistent_id"),
+                    sess.chat.clone(),
+                )
+            };
+            chat.update(cx, |chat, cx| {
+                chat.input_state
+                    .update(cx, |input, cx| input.set_value("hello", cx));
+                chat.submit_input(cx);
+            });
+            app.projects_panel.saved_sessions_cache = vec![aera_agent_chat::SavedAgentSession {
+                id: "saved-ctx-1".to_string(),
+                agent_id: "claude".to_string(),
+                agent_name: "Claude".to_string(),
+                profile: "Default".to_string(),
+                cwd: repo_key.clone(),
+                title: "Saved task".to_string(),
+                message_count: 2,
+                prompt_count: 1,
+                items_json: "[]".to_string(),
+                created_at: 10,
+                updated_at: 20,
+                remote_host_id: None,
+                last_seq: 0,
+            }];
+            app.projects_panel.saved_sessions_loaded = true;
+            (sid, copy_id)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.activate_window();
+        let focus = app.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // Right-click the running session row (first row) -> context menu appears.
+    let running_bounds = cx
+        .debug_bounds("project-agent-row-0")
+        .expect("running row bounds");
+    let right_pt = gpui::point(
+        running_bounds.origin.x + gpui::px(24.0),
+        running_bounds.origin.y + gpui::px(10.0),
+    );
+    cx.simulate_mouse_down(right_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(right_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("project-session-context-menu-card")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("project-ctx-open-session").is_some());
+    assert!(cx.debug_bounds("project-ctx-close-session").is_some());
+
+    // Escape closes the context menu cleanly.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("project-session-context-menu-card")
+            .is_none()
+    );
+
+    // Re-open on running session -> Copy Session ID writes ID to clipboard.
+    cx.simulate_mouse_down(right_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(right_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let copy_bounds = cx
+        .debug_bounds("project-ctx-copy-session-id")
+        .expect("copy session id bounds");
+    cx.simulate_click(copy_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("project-session-context-menu-card")
+            .is_none()
+    );
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(running_copy_id)
+    );
+
+    // Re-open on running session -> Close Session closes it from AgentSessionStore.
+    cx.simulate_mouse_down(right_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(right_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let close_bounds = cx
+        .debug_bounds("project-ctx-close-session")
+        .expect("close session bounds");
+    cx.simulate_click(close_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, cx| {
+        assert!(app.agent_store.read(cx).get(running_sid).is_none());
+    });
+
+    // Now the saved session is row 0 -> right-click -> Delete Session deletes it.
+    let saved_bounds = cx
+        .debug_bounds("project-agent-row-0")
+        .expect("saved row bounds");
+    let saved_pt = gpui::point(
+        saved_bounds.origin.x + gpui::px(24.0),
+        saved_bounds.origin.y + gpui::px(10.0),
+    );
+    cx.simulate_mouse_down(saved_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(saved_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let delete_bounds = cx
+        .debug_bounds("project-ctx-delete-saved-session")
+        .expect("delete saved session bounds");
+    cx.simulate_click(delete_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    assert_eq!(
+        *deleted_ids.lock().expect("lock deleted"),
+        vec!["saved-ctx-1"]
+    );
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.projects_panel.saved_sessions_cache.len(), 0);
+    });
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
+fn empty_panel_close_button_hides_panel_and_aligns_with_content_close(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use gpui::Modifiers;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-empty-panel-close-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Right, PanelContent::Files, cx);
+        app
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let content_close = cx
+        .debug_bounds("panel-close-2")
+        .expect("content panel close button bounds");
+    assert!(cx.debug_bounds("empty-panel-close-2").is_none());
+
+    // First click clears content and reveals the empty panel.
+    cx.simulate_click(content_close.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    app.read_with(cx, |app, _| {
+        let right = app.workspace.panel(PanelId::Right);
+        assert!(right.visible);
+        assert_eq!(right.content, None);
+    });
+
+    let empty_close = cx
+        .debug_bounds("empty-panel-close-2")
+        .expect("empty panel close button bounds");
+    assert_eq!(
+        empty_close, content_close,
+        "empty panel close button should sit in the exact same position as the content header close button"
+    );
+
+    // Second click on the same spot closes (hides) the empty panel.
+    cx.simulate_click(empty_close.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    app.read_with(cx, |app, _| {
+        assert!(!app.workspace.panel(PanelId::Right).visible);
+    });
+    assert!(cx.debug_bounds("empty-panel-close-2").is_none());
+    assert!(cx.debug_bounds("panel-2").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

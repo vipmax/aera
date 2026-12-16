@@ -1,0 +1,2412 @@
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
+
+use aera_agent_chat::{
+    RemoteActiveSessionInfo, RemoteSessionLiveStatus, SavedAgentSession, clean_saved_session_title,
+    clean_saved_session_title_str, format_relative_time_at,
+};
+use gpui::SharedString;
+
+use super::project_popover::UnifiedRecentProject;
+use super::*;
+use crate::history::now_unix_seconds;
+use crate::project_backend::expand_remote_tilde;
+use crate::remote_acp::{encode_remote_storage_key, parse_remote_storage_key};
+
+pub(crate) const INITIAL_SAVED_SESSIONS_PER_PROJECT: usize = 5;
+pub(crate) const SAVED_SESSIONS_PAGE_SIZE: usize = 5;
+
+fn cached_home_dir() -> Option<&'static str> {
+    static HOME: OnceLock<Option<String>> = OnceLock::new();
+    HOME.get_or_init(|| std::env::var("HOME").ok()).as_deref()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectSessionContextMenu {
+    pub(crate) project_kind: Arc<ProjectNodeKind>,
+    pub(crate) target: ProjectAgentTarget,
+    pub(crate) position: gpui::Point<gpui::Pixels>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectsTreeCacheKey {
+    search_open: bool,
+    search_revision: u64,
+    agent_store_revision: u64,
+    saved_cache_revision: u64,
+    ui_revision: u64,
+    state_fingerprint: u64,
+}
+
+pub(crate) struct ProjectsTreeCache {
+    pub(crate) key: ProjectsTreeCacheKey,
+    pub(crate) total_projects: usize,
+    pub(crate) groups: Vec<ProjectTreeGroup>,
+}
+
+pub(crate) struct ProjectsPanelState {
+    pub(crate) search_open: bool,
+    pub(crate) search_input: Entity<TextInput>,
+    pub(crate) collapsed_projects: HashSet<String>,
+    pub(crate) saved_limits: HashMap<String, usize>,
+    pub(crate) saved_sessions_cache: Vec<SavedAgentSession>,
+    pub(crate) saved_sessions_loaded: bool,
+    pub(crate) saved_sessions_refresh_in_flight: bool,
+    pub(crate) saved_sessions_refresh_queued: bool,
+    pub(crate) agent_store_revision: u64,
+    pub(crate) last_observed_saved_revision: u64,
+    pub(crate) saved_cache_revision: u64,
+    pub(crate) ui_revision: u64,
+    pub(crate) tree_cache: Option<ProjectsTreeCache>,
+    pub(crate) context_menu: Option<ProjectSessionContextMenu>,
+    pub(crate) scroll_handle: gpui::ScrollHandle,
+}
+
+impl ProjectsPanelState {
+    pub(crate) fn new(search_input: Entity<TextInput>) -> Self {
+        Self {
+            search_open: false,
+            search_input,
+            collapsed_projects: HashSet::new(),
+            saved_limits: HashMap::new(),
+            saved_sessions_cache: Vec::new(),
+            saved_sessions_loaded: false,
+            saved_sessions_refresh_in_flight: false,
+            saved_sessions_refresh_queued: false,
+            agent_store_revision: 0,
+            last_observed_saved_revision: 0,
+            saved_cache_revision: 0,
+            ui_revision: 0,
+            tree_cache: None,
+            context_menu: None,
+            scroll_handle: gpui::ScrollHandle::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectAgentStatus {
+    NeedsApproval,
+    Connecting,
+    Reconnecting(u8),
+    Streaming,
+    Live,
+    Saved,
+}
+
+impl ProjectAgentStatus {
+    const fn is_live(self) -> bool {
+        !matches!(self, Self::Saved)
+    }
+
+    const fn sort_rank(self) -> u8 {
+        match self {
+            Self::NeedsApproval => 0,
+            Self::Reconnecting(_) => 1,
+            Self::Connecting => 2,
+            Self::Streaming => 3,
+            Self::Live => 4,
+            Self::Saved => 5,
+        }
+    }
+
+    fn badge_label(self) -> Option<&'static str> {
+        match self {
+            Self::NeedsApproval => Some("Needs approval"),
+            Self::Connecting => Some("Connecting…"),
+            Self::Reconnecting(_) => Some("Reconnecting…"),
+            Self::Streaming => Some("Working…"),
+            Self::Live | Self::Saved => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectAgentTarget {
+    Running(usize),
+    RemoteLive(Arc<RemoteActiveSessionInfo>),
+    Saved(Arc<SavedAgentSession>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectAgentItem {
+    pub(crate) dedup_key: String,
+    pub(crate) agent_name: SharedString,
+    pub(crate) profile: Option<SharedString>,
+    pub(crate) title: SharedString,
+    pub(crate) status: ProjectAgentStatus,
+    pub(crate) is_remote: bool,
+    pub(crate) host_label: Option<SharedString>,
+    pub(crate) worktree_branch: Option<SharedString>,
+    pub(crate) last_turn_at: i64,
+    pub(crate) activity_seq: u64,
+    pub(crate) target: ProjectAgentTarget,
+}
+
+impl ProjectAgentItem {
+    fn matches_query(&self, query_lower: &str) -> bool {
+        contains_icase(self.title.as_ref(), query_lower)
+            || contains_icase(self.agent_name.as_ref(), query_lower)
+            || self
+                .profile
+                .as_deref()
+                .is_some_and(|p| contains_icase(p, query_lower))
+            || self
+                .host_label
+                .as_deref()
+                .is_some_and(|h| contains_icase(h, query_lower))
+            || self
+                .worktree_branch
+                .as_deref()
+                .is_some_and(|b| contains_icase(b, query_lower))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectNodeKind {
+    Local {
+        path: String,
+    },
+    Remote {
+        host_id: String,
+        host_name: String,
+        remote_path: String,
+        storage_key: String,
+        is_connected: bool,
+    },
+}
+
+impl ProjectNodeKind {
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectTreeSeed {
+    pub(crate) key: String,
+    pub(crate) name: String,
+    pub(crate) subtitle: String,
+    pub(crate) is_current: bool,
+    pub(crate) kind: ProjectNodeKind,
+}
+
+impl ProjectTreeSeed {
+    fn matches_query(&self, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        contains_icase(&self.name, query_lower)
+            || contains_icase(&self.subtitle, query_lower)
+            || match &self.kind {
+                ProjectNodeKind::Local { path } => contains_icase(path, query_lower),
+                ProjectNodeKind::Remote {
+                    host_name,
+                    remote_path,
+                    ..
+                } => {
+                    contains_icase(host_name, query_lower)
+                        || contains_icase(remote_path, query_lower)
+                }
+            }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RunningSessionSeed {
+    pub(crate) id: usize,
+    pub(crate) persistent_id: Option<String>,
+    pub(crate) model_session_id: String,
+    pub(crate) project_key: String,
+    pub(crate) worktree_branch: Option<String>,
+    pub(crate) agent_name: String,
+    pub(crate) profile: Option<String>,
+    pub(crate) title: String,
+    pub(crate) status: ProjectAgentStatus,
+    pub(crate) is_remote: bool,
+    pub(crate) host_label: Option<String>,
+    pub(crate) last_turn_at: i64,
+    pub(crate) activity_seq: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteLiveSeed {
+    pub(crate) info: RemoteActiveSessionInfo,
+    pub(crate) project_key: String,
+    pub(crate) agent_name: String,
+    pub(crate) profile: Option<String>,
+    pub(crate) title: String,
+    pub(crate) status: ProjectAgentStatus,
+    pub(crate) host_label: Option<String>,
+    pub(crate) last_turn_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SavedSessionSeed<'a> {
+    pub(crate) saved: &'a SavedAgentSession,
+    pub(crate) project_key: String,
+    pub(crate) worktree_branch: Option<String>,
+    pub(crate) host_label: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectTreeGroup {
+    pub(crate) key: String,
+    pub(crate) name: SharedString,
+    pub(crate) subtitle: SharedString,
+    pub(crate) is_current: bool,
+    pub(crate) kind: Arc<ProjectNodeKind>,
+    pub(crate) collapsed: bool,
+    pub(crate) agents: Vec<ProjectAgentItem>,
+    pub(crate) remaining_saved_count: usize,
+}
+
+fn contains_icase(haystack: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && query_lower.is_ascii() {
+        let q = query_lower.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(q.len())
+            .any(|w| w.eq_ignore_ascii_case(q))
+    } else {
+        haystack.to_lowercase().contains(query_lower)
+    }
+}
+
+fn cmp_icase(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (ab, bb) in a.bytes().zip(b.bytes()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
+fn normalize_profile_str(profile: &str) -> Option<&str> {
+    let trimmed = profile.trim();
+    (!trimmed.is_empty() && trimmed != "Default").then_some(trimmed)
+}
+
+fn normalize_profile(profile: &str) -> Option<String> {
+    normalize_profile_str(profile).map(str::to_string)
+}
+
+fn saved_seed_matches_query(entry: &SavedSessionSeed<'_>, query_lower: &str) -> bool {
+    let saved = entry.saved;
+    if contains_icase(&saved.agent_name, query_lower)
+        || normalize_profile_str(&saved.profile).is_some_and(|p| contains_icase(p, query_lower))
+        || entry
+            .host_label
+            .as_deref()
+            .is_some_and(|h| contains_icase(h, query_lower))
+        || entry
+            .worktree_branch
+            .as_deref()
+            .is_some_and(|b| contains_icase(b, query_lower))
+    {
+        return true;
+    }
+    if let Some(clean_title) = clean_saved_session_title_str(&saved.title) {
+        contains_icase(clean_title, query_lower)
+    } else {
+        let short_id: String = saved.id.chars().take(8).collect();
+        let fallback = format!("{} · {short_id}", saved.agent_name);
+        contains_icase(&fallback, query_lower)
+    }
+}
+
+fn saved_seed_into_item(entry: SavedSessionSeed<'_>) -> ProjectAgentItem {
+    let saved = entry.saved;
+    let title: SharedString = clean_saved_session_title_str(&saved.title).map_or_else(
+        || {
+            let short_id: String = saved.id.chars().take(8).collect();
+            SharedString::from(format!("{} · {short_id}", saved.agent_name))
+        },
+        |t| SharedString::from(t.to_string()),
+    );
+    ProjectAgentItem {
+        dedup_key: format!("saved:{}", saved.id),
+        agent_name: SharedString::from(saved.agent_name.clone()),
+        profile: normalize_profile(&saved.profile).map(SharedString::from),
+        title,
+        status: ProjectAgentStatus::Saved,
+        is_remote: saved.remote_host_id.is_some(),
+        host_label: entry.host_label.map(SharedString::from),
+        worktree_branch: entry.worktree_branch.map(SharedString::from),
+        last_turn_at: saved.updated_at,
+        activity_seq: 0,
+        target: ProjectAgentTarget::Saved(Arc::new(saved.clone())),
+    }
+}
+
+fn cmp_saved_seeds_desc(a: &SavedSessionSeed<'_>, b: &SavedSessionSeed<'_>) -> std::cmp::Ordering {
+    b.saved
+        .updated_at
+        .cmp(&a.saved.updated_at)
+        .then_with(|| a.saved.id.cmp(&b.saved.id))
+}
+
+fn sort_project_agents(items: &mut [ProjectAgentItem]) {
+    items.sort_by(|a, b| {
+        b.last_turn_at
+            .cmp(&a.last_turn_at)
+            .then_with(|| a.status.sort_rank().cmp(&b.status.sort_rank()))
+            .then_with(|| b.activity_seq.cmp(&a.activity_seq))
+            .then_with(|| a.dedup_key.cmp(&b.dedup_key))
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_projects_tree<'a>(
+    projects: Vec<ProjectTreeSeed>,
+    running_sessions: Vec<RunningSessionSeed>,
+    remote_live_sessions: Vec<RemoteLiveSeed>,
+    saved_sessions: Vec<SavedSessionSeed<'a>>,
+    collapsed_projects: &HashSet<String>,
+    saved_limits: &HashMap<String, usize>,
+    query_lower: &str,
+) -> Vec<ProjectTreeGroup> {
+    let mut live_by_project: HashMap<String, Vec<ProjectAgentItem>> = HashMap::new();
+    let mut saved_by_project: HashMap<String, Vec<SavedSessionSeed<'a>>> = HashMap::new();
+    let mut live_persistent_ids: HashSet<String> =
+        HashSet::with_capacity(running_sessions.len() * 2 + remote_live_sessions.len());
+
+    for sess in running_sessions {
+        if let Some(ref pid) = sess.persistent_id {
+            live_persistent_ids.insert(pid.clone());
+        }
+        if !sess.model_session_id.is_empty() {
+            live_persistent_ids.insert(sess.model_session_id);
+        }
+        let item = ProjectAgentItem {
+            dedup_key: format!("running:{}", sess.id),
+            agent_name: SharedString::from(sess.agent_name),
+            profile: sess.profile.map(SharedString::from),
+            title: SharedString::from(sess.title),
+            status: sess.status,
+            is_remote: sess.is_remote,
+            host_label: sess.host_label.map(SharedString::from),
+            worktree_branch: sess.worktree_branch.map(SharedString::from),
+            last_turn_at: sess.last_turn_at,
+            activity_seq: sess.activity_seq,
+            target: ProjectAgentTarget::Running(sess.id),
+        };
+        live_by_project
+            .entry(sess.project_key)
+            .or_default()
+            .push(item);
+    }
+
+    for remote in remote_live_sessions {
+        if !live_persistent_ids.insert(remote.info.session_id.clone()) {
+            continue;
+        }
+        let dedup_key = format!("remote:{}:{}", remote.info.host_id, remote.info.session_id);
+        let item = ProjectAgentItem {
+            dedup_key,
+            agent_name: SharedString::from(remote.agent_name),
+            profile: remote.profile.map(SharedString::from),
+            title: SharedString::from(remote.title),
+            status: remote.status,
+            is_remote: true,
+            host_label: remote.host_label.map(SharedString::from),
+            worktree_branch: None,
+            last_turn_at: remote.last_turn_at,
+            activity_seq: 0,
+            target: ProjectAgentTarget::RemoteLive(Arc::new(remote.info)),
+        };
+        live_by_project
+            .entry(remote.project_key)
+            .or_default()
+            .push(item);
+    }
+
+    let mut seen_saved_ids: HashSet<&'a str> = HashSet::with_capacity(saved_sessions.len());
+    for mut entry in saved_sessions {
+        let saved_id = entry.saved.id.as_str();
+        if live_persistent_ids.contains(saved_id) || !seen_saved_ids.insert(saved_id) {
+            continue;
+        }
+        let project_key = std::mem::take(&mut entry.project_key);
+        saved_by_project.entry(project_key).or_default().push(entry);
+    }
+
+    let mut group_entries = Vec::with_capacity(projects.len());
+    for project in projects {
+        let mut live_items = live_by_project.remove(&project.key).unwrap_or_default();
+        let mut saved_entries = saved_by_project.remove(&project.key).unwrap_or_default();
+
+        let project_matches = project.matches_query(query_lower);
+        if !query_lower.is_empty() && !project_matches {
+            live_items.retain(|item| item.matches_query(query_lower));
+            saved_entries.retain(|entry| saved_seed_matches_query(entry, query_lower));
+            if live_items.is_empty() && saved_entries.is_empty() {
+                continue;
+            }
+        }
+
+        let project_last_turn_at = live_items
+            .iter()
+            .map(|item| item.last_turn_at)
+            .chain(saved_entries.iter().map(|entry| entry.saved.updated_at))
+            .max()
+            .unwrap_or(0);
+
+        let has_any_agents = !live_items.is_empty() || !saved_entries.is_empty();
+        let collapsed = if !query_lower.is_empty() && has_any_agents {
+            false
+        } else {
+            collapsed_projects.contains(&project.key)
+        };
+
+        let (agents, remaining_saved_count) = if collapsed {
+            (Vec::new(), 0)
+        } else {
+            let total_limit = saved_limits
+                .get(&project.key)
+                .copied()
+                .unwrap_or(INITIAL_SAVED_SESSIONS_PER_PROJECT);
+            let saved_limit = total_limit.saturating_sub(live_items.len());
+            let remaining_saved_count = saved_entries.len().saturating_sub(saved_limit);
+
+            if saved_limit == 0 {
+                saved_entries.clear();
+            } else if saved_entries.len() > saved_limit {
+                saved_entries.select_nth_unstable_by(saved_limit, cmp_saved_seeds_desc);
+                saved_entries.truncate(saved_limit);
+            }
+
+            let mut agents = Vec::with_capacity(live_items.len() + saved_entries.len());
+            agents.extend(live_items);
+            agents.extend(saved_entries.into_iter().map(saved_seed_into_item));
+            sort_project_agents(&mut agents);
+            (agents, remaining_saved_count)
+        };
+
+        group_entries.push((
+            project_last_turn_at,
+            ProjectTreeGroup {
+                key: project.key,
+                name: SharedString::from(project.name),
+                subtitle: SharedString::from(project.subtitle),
+                is_current: project.is_current,
+                kind: Arc::new(project.kind),
+                collapsed,
+                agents,
+                remaining_saved_count,
+            },
+        ));
+    }
+
+    group_entries.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| cmp_icase(a.1.name.as_ref(), b.1.name.as_ref()))
+            .then_with(|| a.1.key.cmp(&b.1.key))
+    });
+
+    group_entries.into_iter().map(|(_, g)| g).collect()
+}
+
+impl AeraApp {
+    pub(super) fn has_projects_panel_visible(&self) -> bool {
+        PanelId::ALL.into_iter().any(|id| {
+            let panel = self.workspace.panel(id);
+            panel.visible && panel.content == Some(PanelContent::Projects)
+        })
+    }
+
+    pub(super) fn refresh_projects_saved_sessions(&mut self, cx: &mut Context<Self>) {
+        let Some(db) = self.db.clone() else {
+            return;
+        };
+        if self.projects_panel.saved_sessions_refresh_in_flight {
+            self.projects_panel.saved_sessions_refresh_queued = true;
+            return;
+        }
+        self.projects_panel.saved_sessions_refresh_in_flight = true;
+        self.projects_panel.saved_sessions_refresh_queued = false;
+
+        cx.spawn(async move |this, cx| {
+            let sessions = cx
+                .background_executor()
+                .spawn(async move { db.load_agent_sessions(&[]) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.projects_panel.saved_sessions_cache = sessions;
+                app.projects_panel.saved_sessions_loaded = true;
+                app.projects_panel.saved_cache_revision =
+                    app.projects_panel.saved_cache_revision.wrapping_add(1);
+                app.projects_panel.saved_sessions_refresh_in_flight = false;
+                if app.projects_panel.saved_sessions_refresh_queued {
+                    app.projects_panel.saved_sessions_refresh_queued = false;
+                    app.refresh_projects_saved_sessions(cx);
+                }
+                if app.has_projects_panel_visible() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_projects_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.projects_panel.search_open = !self.projects_panel.search_open;
+        if self.projects_panel.search_open {
+            let focus = self.projects_panel.search_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            self.projects_panel
+                .search_input
+                .update(cx, |input, cx| input.set_value("", cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_project_collapsed(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.projects_panel.collapsed_projects.remove(key) {
+            self.projects_panel
+                .collapsed_projects
+                .insert(key.to_string());
+        }
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn toggle_collapse_all_projects(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self
+            .unified_recent_projects("")
+            .into_iter()
+            .map(|entry| match entry {
+                UnifiedRecentProject::Local { path, .. } => path,
+                UnifiedRecentProject::Remote { storage_key, .. } => storage_key,
+            })
+            .collect();
+        let all_collapsed = !keys.is_empty()
+            && keys
+                .iter()
+                .all(|k| self.projects_panel.collapsed_projects.contains(k));
+        if all_collapsed {
+            self.projects_panel.collapsed_projects.clear();
+        } else {
+            self.projects_panel.collapsed_projects.extend(keys);
+        }
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub(super) fn show_more_saved_sessions(
+        &mut self,
+        project_key: &str,
+        min_shown: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .projects_panel
+            .saved_limits
+            .get(project_key)
+            .copied()
+            .unwrap_or(INITIAL_SAVED_SESSIONS_PER_PROJECT);
+        self.projects_panel.saved_limits.insert(
+            project_key.to_string(),
+            current.max(min_shown) + SAVED_SESSIONS_PAGE_SIZE,
+        );
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_agent_panel_visible(&mut self, cx: &mut Context<Self>) -> PanelId {
+        let target_existing = self
+            .last_focused_agent_panel
+            .filter(|&id| {
+                self.workspace.panel(id).visible
+                    && self.workspace.panel(id).content == Some(PanelContent::Agent)
+            })
+            .or_else(|| {
+                PanelId::ALL.into_iter().find(|&id| {
+                    self.workspace.panel(id).visible
+                        && self.workspace.panel(id).content == Some(PanelContent::Agent)
+                })
+            })
+            .or_else(|| {
+                self.last_focused_agent_panel
+                    .filter(|&id| self.workspace.panel(id).content == Some(PanelContent::Agent))
+            })
+            .or_else(|| {
+                PanelId::ALL
+                    .into_iter()
+                    .find(|&id| self.workspace.panel(id).content == Some(PanelContent::Agent))
+            });
+
+        if let Some(id) = target_existing {
+            if !self.workspace.panel(id).visible {
+                self.workspace.toggle(id);
+                self.workspace.save();
+            }
+            self.ensure_panel_entity(id, PanelContent::Agent, cx);
+            self.last_focused_agent_panel = Some(id);
+            return id;
+        }
+
+        let slot = [PanelId::Center, PanelId::Right, PanelId::Left]
+            .into_iter()
+            .find(|&id| self.workspace.panel(id).content.is_none())
+            .or_else(|| {
+                [PanelId::Right, PanelId::Center, PanelId::Left]
+                    .into_iter()
+                    .find(|&id| {
+                        let content = self.workspace.panel(id).content;
+                        content != Some(PanelContent::Projects)
+                            && content != Some(PanelContent::Editor)
+                    })
+            })
+            .or_else(|| {
+                [PanelId::Center, PanelId::Right, PanelId::Left]
+                    .into_iter()
+                    .find(|&id| self.workspace.panel(id).content != Some(PanelContent::Projects))
+            })
+            .unwrap_or(PanelId::Center);
+
+        self.select_panel_content(slot, PanelContent::Agent, cx);
+        if !self.workspace.panel(slot).visible {
+            self.workspace.toggle(slot);
+        }
+        self.last_focused_agent_panel = Some(slot);
+        self.workspace.save();
+        slot
+    }
+
+    fn switch_workspace_to_project_kind(&mut self, kind: &ProjectNodeKind, cx: &mut Context<Self>) {
+        match kind {
+            ProjectNodeKind::Local { path } => {
+                let current_local = self
+                    .active_remote_project
+                    .is_none()
+                    .then(|| {
+                        self.project_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                    })
+                    .flatten();
+                if current_local.as_deref() != Some(path.as_str()) {
+                    self.open_project(PathBuf::from(path), cx);
+                }
+            }
+            ProjectNodeKind::Remote {
+                host_id,
+                remote_path,
+                storage_key,
+                ..
+            } => {
+                let current_remote = self
+                    .active_remote_project
+                    .as_ref()
+                    .map(crate::remote_acp::RemoteProjectTarget::storage_key);
+                if current_remote.as_deref() != Some(storage_key.as_str()) {
+                    self.open_remote_project(host_id.clone(), remote_path, cx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_project_session_context_menu(
+        &mut self,
+        project_kind: Arc<ProjectNodeKind>,
+        target: ProjectAgentTarget,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_context_menu = None;
+        self.history.context_menu = None;
+        self.projects_panel.context_menu = Some(ProjectSessionContextMenu {
+            project_kind,
+            target,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_project_session_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.projects_panel.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn delete_saved_project_session(&mut self, saved_id: &str, cx: &mut Context<Self>) {
+        self.agent_store.update(cx, |store, cx| {
+            store.delete_saved_session(saved_id, cx);
+        });
+        self.projects_panel
+            .saved_sessions_cache
+            .retain(|s| s.id != saved_id);
+        self.projects_panel.saved_cache_revision =
+            self.projects_panel.saved_cache_revision.wrapping_add(1);
+        self.projects_panel.last_observed_saved_revision =
+            self.agent_store.read(cx).saved_sessions_revision();
+        self.refresh_projects_saved_sessions(cx);
+        cx.notify();
+    }
+
+    fn start_new_agent_in_project(
+        &mut self,
+        kind: &ProjectNodeKind,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_workspace_to_project_kind(kind, cx);
+        let panel_id = self.ensure_agent_panel_visible(cx);
+        if let Some(agent_panel) = self.slots[panel_id].agent.clone() {
+            agent_panel.update(cx, AgentPanel::go_back);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_project_agent_session(
+        &mut self,
+        kind: &ProjectNodeKind,
+        target: ProjectAgentTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.context_menu = None;
+        self.switch_workspace_to_project_kind(kind, cx);
+        let panel_id = self.ensure_agent_panel_visible(cx);
+        let Some(agent_panel) = self.slots[panel_id].agent.clone() else {
+            return;
+        };
+        match target {
+            ProjectAgentTarget::Running(session_id) => {
+                agent_panel.update(cx, |panel, cx| panel.open_session(session_id, window, cx));
+            }
+            ProjectAgentTarget::RemoteLive(info) => {
+                agent_panel.update(cx, |panel, cx| {
+                    panel.open_remote_active_session(&info, window, cx);
+                });
+            }
+            ProjectAgentTarget::Saved(saved) => {
+                let session_id = self.agent_store.update(cx, |store, cx| {
+                    store.restore_saved_session(&saved, window, cx)
+                });
+                agent_panel.update(cx, |panel, cx| panel.open_session(session_id, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn resolve_local_project_key_and_branch(
+        raw_cwd: &str,
+        known_local_keys: &HashSet<String>,
+        current_local_key: Option<&str>,
+        worktree_map: &HashMap<&Path, Option<&str>>,
+    ) -> Option<(String, Option<String>)> {
+        if known_local_keys.contains(raw_cwd) {
+            return Some((raw_cwd.to_string(), None));
+        }
+        if let Some(current_key) = current_local_key
+            && let Some(branch) = worktree_map.get(Path::new(raw_cwd))
+        {
+            return Some((current_key.to_string(), branch.map(str::to_string)));
+        }
+        None
+    }
+
+    fn resolve_remote_project_key_fast(
+        &self,
+        host_id: &str,
+        raw_cwd: &str,
+        known_remote_keys: &HashSet<String>,
+        remote_expanded_to_key: &HashMap<(String, String), String>,
+    ) -> Option<String> {
+        if known_remote_keys.contains(raw_cwd) {
+            return Some(raw_cwd.to_string());
+        }
+        let remote_home = self
+            .remote_host_meta
+            .get(host_id)
+            .and_then(|m| m.remote_home.as_deref());
+        let expanded = if let Some((_, r_cwd)) = parse_remote_storage_key(raw_cwd) {
+            expand_remote_tilde(&r_cwd, remote_home)
+        } else {
+            expand_remote_tilde(raw_cwd, remote_home)
+        };
+        if let Some(storage_key) = remote_expanded_to_key.get(&(host_id.to_string(), expanded)) {
+            return Some(storage_key.clone());
+        }
+        let encoded = encode_remote_storage_key(host_id, raw_cwd);
+        known_remote_keys.contains(&encoded).then_some(encoded)
+    }
+
+    fn projects_tree_state_fingerprint(&self, cx: &App) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.project_path.hash(&mut h);
+        if let Some(ref remote) = self.active_remote_project {
+            true.hash(&mut h);
+            remote.host_id.hash(&mut h);
+            remote.remote_path.hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        self.project_popover.recent_projects.hash(&mut h);
+        self.project_popover.recent_project_mru.hash(&mut h);
+        self.remote_projects.len().hash(&mut h);
+        for p in &self.remote_projects {
+            p.host_id.hash(&mut h);
+            p.remote_path.hash(&mut h);
+        }
+        self.remote_hosts.len().hash(&mut h);
+        for host in &self.remote_hosts {
+            host.id.hash(&mut h);
+            host.name.hash(&mut h);
+        }
+        self.remote_host_meta.len().hash(&mut h);
+        let mut meta_xor: u64 = 0;
+        for (host_id, meta) in &self.remote_host_meta {
+            let mut mh = DefaultHasher::new();
+            host_id.hash(&mut mh);
+            meta.remote_home.hash(&mut mh);
+            std::mem::discriminant(&meta.state).hash(&mut mh);
+            meta_xor ^= mh.finish();
+        }
+        meta_xor.hash(&mut h);
+        self.branch_popover.metadata.worktrees.len().hash(&mut h);
+        for wt in &self.branch_popover.metadata.worktrees {
+            wt.path.hash(&mut h);
+            wt.branch.hash(&mut h);
+            wt.is_main.hash(&mut h);
+        }
+        self.projects_panel.saved_sessions_loaded.hash(&mut h);
+        self.projects_panel.saved_sessions_cache.len().hash(&mut h);
+        if let Some(first) = self.projects_panel.saved_sessions_cache.first() {
+            first.id.hash(&mut h);
+            first.updated_at.hash(&mut h);
+        }
+        if let Some(last) = self.projects_panel.saved_sessions_cache.last() {
+            last.id.hash(&mut h);
+            last.updated_at.hash(&mut h);
+        }
+        let store_ref = self.agent_store.read(cx);
+        store_ref.sessions().len().hash(&mut h);
+        store_ref.saved_sessions().len().hash(&mut h);
+        h.finish()
+    }
+
+    fn projects_tree_cache_key(&self, cx: &App) -> ProjectsTreeCacheKey {
+        let search_revision = if self.projects_panel.search_open {
+            self.projects_panel.search_input.read(cx).content_revision()
+        } else {
+            0
+        };
+        ProjectsTreeCacheKey {
+            search_open: self.projects_panel.search_open,
+            search_revision,
+            agent_store_revision: self.projects_panel.agent_store_revision,
+            saved_cache_revision: self.projects_panel.saved_cache_revision,
+            ui_revision: self.projects_panel.ui_revision,
+            state_fingerprint: self.projects_tree_state_fingerprint(cx),
+        }
+    }
+
+    pub(super) fn prepare_projects_panel_for_render(&mut self, cx: &mut Context<Self>) {
+        let saved_rev = self.agent_store.read(cx).saved_sessions_revision();
+        if saved_rev != self.projects_panel.last_observed_saved_revision {
+            self.projects_panel.last_observed_saved_revision = saved_rev;
+            self.refresh_projects_saved_sessions(cx);
+        }
+
+        let key = self.projects_tree_cache_key(cx);
+        if self
+            .projects_panel
+            .tree_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key)
+        {
+            return;
+        }
+        let (total_projects, groups) = self.build_projects_tree_with_count(cx);
+        self.projects_panel.tree_cache = Some(ProjectsTreeCache {
+            key,
+            total_projects,
+            groups,
+        });
+    }
+
+    pub(super) fn build_projects_tree(&self, cx: &App) -> Vec<ProjectTreeGroup> {
+        self.build_projects_tree_with_count(cx).1
+    }
+
+    fn build_projects_tree_with_count(&self, cx: &App) -> (usize, Vec<ProjectTreeGroup>) {
+        let query_lower = if self.projects_panel.search_open {
+            self.projects_panel
+                .search_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_lowercase()
+        } else {
+            String::new()
+        };
+
+        let current_local_str = self
+            .active_remote_project
+            .is_none()
+            .then(|| {
+                self.project_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+            })
+            .flatten();
+        let current_remote_key = self
+            .active_remote_project
+            .as_ref()
+            .map(crate::remote_acp::RemoteProjectTarget::storage_key);
+        let home = cached_home_dir();
+
+        let entries = self.unified_recent_projects("");
+        let total_projects = entries.len();
+        let mut projects = Vec::with_capacity(total_projects);
+        let mut known_local_keys = HashSet::with_capacity(total_projects);
+        let mut known_remote_keys = HashSet::new();
+        let mut remote_expanded_to_key: HashMap<(String, String), String> = HashMap::new();
+
+        for entry in entries {
+            match entry {
+                UnifiedRecentProject::Local { path, name } => {
+                    let is_current = current_local_str.as_deref() == Some(path.as_str());
+                    let subtitle = if let Some(h) = home
+                        && let Some(rest) = path.strip_prefix(h)
+                    {
+                        format!("~{rest}")
+                    } else {
+                        path.clone()
+                    };
+                    known_local_keys.insert(path.clone());
+                    projects.push(ProjectTreeSeed {
+                        key: path.clone(),
+                        name,
+                        subtitle,
+                        is_current,
+                        kind: ProjectNodeKind::Local { path },
+                    });
+                }
+                UnifiedRecentProject::Remote {
+                    host_id,
+                    host_name,
+                    remote_path,
+                    storage_key,
+                    name,
+                    ..
+                } => {
+                    let is_current = current_remote_key.as_deref() == Some(storage_key.as_str());
+                    let is_connected = self.is_remote_host_connected(&host_id);
+                    let subtitle = format!("{host_name}:{remote_path}");
+                    let remote_home = self
+                        .remote_host_meta
+                        .get(&host_id)
+                        .and_then(|m| m.remote_home.as_deref());
+                    let expanded = expand_remote_tilde(&remote_path, remote_home);
+                    remote_expanded_to_key
+                        .entry((host_id.clone(), expanded))
+                        .or_insert_with(|| storage_key.clone());
+                    known_remote_keys.insert(storage_key.clone());
+                    projects.push(ProjectTreeSeed {
+                        key: storage_key.clone(),
+                        name,
+                        subtitle,
+                        is_current,
+                        kind: ProjectNodeKind::Remote {
+                            host_id,
+                            host_name,
+                            remote_path,
+                            storage_key,
+                            is_connected,
+                        },
+                    });
+                }
+            }
+        }
+
+        let worktree_map: HashMap<&Path, Option<&str>> =
+            if current_local_str.is_some() && !self.branch_popover.metadata.worktrees.is_empty() {
+                self.branch_popover
+                    .metadata
+                    .worktrees
+                    .iter()
+                    .map(|wt| {
+                        (
+                            wt.path.as_path(),
+                            (!wt.is_main).then_some(wt.branch.as_str()),
+                        )
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
+        let store_ref = self.agent_store.read(cx);
+        let now = now_unix_seconds();
+
+        let mut running_sessions = Vec::with_capacity(store_ref.sessions().len());
+        for sess in store_ref.sessions() {
+            let raw_cwd = sess.cwd.to_string_lossy();
+            let (project_key, worktree_branch, is_remote, host_label) =
+                if let Some(ref hid) = sess.remote_host_id {
+                    let Some(resolved) = self.resolve_remote_project_key_fast(
+                        hid,
+                        raw_cwd.as_ref(),
+                        &known_remote_keys,
+                        &remote_expanded_to_key,
+                    ) else {
+                        continue;
+                    };
+                    let host = sess
+                        .remote_host_label
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .or_else(|| store_ref.remote_host_label(hid).map(str::to_string));
+                    (resolved, None, true, host)
+                } else {
+                    let Some((key, branch)) = Self::resolve_local_project_key_and_branch(
+                        raw_cwd.as_ref(),
+                        &known_local_keys,
+                        current_local_str.as_deref(),
+                        &worktree_map,
+                    ) else {
+                        continue;
+                    };
+                    (key, branch, false, None)
+                };
+
+            let status = if sess.needs_attention(cx) {
+                ProjectAgentStatus::NeedsApproval
+            } else if let Some(attempt) = sess.reconnecting_attempt(cx) {
+                ProjectAgentStatus::Reconnecting(attempt)
+            } else if sess.connecting_tick(cx).is_some() {
+                ProjectAgentStatus::Connecting
+            } else if sess.is_streaming(cx) {
+                ProjectAgentStatus::Streaming
+            } else {
+                ProjectAgentStatus::Live
+            };
+
+            let (model_session_id, has_turn) = {
+                let model = &sess.chat.read(cx).model;
+                (
+                    model.session_id.0.to_string(),
+                    model.non_loading_item_count() > 0,
+                )
+            };
+            let last_turn_at = if has_turn { sess.updated_at } else { 0 };
+            running_sessions.push(RunningSessionSeed {
+                id: sess.id,
+                persistent_id: sess.persistent_id.clone(),
+                model_session_id,
+                project_key,
+                worktree_branch,
+                agent_name: sess.agent_name.to_string(),
+                profile: normalize_profile(&sess.profile),
+                title: sess.title(cx).to_string(),
+                status,
+                is_remote,
+                host_label,
+                last_turn_at,
+                activity_seq: sess.activity_seq(),
+            });
+        }
+
+        let cached_saved: &[SavedAgentSession] = if self.projects_panel.saved_sessions_loaded
+            || !self.projects_panel.saved_sessions_cache.is_empty()
+        {
+            &self.projects_panel.saved_sessions_cache
+        } else {
+            store_ref.saved_sessions()
+        };
+
+        let mut remote_active_iter = store_ref.remote_active_sessions().peekable();
+        let saved_by_id: HashMap<&str, &SavedAgentSession> = if remote_active_iter.peek().is_some()
+        {
+            cached_saved.iter().map(|s| (s.id.as_str(), s)).collect()
+        } else {
+            HashMap::new()
+        };
+
+        let mut remote_live_sessions = Vec::new();
+        for info in remote_active_iter {
+            let project_key = if known_remote_keys.contains(&info.storage_key) {
+                info.storage_key.clone()
+            } else if let Some(resolved) = self.resolve_remote_project_key_fast(
+                &info.host_id,
+                &info.remote_cwd,
+                &known_remote_keys,
+                &remote_expanded_to_key,
+            ) {
+                resolved
+            } else {
+                continue;
+            };
+            let saved_meta = saved_by_id
+                .get(info.session_id.as_str())
+                .copied()
+                .or_else(|| store_ref.saved_session_meta(&info.session_id));
+            let (agent_name, profile) =
+                store_ref.resolve_remote_agent_label_with_meta(info, saved_meta);
+            let title = saved_meta
+                .and_then(|m| clean_saved_session_title(&m.title))
+                .unwrap_or_else(|| {
+                    let short_id: String = info.session_id.chars().take(8).collect();
+                    format!("{agent_name} · {short_id}")
+                });
+            let status = if info.status == RemoteSessionLiveStatus::NeedsAttention
+                || info.pending_permissions > 0
+            {
+                ProjectAgentStatus::NeedsApproval
+            } else if info.status == RemoteSessionLiveStatus::Connecting {
+                ProjectAgentStatus::Connecting
+            } else if info.status == RemoteSessionLiveStatus::Streaming {
+                ProjectAgentStatus::Streaming
+            } else {
+                ProjectAgentStatus::Live
+            };
+            let host_label = if info.host_label.is_empty() {
+                Some(info.host_id.clone())
+            } else {
+                Some(info.host_label.clone())
+            };
+            let last_turn_at = if info.status.is_busy() || info.pending_permissions > 0 {
+                saved_meta.map_or(now, |m| m.updated_at.max(now))
+            } else {
+                saved_meta.map_or(0, |m| m.updated_at)
+            };
+            remote_live_sessions.push(RemoteLiveSeed {
+                info: info.clone(),
+                project_key,
+                agent_name,
+                profile,
+                title,
+                status,
+                host_label,
+                last_turn_at,
+            });
+        }
+
+        let mut saved_seeds = Vec::with_capacity(cached_saved.len());
+        for saved in cached_saved {
+            let (project_key, worktree_branch, host_label) =
+                if let Some(ref hid) = saved.remote_host_id {
+                    let Some(resolved) = self.resolve_remote_project_key_fast(
+                        hid,
+                        &saved.cwd,
+                        &known_remote_keys,
+                        &remote_expanded_to_key,
+                    ) else {
+                        continue;
+                    };
+                    let host = store_ref.remote_host_label(hid).map(str::to_string);
+                    (resolved, None, host)
+                } else if let Some((hid, r_cwd)) = parse_remote_storage_key(&saved.cwd) {
+                    let Some(resolved) = self.resolve_remote_project_key_fast(
+                        &hid,
+                        &r_cwd,
+                        &known_remote_keys,
+                        &remote_expanded_to_key,
+                    ) else {
+                        continue;
+                    };
+                    let host = store_ref.remote_host_label(&hid).map(str::to_string);
+                    (resolved, None, host)
+                } else {
+                    let Some((key, branch)) = Self::resolve_local_project_key_and_branch(
+                        &saved.cwd,
+                        &known_local_keys,
+                        current_local_str.as_deref(),
+                        &worktree_map,
+                    ) else {
+                        continue;
+                    };
+                    (key, branch, None)
+                };
+
+            saved_seeds.push(SavedSessionSeed {
+                saved,
+                project_key,
+                worktree_branch,
+                host_label,
+            });
+        }
+
+        let groups = assemble_projects_tree(
+            projects,
+            running_sessions,
+            remote_live_sessions,
+            saved_seeds,
+            &self.projects_panel.collapsed_projects,
+            &self.projects_panel.saved_limits,
+            &query_lower,
+        );
+        (total_projects, groups)
+    }
+
+    pub(super) fn render_projects_header_extra(
+        &self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let project_count = self.projects_panel.tree_cache.as_ref().map_or_else(
+            || self.project_popover.recent_projects.len() + self.remote_projects.len(),
+            |c| c.total_projects,
+        );
+        let search_color = if self.projects_panel.search_open {
+            theme.accent
+        } else {
+            theme.gutter_foreground
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.gutter_foreground)
+                    .child(project_count.to_string()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        IconButton::new(
+                            ("projects-refresh", panel_id.index()),
+                            Icon::Refresh,
+                            theme.gutter_foreground,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.refresh_projects_saved_sessions(cx);
+                                this.refresh_all_connected_remote_sessions(cx);
+                                cx.notify();
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0)
+                        .tooltip("Refresh projects & sessions", theme),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("projects-collapse-all", panel_id.index()),
+                            Icon::CollapseAll,
+                            theme.gutter_foreground,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_collapse_all_projects(cx);
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0)
+                        .tooltip("Collapse / Expand all", theme),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("projects-search", panel_id.index()),
+                            Icon::Search,
+                            search_color,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_projects_search(window, cx);
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0)
+                        .tooltip("Filter projects & agents", theme),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("projects-open-folder", panel_id.index()),
+                            Icon::FolderOpen,
+                            theme.gutter_foreground,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.browse_project_folder(cx);
+                            }),
+                        )
+                        .icon_size(13.5)
+                        .frame(22.0, 22.0, 5.0)
+                        .tooltip("Open Project Folder (⌘O)", theme),
+                    ),
+            )
+    }
+
+    fn render_projects_search_bar(
+        &self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !self.projects_panel.search_open {
+            return None;
+        }
+        let theme = self.theme;
+        let border_color = theme.gutter_foreground.alpha(0.22);
+        Some(
+            div()
+                .w_full()
+                .px_2()
+                .py_1p5()
+                .border_b_1()
+                .border_color(border_color)
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(28.0))
+                        .px_2()
+                        .rounded(px(6.0))
+                        .bg(theme.row_alt_bg())
+                        .border_1()
+                        .border_color(border_color)
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(crate::icons::render_icon(
+                            Icon::Search,
+                            12.0,
+                            theme.gutter_foreground,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.projects_panel.search_input.clone()),
+                        )
+                        .child(
+                            IconButton::new(
+                                ("projects-search-close", panel_id.index()),
+                                Icon::Close,
+                                theme.fold_placeholder_foreground,
+                                theme,
+                                cx.listener(|this, _, window, cx| {
+                                    this.toggle_projects_search(window, cx);
+                                }),
+                            )
+                            .icon_size(11.0)
+                            .frame(18.0, 18.0, 4.0),
+                        ),
+                ),
+        )
+    }
+
+    pub(super) fn render_projects_panel(
+        &self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let fallback_groups;
+        let groups: &[ProjectTreeGroup] = if let Some(ref cache) = self.projects_panel.tree_cache {
+            &cache.groups
+        } else {
+            fallback_groups = self.build_projects_tree(cx);
+            &fallback_groups
+        };
+        let search_bar = self.render_projects_search_bar(panel_id, cx);
+        let is_query_empty = !self.projects_panel.search_open
+            || self
+                .projects_panel
+                .search_input
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty();
+
+        let body = if groups.is_empty() {
+            let msg = if is_query_empty {
+                "No projects yet"
+            } else {
+                "No matching projects or agents"
+            };
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .px_4()
+                .child(crate::icons::render_icon(
+                    Icon::FolderOpen,
+                    28.0,
+                    theme.gutter_foreground.alpha(0.45),
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.gutter_foreground)
+                        .child(msg),
+                )
+                .when(is_query_empty, |empty| {
+                    empty.child(
+                        div()
+                            .id(("projects-empty-open", panel_id.index()))
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(theme.accent.alpha(0.14))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.accent)
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(theme.accent.alpha(0.22)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.browse_project_folder(cx);
+                            }))
+                            .child("Open Project Folder…"),
+                    )
+                })
+                .into_any_element()
+        } else {
+            let now = now_unix_seconds();
+            let active_agent_sessions = PanelId::ALL.map(|id| {
+                (self.workspace.panel(id).visible
+                    && self.workspace.panel(id).content == Some(PanelContent::Agent))
+                .then(|| {
+                    self.slots[id]
+                        .agent
+                        .as_ref()
+                        .and_then(|ap| ap.read(cx).active_session_id())
+                })
+                .flatten()
+            });
+            let mut group_elements = Vec::with_capacity(groups.len());
+            for (ix, group) in groups.iter().enumerate() {
+                group_elements.push(self.render_project_group(
+                    panel_id,
+                    ix,
+                    group,
+                    &active_agent_sessions,
+                    now,
+                    cx,
+                ));
+            }
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    div()
+                        .id(("projects-tree-scroll", panel_id.index()))
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.projects_panel.scroll_handle)
+                        .px_1p5()
+                        .py_1p5()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(group_elements),
+                )
+                .child(OverlayScrollbar::scroll(
+                    ("projects-panel-scrollbar", panel_id.index()),
+                    self.projects_panel.scroll_handle.clone(),
+                    theme.foreground.alpha(0.30).into(),
+                ))
+                .into_any_element()
+        };
+
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(theme.panel_bg())
+            .when_some(search_bar, gpui::ParentElement::child)
+            .child(body)
+    }
+
+    fn render_project_group(
+        &self,
+        panel_id: PanelId,
+        group_ix: usize,
+        group: &ProjectTreeGroup,
+        active_agent_sessions: &[Option<usize>; 3],
+        now: i64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let row_id_base = panel_id.index() * 10_000 + group_ix;
+        let key_for_toggle = group.key.clone();
+        let kind_for_open = Arc::clone(&group.kind);
+        let kind_for_new = Arc::clone(&group.kind);
+        let chevron_icon = if group.collapsed {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        };
+        let remote_status_color = match group.kind.as_ref() {
+            ProjectNodeKind::Remote { host_id, .. } => Some(self.remote_host_status_color(host_id)),
+            ProjectNodeKind::Local { .. } => None,
+        };
+
+        let project_row = div()
+            .id(("project-tree-row", row_id_base))
+            .group("project-tree-row")
+            .w_full()
+            .px(px(6.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(if group.is_current {
+                theme.row_selected_bg()
+            } else {
+                gpui::transparent_black().into()
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .cursor(CursorStyle::PointingHand)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.switch_workspace_to_project_kind(&kind_for_open, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id(("project-chevron", row_id_base))
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(4.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme.button_hover_bg()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_project_collapsed(&key_for_toggle, cx);
+                            }))
+                            .child(crate::icons::render_icon(
+                                chevron_icon,
+                                12.0,
+                                theme.gutter_foreground,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(crate::icons::render_icon(
+                                if group.kind.is_remote() {
+                                    Icon::Folder
+                                } else {
+                                    Icon::FolderOpen
+                                },
+                                14.0,
+                                if group.is_current {
+                                    theme.accent
+                                } else {
+                                    theme.gutter_foreground
+                                },
+                            ))
+                            .when_some(remote_status_color, |el, dot_color| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(-1.5))
+                                        .bottom(px(-1.5))
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(dot_color)
+                                        .border_1()
+                                        .border_color(theme.panel_bg()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(if group.is_current {
+                                                theme.foreground
+                                            } else {
+                                                theme.foreground.alpha(0.92)
+                                            })
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(group.name.clone()),
+                                    )
+                                    .when(group.kind.is_remote(), |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(4.0))
+                                                .rounded(px(3.0))
+                                                .bg(theme.accent.alpha(0.14))
+                                                .text_size(px(9.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.accent)
+                                                .flex_shrink_0()
+                                                .child("SSH"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.gutter_foreground)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(group.subtitle.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id(("project-new-agent", row_id_base))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.6)
+                            .group_hover("project-tree-row", |s| s.opacity(1.0))
+                            .hover(|s| s.bg(theme.button_hover_bg()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_new_agent_in_project(&kind_for_new, window, cx);
+                            }))
+                            .child(crate::icons::render_icon(
+                                Icon::Plus,
+                                12.0,
+                                theme.gutter_foreground,
+                            )),
+                    ),
+            );
+
+        let agents_list = (!group.collapsed).then(|| {
+            if group.agents.is_empty() {
+                div()
+                    .pl(px(28.0))
+                    .pr(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.gutter_foreground.alpha(0.75))
+                    .child("No agent sessions yet")
+                    .into_any_element()
+            } else {
+                let shown_count = group.agents.len();
+                let mut agent_rows = Vec::with_capacity(shown_count);
+                for (a_ix, item) in group.agents.iter().enumerate() {
+                    agent_rows.push(self.render_project_agent_row(
+                        row_id_base * 1000 + a_ix,
+                        &group.kind,
+                        item,
+                        active_agent_sessions,
+                        now,
+                        cx,
+                    ));
+                }
+                let remaining = group.remaining_saved_count;
+                div()
+                    .pl(px(18.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.5))
+                    .children(agent_rows)
+                    .when(remaining > 0, |col| {
+                        let key_for_more = group.key.clone();
+                        let next_batch = remaining.min(SAVED_SESSIONS_PAGE_SIZE);
+                        let label = if remaining <= SAVED_SESSIONS_PAGE_SIZE {
+                            format!("Show {next_batch} more")
+                        } else {
+                            format!("Show {next_batch} more ({remaining} left)")
+                        };
+                        col.child(
+                            div()
+                                .id(("project-show-more", row_id_base))
+                                .ml(px(8.0))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.accent)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_more_saved_sessions(&key_for_more, shown_count, cx);
+                                }))
+                                .child(label),
+                        )
+                    })
+                    .into_any_element()
+            }
+        });
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(project_row)
+            .when_some(agents_list, gpui::ParentElement::child)
+    }
+
+    fn status_color(&self, status: ProjectAgentStatus) -> gpui::Rgba {
+        match status {
+            ProjectAgentStatus::NeedsApproval => self.theme.diff_deleted_gutter,
+            ProjectAgentStatus::Connecting | ProjectAgentStatus::Reconnecting(_) => {
+                self.theme.diff_modified_gutter
+            }
+            ProjectAgentStatus::Streaming => self.theme.accent,
+            ProjectAgentStatus::Live => self.theme.diff_added_gutter,
+            ProjectAgentStatus::Saved => self.theme.gutter_foreground.alpha(0.55),
+        }
+    }
+
+    fn render_project_agent_row(
+        &self,
+        row_id: usize,
+        project_kind: &Arc<ProjectNodeKind>,
+        item: &ProjectAgentItem,
+        active_agent_sessions: &[Option<usize>; 3],
+        now: i64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let dot_color = self.status_color(item.status);
+        let status_label = item.status.badge_label();
+        let target = item.target.clone();
+        let target_for_menu = item.target.clone();
+        let kind_for_open = Arc::clone(project_kind);
+        let kind_for_menu = Arc::clone(project_kind);
+        let rel_time =
+            (item.last_turn_at > 0).then(|| format_relative_time_at(item.last_turn_at, now));
+        let is_active_in_agent_panel = match item.target {
+            ProjectAgentTarget::Running(sid) => active_agent_sessions.contains(&Some(sid)),
+            _ => false,
+        };
+
+        let mut subtitle = String::with_capacity(
+            item.agent_name.len()
+                + item.profile.as_ref().map_or(0, |p| p.len() + 3)
+                + item.worktree_branch.as_ref().map_or(0, |b| b.len() + 5)
+                + rel_time.as_ref().map_or(0, |t| t.len() + 5),
+        );
+        subtitle.push_str(item.agent_name.as_ref());
+        if let Some(profile) = item.profile.as_deref() {
+            subtitle.push_str(" (");
+            subtitle.push_str(profile);
+            subtitle.push(')');
+        }
+        if let Some(branch) = item.worktree_branch.as_deref() {
+            subtitle.push_str(" · ");
+            subtitle.push_str(branch);
+        }
+        if let Some(time) = rel_time.as_deref() {
+            subtitle.push_str(" · ");
+            subtitle.push_str(time);
+        }
+
+        div()
+            .id(("project-agent-row", row_id))
+            .debug_selector(move || format!("project-agent-row-{row_id}"))
+            .w_full()
+            .pl(px(10.0))
+            .pr(px(6.0))
+            .py(px(4.5))
+            .rounded(px(6.0))
+            .border_l_1()
+            .border_color(theme.gutter_foreground.alpha(0.20))
+            .bg(if is_active_in_agent_panel {
+                theme.row_selected_bg()
+            } else {
+                gpui::transparent_black().into()
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .cursor(CursorStyle::PointingHand)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_project_agent_session(&kind_for_open, target.clone(), window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_project_session_context_menu(
+                        Arc::clone(&kind_for_menu),
+                        target_for_menu.clone(),
+                        ev.position,
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(dot_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if item.status.is_live() {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if item.status.is_live() {
+                                        theme.foreground
+                                    } else {
+                                        theme.foreground.alpha(0.84)
+                                    })
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(item.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.gutter_foreground)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .when_some(status_label, |row, label| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(dot_color)
+                        .child(label),
+                )
+            })
+            .when(status_label.is_none() && item.is_remote, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(theme.gutter_foreground.alpha(0.12))
+                        .text_size(px(9.0))
+                        .text_color(theme.gutter_foreground)
+                        .child(
+                            item.host_label
+                                .clone()
+                                .unwrap_or_else(|| SharedString::from("Remote")),
+                        ),
+                )
+            })
+    }
+
+    pub(crate) fn render_project_session_context_menu(
+        &self,
+        menu: &ProjectSessionContextMenu,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let theme = self.theme;
+        let border_color = theme.gutter_foreground.alpha(0.28);
+        let hover_bg = theme.button_hover_bg();
+        let danger_color = theme.diff_deleted_gutter;
+        let position = menu.position;
+        let project_kind = menu.project_kind.clone();
+
+        let menu_item =
+            |id: &'static str,
+             label: &'static str,
+             color: gpui::Rgba,
+             on_click: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>| {
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_string())
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(5.0))
+                    .text_size(px(12.0))
+                    .text_color(color)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |s| s.bg(hover_bg))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_click(this, window, cx);
+                    }))
+            };
+
+        let mut card = div()
+            .id("project-session-context-menu-card")
+            .debug_selector(|| "project-session-context-menu-card".to_string())
+            .w(px(186.0))
+            .p(px(4.0))
+            .rounded(px(8.0))
+            .bg(theme.card_bg())
+            .border_1()
+            .border_color(border_color)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        match &menu.target {
+            ProjectAgentTarget::Running(session_id) => {
+                let session_id = *session_id;
+                let (copy_id, remote_kill) = {
+                    let store = self.agent_store.read(cx);
+                    let sess = store.get(session_id)?;
+                    let model_sid = sess.chat.read(cx).model.session_id.0.as_ref();
+                    let remote_sid = sess
+                        .persistent_id
+                        .clone()
+                        .or_else(|| (!model_sid.is_empty()).then(|| model_sid.to_string()));
+                    let copy_id = remote_sid
+                        .clone()
+                        .unwrap_or_else(|| sess.short_id.to_string());
+                    let remote_kill = sess.remote_host_id.clone().zip(remote_sid);
+                    (copy_id, remote_kill)
+                };
+                let open_kind = project_kind;
+                card = card
+                    .child(menu_item(
+                        "project-ctx-open-session",
+                        "Open Session",
+                        theme.foreground,
+                        Box::new(move |this, window, cx| {
+                            this.open_project_agent_session(
+                                &open_kind,
+                                ProjectAgentTarget::Running(session_id),
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "project-ctx-copy-session-id",
+                        "Copy Session ID",
+                        theme.foreground,
+                        Box::new(move |this, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                            this.close_project_session_context_menu(cx);
+                        }),
+                    ))
+                    .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
+                    .child(menu_item(
+                        "project-ctx-close-session",
+                        "Close Session",
+                        danger_color,
+                        Box::new(move |this, _, cx| {
+                            this.close_project_session_context_menu(cx);
+                            this.agent_store.update(cx, |store, cx| {
+                                store.close_session(session_id, cx);
+                            });
+                        }),
+                    ))
+                    .when_some(remote_kill, |c, (host_id, remote_sid)| {
+                        c.child(menu_item(
+                            "project-ctx-stop-remote-session",
+                            "Stop Remote Agent",
+                            danger_color,
+                            Box::new(move |this, _, cx| {
+                                this.close_project_session_context_menu(cx);
+                                this.agent_store.update(cx, |store, cx| {
+                                    store.kill_remote_session(&host_id, &remote_sid, cx);
+                                });
+                            }),
+                        ))
+                    });
+            }
+            ProjectAgentTarget::RemoteLive(info) => {
+                let info_for_open = info.clone();
+                let open_kind = project_kind;
+                let copy_id = info.session_id.clone();
+                let host_id = info.host_id.clone();
+                let remote_sid = info.session_id.clone();
+                card = card
+                    .child(menu_item(
+                        "project-ctx-attach-remote-session",
+                        "Attach Session",
+                        theme.foreground,
+                        Box::new(move |this, window, cx| {
+                            this.open_project_agent_session(
+                                &open_kind,
+                                ProjectAgentTarget::RemoteLive(info_for_open.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "project-ctx-copy-session-id",
+                        "Copy Session ID",
+                        theme.foreground,
+                        Box::new(move |this, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                            this.close_project_session_context_menu(cx);
+                        }),
+                    ))
+                    .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
+                    .child(menu_item(
+                        "project-ctx-stop-remote-session",
+                        "Stop Remote Agent",
+                        danger_color,
+                        Box::new(move |this, _, cx| {
+                            this.close_project_session_context_menu(cx);
+                            this.agent_store.update(cx, |store, cx| {
+                                store.kill_remote_session(&host_id, &remote_sid, cx);
+                            });
+                        }),
+                    ));
+            }
+            ProjectAgentTarget::Saved(saved) => {
+                let saved_for_open = saved.clone();
+                let open_kind = project_kind;
+                let copy_id = saved.id.clone();
+                let delete_id = saved.id.clone();
+                card = card
+                    .child(menu_item(
+                        "project-ctx-open-session",
+                        "Open Session",
+                        theme.foreground,
+                        Box::new(move |this, window, cx| {
+                            this.open_project_agent_session(
+                                &open_kind,
+                                ProjectAgentTarget::Saved(saved_for_open.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "project-ctx-copy-session-id",
+                        "Copy Session ID",
+                        theme.foreground,
+                        Box::new(move |this, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                            this.close_project_session_context_menu(cx);
+                        }),
+                    ))
+                    .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
+                    .child(menu_item(
+                        "project-ctx-delete-saved-session",
+                        "Delete Session",
+                        danger_color,
+                        Box::new(move |this, _, cx| {
+                            this.close_project_session_context_menu(cx);
+                            this.delete_saved_project_session(&delete_id, cx);
+                        }),
+                    ));
+            }
+        }
+
+        Some(
+            div()
+                .id("project-session-context-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_project_session_context_menu(cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_project_session_context_menu(cx);
+                    }),
+                )
+                .child(gpui::deferred(
+                    gpui::anchored()
+                        .anchor(gpui::Anchor::TopLeft)
+                        .position(position)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(card),
+                ))
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_project(key: &str, name: &str, is_current: bool) -> ProjectTreeSeed {
+        ProjectTreeSeed {
+            key: key.to_string(),
+            name: name.to_string(),
+            subtitle: key.to_string(),
+            is_current,
+            kind: ProjectNodeKind::Local {
+                path: key.to_string(),
+            },
+        }
+    }
+
+    fn sample_saved_record(id: &str, cwd: &str, title: &str, updated_at: i64) -> SavedAgentSession {
+        SavedAgentSession {
+            id: id.to_string(),
+            agent_id: "claude".to_string(),
+            agent_name: "Claude".to_string(),
+            profile: "Default".to_string(),
+            cwd: cwd.to_string(),
+            title: title.to_string(),
+            message_count: 2,
+            prompt_count: 1,
+            items_json: String::new(),
+            created_at: updated_at,
+            updated_at,
+            remote_host_id: None,
+            last_seq: 1,
+        }
+    }
+
+    fn saved_seeds(records: &[SavedAgentSession]) -> Vec<SavedSessionSeed<'_>> {
+        records
+            .iter()
+            .map(|saved| SavedSessionSeed {
+                saved,
+                project_key: saved.cwd.clone(),
+                worktree_branch: None,
+                host_label: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sorts_by_last_turn_dedups_and_caps_saved_at_five() {
+        let proj = "/tmp/repo-a";
+        let running = vec![RunningSessionSeed {
+            id: 1,
+            persistent_id: Some("s-7".to_string()),
+            model_session_id: "s-7".to_string(),
+            project_key: proj.to_string(),
+            worktree_branch: None,
+            agent_name: "Claude".to_string(),
+            profile: None,
+            title: "Active streaming turn".to_string(),
+            status: ProjectAgentStatus::Streaming,
+            is_remote: false,
+            host_label: None,
+            last_turn_at: 500,
+            activity_seq: 9,
+        }];
+        let saved = vec![
+            sample_saved_record("s-1", proj, "Oldest 1", 100),
+            sample_saved_record("s-2", proj, "Saved 2", 200),
+            sample_saved_record("s-3", proj, "Saved 3", 300),
+            sample_saved_record("s-4", proj, "Saved 4", 400),
+            sample_saved_record("s-5", proj, "Saved 5", 450),
+            sample_saved_record("s-6", proj, "Saved 6", 600),
+            sample_saved_record("s-7", proj, "Duplicate of running", 500),
+            sample_saved_record("s-8", proj, "Newest saved 8", 700),
+        ];
+
+        let collapsed = HashSet::new();
+        let limits = HashMap::new();
+        let groups = assemble_projects_tree(
+            vec![sample_project(proj, "repo-a", true)],
+            running,
+            Vec::new(),
+            saved_seeds(&saved),
+            &collapsed,
+            &limits,
+            "",
+        );
+
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group.agents.len(), 5);
+        assert_eq!(group.remaining_saved_count, 3);
+        let times: Vec<i64> = group.agents.iter().map(|a| a.last_turn_at).collect();
+        assert_eq!(times, vec![700, 600, 500, 450, 400]);
+        assert_eq!(group.agents[2].status, ProjectAgentStatus::Streaming);
+    }
+
+    #[test]
+    fn show_more_expands_saved_limit_and_filter_matches_sessions() {
+        let proj = "/tmp/repo-a";
+        let saved: Vec<_> = (1..=8)
+            .map(|i| sample_saved_record(&format!("s-{i}"), proj, &format!("Task {i}"), i * 10))
+            .collect();
+
+        let collapsed = HashSet::new();
+        let mut limits = HashMap::new();
+        limits.insert(proj.to_string(), 10);
+
+        let expanded = assemble_projects_tree(
+            vec![sample_project(proj, "repo-a", false)],
+            Vec::new(),
+            Vec::new(),
+            saved_seeds(&saved),
+            &collapsed,
+            &limits,
+            "",
+        );
+        assert_eq!(expanded[0].agents.len(), 8);
+        assert_eq!(expanded[0].remaining_saved_count, 0);
+
+        let mut collapsed_all = HashSet::new();
+        collapsed_all.insert(proj.to_string());
+        let collapsed_groups = assemble_projects_tree(
+            vec![sample_project(proj, "repo-a", false)],
+            Vec::new(),
+            Vec::new(),
+            saved_seeds(&saved),
+            &collapsed_all,
+            &HashMap::new(),
+            "",
+        );
+        assert!(collapsed_groups[0].collapsed);
+        assert!(collapsed_groups[0].agents.is_empty());
+
+        let filtered = assemble_projects_tree(
+            vec![sample_project(proj, "repo-a", false)],
+            Vec::new(),
+            Vec::new(),
+            saved_seeds(&saved),
+            &collapsed_all,
+            &HashMap::new(),
+            "task 2",
+        );
+        assert_eq!(filtered.len(), 1);
+        assert!(!filtered[0].collapsed);
+        assert_eq!(filtered[0].agents.len(), 1);
+        assert_eq!(filtered[0].agents[0].title, "Task 2");
+    }
+
+    #[test]
+    fn sorts_projects_by_latest_turn_instead_of_click_order() {
+        let proj_a = "/tmp/repo-alpha";
+        let proj_b = "/tmp/repo-beta";
+        let proj_c = "/tmp/repo-gamma";
+
+        let saved_initial = vec![
+            sample_saved_record("s-a", proj_a, "Alpha turn", 200),
+            sample_saved_record("s-b", proj_b, "Beta turn", 500),
+        ];
+
+        // Even though proj_a is first in input (MRU) and marked current, proj_b has the newest
+        // turn (500 > 200) so proj_b stays on top, followed by proj_a, and proj_c (0 turns) last.
+        let groups = assemble_projects_tree(
+            vec![
+                sample_project(proj_a, "alpha", true),
+                sample_project(proj_c, "gamma", false),
+                sample_project(proj_b, "beta", false),
+            ],
+            Vec::new(),
+            Vec::new(),
+            saved_seeds(&saved_initial),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+        );
+        let keys: Vec<&str> = groups.iter().map(|g| g.key.as_str()).collect();
+        assert_eq!(keys, vec![proj_b, proj_a, proj_c]);
+
+        let saved_updated = vec![sample_saved_record("s-b", proj_b, "Beta turn", 500)];
+
+        // Once proj_a gets a newer turn (900 > 500), proj_a floats to the top.
+        let updated = assemble_projects_tree(
+            vec![
+                sample_project(proj_c, "gamma", true),
+                sample_project(proj_b, "beta", false),
+                sample_project(proj_a, "alpha", false),
+            ],
+            vec![RunningSessionSeed {
+                id: 1,
+                persistent_id: Some("s-a-live".to_string()),
+                model_session_id: "s-a-live".to_string(),
+                project_key: proj_a.to_string(),
+                worktree_branch: None,
+                agent_name: "Claude".to_string(),
+                profile: None,
+                title: "New turn in alpha".to_string(),
+                status: ProjectAgentStatus::Streaming,
+                is_remote: false,
+                host_label: None,
+                last_turn_at: 900,
+                activity_seq: 1,
+            }],
+            Vec::new(),
+            saved_seeds(&saved_updated),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+        );
+        let updated_keys: Vec<&str> = updated.iter().map(|g| g.key.as_str()).collect();
+        assert_eq!(updated_keys, vec![proj_a, proj_b, proj_c]);
+    }
+}

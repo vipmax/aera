@@ -120,6 +120,8 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_agent_sessions_cwd_updated
                 ON agent_sessions (cwd, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_sessions_updated
+                ON agent_sessions (updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_agent_session_image_refs_hash
                 ON agent_session_image_refs (image_hash);
             CREATE INDEX IF NOT EXISTS idx_remote_projects_host_opened

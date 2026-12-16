@@ -27,11 +27,13 @@ pub enum PanelEvent {
         content: PanelContent,
     },
     ClearContent(PanelId),
+    Close(PanelId),
     Back(PanelId),
     TitleClick {
         panel: PanelId,
         anchor: Point<Pixels>,
     },
+    Focus(PanelId),
 }
 
 /// Receives [`PanelEvent`]s; shared by every element of a panel.
@@ -108,6 +110,37 @@ impl PanelView {
         self
     }
 
+    fn render_empty_header(&self) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let id = self.id;
+        let on_event = Rc::clone(&self.on_event);
+
+        div()
+            .h(px(HEADER_HEIGHT))
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_1p5()
+            .bg(theme.panel_header_bg())
+            .child(
+                IconButton::new(
+                    "close-empty-panel",
+                    Icon::Close,
+                    theme.fold_placeholder_foreground,
+                    theme,
+                    move |_, window, cx| on_event(&PanelEvent::Close(id), window, cx),
+                )
+                .icon_size(13.0)
+                .frame(22.0, 22.0, 5.0)
+                .tooltip("Close panel", theme)
+                .debug_selector(format!("empty-panel-close-{}", id.index())),
+            )
+    }
+
     fn render_header(&mut self, content: PanelContent) -> impl IntoElement + use<> {
         let theme = self.theme;
         let id = self.id;
@@ -138,7 +171,8 @@ impl PanelView {
                     move |_, window, cx| on_event(&PanelEvent::ClearContent(id), window, cx),
                 )
                 .icon_size(13.0)
-                .frame(22.0, 22.0, 5.0),
+                .frame(22.0, 22.0, 5.0)
+                .debug_selector(format!("panel-close-{}", id.index())),
             )
             .when(self.show_back, |header| {
                 header.child(
@@ -220,16 +254,22 @@ impl PanelView {
 
 impl RenderOnce for PanelView {
     fn render(mut self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let panel_id = self.id;
+        let on_focus = Rc::clone(&self.on_event);
         let container = div()
             // Scopes the ids of everything inside to this panel.
             .id(("panel", self.id.index()))
+            .debug_selector(move || format!("panel-{}", panel_id.index()))
             .h_full()
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(self.theme.panel_bg());
+            .bg(self.theme.panel_bg())
+            .capture_any_mouse_down(move |_, window, cx| {
+                on_focus(&PanelEvent::Focus(panel_id), window, cx);
+            });
         let container = if self.frame.fill {
             container.flex_1()
         } else {
@@ -237,13 +277,20 @@ impl RenderOnce for PanelView {
         };
 
         let Some(content) = self.content else {
-            return container.child(EmptyPanel::new(
-                self.id,
-                self.frame.width,
-                self.theme,
-                self.occupancy,
-                Rc::clone(&self.on_event),
-            ));
+            return container.child(self.render_empty_header()).child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(EmptyPanel::new(
+                        self.id,
+                        self.frame.width,
+                        self.theme,
+                        self.occupancy,
+                        Rc::clone(&self.on_event),
+                    )),
+            );
         };
 
         let header = self.render_header(content);

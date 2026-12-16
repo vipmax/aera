@@ -11,7 +11,7 @@ gpui = { workspace = true }
 aera-syntax = { workspace = true }
 aera-text = { workspace = true }
 aera-ui = { workspace = true }
-imara-diff = "0.2.0"
+imara-diff = { workspace = true }
 regex = "1"
 
 [dev-dependencies]

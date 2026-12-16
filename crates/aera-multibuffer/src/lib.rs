@@ -37,8 +37,8 @@ pub use project_search::{
 };
 pub use syntax::{HighlightSpan, LexerState, SyntaxHighlighter, TokenType};
 pub use text_diff::{
-    compute_diff_hunk, compute_hunk_from_line_iters, compute_hunk_lines_from_slices,
-    diff_line_counts,
+    compute_diff_hunk, compute_diff_hunks, compute_hunk_from_line_iters,
+    compute_hunk_lines_from_slices, diff_line_counts,
 };
 pub use theme::MultiBufferTheme;
 pub use view::{

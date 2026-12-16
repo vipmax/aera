@@ -877,3 +877,97 @@ fn parse_raw_and_numstat_z_parses_combined_git_diff_output() {
     assert_eq!(numstat.get("src/old.rs"), Some(&(0, 5)));
     assert_eq!(numstat.get("asset.bin"), Some(&(0, 0)));
 }
+
+#[test]
+fn turn_summary_splits_distant_edits_in_pre_existing_untracked_file_into_separate_hunks() {
+    use aera_agent_chat::TurnDiffBackend as _;
+    use aera_multibuffer::DisplayMap;
+    use std::fmt::Write as _;
+
+    let repo = std::env::temp_dir().join(format!(
+        "aera-turn-diff-untracked-hunks-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init"]);
+    std::fs::write(repo.join("tracked.txt"), "base\n").expect("write");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    let mut before = String::new();
+    let mut after = String::new();
+    for i in 1..=80 {
+        let _ = writeln!(before, "line {i}");
+        if i == 10 {
+            after.push_str("line 10 changed\n");
+        } else if i == 70 {
+            after.push_str("line 70 changed\n");
+        } else {
+            let _ = writeln!(after, "line {i}");
+        }
+    }
+    std::fs::write(repo.join("untracked_panel.rs"), &before).expect("write pre-turn untracked");
+
+    let backend = GitTurnDiffBackend;
+    let snapshot = backend.capture_snapshot(&repo).expect("snapshot");
+
+    // Edit the pre-existing untracked file at two distant lines during the turn.
+    std::fs::write(repo.join("untracked_panel.rs"), &after).expect("write edited untracked");
+
+    let mut summary = backend.compute_summary(&repo, &snapshot).expect("summary");
+    let raw_diff = summary.raw_diff.as_deref().expect("raw_diff");
+    let hunk_header_count = raw_diff.lines().filter(|l| l.starts_with("@@ ")).count();
+    assert_eq!(
+        hunk_header_count, 2,
+        "pre-existing untracked file with distant edits must emit 2 separate @@ hunks, got:\n{raw_diff}"
+    );
+    assert!(
+        !raw_diff.contains("line 40"),
+        "unchanged lines between distant hunks must be omitted from the patch"
+    );
+
+    let (mb, files) = parse_diff_bytes(raw_diff.as_bytes(), &HashSet::new(), false);
+    assert_eq!(files.len(), 1);
+    assert_eq!(mb.excerpts.len(), 2);
+    let dm = DisplayMap::new(mb);
+    assert_eq!(dm.excerpt_locations.len(), 2);
+    assert!(
+        dm.excerpt_locations[0].has_bottom_gap && dm.excerpt_locations[0].bottom_hidden > 40,
+        "display map must collapse unchanged lines between hunks into a gap"
+    );
+
+    // Verify revert + raw_diff fallback restore round-trips cleanly via git apply.
+    assert!(backend.revert_turn(Some(&repo), &mut summary));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("untracked_panel.rs")).expect("read reverted"),
+        before
+    );
+    let mut state = GitTurnState::from_summary(&summary);
+    state.post_turn_commit_hash = Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+    state.save_into(&mut summary);
+    assert!(backend.restore_turn(Some(&repo), &mut summary));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("untracked_panel.rs")).expect("read restored"),
+        after
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}

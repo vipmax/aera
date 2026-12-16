@@ -1346,9 +1346,8 @@ pub use aera_text::{decode_base64, encode_base64};
 const SYSTEM_INSTRUCTIONS_OPEN: &str = "<system-instructions>";
 const SYSTEM_INSTRUCTIONS_CLOSE: &str = "</system-instructions>";
 
-/// Strips leading `<system-instructions>...</system-instructions>` blocks injected
-/// as an ACP fallback when an agent does not support native system prompts.
-pub(crate) fn strip_injected_system_instructions(text: &str) -> String {
+/// Zero-allocation slice version of [`strip_injected_system_instructions`].
+pub(crate) fn strip_injected_system_instructions_str(text: &str) -> &str {
     let mut rest = text;
     let mut stripped_any = false;
     loop {
@@ -1363,22 +1362,33 @@ pub(crate) fn strip_injected_system_instructions(text: &str) -> String {
         break;
     }
     if stripped_any {
-        rest.trim_start().to_string()
+        rest.trim_start()
     } else {
-        text.to_string()
+        text
+    }
+}
+
+/// Strips leading `<system-instructions>...</system-instructions>` blocks injected
+/// as an ACP fallback when an agent does not support native system prompts.
+pub(crate) fn strip_injected_system_instructions(text: &str) -> String {
+    strip_injected_system_instructions_str(text).to_string()
+}
+
+/// Zero-allocation variant of [`clean_saved_session_title`].
+#[must_use]
+pub fn clean_saved_session_title_str(raw_title: &str) -> Option<&str> {
+    let trimmed = strip_injected_system_instructions_str(raw_title).trim();
+    if trimmed.is_empty() || trimmed.starts_with(SYSTEM_INSTRUCTIONS_OPEN) {
+        None
+    } else {
+        Some(trimmed)
     }
 }
 
 /// Sanitizes a persisted session title, dropping leading `<system-instructions>`
 /// blocks (including truncated unclosed tags from legacy DB entries).
-pub(crate) fn clean_saved_session_title(raw_title: &str) -> Option<String> {
-    let stripped = strip_injected_system_instructions(raw_title);
-    let trimmed = stripped.trim();
-    if trimmed.is_empty() || trimmed.starts_with(SYSTEM_INSTRUCTIONS_OPEN) {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+pub fn clean_saved_session_title(raw_title: &str) -> Option<String> {
+    clean_saved_session_title_str(raw_title).map(str::to_string)
 }
 
 fn image_format_from_mime_and_bytes(mime_type: &str, bytes: &[u8]) -> gpui::ImageFormat {

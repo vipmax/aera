@@ -1619,89 +1619,70 @@ fn parse_numstat_z(bytes: &[u8]) -> BTreeMap<String, (usize, usize)> {
     map
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LineEditOp {
-    Equal,
-    Delete,
-    Insert,
-}
+struct GitPatchPrinter<'a>(&'a imara_diff::Interner<&'a str>);
 
-fn diff_lines_ops<'a>(old_lines: &[&'a str], new_lines: &[&'a str]) -> Vec<(LineEditOp, &'a str)> {
-    // Prefix / suffix trimming keeps common edits O(changed_span^2) with tiny memory.
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix + prefix < old_lines.len()
-        && suffix + prefix < new_lines.len()
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let mid_old = &old_lines[prefix..old_lines.len() - suffix];
-    let mid_new = &new_lines[prefix..new_lines.len() - suffix];
-    let n = mid_old.len();
-    let m = mid_new.len();
-
-    let mut ops = Vec::with_capacity(old_lines.len() + new_lines.len());
-    for line in &old_lines[..prefix] {
-        ops.push((LineEditOp::Equal, *line));
+impl imara_diff::UnifiedDiffPrinter for GitPatchPrinter<'_> {
+    fn display_header(
+        &self,
+        mut f: impl std::fmt::Write,
+        start_before: u32,
+        start_after: u32,
+        len_before: u32,
+        len_after: u32,
+    ) -> std::fmt::Result {
+        let old_start = if len_before == 0 {
+            start_before
+        } else {
+            start_before + 1
+        };
+        let new_start = if len_after == 0 {
+            start_after
+        } else {
+            start_after + 1
+        };
+        writeln!(
+            f,
+            "@@ -{old_start},{len_before} +{new_start},{len_after} @@"
+        )
     }
 
-    // Fallback linear delete+insert when the changed middle span is huge (> 4M cells).
-    if n.saturating_mul(m) > 4_000_000 {
-        for line in mid_old {
-            ops.push((LineEditOp::Delete, *line));
+    fn display_context_token(
+        &self,
+        mut f: impl std::fmt::Write,
+        token: imara_diff::Token,
+    ) -> std::fmt::Result {
+        let line = self.0[token];
+        write!(f, " {line}")?;
+        if !line.ends_with('\n') {
+            writeln!(f, "\n\\ No newline at end of file")?;
         }
-        for line in mid_new {
-            ops.push((LineEditOp::Insert, *line));
-        }
-    } else if n > 0 || m > 0 {
-        let cols = m + 1;
-        let mut dp = vec![0u32; (n + 1) * cols];
-        for i in (0..n).rev() {
-            for j in (0..m).rev() {
-                dp[i * cols + j] = if mid_old[i] == mid_new[j] {
-                    dp[(i + 1) * cols + (j + 1)] + 1
-                } else {
-                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
-                };
+        Ok(())
+    }
+
+    fn display_hunk(
+        &self,
+        mut f: impl std::fmt::Write,
+        before: &[imara_diff::Token],
+        after: &[imara_diff::Token],
+    ) -> std::fmt::Result {
+        if let Some(&last) = before.last() {
+            for &token in before {
+                write!(f, "-{}", self.0[token])?;
+            }
+            if !self.0[last].ends_with('\n') {
+                writeln!(f, "\n\\ No newline at end of file")?;
             }
         }
-        let mut i = 0usize;
-        let mut j = 0usize;
-        while i < n && j < m {
-            if mid_old[i] == mid_new[j] {
-                ops.push((LineEditOp::Equal, mid_old[i]));
-                i += 1;
-                j += 1;
-            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
-                ops.push((LineEditOp::Delete, mid_old[i]));
-                i += 1;
-            } else {
-                ops.push((LineEditOp::Insert, mid_new[j]));
-                j += 1;
+        if let Some(&last) = after.last() {
+            for &token in after {
+                write!(f, "+{}", self.0[token])?;
+            }
+            if !self.0[last].ends_with('\n') {
+                writeln!(f, "\n\\ No newline at end of file")?;
             }
         }
-        while i < n {
-            ops.push((LineEditOp::Delete, mid_old[i]));
-            i += 1;
-        }
-        while j < m {
-            ops.push((LineEditOp::Insert, mid_new[j]));
-            j += 1;
-        }
+        Ok(())
     }
-
-    for line in &old_lines[old_lines.len() - suffix..] {
-        ops.push((LineEditOp::Equal, *line));
-    }
-    ops
 }
 
 fn build_text_file_patch(
@@ -1784,34 +1765,25 @@ fn build_text_file_patch(
             if old_str == new_str {
                 return (0, 0, String::new());
             }
-            let old_lines: Vec<&str> = old_str.lines().collect();
-            let new_lines: Vec<&str> = new_str.lines().collect();
-            let ops = diff_lines_ops(&old_lines, &new_lines);
-            let adds = ops
-                .iter()
-                .filter(|(op, _)| *op == LineEditOp::Insert)
-                .count();
-            let dels = ops
-                .iter()
-                .filter(|(op, _)| *op == LineEditOp::Delete)
-                .count();
+            let input = imara_diff::InternedInput::new(old_str, new_str);
+            let mut diff = imara_diff::Diff::compute(imara_diff::Algorithm::Histogram, &input);
+            diff.postprocess_lines(&input);
+            let adds = diff.count_additions() as usize;
+            let dels = diff.count_removals() as usize;
             if adds == 0 && dels == 0 {
                 return (0, 0, String::new());
             }
-            let old_len = old_lines.len().max(1);
-            let new_len = new_lines.len().max(1);
             let mut patch = format!(
-                "diff --git a/{file_path} b/{file_path}\n--- a/{file_path}\n+++ b/{file_path}\n@@ -1,{old_len} +1,{new_len} @@\n",
+                "diff --git a/{file_path} b/{file_path}\n--- a/{file_path}\n+++ b/{file_path}\n",
             );
-            for (op, line) in ops {
-                match op {
-                    LineEditOp::Equal => patch.push(' '),
-                    LineEditOp::Delete => patch.push('-'),
-                    LineEditOp::Insert => patch.push('+'),
-                }
-                patch.push_str(line);
-                patch.push('\n');
-            }
+            let printer = GitPatchPrinter(&input.interner);
+            let _ = std::fmt::Write::write_fmt(
+                &mut patch,
+                format_args!(
+                    "{}",
+                    diff.unified_diff(&printer, imara_diff::UnifiedDiffConfig::default(), &input)
+                ),
+            );
             (adds, dels, patch)
         }
         (None, None) => (0, 0, String::new()),
@@ -2810,4 +2782,39 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_text_file_patch;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn build_text_file_patch_splits_distant_edits_into_separate_hunks() {
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 1..=60 {
+            let _ = writeln!(old, "line {i}");
+            if i == 10 {
+                new.push_str("line 10 changed\n");
+            } else if i == 50 {
+                new.push_str("line 50 changed\n");
+            } else {
+                let _ = writeln!(new, "line {i}");
+            }
+        }
+        let (adds, dels, patch) = build_text_file_patch(
+            "src/app/projects_panel.rs",
+            Some(old.as_bytes()),
+            Some(new.as_bytes()),
+        );
+        assert_eq!((adds, dels), (2, 2));
+        let hunk_headers: Vec<&str> = patch.lines().filter(|l| l.starts_with("@@ ")).collect();
+        assert_eq!(
+            hunk_headers,
+            vec!["@@ -7,7 +7,7 @@", "@@ -47,7 +47,7 @@"],
+            "remote patch must split distant edits into separate -U3 hunks:\n{patch}"
+        );
+        assert!(!patch.contains("line 30"));
+    }
 }

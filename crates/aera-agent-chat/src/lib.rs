@@ -39,10 +39,11 @@ pub use acp_client::{
 };
 pub use acp_registry::{ACPRegistryAgentEntry, InstalledAgent};
 pub use agent_panel::{
-    AgentPanel, AgentSessionStore, ProjectOption, ProjectSelectionRequested,
+    AgentPanel, AgentSession, AgentSessionStore, ProjectOption, ProjectSelectionRequested,
     RemoteActiveSessionInfo, RemoteAgentContext, RemoteSessionKillRequested,
     RemoteSessionLiveStatus, RemoteSessionsRefreshRequested, SavedAgentSession,
-    SessionPersistenceCallbacks, WorkInTarget, WorktreeOption,
+    SessionPersistenceCallbacks, WorkInTarget, WorktreeOption, format_relative_time,
+    format_relative_time_at,
 };
 pub use blocks_ui::build_review_display_map;
 pub use chat_view::{
@@ -56,7 +57,8 @@ pub use model::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ConfigOptionValue, ImageBlock,
     PersistedChatSession, PersistedImage, PlanBlock, SavedEditedFilesTurn, SavedUserCheckpoint,
     SessionConfigOption, TextKind, ThoughtBlock, ToolBadge, ToolCallBlock, ToolDiff, ToolStatus,
-    decode_base64, encode_base64, extract_search_snippet,
+    clean_saved_session_title, clean_saved_session_title_str, decode_base64, encode_base64,
+    extract_search_snippet,
 };
 pub use quote::{OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks};
 pub use text_input::OpenImageRequested;

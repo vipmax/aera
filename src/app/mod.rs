@@ -382,6 +382,7 @@ pub struct AeraApp {
     pub(crate) multibuffer_theme: Arc<MultiBufferTheme>,
     pub(crate) markdown_preview_theme: Arc<MarkdownPreviewTheme>,
     last_focused_editor_panel: Option<PanelId>,
+    last_focused_agent_panel: Option<PanelId>,
     pub(crate) is_editing_locked: bool,
     autosave_task: Option<gpui::Task<()>>,
     file_context_menu: Option<FileContextMenuState>,
@@ -394,6 +395,7 @@ pub struct AeraApp {
     history: HistoryState,
     pub(crate) changes: ChangesPanelState,
     pub(crate) files: FilesPanelState,
+    pub(crate) projects_panel: ProjectsPanelState,
     repo_watcher: Option<ProjectWatcherHandle>,
     watcher_task: Option<gpui::Task<()>>,
     #[cfg(test)]
@@ -417,10 +419,12 @@ mod files_panel;
 mod history_panel;
 mod markdown;
 mod project_popover;
+mod projects_panel;
 mod remote;
 mod remote_browser;
 mod review;
 
+use projects_panel::ProjectsPanelState;
 use remote::ProjectPopoverTab;
 use remote_browser::RemoteFolderBrowserState;
 mod settings_panel;
@@ -692,6 +696,19 @@ impl AeraApp {
             },
         )
         .detach();
+        cx.observe(&agent_store, |this, store, cx| {
+            this.projects_panel.agent_store_revision =
+                this.projects_panel.agent_store_revision.wrapping_add(1);
+            let saved_rev = store.read(cx).saved_sessions_revision();
+            if this.has_projects_panel_visible() {
+                if saved_rev != this.projects_panel.last_observed_saved_revision {
+                    this.projects_panel.last_observed_saved_revision = saved_rev;
+                    this.refresh_projects_saved_sessions(cx);
+                }
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(
             &agent_store,
             |this, _, _: &aera_agent_chat::RemoteSessionsRefreshRequested, cx| {
@@ -703,13 +720,6 @@ impl AeraApp {
             &agent_store,
             |this, _, ev: &aera_agent_chat::RemoteSessionKillRequested, cx| {
                 this.kill_remote_host_session(ev.host_id.clone(), ev.session_id.clone(), cx);
-            },
-        )
-        .detach();
-        cx.subscribe(
-            &agent_store,
-            |this, _, ev: &aera_agent_chat::ProjectSelectionRequested, cx| {
-                this.handle_project_selection_requested(ev, cx);
             },
         )
         .detach();
@@ -799,6 +809,9 @@ impl AeraApp {
 
         let changes_search_input = cx.new(|cx| TextInput::new("Filter changes...", cx));
         observe_text_notify(&changes_search_input, cx);
+
+        let projects_search_input = cx.new(|cx| TextInput::new("Filter projects & agents...", cx));
+        observe_text_notify(&projects_search_input, cx);
 
         let history_search_input =
             cx.new(|cx| TextInput::new("Filter commits (message, author, hash)...", cx));
@@ -1083,6 +1096,7 @@ impl AeraApp {
             multibuffer_theme,
             markdown_preview_theme,
             last_focused_editor_panel: None,
+            last_focused_agent_panel: None,
             is_editing_locked: false,
             autosave_task: None,
             file_context_menu: None,
@@ -1105,6 +1119,7 @@ impl AeraApp {
                 search_task: None,
                 manually_opened: HashSet::new(),
             },
+            projects_panel: ProjectsPanelState::new(projects_search_input),
             repo_watcher,
             watcher_task,
             #[cfg(test)]
@@ -1176,6 +1191,7 @@ impl AeraApp {
             app.sync_agent_store_worktrees(cx);
         }
         app.sync_agent_store_projects(cx);
+        app.refresh_projects_saved_sessions(cx);
         app.sync_panel_entities(cx);
         app.spawn_startup_update_check(cx);
         app
@@ -1237,6 +1253,19 @@ impl AeraApp {
                 this.handle_project_selection_requested(ev, cx);
             },
         )
+        .detach();
+        cx.observe(&agent_store, |this, store, cx| {
+            this.projects_panel.agent_store_revision =
+                this.projects_panel.agent_store_revision.wrapping_add(1);
+            let saved_rev = store.read(cx).saved_sessions_revision();
+            if this.has_projects_panel_visible() {
+                if saved_rev != this.projects_panel.last_observed_saved_revision {
+                    this.projects_panel.last_observed_saved_revision = saved_rev;
+                    this.refresh_projects_saved_sessions(cx);
+                }
+                cx.notify();
+            }
+        })
         .detach();
 
         let mut empty_mb = MultiBuffer::new();
@@ -1335,6 +1364,7 @@ impl AeraApp {
             multibuffer_theme,
             markdown_preview_theme,
             last_focused_editor_panel: None,
+            last_focused_agent_panel: None,
             is_editing_locked: false,
             autosave_task: None,
             file_context_menu: None,
@@ -1357,6 +1387,9 @@ impl AeraApp {
                 search_task: None,
                 manually_opened: HashSet::new(),
             },
+            projects_panel: ProjectsPanelState::new(
+                cx.new(|cx| TextInput::new("Filter projects & agents...", cx)),
+            ),
             repo_watcher: None,
             watcher_task: None,
             disable_live_file_watcher: true,
@@ -1482,6 +1515,11 @@ impl AeraApp {
                         self.last_focused_editor_panel = None;
                     }
                 }
+                if content == PanelContent::Agent {
+                    self.last_focused_agent_panel = Some(panel);
+                } else if self.last_focused_agent_panel == Some(panel) {
+                    self.last_focused_agent_panel = None;
+                }
                 self.select_panel_content(panel, content, cx);
                 self.workspace.save();
             }
@@ -1490,13 +1528,28 @@ impl AeraApp {
                 if self.last_focused_editor_panel == Some(panel) {
                     self.last_focused_editor_panel = None;
                 }
+                if self.last_focused_agent_panel == Some(panel) {
+                    self.last_focused_agent_panel = None;
+                }
                 self.workspace.clear_content(panel);
+                self.workspace.save();
+            }
+            PanelEvent::Close(panel) => {
+                self.slots[panel].clear_markdown_preview();
+                if self.last_focused_editor_panel == Some(panel) {
+                    self.last_focused_editor_panel = None;
+                }
+                if self.last_focused_agent_panel == Some(panel) {
+                    self.last_focused_agent_panel = None;
+                }
+                self.workspace.hide(panel);
                 self.workspace.save();
             }
             PanelEvent::Back(panel) => {
                 if self.workspace.panel(panel).content == Some(PanelContent::Agent)
                     && let Some(agent_panel) = &self.slots[panel.index()].agent
                 {
+                    self.last_focused_agent_panel = Some(panel);
                     agent_panel.update(cx, AgentPanel::go_back);
                 }
             }
@@ -1504,8 +1557,21 @@ impl AeraApp {
                 if self.workspace.panel(panel).content == Some(PanelContent::Agent)
                     && let Some(agent_panel) = &self.slots[panel.index()].agent
                 {
+                    self.last_focused_agent_panel = Some(panel);
                     agent_panel.update(cx, |agent, cx| agent.toggle_sessions_popover(anchor, cx));
                 }
+            }
+            PanelEvent::Focus(panel) => {
+                match self.workspace.panel(panel).content {
+                    Some(PanelContent::Agent) => {
+                        self.last_focused_agent_panel = Some(panel);
+                    }
+                    Some(PanelContent::Editor) => {
+                        self.last_focused_editor_panel = Some(panel);
+                    }
+                    _ => {}
+                }
+                return;
             }
         }
         cx.notify();
@@ -1519,6 +1585,9 @@ impl AeraApp {
     ) {
         self.workspace.select_content(id, content);
         self.ensure_panel_entity(id, content, cx);
+        if content == PanelContent::Projects {
+            self.refresh_projects_saved_sessions(cx);
+        }
     }
 
     fn ensure_panel_entity(&mut self, id: PanelId, content: PanelContent, cx: &mut Context<Self>) {
@@ -1562,32 +1631,52 @@ impl Render for AeraApp {
             window.focus(&focus, cx);
         }
         for id in PanelId::ALL {
-            if self.workspace.panel(id).visible
-                && self.workspace.panel(id).content == Some(PanelContent::Editor)
-            {
-                let preview_focused = self.slots[id.index()]
-                    .markdown_preview
-                    .as_ref()
-                    .is_some_and(|p| p.view.read(cx).is_focused(window));
-                let gs_focused = self.slots[id.index()]
-                    .global_search
-                    .as_ref()
-                    .is_some_and(|gs| {
-                        gs.active
-                            && (gs.query_input.focus_handle(cx).is_focused(window)
-                                || gs.include_input.focus_handle(cx).is_focused(window)
-                                || gs.exclude_input.focus_handle(cx).is_focused(window)
-                                || gs.view.focus_handle(cx).is_focused(window))
-                    });
-                let editor_focused = self.slots[id.index()]
-                    .editor
-                    .as_ref()
-                    .is_some_and(|e| e.focus_handle(cx).is_focused(window));
-                if preview_focused || gs_focused || editor_focused {
-                    self.last_focused_editor_panel = Some(id);
-                    break;
-                }
+            if !self.workspace.panel(id).visible {
+                continue;
             }
+            match self.workspace.panel(id).content {
+                Some(PanelContent::Editor) => {
+                    let preview_focused = self.slots[id.index()]
+                        .markdown_preview
+                        .as_ref()
+                        .is_some_and(|p| p.view.read(cx).is_focused(window));
+                    let gs_focused =
+                        self.slots[id.index()]
+                            .global_search
+                            .as_ref()
+                            .is_some_and(|gs| {
+                                gs.active
+                                    && (gs.query_input.focus_handle(cx).is_focused(window)
+                                        || gs.include_input.focus_handle(cx).is_focused(window)
+                                        || gs.exclude_input.focus_handle(cx).is_focused(window)
+                                        || gs.view.focus_handle(cx).is_focused(window))
+                            });
+                    let editor_focused = self.slots[id.index()]
+                        .editor
+                        .as_ref()
+                        .is_some_and(|e| e.focus_handle(cx).is_focused(window));
+                    if preview_focused || gs_focused || editor_focused {
+                        self.last_focused_editor_panel = Some(id);
+                    }
+                }
+                Some(PanelContent::Agent) => {
+                    let agent_focused = self.slots[id.index()]
+                        .agent
+                        .as_ref()
+                        .and_then(|ap| ap.read(cx).active_chat_view(cx))
+                        .is_some_and(|chat| {
+                            chat.read(cx).input_focus_handle(cx).is_focused(window)
+                        });
+                    if agent_focused {
+                        self.last_focused_agent_panel = Some(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if self.has_projects_panel_visible() {
+            self.prepare_projects_panel_for_render(cx);
         }
 
         let layout = self.workspace.layout(viewport_width(window));
@@ -1684,6 +1773,12 @@ impl Render for AeraApp {
             render_file_context_menu(menu, self.theme, &callbacks)
         });
 
+        let project_session_context_menu_element = self
+            .projects_panel
+            .context_menu
+            .as_ref()
+            .and_then(|menu| self.render_project_session_context_menu(menu, cx));
+
         div()
             .id("aera-root")
             .relative()
@@ -1773,6 +1868,9 @@ impl Render for AeraApp {
                         cx.stop_propagation();
                     } else if this.file_context_menu.is_some() {
                         this.close_file_context_menu(cx);
+                        cx.stop_propagation();
+                    } else if this.projects_panel.context_menu.is_some() {
+                        this.close_project_session_context_menu(cx);
                         cx.stop_propagation();
                     } else if this.history.context_menu.is_some() {
                         this.close_commit_context_menu(cx);
@@ -1885,6 +1983,10 @@ impl Render for AeraApp {
             .when_some(popover_element, gpui::ParentElement::child)
             .when_some(context_menu_element, gpui::ParentElement::child)
             .when_some(file_context_menu_element, gpui::ParentElement::child)
+            .when_some(
+                project_session_context_menu_element,
+                gpui::ParentElement::child,
+            )
             .when_some(self.image_viewer.as_ref(), |root, viewer| {
                 root.child(viewer.clone())
             })

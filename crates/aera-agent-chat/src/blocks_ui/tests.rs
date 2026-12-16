@@ -469,3 +469,45 @@ fn compact_tool_row_falls_back_to_detail_when_persisted_search_title_is_empty(
     });
     assert_eq!(item_id, 9001);
 }
+
+#[test]
+fn build_review_display_map_splits_distant_edits_and_collapses_gap() {
+    use super::build_review_display_map;
+    use crate::model::ToolDiff;
+    use std::fmt::Write as _;
+
+    let mut old = String::new();
+    let mut new = String::new();
+    for i in 1..=60 {
+        let _ = writeln!(old, "line {i}");
+        if i == 10 {
+            new.push_str("line 10 changed\n");
+        } else if i == 50 {
+            new.push_str("line 50 changed\n");
+        } else {
+            let _ = writeln!(new, "line {i}");
+        }
+    }
+
+    let diffs = vec![ToolDiff {
+        path: "src/app/projects_panel.rs".to_string(),
+        old_text: Some(old),
+        new_text: new,
+        added_lines: 2,
+        deleted_lines: 2,
+    }];
+    let (dm, added, deleted) = build_review_display_map(&diffs);
+    assert_eq!((added, deleted), (2, 2));
+    assert_eq!(dm.multi_buffer.excerpts.len(), 2);
+    assert_eq!(
+        dm.multi_buffer
+            .excerpts
+            .iter()
+            .filter(|ex| ex.is_file_start)
+            .count(),
+        1
+    );
+    assert_eq!(dm.excerpt_locations.len(), 2);
+    assert!(dm.excerpt_locations[0].has_bottom_gap);
+    assert!(dm.excerpt_locations[0].bottom_hidden > 30);
+}

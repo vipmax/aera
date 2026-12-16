@@ -73,17 +73,21 @@ pub(super) fn unix_now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-pub(super) fn format_relative_time(updated_at: i64) -> String {
-    let elapsed = (unix_now_secs() - updated_at).max(0);
+pub fn format_relative_time_at(updated_at: i64, now: i64) -> std::borrow::Cow<'static, str> {
+    let elapsed = (now - updated_at).max(0);
     if elapsed < 60 {
-        "just now".to_string()
+        std::borrow::Cow::Borrowed("just now")
     } else if elapsed < 3600 {
-        format!("{}m ago", elapsed / 60)
+        std::borrow::Cow::Owned(format!("{}m ago", elapsed / 60))
     } else if elapsed < 86_400 {
-        format!("{}h ago", elapsed / 3600)
+        std::borrow::Cow::Owned(format!("{}h ago", elapsed / 3600))
     } else {
-        format!("{}d ago", elapsed / 86_400)
+        std::borrow::Cow::Owned(format!("{}d ago", elapsed / 86_400))
     }
+}
+
+pub fn format_relative_time(updated_at: i64) -> String {
+    format_relative_time_at(updated_at, unix_now_secs()).into_owned()
 }
 
 /// A running agent session shared across panels.
@@ -123,14 +127,14 @@ impl std::fmt::Debug for AgentSession {
 }
 
 impl AgentSession {
-    pub(super) fn title(&self, cx: &App) -> SharedString {
+    pub fn title(&self, cx: &App) -> SharedString {
         let model = &self.chat.read(cx).model;
         for item in model
             .items
             .iter()
             .filter(|item| item.author == AuthorRole::User)
         {
-            let stripped = crate::model::strip_injected_system_instructions(item.markdown());
+            let stripped = crate::model::strip_injected_system_instructions_str(item.markdown());
             if let Some(line) = stripped.lines().map(str::trim).find(|l| !l.is_empty()) {
                 return SharedString::from(line.to_string());
             }
@@ -146,7 +150,7 @@ impl AgentSession {
         self.chat.read(cx).model.is_streaming
     }
 
-    pub(super) fn connecting_tick(&self, cx: &App) -> Option<u8> {
+    pub fn connecting_tick(&self, cx: &App) -> Option<u8> {
         let chat = self.chat.read(cx);
         chat.acp.is_connecting.then_some(chat.acp.connecting_tick)
     }
@@ -163,12 +167,17 @@ impl AgentSession {
             && chat_sid != persistent_id
     }
 
-    pub(super) fn reconnecting_attempt(&self, cx: &App) -> Option<u8> {
+    pub fn reconnecting_attempt(&self, cx: &App) -> Option<u8> {
         self.chat.read(cx).acp_reconnecting_attempt()
     }
 
     pub fn needs_attention(&self, cx: &App) -> bool {
         self.chat.read(cx).has_pending_permission()
+    }
+
+    #[must_use]
+    pub const fn activity_seq(&self) -> u64 {
+        self.activity_seq
     }
 
     pub(super) fn display_short_id(&self, cx: &App) -> SharedString {
@@ -309,6 +318,7 @@ struct RegistryCache {
 pub struct AgentSessionStore {
     sessions: Vec<AgentSession>,
     saved_sessions: Vec<SavedAgentSession>,
+    saved_sessions_revision: u64,
     show_all_projects_sessions: bool,
     session_persistence: Option<SessionPersistenceCallbacks>,
     next_id: usize,
@@ -423,6 +433,7 @@ impl AgentSessionStore {
         let mut store = Self {
             sessions: Vec::new(),
             saved_sessions: Vec::new(),
+            saved_sessions_revision: 0,
             show_all_projects_sessions: false,
             session_persistence: None,
             next_id: 1,
@@ -643,6 +654,11 @@ impl AgentSessionStore {
         &self.saved_sessions
     }
 
+    #[must_use]
+    pub const fn saved_sessions_revision(&self) -> u64 {
+        self.saved_sessions_revision
+    }
+
     pub fn show_all_projects_sessions(&self) -> bool {
         self.show_all_projects_sessions
     }
@@ -791,7 +807,7 @@ impl AgentSessionStore {
         out
     }
 
-    pub(super) fn saved_session_meta(&self, session_id: &str) -> Option<&SavedAgentSession> {
+    pub fn saved_session_meta(&self, session_id: &str) -> Option<&SavedAgentSession> {
         self.saved_sessions
             .iter()
             .find(|s| s.id == session_id)
@@ -818,11 +834,12 @@ impl AgentSessionStore {
             .cloned()
     }
 
-    pub(super) fn resolve_remote_agent_label(
+    pub fn resolve_remote_agent_label_with_meta(
         &self,
         info: &RemoteActiveSessionInfo,
+        saved_meta: Option<&SavedAgentSession>,
     ) -> (String, Option<String>) {
-        if let Some(saved) = self.saved_session_meta(&info.session_id) {
+        if let Some(saved) = saved_meta {
             let profile = (!saved.profile.is_empty() && saved.profile != "Default")
                 .then(|| saved.profile.clone());
             return (saved.agent_name.clone(), profile);
@@ -839,6 +856,13 @@ impl AgentSessionStore {
             (!label.is_empty() && label != "Default").then_some(label)
         });
         (name, profile)
+    }
+
+    pub fn resolve_remote_agent_label(
+        &self,
+        info: &RemoteActiveSessionInfo,
+    ) -> (String, Option<String>) {
+        self.resolve_remote_agent_label_with_meta(info, self.saved_session_meta(&info.session_id))
     }
 
     pub fn request_remote_sessions_refresh(&mut self, cx: &mut Context<Self>) {
@@ -999,6 +1023,7 @@ impl AgentSessionStore {
                 self.project_cwds()
             };
             self.saved_sessions = (cb.load)(&cwds);
+            self.saved_sessions_revision = self.saved_sessions_revision.wrapping_add(1);
             cx.notify();
         }
     }
@@ -1044,6 +1069,7 @@ impl AgentSessionStore {
         if let Some(cb) = &self.session_persistence {
             (cb.delete)(id);
         }
+        self.saved_sessions_revision = self.saved_sessions_revision.wrapping_add(1);
         cx.notify();
     }
 
@@ -1245,6 +1271,7 @@ impl AgentSessionStore {
         if let Some(cb) = &self.session_persistence {
             (cb.save)(&record);
         }
+        self.saved_sessions_revision = self.saved_sessions_revision.wrapping_add(1);
         // Keep only metadata in `saved_sessions`; `items_json` is loaded lazily on open.
         record.items_json = String::new();
 

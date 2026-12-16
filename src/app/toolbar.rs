@@ -690,6 +690,12 @@ impl AeraApp {
                         }
                     }
                 }
+            } else if state.content == Some(PanelContent::Projects) {
+                panel = panel
+                    .title("PROJECTS")
+                    .hide_icon(true)
+                    .header_extra(self.render_projects_header_extra(id, cx))
+                    .body(self.render_projects_panel(id, cx));
             } else if state.content == Some(PanelContent::Changes) {
                 panel = panel
                     .title("CHANGES")

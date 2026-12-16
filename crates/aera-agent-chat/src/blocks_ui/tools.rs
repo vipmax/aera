@@ -1046,33 +1046,49 @@ pub(super) fn build_diff_multibuffer(
     let mut total_added = 0usize;
     let mut total_deleted = 0usize;
     for diff in diffs {
-        let (hunk, added, deleted) =
-            aera_multibuffer::compute_diff_hunk(diff.old_text.as_deref(), &diff.new_text);
+        let (hunks, added, deleted) =
+            aera_multibuffer::compute_diff_hunks(diff.old_text.as_deref(), &diff.new_text);
         total_added += added;
         total_deleted += deleted;
-        let line_count = hunk.line_count();
-        if line_count == 0 {
+        let total_lines: usize = hunks
+            .iter()
+            .map(aera_multibuffer::DiffHunk::line_count)
+            .sum();
+        if total_lines == 0 {
             continue;
         }
-        let mut text = String::with_capacity(hunk.estimated_text_bytes() + line_count);
-        for (idx, l) in hunk.lines().enumerate() {
-            if idx > 0 {
-                text.push('\n');
-            }
-            text.push_str(l.text);
-        }
-        let mut buf = aera_multibuffer::Buffer::from_text(diff.path.as_str(), &text);
-        buf.total_additions = added;
-        buf.total_deletions = deleted;
+        let status = if diff.old_text.is_none() {
+            aera_multibuffer::FileDiffStatus::Added
+        } else {
+            aera_multibuffer::FileDiffStatus::Modified
+        };
+        let path_arc: Arc<str> = Arc::from(diff.path.as_str());
+        let buf = aera_multibuffer::Buffer::new_lazy_diff(
+            Arc::clone(&path_arc),
+            1,
+            total_lines,
+            added,
+            deleted,
+        );
         let buf_id = mb.add_buffer(buf);
-        mb.add_excerpt(aera_multibuffer::Excerpt::new(
-            buf_id,
-            diff.path.as_str(),
-            aera_multibuffer::FileDiffStatus::Modified,
-            0..line_count,
-            Some(Arc::new(hunk)),
-            true,
-        ));
+        let mut line_offset = 0usize;
+        let mut is_first = true;
+        for hunk in hunks {
+            let line_count = hunk.line_count();
+            if line_count == 0 {
+                continue;
+            }
+            mb.add_excerpt(aera_multibuffer::Excerpt::new(
+                buf_id,
+                Arc::clone(&path_arc),
+                status,
+                line_offset..(line_offset + line_count),
+                Some(Arc::new(hunk)),
+                is_first,
+            ));
+            line_offset += line_count;
+            is_first = false;
+        }
     }
     (mb, total_added, total_deleted)
 }

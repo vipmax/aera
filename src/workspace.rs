@@ -138,6 +138,10 @@ impl Workspace {
         panel.visible = !panel.visible;
     }
 
+    pub fn hide(&mut self, id: PanelId) {
+        self.panel_mut(id).visible = false;
+    }
+
     /// Shows every panel and restores the default side widths.
     pub fn show_all(&mut self) {
         for panel in &mut self.panels {
@@ -312,6 +316,15 @@ mod tests {
         assert!(workspace.layout(VIEWPORT).frame(PanelId::Center).is_none());
         workspace.toggle(PanelId::Center);
         assert!(workspace.is_center_visible());
+    }
+
+    #[test]
+    fn hide_is_idempotent() {
+        let mut workspace = Workspace::default();
+        workspace.hide(PanelId::Right);
+        assert!(!workspace.panel(PanelId::Right).visible);
+        workspace.hide(PanelId::Right);
+        assert!(!workspace.panel(PanelId::Right).visible);
     }
 
     #[test]

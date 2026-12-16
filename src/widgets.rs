@@ -106,6 +106,7 @@ pub struct IconButton {
     height: f32,
     radius: f32,
     tooltip: Option<(SharedString, &'static Theme)>,
+    debug_selector: Option<SharedString>,
     on_click: ClickHandler,
 }
 
@@ -127,6 +128,7 @@ impl IconButton {
             height: 24.0,
             radius: 6.0,
             tooltip: None,
+            debug_selector: None,
             on_click: Box::new(on_click),
         }
     }
@@ -150,6 +152,12 @@ impl IconButton {
         self.tooltip = Some((text.into(), theme));
         self
     }
+
+    /// Optional debug selector for UI tests.
+    pub fn debug_selector(mut self, selector: impl Into<SharedString>) -> Self {
+        self.debug_selector = Some(selector.into());
+        self
+    }
 }
 
 impl RenderOnce for IconButton {
@@ -158,6 +166,9 @@ impl RenderOnce for IconButton {
 
         div()
             .id(self.id)
+            .when_some(self.debug_selector, |el, selector| {
+                el.debug_selector(move || selector.to_string())
+            })
             .w(px(self.width))
             .h(px(self.height))
             .rounded(px(self.radius))

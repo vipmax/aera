@@ -39,14 +39,24 @@ impl AeraApp {
                     (Arc::new(DisplayMap::new(mb)), count, adds, dels)
                 } else if !diffs.is_empty() {
                     let (dm, adds, dels) = aera_agent_chat::build_review_display_map(diffs);
-                    let count = dm.multi_buffer.excerpts.len();
+                    let count = dm
+                        .multi_buffer
+                        .excerpts
+                        .iter()
+                        .filter(|ex| ex.is_file_start)
+                        .count();
                     (dm, count, adds, dels)
                 } else {
                     return;
                 }
             } else if !diffs.is_empty() {
                 let (dm, adds, dels) = aera_agent_chat::build_review_display_map(diffs);
-                let count = dm.multi_buffer.excerpts.len();
+                let count = dm
+                    .multi_buffer
+                    .excerpts
+                    .iter()
+                    .filter(|ex| ex.is_file_start)
+                    .count();
                 (dm, count, adds, dels)
             } else {
                 return;

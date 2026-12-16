@@ -25,6 +25,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 anyhow = "1"
 quick-xml = "0.41"
+imara-diff = "0.2.0"
 merman = { version = "=0.9.3", default-features = false }
 aera-agent-chat = { path = "crates/aera-agent-chat" }
 aera-file-icons = { path = "crates/aera-file-icons" }
@@ -78,6 +79,7 @@ gpui = { workspace = true }
 gpui_platform = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
+imara-diff = { workspace = true }
 serde_json = { workspace = true }
 serde-saphyr = { version = "2.2", default-features = false, features = ["serialize", "deserialize"] }
 flate2 = { workspace = true }
@@ -127,6 +129,12 @@ type_complexity = "allow"
 struct_field_names = "allow"
 # 0xRRGGBB colour literals are conventional and must stay six digits.
 unreadable_literal = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = false

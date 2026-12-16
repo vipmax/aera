@@ -8,7 +8,7 @@ use super::*;
 const PROJECT_POPOVER_WIDTH: f32 = 440.0;
 
 #[derive(Clone, Debug)]
-enum UnifiedRecentProject {
+pub(super) enum UnifiedRecentProject {
     Local {
         path: String,
         name: String,
@@ -340,35 +340,30 @@ impl AeraApp {
         }
     }
 
-    fn remote_project_entry(
-        &self,
-        host_id: &str,
-        remote_path: &str,
-    ) -> Option<UnifiedRecentProject> {
-        let proj = self
-            .remote_projects
-            .iter()
-            .find(|p| p.host_id == host_id && p.remote_path == remote_path)?;
-        let host_name = self
-            .remote_hosts
-            .iter()
-            .find(|h| h.id == proj.host_id)
-            .map_or_else(|| proj.host_id.clone(), |h| h.name.clone());
+    fn build_remote_project_entry(
+        proj: &crate::storage::RemoteProjectRecord,
+        host_names: &HashMap<&str, &str>,
+    ) -> UnifiedRecentProject {
+        let host_name = host_names
+            .get(proj.host_id.as_str())
+            .copied()
+            .unwrap_or(proj.host_id.as_str())
+            .to_string();
         let storage_key =
             crate::remote_acp::encode_remote_storage_key(&proj.host_id, &proj.remote_path);
         let name = crate::remote_acp::remote_path_display_name(&proj.remote_path);
-        Some(UnifiedRecentProject::Remote {
+        UnifiedRecentProject::Remote {
             id: proj.id.clone(),
             host_id: proj.host_id.clone(),
             host_name,
             remote_path: proj.remote_path.clone(),
             storage_key,
             name,
-        })
+        }
     }
 
     fn local_project_entry(path_str: &str) -> UnifiedRecentProject {
-        let name = PathBuf::from(path_str)
+        let name = Path::new(path_str)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
@@ -379,27 +374,38 @@ impl AeraApp {
         }
     }
 
-    fn unified_recent_projects(&self, query_lower: &str) -> Vec<UnifiedRecentProject> {
-        let mut items = Vec::with_capacity(
-            self.project_popover.recent_projects.len() + self.remote_projects.len(),
-        );
-        let mut seen_keys = HashSet::new();
+    pub(super) fn unified_recent_projects(&self, query_lower: &str) -> Vec<UnifiedRecentProject> {
+        let cap = self.project_popover.recent_projects.len() + self.remote_projects.len();
+        let mut items = Vec::with_capacity(cap);
+        let mut seen_keys = HashSet::with_capacity(cap);
+        let local_set: HashSet<&str> = self
+            .project_popover
+            .recent_projects
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let remote_map: HashMap<(&str, &str), _> = self
+            .remote_projects
+            .iter()
+            .map(|p| ((p.host_id.as_str(), p.remote_path.as_str()), p))
+            .collect();
+        let host_names: HashMap<&str, &str> = self
+            .remote_hosts
+            .iter()
+            .map(|h| (h.id.as_str(), h.name.as_str()))
+            .collect();
 
         for key in &self.project_popover.recent_project_mru {
             if let Some((host_id, remote_path)) = crate::remote_acp::parse_remote_storage_key(key) {
-                if let Some(entry) = self.remote_project_entry(&host_id, &remote_path)
+                if let Some(proj) = remote_map.get(&(host_id.as_str(), remote_path.as_str()))
                     && seen_keys.insert(key.clone())
-                    && entry.matches_query(query_lower)
                 {
-                    items.push(entry);
+                    let entry = Self::build_remote_project_entry(proj, &host_names);
+                    if entry.matches_query(query_lower) {
+                        items.push(entry);
+                    }
                 }
-            } else if self
-                .project_popover
-                .recent_projects
-                .iter()
-                .any(|p| p == key)
-                && seen_keys.insert(key.clone())
-            {
+            } else if local_set.contains(key.as_str()) && seen_keys.insert(key.clone()) {
                 let entry = Self::local_project_entry(key);
                 if entry.matches_query(query_lower) {
                     items.push(entry);
@@ -419,11 +425,11 @@ impl AeraApp {
         for proj in &self.remote_projects {
             let key =
                 crate::remote_acp::encode_remote_storage_key(&proj.host_id, &proj.remote_path);
-            if seen_keys.insert(key)
-                && let Some(entry) = self.remote_project_entry(&proj.host_id, &proj.remote_path)
-                && entry.matches_query(query_lower)
-            {
-                items.push(entry);
+            if seen_keys.insert(key) {
+                let entry = Self::build_remote_project_entry(proj, &host_names);
+                if entry.matches_query(query_lower) {
+                    items.push(entry);
+                }
             }
         }
 
