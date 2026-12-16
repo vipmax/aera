@@ -198,6 +198,12 @@ pub fn parse_latest_release(current_version: &str, body: &[u8]) -> Option<Availa
     }
 }
 
+fn is_aera_dmg_asset(name: &str, dmg_suffix: &str) -> bool {
+    (name.starts_with("Aera-") || name.starts_with("aera-"))
+        && !name.starts_with("aera-remote-")
+        && name.ends_with(dmg_suffix)
+}
+
 fn parse_latest_release_result_inner(
     current_version: &str,
     body: &[u8],
@@ -230,8 +236,7 @@ fn parse_latest_release_result_inner(
         .assets
         .iter()
         .find(|asset| {
-            asset.name.starts_with("Aera-")
-                && asset.name.ends_with(dmg_suffix)
+            is_aera_dmg_asset(&asset.name, dmg_suffix)
                 && is_valid_asset_urls(&asset.url, &asset.browser_download_url, allow_local_http)
         })
         .map(|asset| ReleaseAsset {
@@ -1050,6 +1055,39 @@ mod tests {
         assert_eq!(
             update.checksums_asset.as_ref().map(|a| a.name.as_ref()),
             Some("SHA256SUMS.txt")
+        );
+    }
+
+    #[test]
+    fn parse_latest_release_accepts_lowercase_aera_dmg_and_ignores_remote_prefix() {
+        let arch_dmg = format!("aera-0.2.0{}", target_dmg_suffix());
+        let remote_dmg = format!("aera-remote-0.2.0{}", target_dmg_suffix());
+        let json = format!(
+            r#"{{
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/vipmax/aera/releases/tag/v0.2.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {{
+                    "name": "{remote_dmg}",
+                    "url": "https://api.github.com/repos/vipmax/aera/releases/assets/100",
+                    "browser_download_url": "https://github.com/vipmax/aera/releases/download/v0.2.0/{remote_dmg}",
+                    "size": 1024
+                }},
+                {{
+                    "name": "{arch_dmg}",
+                    "url": "https://api.github.com/repos/vipmax/aera/releases/assets/101",
+                    "browser_download_url": "https://github.com/vipmax/aera/releases/download/v0.2.0/{arch_dmg}",
+                    "size": 10485760
+                }}
+            ]
+        }}"#
+        );
+        let update = parse_latest_release("0.1.0", json.as_bytes()).expect("newer release");
+        assert_eq!(
+            update.dmg_asset.as_ref().map(|a| a.name.as_ref()),
+            Some(arch_dmg.as_str())
         );
     }
 
