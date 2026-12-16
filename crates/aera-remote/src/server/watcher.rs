@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::fs_filter::{IgnoreMatcher, WatchPathKind, classify_watch_path};
 use crate::protocol::rpc::{RemoteError, RemoteErrorCode};
 use crate::protocol::stream::RemoteRepoWatchEvent;
 
@@ -267,6 +268,7 @@ fn run_debounce_loop(
     raw_rx: &mpsc::Receiver<notify::Result<Event>>,
     inner: &WatchEntryInner,
 ) {
+    let mut ignore = IgnoreMatcher::for_root(canonical_root);
     let mut pending_git_reload = false;
     let mut pending_files: HashSet<String> = HashSet::new();
     let mut first_pending_at: Option<Instant> = None;
@@ -280,17 +282,20 @@ fn run_debounce_loop(
                 if !matches!(event.kind, notify::EventKind::Access(_)) {
                     let mut had_meaningful = false;
                     for path in &event.paths {
-                        if should_ignore_path(path) {
-                            continue;
-                        }
-                        if is_git_state_path(path) {
-                            pending_git_reload = true;
-                            had_meaningful = true;
-                        } else if let Some(rel) =
-                            relative_repo_path(path, canonical_root, repo_root)
-                        {
-                            pending_files.insert(rel);
-                            had_meaningful = true;
+                        match classify_watch_path(path, canonical_root, repo_root, &mut ignore) {
+                            WatchPathKind::Ignored => {}
+                            WatchPathKind::GitState => {
+                                ignore.reload();
+                                pending_git_reload = true;
+                                had_meaningful = true;
+                            }
+                            WatchPathKind::WorkspaceFile(rel) => {
+                                if path.file_name().is_some_and(|n| n == ".gitignore") {
+                                    ignore.reload();
+                                }
+                                pending_files.insert(rel);
+                                had_meaningful = true;
+                            }
                         }
                     }
                     if had_meaningful {
@@ -349,47 +354,5 @@ fn flush_pending(
         inner.offline_dirty.store(true, Ordering::Release);
         inner.global_offline_dirty.store(true, Ordering::Release);
         let _ = &inner.canonical_root;
-    }
-}
-
-fn should_ignore_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s.contains("/target/")
-        || s.contains("/node_modules/")
-        || s.contains("/.git/objects/")
-        || s.contains("/.git/logs/")
-        || s.ends_with(".DS_Store")
-        || s.ends_with(".swp")
-        || s.ends_with(".swo")
-        || s.ends_with('~')
-        || s.contains(".aera-tmp-")
-}
-
-fn is_git_state_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s.ends_with("/.git/HEAD")
-        || s.ends_with("/.git/index")
-        || s.ends_with("/.git/packed-refs")
-        || s.ends_with("/.git/commondir")
-        || s.contains("/.git/refs/")
-}
-
-fn relative_repo_path(path: &Path, canonical_root: &Path, repo_root: &Path) -> Option<String> {
-    let rel_path = path
-        .strip_prefix(canonical_root)
-        .or_else(|_| path.strip_prefix(repo_root))
-        .map(Path::to_path_buf)
-        .ok()
-        .or_else(|| {
-            path.canonicalize()
-                .ok()
-                .and_then(|c| c.strip_prefix(canonical_root).ok().map(Path::to_path_buf))
-        })?;
-
-    let rel_str = rel_path.to_string_lossy().replace('\\', "/");
-    if rel_str.is_empty() || rel_str.starts_with(".git/") || rel_str == ".git" {
-        None
-    } else {
-        Some(rel_str)
     }
 }

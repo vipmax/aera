@@ -220,6 +220,7 @@ impl AeraApp {
 
             self.set_remote_files_root(wt_path.clone(), cx);
             self.set_repo_root(Some(wt_path.clone()));
+            self.remote_git_probed_target = None;
             Arc::make_mut(&mut self.multi_buffer).base_directory = Some(wt_path.clone());
             self.repo_generation = self.repo_generation.wrapping_add(1);
             let generation = self.repo_generation;
@@ -315,6 +316,7 @@ impl AeraApp {
 
         self.repo_root = Some(resolved.clone());
         self.canonical_repo_root = Some(resolved.clone());
+        self.remote_git_probed_target = None;
         self.repo_generation = self.repo_generation.wrapping_add(1);
         let generation = self.repo_generation;
         self.repo_watcher = None;

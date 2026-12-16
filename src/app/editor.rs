@@ -1,5 +1,37 @@
 use super::*;
 
+pub(super) struct LoadedCleanFile {
+    pub(super) buffer: aera_multibuffer::Buffer,
+    pub(super) excerpt: aera_multibuffer::Excerpt,
+    pub(super) sha256: Option<[u8; 32]>,
+}
+
+impl LoadedCleanFile {
+    fn from_remote(loaded: crate::project_backend::LoadedFile, rel_path: &str) -> Self {
+        let sha256 = loaded.sha256;
+        let (buffer, excerpt) = loaded.into_buffer_excerpt(rel_path);
+        Self {
+            buffer,
+            excerpt,
+            sha256,
+        }
+    }
+
+    fn load_local(full_path: &Path, rel_path: &str) -> Option<Self> {
+        let (buffer, excerpt) = load_clean_file_buffer(full_path, rel_path)?;
+        Some(Self {
+            buffer,
+            excerpt,
+            sha256: None,
+        })
+    }
+}
+
+pub(super) struct ReloadedCleanFile {
+    pub(super) rel_path: String,
+    pub(super) file: Option<LoadedCleanFile>,
+}
+
 impl AeraApp {
     pub(super) fn reload_repo(&mut self, cx: &mut Context<Self>) {
         self.refresh_all_active_markdown_previews(cx);
@@ -55,23 +87,15 @@ impl AeraApp {
             .collect();
 
         cx.spawn(async move |this, cx| {
-            let loaded: Vec<(
-                String,
-                Option<(
-                    aera_multibuffer::Buffer,
-                    aera_multibuffer::Excerpt,
-                    Option<[u8; 32]>,
-                )>,
-            )> = if backend.is_remote() {
+            let loaded: Vec<ReloadedCleanFile> = if backend.is_remote() {
                 let mut out = Vec::with_capacity(paths.len());
                 for rel_path in paths {
                     let full_path = base.join(&rel_path);
-                    let item = backend.read_file_text(&full_path).await.map(|f| {
-                        let sha = f.sha256;
-                        let (buf, ex) = f.into_buffer_excerpt(&rel_path);
-                        (buf, ex, sha)
-                    });
-                    out.push((rel_path, item));
+                    let file = backend
+                        .read_file_text(&full_path)
+                        .await
+                        .map(|f| LoadedCleanFile::from_remote(f, &rel_path));
+                    out.push(ReloadedCleanFile { rel_path, file });
                 }
                 out
             } else {
@@ -81,58 +105,79 @@ impl AeraApp {
                             .into_iter()
                             .map(|rel_path| {
                                 let full_path = base.join(&rel_path);
-                                let item = load_clean_file_buffer(&full_path, &rel_path)
-                                    .map(|(buf, ex)| (buf, ex, None));
-                                (rel_path, item)
+                                let file = LoadedCleanFile::load_local(&full_path, &rel_path);
+                                ReloadedCleanFile { rel_path, file }
                             })
-                            .collect::<Vec<_>>()
+                            .collect()
                     })
                     .await
             };
 
             let _ = this.update(cx, |app, cx| {
-                if app.files.tree.root_generation() != root_gen {
-                    return;
-                }
-                let mut changed = false;
-                for (rel_path, loaded_opt) in loaded {
-                    if !app.files.manually_opened.contains(&rel_path)
-                        || app.multi_buffer.is_file_dirty(&rel_path)
-                    {
-                        continue;
-                    }
-                    let has_git_diff = app
-                        .changes
-                        .git_files
-                        .iter()
-                        .any(|f| f.path.as_ref() == rel_path);
-                    if has_git_diff {
-                        continue;
-                    }
-                    if let Some((buffer, mut excerpt, sha_opt)) = loaded_opt {
-                        if let Some(sha) = sha_opt {
-                            app.remote_file_hashes.insert(rel_path.clone(), sha);
-                        }
-                        excerpt.is_collapsed = collapsed.get(&rel_path).copied().unwrap_or(false);
-                        Arc::make_mut(&mut app.multi_buffer).replace_file(
-                            &rel_path,
-                            vec![buffer],
-                            vec![excerpt],
-                        );
-                        changed = true;
-                    } else {
-                        app.remote_file_hashes.remove(&rel_path);
-                        Arc::make_mut(&mut app.multi_buffer).remove_file(&rel_path);
-                        app.files.manually_opened.remove(&rel_path);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    app.refresh_display_map(cx);
-                }
+                app.apply_reloaded_clean_files(root_gen, &collapsed, loaded, cx);
             });
         })
         .detach();
+    }
+
+    pub(super) fn apply_reloaded_clean_files(
+        &mut self,
+        root_gen: u64,
+        collapsed: &HashMap<String, bool>,
+        loaded: Vec<ReloadedCleanFile>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.files.tree.root_generation() != root_gen {
+            return;
+        }
+        let mut changed = false;
+        for ReloadedCleanFile { rel_path, file } in loaded {
+            if !self.files.manually_opened.contains(&rel_path)
+                || self.multi_buffer.is_file_dirty(&rel_path)
+            {
+                continue;
+            }
+            let has_git_diff = self
+                .changes
+                .git_files
+                .iter()
+                .any(|f| f.path.as_ref() == rel_path);
+            if has_git_diff {
+                continue;
+            }
+            if let Some(mut loaded_file) = file {
+                if let Some(sha) = loaded_file.sha256 {
+                    // Remote self-saves already updated `remote_file_hashes` and cleared `is_dirty`;
+                    // when the echoed `FilesChanged` returns the same SHA-256, keep the existing
+                    // buffer so its inline diff baseline and undo history stay intact.
+                    if self.remote_file_hashes.get(&rel_path).copied() == Some(sha)
+                        && self
+                            .multi_buffer
+                            .buffer_for_path(&rel_path)
+                            .is_some_and(|b| b.is_full_file)
+                    {
+                        continue;
+                    }
+                    self.remote_file_hashes.insert(rel_path.clone(), sha);
+                }
+                loaded_file.excerpt.is_collapsed =
+                    collapsed.get(&rel_path).copied().unwrap_or(false);
+                Arc::make_mut(&mut self.multi_buffer).replace_file(
+                    &rel_path,
+                    vec![loaded_file.buffer],
+                    vec![loaded_file.excerpt],
+                );
+                changed = true;
+            } else {
+                self.remote_file_hashes.remove(&rel_path);
+                Arc::make_mut(&mut self.multi_buffer).remove_file(&rel_path);
+                self.files.manually_opened.remove(&rel_path);
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_display_map(cx);
+        }
     }
 
     pub(super) fn is_editing_allowed(&self) -> bool {

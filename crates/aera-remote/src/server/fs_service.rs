@@ -1,12 +1,14 @@
 //! Server-side remote project filesystem operations (`FsStat`, `FsReadDirsBatch`, `FsReadFile`, `FsWriteFile`).
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
+use crate::fs_filter::{IgnoreMatcher, find_ignore_root, is_hidden_dotfile, normalize_rel_path};
 use crate::protocol::FILE_CHUNK_SIZE;
 use crate::protocol::rpc::{RemoteDirEntry, RemoteDirListing, RemoteError, RemoteErrorCode};
 use crate::server::profile_store::sha256_file_with_buf;
@@ -14,39 +16,6 @@ use crate::server::profile_store::sha256_file_with_buf;
 /// Default hard cap for single file reads/writes over RPC (32 MiB).
 pub const MAX_FS_TRANSFER_BYTES: u64 = 32 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 4096;
-
-const IGNORED_DIRECTORIES: &[&str] = &[
-    ".git",
-    ".build",
-    ".swiftpm",
-    "node_modules",
-    "dist",
-    "build",
-    "target",
-    "Pods",
-    "Carthage",
-    "DerivedData",
-    ".svn",
-    ".hg",
-    ".bzr",
-    ".cache",
-    ".idea",
-    ".vscode",
-    ".gemini",
-    ".zig-cache",
-    "zig-out",
-    "zig-cache",
-    ".turbo",
-    ".next",
-    ".nuxt",
-    "venv",
-    ".venv",
-    "env",
-    ".env",
-    "coverage",
-    ".nyc_output",
-    "vendor",
-];
 
 #[derive(Debug, Clone)]
 pub struct RemoteFsService {
@@ -193,6 +162,7 @@ impl RemoteFsService {
 
     #[must_use]
     pub fn read_dirs_batch(&self, paths: &[String]) -> Vec<RemoteDirListing> {
+        let mut matchers: HashMap<PathBuf, IgnoreMatcher> = HashMap::new();
         paths
             .iter()
             .map(|raw_dir| {
@@ -203,7 +173,11 @@ impl RemoteFsService {
                     };
                 };
                 let dir_key = resolved.to_string_lossy().to_string();
-                let entries = read_filtered_sorted_dir(&resolved);
+                let ignore_root = find_ignore_root(&resolved);
+                let ignore = matchers
+                    .entry(ignore_root.clone())
+                    .or_insert_with(|| IgnoreMatcher::for_root(&ignore_root));
+                let entries = read_filtered_sorted_dir(&resolved, ignore);
                 RemoteDirListing {
                     dir: dir_key,
                     entries,
@@ -354,7 +328,7 @@ fn verify_expected_sha256(
     }
 }
 
-fn read_filtered_sorted_dir(dir: &Path) -> Vec<RemoteDirEntry> {
+fn read_filtered_sorted_dir(dir: &Path, ignore: &mut IgnoreMatcher) -> Vec<RemoteDirEntry> {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -363,19 +337,19 @@ fn read_filtered_sorted_dir(dir: &Path) -> Vec<RemoteDirEntry> {
     for entry in read_dir.flatten() {
         let name_os = entry.file_name();
         let name_cow = name_os.to_string_lossy();
-        if name_cow.starts_with('.') && name_cow != ".gitignore" && name_cow != ".env" {
+        if is_hidden_dotfile(&name_cow) {
             continue;
         }
         let full_path = entry.path();
         let meta = match entry.file_type() {
             Ok(ft) if ft.is_symlink() => fs::metadata(&full_path).ok(),
             Ok(ft) if ft.is_dir() => {
-                if IGNORED_DIRECTORIES.contains(&name_cow.as_ref()) {
+                if ignore.is_entry_ignored(dir, &name_cow, true) {
                     continue;
                 }
                 entries.push(RemoteDirEntry {
                     name: name_cow.into_owned(),
-                    path: normalize_slash_path(&full_path),
+                    path: normalize_rel_path(&full_path),
                     is_dir: true,
                     size: 0,
                 });
@@ -385,7 +359,7 @@ fn read_filtered_sorted_dir(dir: &Path) -> Vec<RemoteDirEntry> {
         };
 
         let is_dir = meta.as_ref().is_some_and(fs::Metadata::is_dir);
-        if is_dir && IGNORED_DIRECTORIES.contains(&name_cow.as_ref()) {
+        if is_dir && ignore.is_entry_ignored(dir, &name_cow, true) {
             continue;
         }
         let size = if is_dir {
@@ -395,7 +369,7 @@ fn read_filtered_sorted_dir(dir: &Path) -> Vec<RemoteDirEntry> {
         };
         entries.push(RemoteDirEntry {
             name: name_cow.into_owned(),
-            path: normalize_slash_path(&full_path),
+            path: normalize_rel_path(&full_path),
             is_dir,
             size,
         });
@@ -408,15 +382,6 @@ fn read_filtered_sorted_dir(dir: &Path) -> Vec<RemoteDirEntry> {
             .then_with(|| a.name.cmp(&b.name))
     });
     entries
-}
-
-fn normalize_slash_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if raw.contains('\\') {
-        raw.replace('\\', "/")
-    } else {
-        raw.into_owned()
-    }
 }
 
 #[inline]

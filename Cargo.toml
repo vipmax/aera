@@ -26,6 +26,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 anyhow = "1"
 quick-xml = "0.41"
 imara-diff = "0.2.0"
+ignore = "0.4"
 merman = { version = "=0.9.3", default-features = false }
 aera-agent-chat = { path = "crates/aera-agent-chat" }
 aera-file-icons = { path = "crates/aera-file-icons" }

@@ -416,6 +416,7 @@ fn list_untracked_files(working_dir: &Path) -> Option<Vec<String>> {
     let bytes = run_git_bytes(
         working_dir,
         &[
+            "--no-optional-locks",
             "status",
             "--porcelain=v2",
             "-z",
@@ -433,6 +434,7 @@ fn capture_pre_turn_snapshot(working_dir: &Path) -> Option<PreTurnGitSnapshot> {
     let status_bytes = run_git_bytes(
         working_dir,
         &[
+            "--no-optional-locks",
             "status",
             "--porcelain=v2",
             "-z",

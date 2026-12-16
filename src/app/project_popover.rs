@@ -249,6 +249,7 @@ impl AeraApp {
 
         let new_repo_root = crate::git::find_repo_root(&resolved);
         self.set_repo_root(new_repo_root.clone());
+        self.remote_git_probed_target = None;
         self.repo_generation = self.repo_generation.wrapping_add(1);
         let generation = self.repo_generation;
         self.repo_watcher = None;

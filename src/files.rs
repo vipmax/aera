@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aera_multibuffer::{Buffer, Excerpt, FileDiffStatus};
+use aera_remote::fs_filter::{IgnoreMatcher, find_ignore_root, is_hidden_dotfile};
 
 pub(crate) const MAX_SEARCH_MATCHES: usize = 150;
 pub(crate) const MAX_SEARCH_VISITED_DIRS: usize = 5_000;
@@ -16,39 +17,6 @@ const BINARY_PROBE_BYTES: usize = 4096;
 const ARENA_PAGE_SHIFT: usize = 8;
 const ARENA_PAGE_SIZE: usize = 1 << ARENA_PAGE_SHIFT;
 const ARENA_PAGE_MASK: usize = ARENA_PAGE_SIZE - 1;
-
-const IGNORED_DIRECTORIES: &[&str] = &[
-    ".git",
-    ".build",
-    ".swiftpm",
-    "node_modules",
-    "dist",
-    "build",
-    "target",
-    "Pods",
-    "Carthage",
-    "DerivedData",
-    ".svn",
-    ".hg",
-    ".bzr",
-    ".cache",
-    ".idea",
-    ".vscode",
-    ".gemini",
-    ".zig-cache",
-    "zig-out",
-    "zig-cache",
-    ".turbo",
-    ".next",
-    ".nuxt",
-    "venv",
-    ".venv",
-    "env",
-    ".env",
-    "coverage",
-    ".nyc_output",
-    "vendor",
-];
 
 /// A single node in the project file tree.
 /// Uses `Arc<str>` / `Arc<Path>` so cloning or sharing across threads/snapshots is O(1).
@@ -294,6 +262,7 @@ pub struct FileTreeState {
     pub selected_file_path: Option<String>,
     search_query: String,
     root_generation: u64,
+    reload_generation: u64,
     search_generation: u64,
 }
 
@@ -314,6 +283,7 @@ impl Default for FileTreeState {
             selected_file_path: None,
             search_query: String::new(),
             root_generation: 0,
+            reload_generation: 0,
             search_generation: 0,
         }
     }
@@ -337,6 +307,10 @@ impl FileTreeState {
 
     pub fn root_generation(&self) -> u64 {
         self.root_generation
+    }
+
+    pub fn reload_generation(&self) -> u64 {
+        self.reload_generation
     }
 
     pub fn can_collapse_all(&self) -> bool {
@@ -428,6 +402,7 @@ impl FileTreeState {
         canonical_root_dir: Option<PathBuf>,
     ) -> Option<PathBuf> {
         self.root_generation = self.root_generation.wrapping_add(1);
+        self.reload_generation = self.reload_generation.wrapping_add(1);
         self.search_generation = self.search_generation.wrapping_add(1);
         Arc::make_mut(&mut self.folder_children_cache).clear();
         self.dir_arena_offsets.clear();
@@ -466,28 +441,20 @@ impl FileTreeState {
         to_load
     }
 
-    /// Clears cached directory listings while preserving expanded paths, returning directories to reload.
+    /// Schedules a non-destructive reload of all expanded directories, keeping existing rows
+    /// visible until the background read completes.
     pub fn prepare_reload(&mut self, ensure_root_expanded: bool) -> Vec<PathBuf> {
-        self.root_generation = self.root_generation.wrapping_add(1);
-        Arc::make_mut(&mut self.folder_children_cache).clear();
-        self.dir_arena_offsets.clear();
-        self.entry_arena.clear();
-        if let Some(ref root_item) = self.root_item {
-            self.root_entry_id = self.entry_arena.push(root_item.clone());
-            self.entry_arena.sync_snapshot();
-        } else {
-            self.root_entry_id = None;
-        }
-        self.loading_dirs.clear();
+        self.reload_generation = self.reload_generation.wrapping_add(1);
         if ensure_root_expanded
             && let Some(ref root) = self.root_dir
             && self.expanded_paths.is_empty()
         {
             self.expanded_paths.insert(root.clone());
+            self.rebuild_visible_rows_from_cache();
         }
         let dirs: Vec<PathBuf> = self.expanded_paths.iter().cloned().collect();
+        self.loading_dirs.clear();
         self.loading_dirs.extend(dirs.iter().cloned());
-        self.rebuild_visible_rows_from_cache();
         dirs
     }
 
@@ -589,6 +556,83 @@ impl FileTreeState {
         if compacted || self.search_query.trim().is_empty() {
             self.rebuild_visible_rows_from_cache();
         }
+    }
+
+    /// Atomically swaps in reloaded directory listings without blanking the tree while loading.
+    /// Returns `true` if the visible tree changed and requires a UI redraw.
+    pub fn apply_reloaded_dirs(
+        &mut self,
+        root_gen: u64,
+        reload_gen: u64,
+        loaded: Vec<(PathBuf, Arc<[FileEntry]>)>,
+    ) -> bool {
+        if root_gen != self.root_generation || reload_gen != self.reload_generation {
+            return false;
+        }
+        if loaded.is_empty() {
+            self.loading_dirs.clear();
+            return false;
+        }
+
+        let prev_expanded_len = self.expanded_paths.len();
+        let prev_cache_len = self.folder_children_cache.len();
+        let mut any_changed = false;
+        {
+            let cache = Arc::make_mut(&mut self.folder_children_cache);
+            for (dir, children) in loaded {
+                self.loading_dirs.remove(&dir);
+                if cache.get(&dir) != Some(&children) {
+                    any_changed = true;
+                }
+                cache.insert(dir, children);
+            }
+        }
+
+        let root_dir = self.root_dir.as_deref();
+        {
+            let cache = &self.folder_children_cache;
+            self.expanded_paths.retain(|p| {
+                root_dir.is_none_or(|root| p.as_path() == root)
+                    || cache
+                        .values()
+                        .flat_map(|entries| entries.iter())
+                        .any(|entry| entry.is_directory && entry.full_path.as_ref() == p.as_path())
+            });
+        }
+        {
+            let expanded = &self.expanded_paths;
+            let cache = Arc::make_mut(&mut self.folder_children_cache);
+            cache.retain(|dir, _| {
+                root_dir.is_none_or(|root| dir.as_path() == root) || expanded.contains(dir)
+            });
+        }
+
+        if !any_changed
+            && self.expanded_paths.len() == prev_expanded_len
+            && self.folder_children_cache.len() == prev_cache_len
+        {
+            return false;
+        }
+
+        self.compact_entry_arena();
+        self.rebuild_visible_rows_from_cache();
+        true
+    }
+
+    /// Returns a fresh [`FileSearchRequest`] for the current non-empty query without clearing rows.
+    pub fn refresh_search_request(&mut self) -> Option<FileSearchRequest> {
+        let trimmed = self.search_query.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let root = self.root_dir.clone()?;
+        Some(FileSearchRequest {
+            search_gen: self.search_generation,
+            root_dir: root,
+            query_lower: trimmed,
+            cached_dirs: Arc::clone(&self.folder_children_cache),
+        })
     }
 
     /// Updates the search query and returns a [`FileSearchRequest`] if a background scan is needed.
@@ -778,9 +822,12 @@ pub fn load_directories_batch(
     dirs: Vec<PathBuf>,
     root_dir: Option<&Path>,
 ) -> Vec<(PathBuf, Arc<[FileEntry]>)> {
+    let mut ignore_opt = root_dir.map(|r| IgnoreMatcher::for_root(&find_ignore_root(r)));
     dirs.into_iter()
         .map(|dir| {
-            let children = load_directory_children(&dir, root_dir);
+            let ignore =
+                ignore_opt.get_or_insert_with(|| IgnoreMatcher::for_root(&find_ignore_root(&dir)));
+            let children = load_directory_children(&dir, root_dir, ignore);
             (dir, children)
         })
         .collect()
@@ -798,6 +845,7 @@ pub fn search_project_files(
     let mut local_cache: HashMap<PathBuf, Arc<[FileEntry]>> = HashMap::new();
     let mut stack = vec![root_dir.to_path_buf()];
     let mut visited_dirs = 0usize;
+    let mut ignore = IgnoreMatcher::for_root(&find_ignore_root(root_dir));
 
     while let Some(dir) = stack.pop() {
         if visited_dirs >= MAX_SEARCH_VISITED_DIRS || matches.len() >= MAX_SEARCH_MATCHES {
@@ -809,7 +857,7 @@ pub fn search_project_files(
             if let Some(existing) = cached.get(&dir).or_else(|| local_cache.get(&dir)) {
                 Arc::clone(existing)
             } else {
-                let loaded = load_directory_children(&dir, Some(root_dir));
+                let loaded = load_directory_children(&dir, Some(root_dir), &mut ignore);
                 local_cache.insert(dir.clone(), Arc::clone(&loaded));
                 newly_loaded_dirs.push((dir.clone(), Arc::clone(&loaded)));
                 loaded
@@ -894,7 +942,11 @@ fn search_cached_only_into<'a>(
     }
 }
 
-fn load_directory_children(dir: &Path, root_dir: Option<&Path>) -> Arc<[FileEntry]> {
+fn load_directory_children(
+    dir: &Path,
+    root_dir: Option<&Path>,
+    ignore: &mut IgnoreMatcher,
+) -> Arc<[FileEntry]> {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return Arc::from([]);
     };
@@ -905,7 +957,7 @@ fn load_directory_children(dir: &Path, root_dir: Option<&Path>) -> Arc<[FileEntr
     for entry in read_dir.flatten() {
         let name_os = entry.file_name();
         let name_cow = name_os.to_string_lossy();
-        if name_cow.starts_with('.') && name_cow != ".gitignore" && name_cow != ".env" {
+        if is_hidden_dotfile(&name_cow) {
             continue;
         }
         let full_path = entry.path();
@@ -914,7 +966,7 @@ fn load_directory_children(dir: &Path, root_dir: Option<&Path>) -> Arc<[FileEntr
             Ok(ft) => ft.is_dir(),
             Err(_) => full_path.is_dir(),
         };
-        if is_directory && is_ignored_directory(&name_cow) {
+        if is_directory && ignore.is_entry_ignored(dir, &name_cow, true) {
             continue;
         }
 
@@ -982,10 +1034,6 @@ pub(crate) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
         });
     }
     haystack.to_lowercase().contains(&needle.to_lowercase())
-}
-
-fn is_ignored_directory(name: &str) -> bool {
-    IGNORED_DIRECTORIES.contains(&name)
 }
 
 fn normalize_relative_path<'a>(
@@ -1333,6 +1381,60 @@ mod tests {
             repo_relative_path(&canon_file, "fallback", Some(&root), Some(&canon)).as_ref(),
             "src/main.rs"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_reload_keeps_visible_rows_until_apply_reloaded_dirs() {
+        let root = make_temp_tree("non-destructive-reload");
+        let mut tree = FileTreeState::new(Some(root.clone()));
+        let root_gen = tree.root_generation();
+
+        let initial_batch = load_directories_batch(vec![root.clone()], Some(root.as_path()));
+        tree.apply_loaded_dirs(root_gen, initial_batch);
+        let src_dir = tree.toggle_expand(&root.join("src")).expect("expand src");
+        let src_batch = load_directories_batch(vec![src_dir.clone()], Some(root.as_path()));
+        tree.apply_loaded_dirs(root_gen, src_batch);
+
+        let before_rows = tree.visible_rows().len();
+        assert!(before_rows > 2);
+
+        // prepare_reload must NOT clear visible_rows or bump root_generation.
+        let dirs = tree.prepare_reload(false);
+        assert_eq!(tree.root_generation(), root_gen);
+        assert_eq!(tree.visible_rows().len(), before_rows);
+        assert_eq!(dirs.len(), 2);
+
+        // Failed / empty RPC result must preserve the existing tree.
+        let reload_gen = tree.reload_generation();
+        assert!(!tree.apply_reloaded_dirs(root_gen, reload_gen, Vec::new()));
+        assert_eq!(tree.visible_rows().len(), before_rows);
+
+        // Unchanged listings return false (no redundant UI redraw).
+        let dirs = tree.prepare_reload(false);
+        let reload_gen = tree.reload_generation();
+        let unchanged = load_directories_batch(dirs, Some(root.as_path()));
+        assert!(!tree.apply_reloaded_dirs(root_gen, reload_gen, unchanged));
+        assert_eq!(tree.visible_rows().len(), before_rows);
+
+        // Adding a file and deleting an expanded directory updates atomically.
+        std::fs::write(root.join("new_file.rs"), "pub fn y() {}\n").expect("write new_file");
+        std::fs::remove_dir_all(&src_dir).expect("remove src");
+
+        let dirs = tree.prepare_reload(false);
+        let reload_gen = tree.reload_generation();
+        let updated = load_directories_batch(dirs, Some(root.as_path()));
+        assert!(tree.apply_reloaded_dirs(root_gen, reload_gen, updated));
+        assert!(!tree.is_expanded(&src_dir));
+
+        let names: Vec<&str> = tree
+            .visible_rows()
+            .iter()
+            .map(|r| tree.entry(r.entry).expect("entry").name.as_ref())
+            .collect();
+        assert!(names.contains(&"new_file.rs"));
+        assert!(!names.contains(&"src"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

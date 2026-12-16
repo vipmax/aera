@@ -41,8 +41,56 @@ impl AeraApp {
         .detach();
     }
 
+    pub(super) fn spawn_reload_file_dirs(&mut self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if dirs.is_empty() {
+            self.files.reload_in_flight = false;
+            self.files.reload_pending = false;
+            return;
+        }
+        let Some(backend) = self.active_project_backend() else {
+            self.files.reload_in_flight = false;
+            self.files.reload_pending = false;
+            return;
+        };
+        let root_gen = self.files.tree.root_generation();
+        let reload_gen = self.files.tree.reload_generation();
+        let root_dir = self.files.tree.root_dir().map(Path::to_path_buf);
+        self.files.reload_in_flight = true;
+        self.files.reload_pending = false;
+        cx.spawn(async move |this, cx| {
+            let loaded = if backend.is_remote() {
+                backend.read_dirs_batch(dirs, root_dir).await
+            } else {
+                cx.background_executor()
+                    .spawn(async move { load_directories_batch(dirs, root_dir.as_deref()) })
+                    .await
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.files.tree.root_generation() == root_gen
+                    && app.files.tree.reload_generation() == reload_gen
+                {
+                    app.files.reload_in_flight = false;
+                }
+                if app
+                    .files
+                    .tree
+                    .apply_reloaded_dirs(root_gen, reload_gen, loaded)
+                {
+                    cx.notify();
+                }
+                if app.files.reload_pending && app.files.tree.root_generation() == root_gen {
+                    app.files.reload_pending = false;
+                    app.reload_files_tree(false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn set_files_root(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         self.files.search_task = None;
+        self.files.reload_in_flight = false;
+        self.files.reload_pending = false;
         if let Some(root_to_load) = self.files.tree.set_root(dir) {
             self.spawn_load_file_dirs(vec![root_to_load], cx);
         } else {
@@ -52,6 +100,8 @@ impl AeraApp {
 
     pub(super) fn set_remote_files_root(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.files.search_task = None;
+        self.files.reload_in_flight = false;
+        self.files.reload_pending = false;
         if let Some(root_to_load) = self.files.tree.set_remote_root(dir) {
             self.spawn_load_file_dirs(vec![root_to_load], cx);
         } else {
@@ -67,18 +117,20 @@ impl AeraApp {
     }
 
     pub(super) fn reload_files_tree(&mut self, ensure_root_expanded: bool, cx: &mut Context<Self>) {
-        let dirs = self.files.tree.prepare_reload(ensure_root_expanded);
-        self.spawn_load_file_dirs(dirs, cx);
-
-        let query = self.files.tree.search_query().to_string();
-        if !query.trim().is_empty() {
-            let _ = self.files.tree.set_search_query("");
-            if let Some(req) = self.files.tree.set_search_query(&query) {
-                let root_gen = self.files.tree.root_generation();
-                self.spawn_files_search(root_gen, req, false, cx);
-            }
+        if !ensure_root_expanded && self.files.reload_in_flight {
+            self.files.reload_pending = true;
+            return;
         }
-        cx.notify();
+        let dirs = self.files.tree.prepare_reload(ensure_root_expanded);
+        self.spawn_reload_file_dirs(dirs, cx);
+
+        if let Some(req) = self.files.tree.refresh_search_request() {
+            let root_gen = self.files.tree.root_generation();
+            self.spawn_files_search(root_gen, req, false, cx);
+        }
+        if ensure_root_expanded {
+            cx.notify();
+        }
     }
 
     pub(super) fn update_files_search_query(&mut self, query: &str, cx: &mut Context<Self>) {

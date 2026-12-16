@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use aera_remote::fs_filter::{IgnoreMatcher, WatchPathKind, classify_watch_path};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(120);
@@ -208,6 +209,7 @@ fn run_debounce_loop(
     raw_rx: &mpsc::Receiver<notify::Result<Event>>,
     out_tx: &async_channel::Sender<RepoWatchEvent>,
 ) {
+    let mut ignore = IgnoreMatcher::for_root(canonical_root);
     let mut pending_git_reload = false;
     let mut pending_files: HashSet<String> = HashSet::new();
     let mut first_pending_at: Option<Instant> = None;
@@ -226,17 +228,20 @@ fn run_debounce_loop(
                 if !matches!(event.kind, notify::EventKind::Access(_)) {
                     let mut had_meaningful = false;
                     for path in &event.paths {
-                        if should_ignore_path(path) {
-                            continue;
-                        }
-                        if is_git_state_path(path) {
-                            pending_git_reload = true;
-                            had_meaningful = true;
-                        } else if let Some(rel) =
-                            relative_repo_path(path, canonical_root, repo_root)
-                        {
-                            pending_files.insert(rel);
-                            had_meaningful = true;
+                        match classify_watch_path(path, canonical_root, repo_root, &mut ignore) {
+                            WatchPathKind::Ignored => {}
+                            WatchPathKind::GitState => {
+                                ignore.reload();
+                                pending_git_reload = true;
+                                had_meaningful = true;
+                            }
+                            WatchPathKind::WorkspaceFile(rel) => {
+                                if path.file_name().is_some_and(|n| n == ".gitignore") {
+                                    ignore.reload();
+                                }
+                                pending_files.insert(rel);
+                                had_meaningful = true;
+                            }
                         }
                     }
                     if had_meaningful {
@@ -278,46 +283,6 @@ fn flush_pending(
         let mut paths: Vec<String> = pending_files.drain().collect();
         paths.sort();
         let _ = out_tx.try_send(RepoWatchEvent::FilesChanged(paths));
-    }
-}
-
-fn should_ignore_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s.contains("/target/")
-        || s.contains("/node_modules/")
-        || s.contains("/.git/objects/")
-        || s.contains("/.git/logs/")
-        || s.ends_with(".DS_Store")
-        || s.ends_with(".swp")
-        || s.ends_with('~')
-}
-
-fn is_git_state_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s.ends_with("/.git/HEAD")
-        || s.ends_with("/.git/index")
-        || s.ends_with("/.git/packed-refs")
-        || s.ends_with("/.git/commondir")
-        || s.contains("/.git/refs/")
-}
-
-fn relative_repo_path(path: &Path, canonical_root: &Path, repo_root: &Path) -> Option<String> {
-    let rel_path = path
-        .strip_prefix(canonical_root)
-        .or_else(|_| path.strip_prefix(repo_root))
-        .map(Path::to_path_buf)
-        .ok()
-        .or_else(|| {
-            path.canonicalize()
-                .ok()
-                .and_then(|c| c.strip_prefix(canonical_root).ok().map(Path::to_path_buf))
-        })?;
-
-    let rel_str = rel_path.to_string_lossy().replace('\\', "/");
-    if rel_str.is_empty() || rel_str.starts_with(".git/") || rel_str == ".git" {
-        None
-    } else {
-        Some(rel_str)
     }
 }
 
@@ -427,6 +392,46 @@ mod tests {
             .expect("single file watcher should detect atomic rename");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignored_watch_dirs_apply_only_to_relative_subdirectories() {
+        let root = PathBuf::from("/workspace/target");
+        let mut ignore = IgnoreMatcher::for_root(&root);
+        assert_eq!(
+            classify_watch_path(&root.join("src/main.rs"), &root, &root, &mut ignore),
+            WatchPathKind::WorkspaceFile("src/main.rs".into()),
+            "project root named 'target' must not ignore its own source files"
+        );
+        assert_eq!(
+            classify_watch_path(&root.join("src/target"), &root, &root, &mut ignore),
+            WatchPathKind::WorkspaceFile("src/target".into()),
+            "leaf file named 'target' must not be treated as an ignored directory"
+        );
+        assert_eq!(
+            classify_watch_path(&root.join("target/debug/app"), &root, &root, &mut ignore),
+            WatchPathKind::Ignored
+        );
+        assert_eq!(
+            classify_watch_path(&root.join(".DS_Store"), &root, &root, &mut ignore),
+            WatchPathKind::Ignored
+        );
+        assert_eq!(
+            classify_watch_path(&root.join("foo.swp"), &root, &root, &mut ignore),
+            WatchPathKind::Ignored
+        );
+        assert_eq!(
+            classify_watch_path(&root.join(".git/index.lock"), &root, &root, &mut ignore),
+            WatchPathKind::Ignored
+        );
+        assert_eq!(
+            classify_watch_path(&root.join(".git/logs/HEAD"), &root, &root, &mut ignore),
+            WatchPathKind::Ignored
+        );
+        assert_eq!(
+            classify_watch_path(&root.join(".git/index"), &root, &root, &mut ignore),
+            WatchPathKind::GitState
+        );
     }
 
     trait RecvTimeoutExt<T> {

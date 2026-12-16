@@ -2,15 +2,14 @@
 //! regex support, and cooperative cancellation.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use regex::{Regex, RegexBuilder};
 
+use crate::fs_filter::{IgnoreMatcher, find_ignore_root, normalize_rel_path};
 use crate::protocol::rpc::{RemoteError, RemoteErrorCode};
 use crate::protocol::stream::{
     RemoteSearchFileHit, RemoteSearchLineRange, RemoteSearchStreamEvent,
@@ -19,46 +18,12 @@ use crate::protocol::stream::{
 const BATCH_MAX_FILES: usize = 16;
 const BATCH_MAX_BYTES: usize = 256 * 1024;
 
-const DEFAULT_IGNORED_DIRS: &[&str] = &[
-    ".git",
-    ".build",
-    ".swiftpm",
-    "node_modules",
-    "dist",
-    "build",
-    "target",
-    "Pods",
-    "Carthage",
-    "DerivedData",
-    ".svn",
-    ".hg",
-    ".bzr",
-    ".cache",
-    ".idea",
-    ".vscode",
-    ".gemini",
-    ".turbo",
-    ".next",
-    ".nuxt",
-    "venv",
-    ".venv",
-    "env",
-    ".env",
-    "__pycache__",
-    "coverage",
-    ".nyc_output",
-    "vendor",
-];
-
 const BINARY_EXTENSIONS_SORTED: &[&str] = &[
     "7z", "a", "avi", "bin", "bmp", "bz2", "car", "class", "dat", "db", "dll", "dmg", "dylib",
     "eot", "exe", "gif", "gz", "icns", "ico", "jar", "jpeg", "jpg", "mkv", "mov", "mp3", "mp4",
     "o", "obj", "otf", "pdf", "pkg", "png", "pyc", "pyo", "rar", "so", "sqlite", "tar", "tiff",
     "ttf", "wav", "webp", "woff", "woff2", "zip",
 ];
-
-static DEFAULT_IGNORED_DIR_SET: LazyLock<HashSet<&'static str>> =
-    LazyLock::new(|| DEFAULT_IGNORED_DIRS.iter().copied().collect());
 
 #[derive(Debug, Clone)]
 pub struct ServerSearchParams {
@@ -136,11 +101,12 @@ pub fn run_streaming_search(
     let include_globs = compile_glob_list(&params.include_pattern);
     let exclude_globs = compile_glob_list(&params.exclude_pattern);
 
+    let mut ignore = IgnoreMatcher::for_root(&find_ignore_root(root));
     let files = if let Some(ref rels) = params.update_paths {
         rels.iter()
             .filter_map(|rel| {
                 let norm = normalize_rel_str(rel);
-                if !file_passes_filters(&norm, &include_globs, &exclude_globs) {
+                if !file_passes_filters(root, &norm, &include_globs, &exclude_globs, &mut ignore) {
                     return None;
                 }
                 let disk = root.join(norm.as_ref());
@@ -148,7 +114,13 @@ pub fn run_streaming_search(
             })
             .collect()
     } else {
-        collect_searchable_files(root, &include_globs, &exclude_globs, cancel_flag)
+        collect_searchable_files(
+            root,
+            &include_globs,
+            &exclude_globs,
+            &mut ignore,
+            cancel_flag,
+        )
     };
 
     if cancel_flag.load(Ordering::Acquire) {
@@ -231,16 +203,6 @@ fn is_binary_extension(ext: &str) -> bool {
         return false;
     };
     BINARY_EXTENSIONS_SORTED.binary_search(&lower).is_ok()
-}
-
-#[inline]
-fn normalize_rel_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if raw.contains('\\') {
-        raw.replace('\\', "/")
-    } else {
-        raw.into_owned()
-    }
 }
 
 #[inline]
@@ -342,13 +304,20 @@ fn compile_glob_list(raw: &str) -> Vec<Regex> {
         .collect()
 }
 
-fn file_passes_filters(rel_path: &str, include_globs: &[Regex], exclude_globs: &[Regex]) -> bool {
-    let ignored_dirs = &*DEFAULT_IGNORED_DIR_SET;
-    if Path::new(rel_path).components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|s| ignored_dirs.contains(s))
-    }) {
+fn file_passes_filters(
+    root: &Path,
+    rel_path: &str,
+    include_globs: &[Regex],
+    exclude_globs: &[Regex],
+    ignore: &mut IgnoreMatcher,
+) -> bool {
+    let full = root.join(rel_path);
+    let name = full
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path);
+    let parent = full.parent().unwrap_or(root);
+    if ignore.is_entry_ignored(parent, name, false) {
         return false;
     }
     if let Some(ext) = Path::new(rel_path).extension().and_then(|e| e.to_str())
@@ -369,9 +338,9 @@ fn collect_searchable_files(
     root: &Path,
     include_globs: &[Regex],
     exclude_globs: &[Regex],
+    ignore: &mut IgnoreMatcher,
     cancel_flag: &AtomicBool,
 ) -> Vec<(String, PathBuf)> {
-    let ignored_dirs = &*DEFAULT_IGNORED_DIR_SET;
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
 
@@ -393,15 +362,18 @@ fn collect_searchable_files(
             }
             let path = entry.path();
             let name = entry.file_name();
+            let name_cow = name.to_string_lossy();
             if ft.is_dir() {
-                let ignored = name.to_str().is_some_and(|s| ignored_dirs.contains(s));
-                if !ignored {
+                if !ignore.is_entry_ignored(&dir, &name_cow, true) {
                     subdirs.push(path);
                 }
             } else if ft.is_file() {
                 if let Some(ext) = path.extension().and_then(|e| e.to_str())
                     && is_binary_extension(ext)
                 {
+                    continue;
+                }
+                if ignore.is_entry_ignored(&dir, &name_cow, false) {
                     continue;
                 }
                 let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(&path));

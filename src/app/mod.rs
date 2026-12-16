@@ -351,6 +351,8 @@ pub(crate) struct FilesPanelState {
     pub(crate) search_input: Entity<TextInput>,
     pub(crate) search_task: Option<gpui::Task<()>>,
     pub(crate) manually_opened: HashSet<String>,
+    pub(crate) reload_in_flight: bool,
+    pub(crate) reload_pending: bool,
 }
 
 pub struct AeraApp {
@@ -376,6 +378,7 @@ pub struct AeraApp {
     pub(crate) branch_popover: BranchPopoverState,
     pub(crate) repo_root: Option<PathBuf>,
     pub(crate) canonical_repo_root: Option<PathBuf>,
+    pub(crate) remote_git_probed_target: Option<PathBuf>,
     repo_generation: u64,
     multi_buffer: Arc<MultiBuffer>,
     display_map: Arc<DisplayMap>,
@@ -1090,6 +1093,7 @@ impl AeraApp {
             },
             repo_root,
             canonical_repo_root,
+            remote_git_probed_target: None,
             repo_generation: 0,
             multi_buffer: empty_mb,
             display_map,
@@ -1118,6 +1122,8 @@ impl AeraApp {
                 search_input: files_search_input,
                 search_task: None,
                 manually_opened: HashSet::new(),
+                reload_in_flight: false,
+                reload_pending: false,
             },
             projects_panel: ProjectsPanelState::new(projects_search_input),
             repo_watcher,
@@ -1358,6 +1364,7 @@ impl AeraApp {
             },
             canonical_repo_root: std::fs::canonicalize(&project_dir).ok(),
             repo_root: Some(project_dir),
+            remote_git_probed_target: None,
             repo_generation: 0,
             multi_buffer: empty_mb,
             display_map,
@@ -1386,6 +1393,8 @@ impl AeraApp {
                 search_input: cx.new(|cx| TextInput::new("Filter files...", cx)),
                 search_task: None,
                 manually_opened: HashSet::new(),
+                reload_in_flight: false,
+                reload_pending: false,
             },
             projects_panel: ProjectsPanelState::new(
                 cx.new(|cx| TextInput::new("Filter projects & agents...", cx)),

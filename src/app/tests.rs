@@ -3630,3 +3630,163 @@ fn empty_panel_close_button_hides_panel_and_aligns_with_content_close(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn remote_clean_file_reload_preserves_diff_baseline_when_sha_matches(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::editor::{LoadedCleanFile, ReloadedCleanFile};
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_multibuffer::{Buffer, DisplayPoint, Excerpt, FileDiffStatus, Selection};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-remote-clean-diff-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let initial_sha = [0x11_u8; 32];
+    let saved_sha = [0x22_u8; 32];
+    let external_sha = [0x33_u8; 32];
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.set_repo_root(None);
+        let buf = Buffer::from_disk_text(Arc::from("readme.md"), "line one\n".into(), None, None);
+        let lines = buf.line_count();
+        let ex = Excerpt::new(
+            buf.id,
+            Arc::from("readme.md"),
+            FileDiffStatus::Unmodified,
+            0..lines,
+            None,
+            true,
+        );
+        Arc::make_mut(&mut app.multi_buffer).replace_file("readme.md", vec![buf], vec![ex]);
+        app.remote_file_hashes
+            .insert("readme.md".to_string(), initial_sha);
+        app.files.manually_opened.insert("readme.md".to_string());
+        app.refresh_display_map(cx);
+        app.ensure_editor_panel_visible(cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let editor = app.read_with(cx, |app, _| {
+        PanelId::ALL
+            .into_iter()
+            .find(|&id| app.workspace.panel(id).content == Some(PanelContent::Editor))
+            .and_then(|id| app.slots[id.index()].editor.clone())
+            .expect("editor panel")
+    });
+
+    cx.update(|window, cx| {
+        editor.update(cx, |v, cx| {
+            let row = v.first_code_line().expect("first code line");
+            v.selection = Some(Selection::caret(DisplayPoint::new(row, 8)));
+            window.focus(&v.focus_handle, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("! !");
+    cx.run_until_parked();
+
+    // Simulate remote save completion (`mark_buffer_saved_by_id` + updated SHA-256).
+    let root_gen = app.update(cx, |app, cx| {
+        let prepared = app.multi_buffer.prepare_external_saves();
+        assert_eq!(prepared.len(), 1);
+        app.remote_file_hashes
+            .insert("readme.md".to_string(), saved_sha);
+        assert!(
+            Arc::make_mut(&mut app.multi_buffer)
+                .mark_buffer_saved_by_id(prepared[0].buffer_id, prepared[0].version)
+                .is_some()
+        );
+        app.refresh_display_map(cx);
+        assert_eq!(
+            app.multi_buffer.full_file_diff_counts("readme.md"),
+            Some((1, 1))
+        );
+        app.files.tree.root_generation()
+    });
+
+    // Watcher echo returning the exact same SHA-256 must NOT wipe the inline diff baseline.
+    let same_buf =
+        Buffer::from_disk_text(Arc::from("readme.md"), "line one!!\n".into(), None, None);
+    let same_lines = same_buf.line_count();
+    let same_ex = Excerpt::new(
+        same_buf.id,
+        Arc::from("readme.md"),
+        FileDiffStatus::Unmodified,
+        0..same_lines,
+        None,
+        true,
+    );
+    app.update(cx, |app, cx| {
+        app.apply_reloaded_clean_files(
+            root_gen,
+            &HashMap::new(),
+            vec![ReloadedCleanFile {
+                rel_path: "readme.md".to_string(),
+                file: Some(LoadedCleanFile {
+                    buffer: same_buf,
+                    excerpt: same_ex,
+                    sha256: Some(saved_sha),
+                }),
+            }],
+            cx,
+        );
+        assert_eq!(
+            app.multi_buffer.full_file_diff_counts("readme.md"),
+            Some((1, 1)),
+            "inline diff baseline must stay visible after self-save watcher echo"
+        );
+    });
+    assert!(editor.read_with(cx, |v, _| {
+        v.display_map.multi_buffer.undo_manager.can_undo()
+    }));
+
+    // A genuine external edit (different SHA-256) must reload the file.
+    let ext_buf =
+        Buffer::from_disk_text(Arc::from("readme.md"), "external edit\n".into(), None, None);
+    let ext_lines = ext_buf.line_count();
+    let ext_ex = Excerpt::new(
+        ext_buf.id,
+        Arc::from("readme.md"),
+        FileDiffStatus::Unmodified,
+        0..ext_lines,
+        None,
+        true,
+    );
+    app.update(cx, |app, cx| {
+        app.apply_reloaded_clean_files(
+            root_gen,
+            &HashMap::new(),
+            vec![ReloadedCleanFile {
+                rel_path: "readme.md".to_string(),
+                file: Some(LoadedCleanFile {
+                    buffer: ext_buf,
+                    excerpt: ext_ex,
+                    sha256: Some(external_sha),
+                }),
+            }],
+            cx,
+        );
+        assert_eq!(
+            app.remote_file_hashes.get("readme.md").copied(),
+            Some(external_sha)
+        );
+        assert_eq!(
+            app.multi_buffer.full_file_diff_counts("readme.md"),
+            Some((0, 0))
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

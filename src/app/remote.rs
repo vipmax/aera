@@ -108,8 +108,10 @@ impl AeraApp {
         let target_root = backend.root_path_buf();
         let generation = self.repo_generation;
         let need_watcher = self.repo_watcher.is_none();
+        let already_probed_non_git = self.repo_root.is_none()
+            && self.remote_git_probed_target.as_ref() == Some(&target_root);
 
-        if self.repo_root.is_none() {
+        if self.repo_root.is_none() && !already_probed_non_git {
             let comparison_target = self.branch_popover.comparison_target.clone();
             let backend_clone = backend.clone();
             cx.spawn(async move |this, cx| {
@@ -135,6 +137,7 @@ impl AeraApp {
                     if app.repo_generation != generation {
                         return;
                     }
+                    app.remote_git_probed_target = Some(target_root.clone());
                     if let Some(repo_root) = resolved_repo_root {
                         app.set_repo_root(Some(repo_root.clone()));
                         Arc::make_mut(&mut app.multi_buffer).base_directory = Some(repo_root);
@@ -492,7 +495,12 @@ impl AeraApp {
         });
 
         let hid = host_id.clone();
+        let initial_boot_id = match client.state() {
+            ConnectionState::Connected { daemon_boot_id, .. } => Some(daemon_boot_id),
+            _ => None,
+        };
         let task = cx.spawn(async move |this, cx| {
+            let mut last_connected_boot_id = initial_boot_id;
             while let Ok(msg) = rx_ui.recv().await {
                 match msg {
                     RemoteWatchMsg::State(state) => {
@@ -502,28 +510,45 @@ impl AeraApp {
                             meta.state = state.clone();
                             match &state {
                                 ConnectionState::Connected {
+                                    daemon_boot_id,
                                     platform,
                                     remote_home,
                                     ..
                                 } => {
+                                    let is_new_connection =
+                                        last_connected_boot_id != Some(*daemon_boot_id);
+                                    last_connected_boot_id = Some(*daemon_boot_id);
                                     meta.platform = Some(*platform);
                                     meta.remote_home = Some(remote_home.clone());
                                     meta.last_error = None;
                                     meta.status_step = None;
+                                    if is_new_connection {
+                                        if app
+                                            .active_remote_project
+                                            .as_ref()
+                                            .is_some_and(|p| p.host_id == hid)
+                                        {
+                                            app.sync_remote_project_files_root(cx);
+                                            app.sync_remote_project_git_and_watcher(cx);
+                                        }
+                                        app.refresh_remote_host_sessions(hid.clone(), cx);
+                                        app.on_remote_host_connected_for_browser(&hid, cx);
+                                    }
+                                }
+                                ConnectionState::Reconnecting { .. } => {
+                                    last_connected_boot_id = None;
+                                }
+                                ConnectionState::ServerRestarted
+                                | ConnectionState::Disconnected => {
+                                    last_connected_boot_id = None;
+                                    meta.active_sessions.clear();
                                     if app
                                         .active_remote_project
                                         .as_ref()
                                         .is_some_and(|p| p.host_id == hid)
                                     {
-                                        app.sync_remote_project_files_root(cx);
-                                        app.sync_remote_project_git_and_watcher(cx);
+                                        app.remote_git_probed_target = None;
                                     }
-                                    app.refresh_remote_host_sessions(hid.clone(), cx);
-                                    app.on_remote_host_connected_for_browser(&hid, cx);
-                                }
-                                ConnectionState::ServerRestarted
-                                | ConnectionState::Disconnected => {
-                                    meta.active_sessions.clear();
                                     app.agent_store.update(cx, |store, cx| {
                                         store.set_remote_active_sessions(&hid, Vec::new(), cx);
                                     });
@@ -533,6 +558,7 @@ impl AeraApp {
                                     );
                                 }
                                 ConnectionState::Failed { error } => {
+                                    last_connected_boot_id = None;
                                     meta.last_error = Some(error.clone());
                                     meta.status_step = None;
                                     app.on_remote_host_failed_for_browser(&hid, error.clone());
@@ -588,6 +614,7 @@ impl AeraApp {
             .as_ref()
             .is_some_and(|p| p.host_id == host_id)
         {
+            self.remote_git_probed_target = None;
             self.repo_watcher = None;
             self.watcher_task = None;
             self.sync_agent_store_project_backends(cx);
@@ -869,6 +896,7 @@ impl AeraApp {
         self.remote_save_conflicts.clear();
         self.remote_save_in_flight.clear();
         self.set_repo_root(None);
+        self.remote_git_probed_target = None;
         self.repo_generation = self.repo_generation.wrapping_add(1);
         self.repo_watcher = None;
         self.watcher_task = None;
