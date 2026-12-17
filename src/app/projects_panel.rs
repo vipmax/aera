@@ -1,22 +1,28 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::f32::consts::TAU;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use aera_agent_chat::{
-    RemoteActiveSessionInfo, RemoteSessionLiveStatus, SavedAgentSession, clean_saved_session_title,
-    clean_saved_session_title_str, format_relative_time_at,
+    AURA_BREATHE_DURATION_MS, RemoteActiveSessionInfo, RemoteSessionLiveStatus, SavedAgentSession,
+    clean_saved_session_title, clean_saved_session_title_str, format_relative_time_at,
+    next_synced_pulse_delta,
 };
-use gpui::SharedString;
+use gpui::{BorderStyle, Bounds, Corners, Edges, SharedString, point, quad, size};
 
 use super::project_popover::UnifiedRecentProject;
 use super::*;
 use crate::history::now_unix_seconds;
 use crate::project_backend::expand_remote_tilde;
 use crate::remote_acp::{encode_remote_storage_key, parse_remote_storage_key};
+use crate::widgets::IconTooltip;
 
 pub(crate) const INITIAL_SAVED_SESSIONS_PER_PROJECT: usize = 5;
 pub(crate) const SAVED_SESSIONS_PAGE_SIZE: usize = 5;
+const STATUS_INDICATOR_SIZE: f32 = 14.0;
+const STATUS_RIPPLE_DURATION_MS: u64 = 1800;
 
 fn cached_home_dir() -> Option<&'static str> {
     static HOME: OnceLock<Option<String>> = OnceLock::new();
@@ -44,6 +50,7 @@ pub(crate) struct ProjectsTreeCache {
     pub(crate) key: ProjectsTreeCacheKey,
     pub(crate) total_projects: usize,
     pub(crate) groups: Vec<ProjectTreeGroup>,
+    pub(crate) subtitle_minute_bucket: i64,
 }
 
 pub(crate) struct ProjectsPanelState {
@@ -112,13 +119,25 @@ impl ProjectAgentStatus {
         }
     }
 
-    fn badge_label(self) -> Option<&'static str> {
+    const fn badge_label(self) -> Option<&'static str> {
+        match self {
+            Self::NeedsApproval => Some("Needs approval"),
+            Self::Connecting
+            | Self::Reconnecting(_)
+            | Self::Streaming
+            | Self::Live
+            | Self::Saved => None,
+        }
+    }
+
+    const fn status_tooltip(self) -> Option<&'static str> {
         match self {
             Self::NeedsApproval => Some("Needs approval"),
             Self::Connecting => Some("Connecting…"),
             Self::Reconnecting(_) => Some("Reconnecting…"),
             Self::Streaming => Some("Working…"),
-            Self::Live | Self::Saved => None,
+            Self::Live => Some("Live session"),
+            Self::Saved => None,
         }
     }
 }
@@ -142,7 +161,55 @@ pub(crate) struct ProjectAgentItem {
     pub(crate) worktree_branch: Option<SharedString>,
     pub(crate) last_turn_at: i64,
     pub(crate) activity_seq: u64,
+    pub(crate) subtitle_prefix: SharedString,
+    pub(crate) subtitle: SharedString,
     pub(crate) target: ProjectAgentTarget,
+}
+
+fn build_subtitle_prefix(
+    agent_name: &str,
+    profile: Option<&str>,
+    worktree_branch: Option<&str>,
+) -> SharedString {
+    if profile.is_none() && worktree_branch.is_none() {
+        return SharedString::from(agent_name.to_string());
+    }
+    let mut s = String::with_capacity(
+        agent_name.len()
+            + profile.map_or(0, |p| p.len() + 3)
+            + worktree_branch.map_or(0, |b| b.len() + 5),
+    );
+    s.push_str(agent_name);
+    if let Some(p) = profile {
+        s.push_str(" (");
+        s.push_str(p);
+        s.push(')');
+    }
+    if let Some(b) = worktree_branch {
+        s.push_str(" · ");
+        s.push_str(b);
+    }
+    SharedString::from(s)
+}
+
+fn format_agent_subtitle(prefix: &SharedString, last_turn_at: i64, now: i64) -> SharedString {
+    if last_turn_at <= 0 {
+        return prefix.clone();
+    }
+    let rel = format_relative_time_at(last_turn_at, now);
+    let mut s = String::with_capacity(prefix.len() + 5 + rel.len());
+    s.push_str(prefix.as_ref());
+    s.push_str(" · ");
+    s.push_str(rel.as_ref());
+    SharedString::from(s)
+}
+
+fn refresh_group_subtitles(groups: &mut [ProjectTreeGroup], now: i64) {
+    for group in groups {
+        for item in &mut group.agents {
+            item.subtitle = format_agent_subtitle(&item.subtitle_prefix, item.last_turn_at, now);
+        }
+    }
 }
 
 impl ProjectAgentItem {
@@ -334,17 +401,27 @@ fn saved_seed_into_item(entry: SavedSessionSeed<'_>) -> ProjectAgentItem {
         },
         |t| SharedString::from(t.to_string()),
     );
+    let profile = normalize_profile(&saved.profile).map(SharedString::from);
+    let worktree_branch = entry.worktree_branch.map(SharedString::from);
+    let subtitle_prefix = build_subtitle_prefix(
+        &saved.agent_name,
+        profile.as_deref(),
+        worktree_branch.as_deref(),
+    );
+    let subtitle = subtitle_prefix.clone();
     ProjectAgentItem {
         dedup_key: format!("saved:{}", saved.id),
         agent_name: SharedString::from(saved.agent_name.clone()),
-        profile: normalize_profile(&saved.profile).map(SharedString::from),
+        profile,
         title,
         status: ProjectAgentStatus::Saved,
         is_remote: saved.remote_host_id.is_some(),
         host_label: entry.host_label.map(SharedString::from),
-        worktree_branch: entry.worktree_branch.map(SharedString::from),
+        worktree_branch,
         last_turn_at: saved.updated_at,
         activity_seq: 0,
+        subtitle_prefix,
+        subtitle,
         target: ProjectAgentTarget::Saved(Arc::new(saved.clone())),
     }
 }
@@ -388,6 +465,12 @@ pub(crate) fn assemble_projects_tree<'a>(
         if !sess.model_session_id.is_empty() {
             live_persistent_ids.insert(sess.model_session_id);
         }
+        let subtitle_prefix = build_subtitle_prefix(
+            &sess.agent_name,
+            sess.profile.as_deref(),
+            sess.worktree_branch.as_deref(),
+        );
+        let subtitle = subtitle_prefix.clone();
         let item = ProjectAgentItem {
             dedup_key: format!("running:{}", sess.id),
             agent_name: SharedString::from(sess.agent_name),
@@ -399,6 +482,8 @@ pub(crate) fn assemble_projects_tree<'a>(
             worktree_branch: sess.worktree_branch.map(SharedString::from),
             last_turn_at: sess.last_turn_at,
             activity_seq: sess.activity_seq,
+            subtitle_prefix,
+            subtitle,
             target: ProjectAgentTarget::Running(sess.id),
         };
         live_by_project
@@ -412,6 +497,9 @@ pub(crate) fn assemble_projects_tree<'a>(
             continue;
         }
         let dedup_key = format!("remote:{}:{}", remote.info.host_id, remote.info.session_id);
+        let subtitle_prefix =
+            build_subtitle_prefix(&remote.agent_name, remote.profile.as_deref(), None);
+        let subtitle = subtitle_prefix.clone();
         let item = ProjectAgentItem {
             dedup_key,
             agent_name: SharedString::from(remote.agent_name),
@@ -423,6 +511,8 @@ pub(crate) fn assemble_projects_tree<'a>(
             worktree_branch: None,
             last_turn_at: remote.last_turn_at,
             activity_seq: 0,
+            subtitle_prefix,
+            subtitle,
             target: ProjectAgentTarget::RemoteLive(Arc::new(remote.info)),
         };
         live_by_project
@@ -923,12 +1013,15 @@ impl AeraApp {
         }
 
         let key = self.projects_tree_cache_key(cx);
-        if self
-            .projects_panel
-            .tree_cache
-            .as_ref()
-            .is_some_and(|c| c.key == key)
+        let now = now_unix_seconds();
+        let minute_bucket = now / 60;
+        if let Some(cache) = self.projects_panel.tree_cache.as_mut()
+            && cache.key == key
         {
+            if cache.subtitle_minute_bucket != minute_bucket {
+                refresh_group_subtitles(&mut cache.groups, now);
+                cache.subtitle_minute_bucket = minute_bucket;
+            }
             return;
         }
         let (total_projects, groups) = self.build_projects_tree_with_count(cx);
@@ -936,6 +1029,7 @@ impl AeraApp {
             key,
             total_projects,
             groups,
+            subtitle_minute_bucket: minute_bucket,
         });
     }
 
@@ -1242,7 +1336,7 @@ impl AeraApp {
             });
         }
 
-        let groups = assemble_projects_tree(
+        let mut groups = assemble_projects_tree(
             projects,
             running_sessions,
             remote_live_sessions,
@@ -1251,6 +1345,7 @@ impl AeraApp {
             &self.projects_panel.saved_limits,
             &query_lower,
         );
+        refresh_group_subtitles(&mut groups, now);
         (total_projects, groups)
     }
 
@@ -1477,7 +1572,6 @@ impl AeraApp {
                 })
                 .into_any_element()
         } else {
-            let now = now_unix_seconds();
             let active_agent_sessions = PanelId::ALL.map(|id| {
                 (self.workspace.panel(id).visible
                     && self.workspace.panel(id).content == Some(PanelContent::Agent))
@@ -1496,7 +1590,6 @@ impl AeraApp {
                     ix,
                     group,
                     &active_agent_sessions,
-                    now,
                     cx,
                 ));
             }
@@ -1542,7 +1635,6 @@ impl AeraApp {
         group_ix: usize,
         group: &ProjectTreeGroup,
         active_agent_sessions: &[Option<usize>; 3],
-        now: i64,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = self.theme;
@@ -1747,7 +1839,6 @@ impl AeraApp {
                         &group.kind,
                         item,
                         active_agent_sessions,
-                        now,
                         cx,
                     ));
                 }
@@ -1811,13 +1902,34 @@ impl AeraApp {
         }
     }
 
+    fn render_project_status_indicator(
+        row_id: usize,
+        status: ProjectAgentStatus,
+        dot_color: gpui::Rgba,
+        theme: &'static Theme,
+    ) -> gpui::AnyElement {
+        let dot = ProjectStatusDotElement {
+            color: dot_color,
+            mode: StatusDotMode::from_status(status),
+        };
+        if let Some(tip) = status.status_tooltip() {
+            div()
+                .id(("project-agent-status-dot", row_id))
+                .flex_shrink_0()
+                .tooltip(move |_, cx| IconTooltip::new(SharedString::from(tip), theme, cx))
+                .child(dot)
+                .into_any_element()
+        } else {
+            dot.into_any_element()
+        }
+    }
+
     fn render_project_agent_row(
         &self,
         row_id: usize,
         project_kind: &Arc<ProjectNodeKind>,
         item: &ProjectAgentItem,
         active_agent_sessions: &[Option<usize>; 3],
-        now: i64,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = self.theme;
@@ -1827,39 +1939,16 @@ impl AeraApp {
         let target_for_menu = item.target.clone();
         let kind_for_open = Arc::clone(project_kind);
         let kind_for_menu = Arc::clone(project_kind);
-        let rel_time =
-            (item.last_turn_at > 0).then(|| format_relative_time_at(item.last_turn_at, now));
         let is_active_in_agent_panel = match item.target {
             ProjectAgentTarget::Running(sid) => active_agent_sessions.contains(&Some(sid)),
             _ => false,
         };
 
-        let mut subtitle = String::with_capacity(
-            item.agent_name.len()
-                + item.profile.as_ref().map_or(0, |p| p.len() + 3)
-                + item.worktree_branch.as_ref().map_or(0, |b| b.len() + 5)
-                + rel_time.as_ref().map_or(0, |t| t.len() + 5),
-        );
-        subtitle.push_str(item.agent_name.as_ref());
-        if let Some(profile) = item.profile.as_deref() {
-            subtitle.push_str(" (");
-            subtitle.push_str(profile);
-            subtitle.push(')');
-        }
-        if let Some(branch) = item.worktree_branch.as_deref() {
-            subtitle.push_str(" · ");
-            subtitle.push_str(branch);
-        }
-        if let Some(time) = rel_time.as_deref() {
-            subtitle.push_str(" · ");
-            subtitle.push_str(time);
-        }
-
         div()
             .id(("project-agent-row", row_id))
             .debug_selector(move || format!("project-agent-row-{row_id}"))
             .w_full()
-            .pl(px(10.0))
+            .pl(px(7.0))
             .pr(px(6.0))
             .py(px(4.5))
             .rounded(px(6.0))
@@ -1896,15 +1985,13 @@ impl AeraApp {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
-                    .child(
-                        div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .flex_shrink_0()
-                            .bg(dot_color),
-                    )
+                    .gap(px(5.0))
+                    .child(Self::render_project_status_indicator(
+                        row_id,
+                        item.status,
+                        dot_color,
+                        theme,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -1936,7 +2023,7 @@ impl AeraApp {
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()
-                                    .child(subtitle),
+                                    .child(item.subtitle.clone()),
                             ),
                     ),
             )
@@ -1944,7 +2031,14 @@ impl AeraApp {
                 row.child(
                     div()
                         .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(dot_color.alpha(0.14))
+                        .border_1()
+                        .border_color(dot_color.alpha(0.32))
                         .text_size(px(10.0))
+                        .line_height(px(12.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(dot_color)
                         .child(label),
@@ -2199,6 +2293,205 @@ impl AeraApp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusDotMode {
+    Ripple,
+    Breathe,
+    SolidLive,
+    SolidSaved,
+}
+
+impl StatusDotMode {
+    const fn from_status(status: ProjectAgentStatus) -> Self {
+        match status {
+            ProjectAgentStatus::Streaming | ProjectAgentStatus::NeedsApproval => Self::Ripple,
+            ProjectAgentStatus::Connecting | ProjectAgentStatus::Reconnecting(_) => Self::Breathe,
+            ProjectAgentStatus::Live => Self::SolidLive,
+            ProjectAgentStatus::Saved => Self::SolidSaved,
+        }
+    }
+}
+
+/// Zero-allocation status dot element for project agent rows.
+///
+/// Checks viewport clip intersection before requesting a tick on the shared 12 fps
+/// pulse clock so off-screen streaming rows schedule zero redraws.
+#[derive(Clone, Copy, Debug)]
+struct ProjectStatusDotElement {
+    color: gpui::Rgba,
+    mode: StatusDotMode,
+}
+
+fn paint_centered_circle(
+    window: &mut Window,
+    center: gpui::Point<gpui::Pixels>,
+    diameter: f32,
+    fill: gpui::Rgba,
+    border_width: f32,
+    border_color: gpui::Rgba,
+) {
+    let clamped = diameter.max(0.0);
+    let r = px(clamped * 0.5);
+    let d = px(clamped);
+    let border_edges = if border_width > 0.0 {
+        Edges::all(px(border_width))
+    } else {
+        Edges::default()
+    };
+    window.paint_quad(quad(
+        Bounds::new(point(center.x - r, center.y - r), size(d, d)),
+        Corners::all(r),
+        fill,
+        border_edges,
+        border_color,
+        BorderStyle::default(),
+    ));
+}
+
+impl gpui::Element for ProjectStatusDotElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let style = gpui::Style {
+            size: gpui::Size {
+                width: px(STATUS_INDICATOR_SIZE).into(),
+                height: px(STATUS_INDICATOR_SIZE).into(),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<gpui::Pixels>,
+        (): &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<gpui::Pixels>,
+        (): &mut Self::RequestLayoutState,
+        (): &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if !aera_ui::text_input::bounds_visible_in_mask(bounds, window) {
+            return;
+        }
+        let center = point(
+            bounds.origin.x + bounds.size.width * 0.5,
+            bounds.origin.y + bounds.size.height * 0.5,
+        );
+        let dot_color = self.color;
+        match self.mode {
+            StatusDotMode::Ripple => {
+                let delta = next_synced_pulse_delta(
+                    window,
+                    cx,
+                    Duration::from_millis(STATUS_RIPPLE_DURATION_MS),
+                );
+                let t = if delta.is_finite() {
+                    delta.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let breathe = 0.5 - 0.5 * (t * TAU).cos();
+                let inv = 1.0 - t;
+                let eased = 1.0 - inv * inv;
+                let fade = inv * inv;
+
+                if t > 0.0 {
+                    let ripple_dia = 6.5 + 7.5 * eased;
+                    paint_centered_circle(
+                        window,
+                        center,
+                        ripple_dia,
+                        dot_color.alpha(0.16 * fade),
+                        1.1,
+                        dot_color.alpha(0.55 * fade),
+                    );
+                }
+                paint_centered_circle(
+                    window,
+                    center,
+                    10.5,
+                    dot_color.alpha(0.20 + 0.12 * breathe),
+                    0.0,
+                    gpui::Rgba::default(),
+                );
+                let core_dia = 6.5 + 0.7 * breathe;
+                paint_centered_circle(
+                    window,
+                    center,
+                    core_dia,
+                    dot_color.alpha(0.86 + 0.14 * breathe),
+                    0.0,
+                    gpui::Rgba::default(),
+                );
+            }
+            StatusDotMode::Breathe => {
+                let delta = next_synced_pulse_delta(
+                    window,
+                    cx,
+                    Duration::from_millis(AURA_BREATHE_DURATION_MS),
+                );
+                let t = if delta.is_finite() {
+                    delta.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let breathe = 0.5 - 0.5 * (t * TAU).cos();
+                paint_centered_circle(
+                    window,
+                    center,
+                    11.0,
+                    dot_color.alpha(0.14 + 0.20 * breathe),
+                    0.0,
+                    gpui::Rgba::default(),
+                );
+                paint_centered_circle(
+                    window,
+                    center,
+                    6.5,
+                    dot_color.alpha(0.65 + 0.35 * breathe),
+                    0.0,
+                    gpui::Rgba::default(),
+                );
+            }
+            StatusDotMode::SolidLive => {
+                paint_centered_circle(window, center, 7.0, dot_color, 0.0, gpui::Rgba::default());
+            }
+            StatusDotMode::SolidSaved => {
+                paint_centered_circle(window, center, 6.5, dot_color, 0.0, gpui::Rgba::default());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2408,5 +2701,119 @@ mod tests {
         );
         let updated_keys: Vec<&str> = updated.iter().map(|g| g.key.as_str()).collect();
         assert_eq!(updated_keys, vec![proj_a, proj_b, proj_c]);
+    }
+
+    #[test]
+    fn status_badge_only_shows_pill_for_needs_approval_and_tooltips_cover_live_states() {
+        assert_eq!(
+            ProjectAgentStatus::NeedsApproval.badge_label(),
+            Some("Needs approval")
+        );
+        assert_eq!(ProjectAgentStatus::Streaming.badge_label(), None);
+        assert_eq!(ProjectAgentStatus::Connecting.badge_label(), None);
+        assert_eq!(ProjectAgentStatus::Reconnecting(2).badge_label(), None);
+        assert_eq!(ProjectAgentStatus::Live.badge_label(), None);
+        assert_eq!(ProjectAgentStatus::Saved.badge_label(), None);
+
+        assert_eq!(
+            ProjectAgentStatus::Streaming.status_tooltip(),
+            Some("Working…")
+        );
+        assert_eq!(
+            ProjectAgentStatus::Connecting.status_tooltip(),
+            Some("Connecting…")
+        );
+        assert_eq!(
+            ProjectAgentStatus::Reconnecting(1).status_tooltip(),
+            Some("Reconnecting…")
+        );
+        assert_eq!(
+            ProjectAgentStatus::NeedsApproval.status_tooltip(),
+            Some("Needs approval")
+        );
+        assert_eq!(
+            ProjectAgentStatus::Live.status_tooltip(),
+            Some("Live session")
+        );
+        assert_eq!(ProjectAgentStatus::Saved.status_tooltip(), None);
+    }
+
+    #[test]
+    fn subtitle_prefix_and_relative_time_formatting() {
+        let simple = build_subtitle_prefix("Claude", None, None);
+        assert_eq!(simple.as_ref(), "Claude");
+        assert_eq!(format_agent_subtitle(&simple, 0, 1000).as_ref(), "Claude");
+        assert_eq!(
+            format_agent_subtitle(&simple, 940, 1000).as_ref(),
+            "Claude · 1m ago"
+        );
+
+        let full = build_subtitle_prefix("Google Antigravity", Some("work"), Some("feat/lsp"));
+        assert_eq!(full.as_ref(), "Google Antigravity (work) · feat/lsp");
+        assert_eq!(
+            format_agent_subtitle(&full, 995, 1000).as_ref(),
+            "Google Antigravity (work) · feat/lsp · just now"
+        );
+    }
+
+    #[gpui::test]
+    fn offscreen_pulsing_status_dot_does_not_schedule_redraw_ticks(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct ClipHostView {
+            offset_y: f32,
+            draws: Rc<Cell<usize>>,
+        }
+
+        impl gpui::Render for ClipHostView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.draws.set(self.draws.get() + 1);
+                div().w(px(40.0)).h(px(40.0)).overflow_hidden().child(
+                    div().mt(px(self.offset_y)).child(ProjectStatusDotElement {
+                        color: gpui::rgb(0xffaa55),
+                        mode: StatusDotMode::Ripple,
+                    }),
+                )
+            }
+        }
+
+        let draws = Rc::new(Cell::new(0));
+        let draws_clone = Rc::clone(&draws);
+        let (view, cx) = cx.add_window_view(move |_, _| ClipHostView {
+            offset_y: 200.0,
+            draws: draws_clone,
+        });
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let baseline_offscreen = draws.get();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(
+            draws.get(),
+            baseline_offscreen,
+            "off-screen pulsing dot must not schedule 12 fps redraw ticks"
+        );
+
+        view.update(cx, |v, cx| {
+            v.offset_y = 4.0;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let baseline_visible = draws.get();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert!(
+            draws.get() > baseline_visible,
+            "visible pulsing dot must advance via the shared 12 fps pulse clock"
+        );
     }
 }

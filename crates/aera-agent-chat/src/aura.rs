@@ -52,7 +52,12 @@ struct SyncedPulseClock {
 
 impl gpui::Global for SyncedPulseClock {}
 
-fn next_synced_pulse_delta(window: &mut Window, cx: &mut App, period: Duration) -> f32 {
+/// Returns the current phase `[0.0, 1.0)` on the shared 12 fps pulse clock for `period`
+/// and schedules the next coalesced window tick for `window.current_view()`.
+///
+/// Returns `0.0` without scheduling a tick when `cx.reduce_motion()` is enabled.
+#[must_use]
+pub fn next_synced_pulse_delta(window: &mut Window, cx: &mut App, period: Duration) -> f32 {
     let now = cx.background_executor().now();
     let epoch = if let Some(clock) = cx.try_global::<SyncedPulseClock>() {
         clock.epoch

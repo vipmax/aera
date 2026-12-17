@@ -45,6 +45,7 @@ pub use agent_panel::{
     SessionPersistenceCallbacks, WorkInTarget, WorktreeOption, format_relative_time,
     format_relative_time_at,
 };
+pub use aura::{AURA_BREATHE_DURATION_MS, next_synced_pulse_delta};
 pub use blocks_ui::build_review_display_map;
 pub use chat_view::{
     AgentAttentionReason, AgentAttentionRequested, CHAT_CONTENT_WIDTH_STEP, ChatLayoutWidths,

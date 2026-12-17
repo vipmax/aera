@@ -63,7 +63,7 @@ impl RenderOnce for ActionChip {
 }
 
 #[derive(Debug)]
-struct IconTooltip {
+pub(crate) struct IconTooltip {
     text: SharedString,
     theme: &'static Theme,
 }
@@ -73,7 +73,7 @@ impl IconTooltip {
         clippy::new_ret_no_self,
         reason = "GPUI tooltip closures expect an AnyView directly"
     )]
-    fn new(text: SharedString, theme: &'static Theme, cx: &mut App) -> AnyView {
+    pub(crate) fn new(text: SharedString, theme: &'static Theme, cx: &mut App) -> AnyView {
         cx.new(|_| Self { text, theme }).into()
     }
 }
