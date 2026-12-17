@@ -536,17 +536,17 @@ impl ProjectBackend {
         }
     }
 
-    pub async fn find_repo_root(&self, dir: &Path) -> Option<PathBuf> {
+    pub async fn find_repo_root(&self, dir: &Path) -> Result<Option<PathBuf>, String> {
         match self {
-            Self::Local(_) => crate::git::find_repo_root(dir),
+            Self::Local(_) => Ok(crate::git::find_repo_root(dir)),
             Self::Remote(remote) => {
                 let client = Arc::clone(&remote.client);
                 let dir_str = path_to_remote_string(dir);
                 spawn_on_tokio(async move { client.git_find_root(dir_str).await })
                     .await
-                    .ok()?
-                    .ok()?
-                    .map(PathBuf::from)
+                    .map_err(|err| err.to_string())?
+                    .map(|opt| opt.map(PathBuf::from))
+                    .map_err(|err| err.to_string())
             }
         }
     }

@@ -168,9 +168,9 @@ impl Default for ClientOptions {
     fn default() -> Self {
         Self {
             client_id: format!("aera-client-{}", std::process::id()),
-            heartbeat_interval: Duration::from_secs(5),
-            heartbeat_timeout: Duration::from_secs(5),
-            max_missed_heartbeats: 3,
+            heartbeat_interval: Duration::from_secs(3),
+            heartbeat_timeout: Duration::from_secs(3),
+            max_missed_heartbeats: 2,
             initial_backoff: Duration::from_millis(500),
             max_backoff: Duration::from_secs(15),
         }
@@ -1941,6 +1941,10 @@ impl RemoteHostClient {
 
             if forced_reconnect {
                 attempt = 0;
+                let _ = self.state_tx.send(ConnectionState::Reconnecting {
+                    attempt: 1,
+                    next_retry_ms: 0,
+                });
                 continue;
             }
 

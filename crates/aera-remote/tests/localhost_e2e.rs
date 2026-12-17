@@ -2206,6 +2206,103 @@ async fn e2e_degraded_heartbeat_recovers_to_connected_on_pong() {
     client.shutdown().await;
 }
 
+#[derive(Debug)]
+struct BlackholePingThenSlowReconnectTransport {
+    spawns: std::sync::atomic::AtomicUsize,
+}
+
+impl ProxyTransportFactory for BlackholePingThenSlowReconnectTransport {
+    fn spawn_proxy(
+        &self,
+        _mode: ProxySpawnMode,
+    ) -> futures::future::BoxFuture<'static, anyhow::Result<ProxyTransportProcess>> {
+        let idx = self
+            .spawns
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Box::pin(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                anyhow::bail!("simulated sleeping remote host");
+            }
+            let (proc, mut server) = ProxyTransportProcess::in_memory(64 * 1024);
+            tokio::spawn(async move {
+                let mut read_codec = FrameCodec::new();
+                let mut write_codec = FrameCodec::new();
+                while let Ok(Some((hdr, payload))) = read_codec.read_frame(&mut server).await {
+                    if hdr.kind == FrameKind::Request
+                        && let Ok(RpcRequest::Hello { .. }) =
+                            serde_json::from_slice::<RpcRequest>(payload)
+                    {
+                        let resp = RpcResponse::HelloAck {
+                            daemon_version: DAEMON_VERSION.to_string(),
+                            daemon_boot_id: 888,
+                            remote_home: "/tmp".to_string(),
+                            platform: RemotePlatform::current(),
+                            active_sessions: Vec::new(),
+                        };
+                        let bytes = serde_json::to_vec(&resp).expect("encode ack");
+                        let _ = write_codec
+                            .write_frame(&mut server, FrameKind::Response, hdr.id, false, &bytes)
+                            .await;
+                    }
+                    // Drop all Ping frames to simulate a sleeping remote laptop (TCP blackhole).
+                }
+            });
+            Ok(proc)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_blackholed_heartbeat_publishes_reconnecting_immediately_on_force_reconnect() {
+    let transport = Arc::new(BlackholePingThenSlowReconnectTransport {
+        spawns: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let client = RemoteHostClient::connect(
+        RemoteHostConfig::local_test("e2e-blackhole-lid-close"),
+        transport,
+        ClientOptions {
+            heartbeat_interval: Duration::from_millis(30),
+            heartbeat_timeout: Duration::from_millis(40),
+            max_missed_heartbeats: 2,
+            ..ClientOptions::default()
+        },
+    )
+    .expect("connect");
+
+    client
+        .wait_connected(Duration::from_secs(3))
+        .await
+        .expect("initial connect");
+
+    let mut state_rx = client.subscribe_state();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut saw_degraded = false;
+    let mut saw_reconnecting = false;
+    while tokio::time::Instant::now() < deadline {
+        if state_rx.changed().await.is_err() {
+            break;
+        }
+        match &*state_rx.borrow() {
+            ConnectionState::Degraded { .. } => {
+                saw_degraded = true;
+            }
+            ConnectionState::Reconnecting { .. } => {
+                saw_reconnecting = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_degraded, "expected Degraded state on missed heartbeat");
+    assert!(
+        saw_reconnecting,
+        "expected Reconnecting immediately on force_reconnect while reconnect spawn is pending"
+    );
+    client.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_acp_detach_after_reconnect_migrates_stream_id_and_cleans_subscription() {
     let tmp = tempfile::tempdir().expect("tempdir");

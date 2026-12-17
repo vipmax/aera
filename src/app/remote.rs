@@ -115,8 +115,8 @@ impl AeraApp {
             let comparison_target = self.branch_popover.comparison_target.clone();
             let backend_clone = backend.clone();
             cx.spawn(async move |this, cx| {
-                let resolved_repo_root = backend_clone.find_repo_root(&target_root).await;
-                let (snapshot, meta) = if let Some(ref repo_root) = resolved_repo_root {
+                let probe_res = backend_clone.find_repo_root(&target_root).await;
+                let (snapshot, meta) = if let Ok(Some(ref repo_root)) = probe_res {
                     let (snap, meta) = futures::future::join(
                         backend_clone.load_repo_snapshot_for_target(repo_root, &comparison_target),
                         backend_clone.load_branch_metadata(repo_root),
@@ -126,8 +126,12 @@ impl AeraApp {
                 } else {
                     (None, None)
                 };
-                let watch_res = if need_watcher {
-                    let watch_root = resolved_repo_root.clone().unwrap_or(target_root.clone());
+                let watch_res = if need_watcher && probe_res.is_ok() {
+                    let watch_root = probe_res
+                        .as_ref()
+                        .ok()
+                        .and_then(Clone::clone)
+                        .unwrap_or_else(|| target_root.clone());
                     backend_clone.start_repo_watcher(watch_root).await
                 } else {
                     None
@@ -137,25 +141,34 @@ impl AeraApp {
                     if app.repo_generation != generation {
                         return;
                     }
-                    app.remote_git_probed_target = Some(target_root.clone());
-                    if let Some(repo_root) = resolved_repo_root {
-                        app.set_repo_root(Some(repo_root.clone()));
-                        Arc::make_mut(&mut app.multi_buffer).base_directory = Some(repo_root);
-                        app.sync_agent_store_project_backends(cx);
-                        if let Some(meta) = meta {
-                            app.branch_popover.metadata = meta;
+                    match probe_res {
+                        Ok(Some(repo_root)) => {
+                            app.remote_git_probed_target = Some(target_root.clone());
+                            app.set_repo_root(Some(repo_root.clone()));
+                            Arc::make_mut(&mut app.multi_buffer).base_directory = Some(repo_root);
+                            app.sync_agent_store_project_backends(cx);
+                            if let Some(meta) = meta {
+                                app.branch_popover.metadata = meta;
+                            }
+                            app.sync_agent_store_worktrees(cx);
+                            if let Some(snapshot) = snapshot {
+                                app.apply_repo_snapshot(snapshot, cx);
+                            }
+                            app.load_history_commits(true, cx);
                         }
-                        app.sync_agent_store_worktrees(cx);
-                        if let Some(snapshot) = snapshot {
-                            app.apply_repo_snapshot(snapshot, cx);
+                        Ok(None) => {
+                            app.remote_git_probed_target = Some(target_root.clone());
+                            app.set_repo_root(None);
+                            Arc::make_mut(&mut app.multi_buffer).base_directory = Some(target_root);
+                            app.branch_popover.metadata = GitBranchMetadata::default();
+                            app.sync_agent_store_worktrees(cx);
+                            app.load_history_commits(true, cx);
                         }
-                        app.load_history_commits(true, cx);
-                    } else {
-                        app.set_repo_root(None);
-                        Arc::make_mut(&mut app.multi_buffer).base_directory = Some(target_root);
-                        app.branch_popover.metadata = GitBranchMetadata::default();
-                        app.sync_agent_store_worktrees(cx);
-                        app.load_history_commits(true, cx);
+                        Err(_) => {
+                            // Transient RPC/transport error: do not cache `remote_git_probed_target`
+                            // so the next reconnect/sync retries probing git.
+                            return;
+                        }
                     }
                     if app.repo_watcher.is_none()
                         && let Some((watcher, rx)) = watch_res
@@ -465,11 +478,14 @@ impl AeraApp {
         let (tx_ui, rx_ui) = async_channel::unbounded::<RemoteWatchMsg>();
 
         // Forward tokio `watch` updates cleanly without holding GPUI on tokio locks.
+        // Periodic session polling runs in a detached bounded task so a hung RPC
+        // (e.g. sleeping remote laptop / TCP blackhole) can NEVER stall `rx.changed()`.
         let _ = spawn_detached_on_tokio(async move {
             let mut poll = tokio::time::interval(std::time::Duration::from_secs(8));
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Consume initial immediate tick; connect_remote_host already triggers an immediate refresh.
             poll.tick().await;
+            let poll_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
                 tokio::select! {
                     changed = rx.changed() => {
@@ -484,10 +500,22 @@ impl AeraApp {
                     }
                     _ = poll.tick() => {
                         if matches!(client_for_watch.state(), ConnectionState::Connected { .. })
-                            && let Ok(sessions) = client_for_watch.list_sessions().await
-                            && tx_ui.send(RemoteWatchMsg::Sessions(sessions)).await.is_err()
+                            && !poll_in_flight.swap(true, std::sync::atomic::Ordering::AcqRel)
                         {
-                            break;
+                            let client_poll = Arc::clone(&client_for_watch);
+                            let tx_poll = tx_ui.clone();
+                            let guard = Arc::clone(&poll_in_flight);
+                            tokio::spawn(async move {
+                                let res = tokio::time::timeout(
+                                    std::time::Duration::from_secs(4),
+                                    client_poll.list_sessions(),
+                                )
+                                .await;
+                                guard.store(false, std::sync::atomic::Ordering::Release);
+                                if let Ok(Ok(sessions)) = res {
+                                    let _ = tx_poll.send(RemoteWatchMsg::Sessions(sessions)).await;
+                                }
+                            });
                         }
                     }
                 }
@@ -537,6 +565,15 @@ impl AeraApp {
                                 }
                                 ConnectionState::Reconnecting { .. } => {
                                     last_connected_boot_id = None;
+                                    if app
+                                        .active_remote_project
+                                        .as_ref()
+                                        .is_some_and(|p| p.host_id == hid)
+                                    {
+                                        app.remote_git_probed_target = None;
+                                        app.repo_watcher = None;
+                                        app.watcher_task = None;
+                                    }
                                 }
                                 ConnectionState::ServerRestarted
                                 | ConnectionState::Disconnected => {
@@ -548,6 +585,8 @@ impl AeraApp {
                                         .is_some_and(|p| p.host_id == hid)
                                     {
                                         app.remote_git_probed_target = None;
+                                        app.repo_watcher = None;
+                                        app.watcher_task = None;
                                     }
                                     app.agent_store.update(cx, |store, cx| {
                                         store.set_remote_active_sessions(&hid, Vec::new(), cx);
@@ -970,18 +1009,17 @@ impl AeraApp {
         }
         self.sync_agent_store_projects(cx);
 
-        let already_connected = self.remote_registry.get_client(&host_id).is_some_and(|c| {
-            !matches!(
-                c.state(),
-                ConnectionState::Disconnected | ConnectionState::Failed { .. }
-            )
-        });
-        if already_connected {
-            self.sync_remote_project_files_root(cx);
-            self.sync_remote_project_git_and_watcher(cx);
-            self.refresh_remote_host_sessions(host_id, cx);
-        } else {
-            self.connect_remote_host(host_id, cx);
+        let client_state = self.remote_registry.get_client(&host_id).map(|c| c.state());
+        match remote_open_action_for_state(client_state.as_ref()) {
+            RemoteOpenAction::SyncNow => {
+                self.sync_remote_project_files_root(cx);
+                self.sync_remote_project_git_and_watcher(cx);
+                self.refresh_remote_host_sessions(host_id, cx);
+            }
+            RemoteOpenAction::WaitForConnection => {}
+            RemoteOpenAction::Connect => {
+                self.connect_remote_host(host_id, cx);
+            }
         }
 
         cx.notify();
@@ -1618,6 +1656,30 @@ impl AeraApp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteOpenAction {
+    SyncNow,
+    WaitForConnection,
+    Connect,
+}
+
+const fn remote_open_action_for_state(state: Option<&ConnectionState>) -> RemoteOpenAction {
+    match state {
+        Some(ConnectionState::Connected { .. } | ConnectionState::Degraded { .. }) => {
+            RemoteOpenAction::SyncNow
+        }
+        Some(ConnectionState::Connecting { .. } | ConnectionState::Reconnecting { .. }) => {
+            RemoteOpenAction::WaitForConnection
+        }
+        None
+        | Some(
+            ConnectionState::Disconnected
+            | ConnectionState::ServerRestarted
+            | ConnectionState::Failed { .. },
+        ) => RemoteOpenAction::Connect,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2058,5 +2120,61 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_remote_project_waits_during_reconnect_instead_of_probing_broken_transport() {
+        use aera_remote::protocol::rpc::{RemoteArch, RemoteOs, RemotePlatform};
+
+        let connected = ConnectionState::Connected {
+            daemon_boot_id: 1,
+            rtt_ms: 20,
+            platform: RemotePlatform {
+                os: RemoteOs::MacOs,
+                arch: RemoteArch::Aarch64,
+            },
+            remote_home: "/Users/test".to_string(),
+        };
+        assert_eq!(
+            remote_open_action_for_state(Some(&connected)),
+            RemoteOpenAction::SyncNow
+        );
+        assert_eq!(
+            remote_open_action_for_state(Some(&ConnectionState::Degraded {
+                missed_heartbeats: 1,
+            })),
+            RemoteOpenAction::SyncNow
+        );
+        assert_eq!(
+            remote_open_action_for_state(Some(&ConnectionState::Connecting {
+                step: "ssh".to_string(),
+            })),
+            RemoteOpenAction::WaitForConnection
+        );
+        assert_eq!(
+            remote_open_action_for_state(Some(&ConnectionState::Reconnecting {
+                attempt: 1,
+                next_retry_ms: 500,
+            })),
+            RemoteOpenAction::WaitForConnection
+        );
+        assert_eq!(
+            remote_open_action_for_state(None),
+            RemoteOpenAction::Connect
+        );
+        assert_eq!(
+            remote_open_action_for_state(Some(&ConnectionState::Disconnected)),
+            RemoteOpenAction::Connect
+        );
+        assert_eq!(
+            remote_open_action_for_state(Some(&ConnectionState::ServerRestarted)),
+            RemoteOpenAction::Connect
+        );
+        assert_eq!(
+            remote_open_action_for_state(Some(&ConnectionState::Failed {
+                error: "boom".to_string(),
+            })),
+            RemoteOpenAction::Connect
+        );
     }
 }

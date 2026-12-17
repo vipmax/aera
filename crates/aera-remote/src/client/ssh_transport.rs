@@ -274,7 +274,7 @@ fn append_base_ssh_args(
         .arg("-o")
         .arg(format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"))
         .arg("-o")
-        .arg("ServerAliveInterval=5")
+        .arg("ServerAliveInterval=3")
         .arg("-o")
         .arg("ServerAliveCountMax=3")
         .arg("-o")
