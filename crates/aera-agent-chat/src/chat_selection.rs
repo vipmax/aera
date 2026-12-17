@@ -279,9 +279,13 @@ impl ChatView {
             self.close_checkpoint_menu(cx);
             return;
         }
-        if self.overlays.config_menu.is_some() {
+        if let Some(menu) = &self.overlays.config_menu {
             self.overlays.last_escape_at = None;
-            self.close_config_menu(cx);
+            if menu.search_open {
+                self.close_config_search(Some(window), cx);
+            } else {
+                self.close_config_menu(cx);
+            }
             return;
         }
         if self.avatars.popover.is_some() {

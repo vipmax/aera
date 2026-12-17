@@ -58,7 +58,7 @@ use crate::selection::{
 use crate::text_input::{
     Down, Newline, OpenImageRequested, PromptInput, PromptPart, Submit, SubmitPrompt, Up,
 };
-use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
+use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme, SEARCH_ICON_SVG};
 use crate::turn_diff::{EditedFilesSummary, TurnCheckpoint, TurnDiffBackend, TurnDiffSnapshot};
 pub(crate) use tracking::{
     PostListSync, PrepaintReset, QuoteBoundsRegistry, TrackQuoteBounds, TrackRowBounds,
@@ -91,6 +91,8 @@ pub(crate) struct StickyAvatarState {
 pub(crate) struct ConfigMenuState {
     pub anchor: Point<Pixels>,
     pub active_option_id: Option<String>,
+    pub scroll_handle: ScrollHandle,
+    pub search_open: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -527,6 +529,7 @@ pub(crate) struct ChatUiOverlays {
     pub(crate) fading_aura_turn: Option<i32>,
     pub(crate) fading_aura_seq: usize,
     pub(crate) config_menu: Option<ConfigMenuState>,
+    pub(crate) config_menu_filter: Entity<aera_ui::TextInput>,
     pub(crate) checkpoint_menu: Option<CheckpointMenuState>,
     pub(crate) selection_menu: Option<Point<Pixels>>,
     pub(crate) saved_config_options: BTreeMap<String, String>,
@@ -767,7 +770,7 @@ pub(super) fn tool_multibuffer_theme(chat_theme: &ChatTheme) -> aera_multibuffer
 mod acp;
 mod auth;
 mod inline_quotes;
-mod popovers;
+pub(crate) mod popovers;
 pub(crate) mod queue;
 mod row_cache;
 pub(crate) use row_cache::ChatRowCache;
@@ -1194,6 +1197,9 @@ impl ChatView {
         self.render_cache.row_cache.bump_style_epoch();
         self.input_state.update(cx, |_, cx| cx.notify());
         self.search.input.update(cx, |_, cx| cx.notify());
+        self.overlays
+            .config_menu_filter
+            .update(cx, |_, cx| cx.notify());
         for draft in &self.queue.inline_quote_drafts {
             draft.input.update(cx, |_, cx| cx.notify());
             draft.composer_input.update(cx, |_, cx| cx.notify());
@@ -1274,6 +1280,26 @@ impl ChatView {
             }
         });
         let (search, sub_search) = Self::init_search(cx);
+        let config_menu_filter = cx.new(|cx| aera_ui::TextInput::new("Filter options…", cx));
+        let mut last_config_filter_rev = config_menu_filter.read(cx).content_revision();
+        let sub_config_filter = cx.observe(&config_menu_filter, move |this, input, cx| {
+            let rev = input.read(cx).content_revision();
+            if rev != last_config_filter_rev {
+                last_config_filter_rev = rev;
+                if let Some(menu) = &mut this.overlays.config_menu
+                    && menu.search_open
+                {
+                    menu.scroll_handle.set_offset(Point::new(px(0.), px(0.)));
+                    cx.notify();
+                }
+            }
+        });
+        let sub_config_filter_submit = cx.subscribe(
+            &config_menu_filter,
+            |this, _, _: &aera_ui::SubmitPrompt, cx| {
+                this.select_first_matching_config_option(cx);
+            },
+        );
 
         cx.on_release(|this: &mut Self, cx| {
             this.render_cache.mermaid.borrow_mut().clear(cx);
@@ -1348,6 +1374,7 @@ impl ChatView {
                 fading_aura_turn: None,
                 fading_aura_seq: 0,
                 config_menu: None,
+                config_menu_filter,
                 checkpoint_menu: None,
                 selection_menu: None,
                 saved_config_options: BTreeMap::new(),
@@ -1403,7 +1430,14 @@ impl ChatView {
             },
             #[cfg(test)]
             render_count: Cell::new(0),
-            _subscriptions: vec![sub_submit, sub_img, sub_input, sub_search],
+            _subscriptions: vec![
+                sub_submit,
+                sub_img,
+                sub_input,
+                sub_search,
+                sub_config_filter,
+                sub_config_filter_submit,
+            ],
         }
     }
 
@@ -1729,7 +1763,7 @@ impl Render for ChatView {
                     )
                 })
                 .when_some(self.overlays.config_menu.as_ref(), |d, menu| {
-                    d.child(self.render_config_popover(menu, cx))
+                    d.child(self.render_config_popover(menu, window, cx))
                 })
                 .when_some(self.overlays.checkpoint_menu.as_ref(), |d, menu| {
                     d.child(self.render_checkpoint_popover(menu, cx))

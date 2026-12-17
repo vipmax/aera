@@ -3353,3 +3353,321 @@ fn test_sticky_avatar_skips_short_turns_and_respects_custom_avatar_size_push_gap
         assert!(saw_push, "expected tall turn sticky avatar to be pushed upward");
     });
 }
+
+#[test]
+fn test_config_popover_list_max_height_bounds() {
+    use crate::chat_view::popovers::{config_option_matches_query, config_popover_list_max_height};
+
+    // Normal tall window caps at 360px.
+    assert_eq!(
+        config_popover_list_max_height(900.0, 44.0, true, false),
+        360.0
+    );
+    assert_eq!(
+        config_popover_list_max_height(900.0, 44.0, true, true),
+        360.0
+    );
+    assert_eq!(
+        config_popover_list_max_height(900.0, 44.0, false, false),
+        360.0
+    );
+
+    // Compact window shrinks to fit below the anchor (and shrinks further with search bar open).
+    assert_eq!(
+        config_popover_list_max_height(400.0, 44.0, true, false),
+        304.0
+    );
+    assert_eq!(
+        config_popover_list_max_height(400.0, 44.0, true, true),
+        270.0
+    );
+    assert_eq!(
+        config_popover_list_max_height(400.0, 44.0, false, false),
+        338.0
+    );
+
+    // Anchor near bottom falls back to full viewport height so snap_to_window can shift upward.
+    assert_eq!(
+        config_popover_list_max_height(600.0, 560.0, true, false),
+        360.0
+    );
+
+    // Tiny window and non-finite inputs clamp safely.
+    assert_eq!(
+        config_popover_list_max_height(120.0, 44.0, true, true),
+        80.0
+    );
+    assert_eq!(
+        config_popover_list_max_height(f32::NAN, 44.0, true, false),
+        360.0
+    );
+    assert_eq!(
+        config_popover_list_max_height(900.0, f32::INFINITY, true, false),
+        360.0
+    );
+
+    // Multi-token, case-insensitive matching across display name and underlying value.
+    assert!(config_option_matches_query(
+        "Anthropic / Claude Opus 5 Fast",
+        "claude-opus-5-fast",
+        ""
+    ));
+    assert!(config_option_matches_query(
+        "Anthropic / Claude Opus 5 Fast",
+        "claude-opus-5-fast",
+        "   "
+    ));
+    assert!(config_option_matches_query(
+        "Anthropic / Claude Opus 5 Fast",
+        "claude-opus-5-fast",
+        "claude fast"
+    ));
+    assert!(config_option_matches_query(
+        "APInex / Gemini 4 Hydrogen",
+        "gemini-4-hydrogen",
+        "HYDROGEN 4"
+    ));
+    assert!(!config_option_matches_query(
+        "APInex / Gemini 4 Hydrogen",
+        "gemini-4-hydrogen",
+        "opus 4"
+    ));
+}
+
+#[gpui::test]
+fn test_config_menu_submenu_scrolls_and_clamps_to_viewport(cx: &mut TestAppContext) {
+    use crate::model::{ConfigOptionValue, SessionConfigOption};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        let models = (0..35)
+            .map(|i| ConfigOptionValue {
+                value: format!("model-{i}"),
+                name: format!("Provider / Model {i}"),
+            })
+            .collect();
+        v.model.config_options = vec![SessionConfigOption {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            category: "model".to_string(),
+            current_value: "model-25".to_string(),
+            options: models,
+        }];
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_config_menu(gpui::point(px(40.), px(44.)), cx);
+            v.open_config_submenu("model".to_string(), cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let popover_bounds = cx
+        .debug_bounds("config-menu-popover")
+        .expect("config-menu-popover bounds");
+    let scroll_bounds = cx
+        .debug_bounds("config-menu-submenu-scroll")
+        .expect("config-menu-submenu-scroll bounds");
+    let (viewport_h, initial_offset, max_offset, chat_scroll_before) = cx.update(|window, cx| {
+        let v = view.read(cx);
+        let menu = v
+            .overlays
+            .config_menu
+            .as_ref()
+            .expect("config menu should be open");
+        (
+            window.viewport_size().height,
+            menu.scroll_handle.offset(),
+            menu.scroll_handle.max_offset(),
+            v.current_scroll_y(),
+        )
+    });
+
+    assert!(
+        popover_bounds.bottom() <= viewport_h - px(7.),
+        "popover bottom {:?} must fit inside viewport height {:?}",
+        popover_bounds.bottom(),
+        viewport_h
+    );
+    assert!(
+        max_offset.y > px(100.),
+        "35-item model submenu must overflow vertically and be scrollable, got max_offset={max_offset:?}"
+    );
+    assert!(
+        initial_offset.y < px(0.),
+        "opening submenu with selected item #25 must scroll it into view, got initial_offset={initial_offset:?}"
+    );
+
+    // Scrolling up with the mouse wheel over the submenu list must change its scroll offset
+    // without leaking scroll events to the chat behind the popover.
+    cx.simulate_event(gpui::ScrollEvent {
+        position: scroll_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(120.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+
+    let (after_wheel_offset, chat_scroll_after) = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let menu = v
+            .overlays
+            .config_menu
+            .as_ref()
+            .expect("config menu should remain open after scrolling");
+        (menu.scroll_handle.offset(), v.current_scroll_y())
+    });
+
+    assert!(
+        after_wheel_offset.y > initial_offset.y,
+        "mouse wheel scroll up must move submenu scroll offset toward top: before={initial_offset:?}, after={after_wheel_offset:?}"
+    );
+    assert_eq!(
+        chat_scroll_before, chat_scroll_after,
+        "scrolling inside config popover must not scroll the chat underneath"
+    );
+
+    // Going back to root must reset the scroll offset to top.
+    cx.update(|window, cx| {
+        view.update(cx, ChatView::back_to_config_root);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let menu = v
+            .overlays
+            .config_menu
+            .as_ref()
+            .expect("config menu should stay open at root");
+        assert_eq!(menu.scroll_handle.offset().y, px(0.));
+    });
+}
+
+#[gpui::test]
+fn test_config_menu_optional_search_filters_and_selects(cx: &mut TestAppContext) {
+    use crate::model::{ConfigOptionValue, SessionConfigOption};
+
+    cx.update(aera_ui::text_input::bind_keys);
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.config_options = vec![SessionConfigOption {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            category: "model".to_string(),
+            current_value: "claude-opus-4-8".to_string(),
+            options: vec![
+                ConfigOptionValue {
+                    value: "claude-opus-4-8".to_string(),
+                    name: "Anthropic / Claude Opus 4.8".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "claude-sonnet-5-5".to_string(),
+                    name: "Anthropic / Claude Sonnet 5.5".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "gemini-4-hydrogen".to_string(),
+                    name: "APInex / Gemini 4 Hydrogen".to_string(),
+                },
+            ],
+        }];
+        v
+    });
+
+    // Open submenu: search is optional and closed by default, toggle button is visible.
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |v, cx| {
+            v.toggle_config_menu(gpui::point(px(40.), px(44.)), cx);
+            v.open_config_submenu("model".to_string(), cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        cx.debug_bounds("cfg-search-toggle").is_some(),
+        "search toggle button should render when submenu has >1 options"
+    );
+    assert!(
+        cx.debug_bounds("cfg-search-input-box").is_none(),
+        "search input box must be hidden by default"
+    );
+
+    // Toggle search open -> input box renders and receives focus.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.toggle_config_search(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        cx.debug_bounds("cfg-search-input-box").is_some(),
+        "search input box should render once toggled open"
+    );
+
+    // Filter down to only Gemini 4 Hydrogen (index 2).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.overlays
+                .config_menu_filter
+                .update(cx, |inp, cx| inp.set_value("gemini hydro", cx));
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("cfg-val-0").is_none());
+    assert!(cx.debug_bounds("cfg-val-1").is_none());
+    assert!(cx.debug_bounds("cfg-val-2").is_some());
+
+    // Non-matching query shows empty state.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.overlays
+                .config_menu_filter
+                .update(cx, |inp, cx| inp.set_value("nonexistent", cx));
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("config-menu-empty").is_some());
+
+    // Escape closes search and clears the query while keeping the popover open.
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let menu = v
+            .overlays
+            .config_menu
+            .as_ref()
+            .expect("first Escape must keep config menu open after closing search");
+        assert!(!menu.search_open);
+        assert_eq!(v.overlays.config_menu_filter.read(cx).value(), "");
+    });
+    assert!(cx.debug_bounds("cfg-search-input-box").is_none());
+    assert!(cx.debug_bounds("cfg-val-0").is_some());
+
+    // Re-open search, filter to Hydrogen, and press Enter to select it.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.toggle_config_search(window, cx));
+        view.update(cx, |v, cx| {
+            v.overlays
+                .config_menu_filter
+                .update(cx, |inp, cx| inp.set_value("hydrogen", cx));
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.overlays.config_menu.is_none(),
+            "Enter on filtered match should select it and close popover"
+        );
+        assert_eq!(v.model.config_options[0].current_value, "gemini-4-hydrogen");
+        assert_eq!(v.overlays.config_menu_filter.read(cx).value(), "");
+    });
+}
