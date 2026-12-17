@@ -7,12 +7,12 @@ use std::time::Duration;
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, FontWeight,
     Image, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, Task, Window, canvas, div, img,
-    prelude::*, px, rgba,
+    PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Task, Window, canvas, div,
+    img, prelude::*, px, rgba, svg,
 };
 
 use crate::inline_image::INLINE_IMAGE_FALLBACK_SIZE;
-use crate::theme::ChatTheme;
+use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 
 pub const MIN_IMAGE_ZOOM: f32 = 0.05;
 pub const MAX_IMAGE_ZOOM: f32 = 8.0;
@@ -23,11 +23,57 @@ const PAN_KEY_STEP_PX: f32 = 48.0;
 const COPIED_BADGE_DURATION: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Debug)]
+pub struct ImageViewerItem {
+    pub image: Arc<Image>,
+    pub width: u32,
+    pub height: u32,
+    pub title: Option<SharedString>,
+}
+
+#[derive(Clone, Debug)]
 pub struct OpenImageViewerRequested {
     pub image: Arc<Image>,
     pub width: u32,
     pub height: u32,
-    pub title: Option<String>,
+    pub title: Option<SharedString>,
+    pub items: Arc<[ImageViewerItem]>,
+    pub current_index: usize,
+}
+
+impl OpenImageViewerRequested {
+    pub fn single(image: Arc<Image>, width: u32, height: u32, title: Option<SharedString>) -> Self {
+        let item = ImageViewerItem {
+            image: image.clone(),
+            width,
+            height,
+            title: title.clone(),
+        };
+        Self {
+            image,
+            width,
+            height,
+            title,
+            items: Arc::from([item]),
+            current_index: 0,
+        }
+    }
+
+    pub fn gallery(items: impl Into<Arc<[ImageViewerItem]>>, current_index: usize) -> Option<Self> {
+        let items: Arc<[ImageViewerItem]> = items.into();
+        if items.is_empty() {
+            return None;
+        }
+        let idx = current_index.min(items.len() - 1);
+        let cur = &items[idx];
+        Some(Self {
+            image: cur.image.clone(),
+            width: cur.width,
+            height: cur.height,
+            title: cur.title.clone(),
+            items,
+            current_index: idx,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,10 +159,13 @@ pub fn zoom_pan_around_cursor(
 
 pub struct ImageViewerModal {
     focus_handle: FocusHandle,
-    image: Arc<Image>,
+    items: Arc<[ImageViewerItem]>,
+    current_index: usize,
     nat_width: u32,
     nat_height: u32,
-    title: Option<String>,
+    title_label: SharedString,
+    counter_label: Option<SharedString>,
+    dims_label: SharedString,
     theme: ChatTheme,
     zoom_mode: ZoomMode,
     pan: Point<f32>,
@@ -136,9 +185,11 @@ pub struct ImageViewerModal {
 impl std::fmt::Debug for ImageViewerModal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImageViewerModal")
+            .field("current_index", &self.current_index)
+            .field("image_count", &self.items.len())
             .field("nat_width", &self.nat_width)
             .field("nat_height", &self.nat_height)
-            .field("title", &self.title)
+            .field("title", &self.current_item().title)
             .field("zoom_mode", &self.zoom_mode)
             .field("pan", &self.pan)
             .field("copied", &self.copied)
@@ -156,13 +207,33 @@ impl Focusable for ImageViewerModal {
 
 impl ImageViewerModal {
     pub fn new(req: OpenImageViewerRequested, theme: ChatTheme, cx: &mut Context<Self>) -> Self {
-        let (nat_width, nat_height) = resolve_image_dimensions(&req.image, req.width, req.height);
+        let (items, current_index) = if req.items.is_empty() {
+            (
+                Arc::from([ImageViewerItem {
+                    image: req.image,
+                    width: req.width,
+                    height: req.height,
+                    title: req.title,
+                }]),
+                0,
+            )
+        } else {
+            let idx = req.current_index.min(req.items.len() - 1);
+            (req.items, idx)
+        };
+        let cur = &items[current_index];
+        let (nat_width, nat_height) = resolve_image_dimensions(&cur.image, cur.width, cur.height);
+        let (title_label, counter_label, dims_label) =
+            Self::build_labels(cur, current_index, items.len(), nat_width, nat_height);
         Self {
             focus_handle: cx.focus_handle(),
-            image: req.image,
+            items,
+            current_index,
             nat_width,
             nat_height,
-            title: req.title,
+            title_label,
+            counter_label,
+            dims_label,
             theme,
             zoom_mode: ZoomMode::Fit,
             pan: Point::default(),
@@ -177,6 +248,91 @@ impl ImageViewerModal {
             needs_initial_focus: true,
             previous_focus: None,
             copied_task: None,
+        }
+    }
+
+    fn build_labels(
+        item: &ImageViewerItem,
+        current_index: usize,
+        total: usize,
+        nat_width: u32,
+        nat_height: u32,
+    ) -> (SharedString, Option<SharedString>, SharedString) {
+        let title_label = item
+            .title
+            .clone()
+            .unwrap_or_else(|| SharedString::new_static("Image"));
+        let counter_label =
+            (total > 1).then(|| SharedString::from(format!("{} / {}", current_index + 1, total)));
+        let dims_label = SharedString::from(format!("{nat_width} × {nat_height}"));
+        (title_label, counter_label, dims_label)
+    }
+
+    fn current_item(&self) -> &ImageViewerItem {
+        &self.items[self.current_index]
+    }
+
+    pub fn image_count(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn current_index(&self) -> usize {
+        self.current_index
+    }
+
+    pub fn current_title(&self) -> Option<&str> {
+        self.current_item().title.as_deref()
+    }
+
+    pub fn has_prev(&self) -> bool {
+        self.current_index > 0
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.current_index + 1 < self.items.len()
+    }
+
+    pub fn show_index(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        if index >= self.items.len() || index == self.current_index {
+            return false;
+        }
+        self.current_index = index;
+        let item = &self.items[index];
+        let (nat_width, nat_height) =
+            resolve_image_dimensions(&item.image, item.width, item.height);
+        let (title_label, counter_label, dims_label) =
+            Self::build_labels(item, index, self.items.len(), nat_width, nat_height);
+        self.nat_width = nat_width;
+        self.nat_height = nat_height;
+        self.title_label = title_label;
+        self.counter_label = counter_label;
+        self.dims_label = dims_label;
+        self.zoom_mode = ZoomMode::Fit;
+        self.pan = Point::default();
+        self.drag_start = None;
+        self.drag_last = None;
+        self.drag_moved = false;
+        self.drag_started_on_image = false;
+        self.copied = false;
+        self.copied_seq = self.copied_seq.wrapping_add(1);
+        self.copied_task = None;
+        cx.notify();
+        true
+    }
+
+    pub fn prev_image(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(prev) = self.current_index.checked_sub(1) {
+            self.show_index(prev, cx)
+        } else {
+            false
+        }
+    }
+
+    pub fn next_image(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.current_index + 1 < self.items.len() {
+            self.show_index(self.current_index + 1, cx)
+        } else {
+            false
         }
     }
 
@@ -318,7 +474,7 @@ impl ImageViewerModal {
     }
 
     pub fn copy_image(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_image(&self.image));
+        cx.write_to_clipboard(ClipboardItem::new_image(&self.current_item().image));
         self.copied = true;
         self.copied_seq = self.copied_seq.wrapping_add(1);
         let seq = self.copied_seq;
@@ -389,11 +545,19 @@ impl ImageViewerModal {
             }
             "left" if !mods.modified() => {
                 cx.stop_propagation();
-                self.pan_by(PAN_KEY_STEP_PX, 0.0, cx);
+                if self.items.len() > 1 {
+                    self.prev_image(cx);
+                } else {
+                    self.pan_by(PAN_KEY_STEP_PX, 0.0, cx);
+                }
             }
             "right" if !mods.modified() => {
                 cx.stop_propagation();
-                self.pan_by(-PAN_KEY_STEP_PX, 0.0, cx);
+                if self.items.len() > 1 {
+                    self.next_image(cx);
+                } else {
+                    self.pan_by(-PAN_KEY_STEP_PX, 0.0, cx);
+                }
             }
             "up" if !mods.modified() => {
                 cx.stop_propagation();
@@ -478,6 +642,45 @@ impl ImageViewerModal {
             .on_click(cx.listener(on_click))
             .child(label.into())
     }
+
+    fn nav_arrow_btn(
+        &self,
+        id: &'static str,
+        icon_svg: &'static [u8],
+        enabled: bool,
+        on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let t = &self.theme;
+        let hover_bg = t.hover;
+        let icon_color = if enabled { t.fg } else { t.dim };
+        div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .w(px(36.))
+            .h(px(36.))
+            .rounded_full()
+            .bg(t.surface_elevated)
+            .border_1()
+            .border_color(t.border)
+            .shadow_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!enabled, |d| d.opacity(0.45))
+            .cursor(if enabled {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::Arrow
+            })
+            .when(enabled, |d| d.hover(move |s| s.bg(hover_bg)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(enabled, |d| d.on_click(cx.listener(on_click)))
+            .when(!enabled, |d| {
+                d.on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
+            .child(svg().data(icon_svg).size(px(16.)).text_color(icon_color))
+    }
 }
 
 impl Render for ImageViewerModal {
@@ -513,8 +716,10 @@ impl Render for ImageViewerModal {
             CursorStyle::Arrow
         };
 
-        let title_label = self.title.clone().unwrap_or_else(|| "Image".to_string());
-        let dims_label = format!("{} × {}", self.nat_width, self.nat_height);
+        let current_image = self.current_item().image.clone();
+        let title_label = self.title_label.clone();
+        let counter_label = self.counter_label.clone();
+        let dims_label = self.dims_label.clone();
         let copy_label = if self.copied { "Copied ✓" } else { "Copy" };
 
         let stage_bounds_cell = self.stage_bounds.clone();
@@ -559,7 +764,7 @@ impl Render for ImageViewerModal {
                     CursorStyle::Arrow
                 })
                 .child(
-                    img(self.image.clone())
+                    img(current_image.clone())
                         .size_full()
                         .object_fit(ObjectFit::Fill),
                 )
@@ -573,7 +778,7 @@ impl Render for ImageViewerModal {
                 .items_center()
                 .justify_center()
                 .child(
-                    img(self.image.clone())
+                    img(current_image)
                         .w_full()
                         .h_full()
                         .max_w(px(nat_w))
@@ -623,6 +828,17 @@ impl Render for ImageViewerModal {
                                     .text_color(t.fg)
                                     .child(title_label),
                             )
+                            .when_some(counter_label, |row, counter| {
+                                row.child(
+                                    div()
+                                        .id("image-viewer-counter")
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child(counter),
+                                )
+                            })
                             .child(
                                 div()
                                     .whitespace_nowrap()
@@ -837,7 +1053,50 @@ impl Render for ImageViewerModal {
                         }),
                     )
                     .child(measure_canvas)
-                    .child(image_surface),
+                    .child(image_surface)
+                    .when(self.items.len() > 1, |stage| {
+                        let has_prev = self.has_prev();
+                        let has_next = self.has_next();
+                        stage
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(16.))
+                                    .flex()
+                                    .items_center()
+                                    .child(self.nav_arrow_btn(
+                                        "image-viewer-prev",
+                                        CHEVRON_LEFT_SVG,
+                                        has_prev,
+                                        |this, _, window, cx| {
+                                            window.focus(&this.focus_handle, cx);
+                                            this.prev_image(cx);
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right(px(16.))
+                                    .flex()
+                                    .items_center()
+                                    .child(self.nav_arrow_btn(
+                                        "image-viewer-next",
+                                        CHEVRON_RIGHT_SVG,
+                                        has_next,
+                                        |this, _, window, cx| {
+                                            window.focus(&this.focus_handle, cx);
+                                            this.next_image(cx);
+                                        },
+                                        cx,
+                                    )),
+                            )
+                    }),
             )
     }
 }
@@ -895,5 +1154,42 @@ mod tests {
         let pan = zoom_pan_around_cursor(Point::new(0.0, 0.0), 1.0, 2.0, Point::new(100.0, -40.0));
         assert!((pan.x + 100.0).abs() < 1e-4);
         assert!((pan.y - 40.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn open_image_viewer_requested_gallery_clamps_index_and_rejects_empty() {
+        assert!(OpenImageViewerRequested::gallery(Vec::new(), 0).is_none());
+
+        let img1 = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            sample_png_bytes(40, 20),
+        ));
+        let img2 = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            sample_png_bytes(80, 60),
+        ));
+        let req = OpenImageViewerRequested::gallery(
+            vec![
+                ImageViewerItem {
+                    image: img1,
+                    width: 40,
+                    height: 20,
+                    title: Some(SharedString::new_static("First")),
+                },
+                ImageViewerItem {
+                    image: img2,
+                    width: 80,
+                    height: 60,
+                    title: Some(SharedString::new_static("Second")),
+                },
+            ],
+            99,
+        )
+        .expect("non-empty gallery");
+
+        assert_eq!(req.current_index, 1);
+        assert_eq!(req.items.len(), 2);
+        assert_eq!((req.width, req.height), (80, 60));
+        assert_eq!(req.title.as_deref(), Some("Second"));
     }
 }

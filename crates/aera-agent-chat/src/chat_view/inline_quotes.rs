@@ -178,29 +178,11 @@ impl ChatView {
                 this.submit_inline_quotes(cx);
             });
         let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
-            this.open_image_viewer(
-                OpenImageViewerRequested {
-                    image: ev.image.clone(),
-                    width: ev.width,
-                    height: ev.height,
-                    title: ev.label.clone(),
-                },
-                None,
-                cx,
-            );
+            this.open_prompt_image_viewer(ev, cx);
         });
         let sub_composer_img =
             cx.subscribe(&composer_input, |this, _, ev: &OpenImageRequested, cx| {
-                this.open_image_viewer(
-                    OpenImageViewerRequested {
-                        image: ev.image.clone(),
-                        width: ev.width,
-                        height: ev.height,
-                        title: ev.label.clone(),
-                    },
-                    None,
-                    cx,
-                );
+                this.open_prompt_image_viewer(ev, cx);
             });
         let sub_obs = Self::observe_quote_peer(
             draft_id,

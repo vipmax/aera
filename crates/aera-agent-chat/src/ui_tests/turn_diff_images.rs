@@ -1504,6 +1504,311 @@ fn test_double_clicking_inline_image_keeps_viewer_open(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn test_image_viewer_gallery_arrow_keys_and_buttons_in_chat(cx: &mut TestAppContext) {
+    use crate::image_viewer::{OpenImageViewerRequested, ZoomMode};
+    use crate::model::{AuthorRole, ChatBlockItem, ImageBlock, ListOp};
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    let make_png = |w: u32, h: u32, rgba: [u8; 4]| -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encode png");
+        out
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        let specs = [
+            (
+                101_u64,
+                1,
+                AuthorRole::User,
+                640_u32,
+                480_u32,
+                [220, 60, 60, 255],
+            ),
+            (
+                102_u64,
+                2,
+                AuthorRole::Agent,
+                900_u32,
+                500_u32,
+                [60, 180, 90, 255],
+            ),
+            (
+                103_u64,
+                3,
+                AuthorRole::User,
+                1200_u32,
+                800_u32,
+                [60, 120, 220, 255],
+            ),
+        ];
+        for (id, turn_id, author, w, h, color) in specs {
+            let png = make_png(w, h, color);
+            let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png));
+            v.model.items.push(ChatBlockItem::image(
+                id,
+                turn_id,
+                author,
+                ImageBlock {
+                    image: Some(image),
+                    size: Some((w, h)),
+                    data: None,
+                    zoom: None,
+                },
+            ));
+        }
+        v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
+        v
+    });
+
+    // Open the middle image (index 1) from the chat history.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_chat_image_viewer(102, Some(window), cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let viewer = view.read_with(cx, |v, _| {
+        v.overlays
+            .image_viewer
+            .clone()
+            .expect("viewer should be open")
+    });
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.image_count(), 3);
+        assert_eq!(m.current_index(), 1);
+        assert_eq!(m.natural_size(), (900, 500));
+        assert_eq!(m.current_title(), Some("Agent image"));
+        assert!(m.has_prev());
+        assert!(m.has_next());
+    });
+
+    // Zoom in, pan, and copy before switching so we verify switching resets transient state.
+    cx.simulate_keystrokes("=");
+    cx.simulate_keystrokes("cmd-c");
+    viewer.read_with(cx, |m, _| {
+        assert!(matches!(m.zoom_mode(), ZoomMode::Custom(_)));
+        assert!(m.is_copied());
+    });
+
+    // Right arrow -> next image (index 2), resetting zoom/pan/copied state.
+    cx.simulate_keystrokes("right");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.current_index(), 2);
+        assert_eq!(m.natural_size(), (1200, 800));
+        assert_eq!(m.current_title(), Some("User image"));
+        assert_eq!(m.zoom_mode(), ZoomMode::Fit);
+        assert_eq!(m.pan(), gpui::Point::default());
+        assert!(!m.is_copied());
+        assert!(m.has_prev());
+        assert!(!m.has_next());
+    });
+
+    // Pressing Right again at the end clamps cleanly on the last image.
+    cx.simulate_keystrokes("right");
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.current_index(), 2);
+    });
+
+    // Clicking disabled Next button must keep modal open on the last image.
+    let next_bounds = cx
+        .debug_bounds("image-viewer-next")
+        .expect("next nav button bounds");
+    cx.simulate_click(next_bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        let modal = v
+            .overlays
+            .image_viewer
+            .as_ref()
+            .expect("clicking disabled next button must not close viewer");
+        assert_eq!(modal.read(cx).current_index(), 2);
+    });
+
+    // Left arrow twice -> index 1 -> index 0.
+    cx.simulate_keystrokes("left");
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.current_index(), 1);
+        assert_eq!(m.natural_size(), (900, 500));
+    });
+    cx.simulate_keystrokes("left");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.current_index(), 0);
+        assert_eq!(m.natural_size(), (640, 480));
+        assert!(!m.has_prev());
+        assert!(m.has_next());
+    });
+
+    // Clicking disabled Prev button must keep modal open on the first image.
+    let prev_bounds = cx
+        .debug_bounds("image-viewer-prev")
+        .expect("prev nav button bounds");
+    cx.simulate_click(prev_bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        let modal = v
+            .overlays
+            .image_viewer
+            .as_ref()
+            .expect("clicking disabled prev button must not close viewer");
+        assert_eq!(modal.read(cx).current_index(), 0);
+    });
+
+    // Clicking enabled Next button moves 0 -> 1, and enabled Prev moves 1 -> 0.
+    let next_bounds = cx
+        .debug_bounds("image-viewer-next")
+        .expect("enabled next button bounds");
+    cx.simulate_click(next_bounds.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.current_index(), 1);
+    });
+
+    let prev_bounds = cx
+        .debug_bounds("image-viewer-prev")
+        .expect("enabled prev button bounds");
+    cx.simulate_click(prev_bounds.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.current_index(), 0);
+    });
+
+    // Escape closes the modal.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.overlays.image_viewer.is_none());
+    });
+
+    // External viewer mode forwards the full gallery and clicked index.
+    let captured: Arc<Mutex<Vec<OpenImageViewerRequested>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_ref = captured.clone();
+    let _sub = cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_external_image_viewer(true, cx);
+        });
+        cx.subscribe(&view, move |_, ev: &OpenImageViewerRequested, _| {
+            captured_ref.lock().expect("lock").push(ev.clone());
+        })
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_chat_image_viewer(103, Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+    let events = captured.lock().expect("lock");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].items.len(), 3);
+    assert_eq!(events[0].current_index, 2);
+    assert_eq!((events[0].width, events[0].height), (1200, 800));
+}
+
+#[gpui::test]
+fn test_image_viewer_gallery_from_prompt_input_attachments(cx: &mut TestAppContext) {
+    use std::io::Cursor;
+
+    let make_png = |w: u32, h: u32, rgba: [u8; 4]| -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encode png");
+        out
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+    let (view, cx) = cx.add_window_view(ChatView::new);
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let png_first = make_png(400, 300, [200, 80, 70, 255]);
+    let png_second = make_png(700, 500, [70, 140, 220, 255]);
+
+    let first_bounds = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_first.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+                input.insert_image_bytes(
+                    png_second.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+            });
+        });
+        crate::inline_image::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        let bounds = crate::inline_image::take_recorded_image_bounds();
+        assert_eq!(bounds.len(), 2);
+        bounds[0]
+    });
+
+    cx.simulate_click(first_bounds.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let viewer = view.read_with(cx, |v, _| {
+        v.overlays
+            .image_viewer
+            .clone()
+            .expect("viewer should open from prompt attachment")
+    });
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.image_count(), 2);
+        assert_eq!(m.current_index(), 0);
+        assert_eq!(m.natural_size(), (400, 300));
+    });
+
+    cx.simulate_keystrokes("right");
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.current_index(), 1);
+        assert_eq!(m.natural_size(), (700, 500));
+    });
+
+    cx.simulate_keystrokes("left");
+    viewer.read_with(cx, |m, _| {
+        assert_eq!(m.current_index(), 0);
+        assert_eq!(m.natural_size(), (400, 300));
+    });
+}
+
+#[gpui::test]
 fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut TestAppContext) {
     use agent_client_protocol::v1::schema::{
         ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,

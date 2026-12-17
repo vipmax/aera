@@ -742,12 +742,12 @@ fn store_external_image_viewer_propagates_and_forwards_requests(cx: &mut TestApp
         ));
         chat.update(cx, |view, cx| {
             view.open_image_viewer(
-                OpenImageViewerRequested {
-                    image: img,
-                    width: 640,
-                    height: 480,
-                    title: Some("Test".to_string()),
-                },
+                OpenImageViewerRequested::single(
+                    img,
+                    640,
+                    480,
+                    Some(gpui::SharedString::new_static("Test")),
+                ),
                 Some(window),
                 cx,
             );

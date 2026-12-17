@@ -678,12 +678,6 @@ impl ChatView {
         let can_zoom_out = zoom > min_z + 0.01;
         let can_zoom_in = zoom < max_z - 0.01;
         let show_pill = self.inline_image_zoom_pill_visible(item_id);
-        let click_img = image.clone();
-        let (raw_w, raw_h) = img_blk.size.unwrap_or((0, 0));
-        let title = match item.author {
-            AuthorRole::User => "User image",
-            AuthorRole::Agent => "Agent image",
-        };
 
         build_inline_image_container(image.clone(), disp_w, disp_h)
             .id(("chat-img", item_id))
@@ -707,16 +701,7 @@ impl ChatView {
                     .cursor(CursorStyle::Arrow)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_image_viewer(
-                            OpenImageViewerRequested {
-                                image: click_img.clone(),
-                                width: raw_w,
-                                height: raw_h,
-                                title: Some(title.to_string()),
-                            },
-                            Some(window),
-                            cx,
-                        );
+                        this.open_chat_image_viewer(item_id, Some(window), cx);
                     })),
             )
             .when(disp_w >= 84.0, |d| {

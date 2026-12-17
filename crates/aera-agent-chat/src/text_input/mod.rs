@@ -31,6 +31,7 @@ use gpui::{
 use smallvec::SmallVec;
 
 use self::element::{Segment, TextSegmentElement};
+use crate::image_viewer::ImageViewerItem;
 use crate::inline_image::{
     INLINE_IMAGE_MARKER, INLINE_IMAGE_MAX_BYTES, INLINE_IMAGE_MAX_DIM, INLINE_ZOOM_SNAP_CLICK,
     INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP, InlineImage, NormalizedInlineImage, ZoomPillTimer,
@@ -54,7 +55,9 @@ pub struct OpenImageRequested {
     pub image: Arc<Image>,
     pub width: u32,
     pub height: u32,
-    pub label: Option<String>,
+    pub label: Option<SharedString>,
+    pub items: Arc<[ImageViewerItem]>,
+    pub current_index: usize,
 }
 
 pub fn bind_keys(cx: &mut App) {
@@ -1685,7 +1688,6 @@ impl Render for PromptInput {
                         let can_zoom_out = zoom > min_z + 0.01;
                         let can_zoom_in = zoom < max_z - 0.01;
                         let show_pill = self.image_zoom_pill_visible(img_id);
-                        let click_img = inline_img.gpui_image.clone();
                         children.push(
                             build_inline_image_container(
                                 inline_img.gpui_image.clone(),
@@ -1724,12 +1726,31 @@ impl Render for PromptInput {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
-                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let label = SharedString::new_static("Prompt attachment");
+                                        let items: Arc<[ImageViewerItem]> = this
+                                            .images
+                                            .iter()
+                                            .map(|img| ImageViewerItem {
+                                                image: img.gpui_image.clone(),
+                                                width: u32::from(img.width),
+                                                height: u32::from(img.height),
+                                                title: Some(label.clone()),
+                                            })
+                                            .collect();
+                                        let Some(current_index) =
+                                            this.images.iter().position(|img| img.id == img_id)
+                                        else {
+                                            return;
+                                        };
+                                        let cur = &items[current_index];
                                         cx.emit(OpenImageRequested {
-                                            image: click_img.clone(),
-                                            width: nat_w,
-                                            height: nat_h,
-                                            label: Some("Prompt attachment".to_string()),
+                                            image: cur.image.clone(),
+                                            width: cur.width,
+                                            height: cur.height,
+                                            label: Some(label),
+                                            items,
+                                            current_index,
                                         });
                                     })),
                             )

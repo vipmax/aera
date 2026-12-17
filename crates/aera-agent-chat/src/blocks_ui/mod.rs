@@ -22,7 +22,6 @@ use crate::chat_view::{
     CachedCodeBlock, CachedTableBlock, CachedTableCell, CachedTextBlock, ChatView, ClearSelection,
     ReviewDiffsRequested, StickyAvatarState, TableScrollEntry, TrackQuoteBounds, TrackRowBounds,
 };
-use crate::image_viewer::OpenImageViewerRequested;
 use crate::inline_image::{
     INLINE_IMAGE_FALLBACK_SIZE, INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP,
     build_inline_image_container, compute_inline_zoom_bounds, fit_inline_image_size,

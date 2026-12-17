@@ -304,16 +304,7 @@ impl ChatView {
             cx.notify();
         });
         let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
-            this.open_image_viewer(
-                OpenImageViewerRequested {
-                    image: ev.image.clone(),
-                    width: ev.width,
-                    height: ev.height,
-                    title: ev.label.clone(),
-                },
-                None,
-                cx,
-            );
+            this.open_prompt_image_viewer(ev, cx);
         });
         let mut last_layout_rev = input.read(cx).layout_revision();
         let sub_obs = cx.observe(&input, move |this, ent, cx| {

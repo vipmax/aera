@@ -37,7 +37,9 @@ use crate::chat_search::{
     ChatSearchMatch, ChatSearchResults, ChatSearchState, recompute_matches_incremental_with_cache,
 };
 use crate::chat_selection::SelectionMode;
-use crate::image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested};
+use crate::image_viewer::{
+    ImageViewerClosed, ImageViewerItem, ImageViewerModal, OpenImageViewerRequested,
+};
 use crate::inline_image::{
     INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER, InlineImage, ZoomPillTimer,
     fit_inline_image_size, step_inline_zoom,
@@ -1045,6 +1047,58 @@ impl ChatView {
         cx.notify();
     }
 
+    pub(crate) fn open_chat_image_viewer(
+        &mut self,
+        item_id: u64,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = Vec::new();
+        let mut current_index = None;
+        for item in &self.model.items {
+            let Some(img_blk) = item.as_image() else {
+                continue;
+            };
+            let Some(image) = &img_blk.image else {
+                continue;
+            };
+            if item.id == item_id {
+                current_index = Some(items.len());
+            }
+            let (width, height) = img_blk.size.unwrap_or((0, 0));
+            let title = match item.author {
+                AuthorRole::User => SharedString::new_static("User image"),
+                AuthorRole::Agent => SharedString::new_static("Agent image"),
+            };
+            items.push(ImageViewerItem {
+                image: image.clone(),
+                width,
+                height,
+                title: Some(title),
+            });
+        }
+        if let Some(req) = OpenImageViewerRequested::gallery(items, current_index.unwrap_or(0)) {
+            self.open_image_viewer(req, window, cx);
+        }
+    }
+
+    pub(crate) fn open_prompt_image_viewer(
+        &mut self,
+        ev: &OpenImageRequested,
+        cx: &mut Context<Self>,
+    ) {
+        let req = OpenImageViewerRequested::gallery(ev.items.clone(), ev.current_index)
+            .unwrap_or_else(|| {
+                OpenImageViewerRequested::single(
+                    ev.image.clone(),
+                    ev.width,
+                    ev.height,
+                    ev.label.clone(),
+                )
+            });
+        self.open_image_viewer(req, None, cx);
+    }
+
     pub fn close_image_viewer(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some(viewer) = self.overlays.image_viewer.take() else {
             return;
@@ -1259,16 +1313,7 @@ impl ChatView {
             this.submit_input(cx);
         });
         let sub_img = cx.subscribe(&input_state, |this, _, ev: &OpenImageRequested, cx| {
-            this.open_image_viewer(
-                OpenImageViewerRequested {
-                    image: ev.image.clone(),
-                    width: ev.width,
-                    height: ev.height,
-                    title: ev.label.clone(),
-                },
-                None,
-                cx,
-            );
+            this.open_prompt_image_viewer(ev, cx);
         });
         let mut last_input_layout_rev = input_state.read(cx).layout_revision();
         let sub_input = cx.observe(&input_state, move |this, ent, cx| {

@@ -53,7 +53,9 @@ pub use chat_view::{
     MAX_CHAT_CONTENT_WIDTH, MIN_CHAT_CONTENT_WIDTH, OpenFileRequested, PreviewMarkdownRequested,
     RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged, clamp_optional_chat_width,
 };
-pub use image_viewer::{ImageViewerClosed, ImageViewerModal, OpenImageViewerRequested, ZoomMode};
+pub use image_viewer::{
+    ImageViewerClosed, ImageViewerItem, ImageViewerModal, OpenImageViewerRequested, ZoomMode,
+};
 pub use model::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ConfigOptionValue, ImageBlock,
     PersistedChatSession, PersistedImage, PlanBlock, SavedEditedFilesTurn, SavedUserCheckpoint,
