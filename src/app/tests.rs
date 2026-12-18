@@ -113,6 +113,7 @@ fn markdown_preview_end_to_end_toggle_watcher_and_escape(cx: &mut gpui::TestAppC
         app.files.manually_opened.insert("README.md".to_string());
         app.refresh_display_map(cx);
         app.ensure_editor_panel_visible(cx);
+        app.toggle_editing_lock(cx);
         app
     });
 
@@ -240,6 +241,7 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
         if !app.workspace.panel(PanelId::Right).visible {
             app.workspace.toggle(PanelId::Right);
         }
+        app.toggle_editing_lock(cx);
         app
     });
 
@@ -550,6 +552,13 @@ fn editor_lock_save_self_save_suppression_and_dirty_preservation(cx: &mut gpui::
             .expect("editor panel")
     });
 
+    assert!(app.read_with(cx, |app, _| app.is_editing_locked));
+    assert!(!editor.read_with(cx, |v, _| v.is_editing_enabled()));
+
+    // Unlock editing (quote mode is enabled by default).
+    app.update(cx, |app, cx| {
+        app.toggle_editing_lock(cx);
+    });
     assert!(editor.read_with(cx, |v, _| v.is_editing_enabled()));
 
     // Place cursor at end of line 1 ("fn main() {}") and type " // ok".
@@ -739,6 +748,7 @@ fn git_diff_lazy_file_promotion_multi_hunk_edit_undo_and_save(cx: &mut gpui::Tes
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.apply_repo_snapshot(snapshot, cx);
         app.ensure_editor_panel_visible(cx);
+        app.toggle_editing_lock(cx);
         app
     });
 
@@ -872,6 +882,7 @@ fn clean_file_edit_renders_live_diff_and_promotes_to_git_changes_on_save(
 
     let (app, cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.toggle_editing_lock(cx);
         let (buf, ex) = load_clean_file_buffer(&file, "clean.rs").expect("load clean");
         std::sync::Arc::make_mut(&mut app.multi_buffer).replace_file(
             "clean.rs",
@@ -1016,6 +1027,7 @@ fn autosave_timer_flushes_dirty_buffer_after_600ms_and_updates_markdown_preview(
         app.files.manually_opened.insert("README.md".to_string());
         app.refresh_display_map(cx);
         app.ensure_editor_panel_visible(cx);
+        app.toggle_editing_lock(cx);
         app
     });
     cx.run_until_parked();
@@ -1144,6 +1156,7 @@ fn two_editor_panels_sync_edits_undo_and_selection_across_panels(cx: &mut gpui::
         if !app.workspace.panel(PanelId::Right).visible {
             app.workspace.toggle(PanelId::Right);
         }
+        app.toggle_editing_lock(cx);
         app
     });
     cx.run_until_parked();
@@ -1449,6 +1462,7 @@ fn two_editor_panels_sync_lazy_excerpt_expansion_across_panels(cx: &mut gpui::Te
         if !app.workspace.panel(PanelId::Right).visible {
             app.workspace.toggle(PanelId::Right);
         }
+        app.toggle_editing_lock(cx);
         app
     });
     cx.run_until_parked();
@@ -1691,6 +1705,7 @@ fn terminal_tab_rename_double_click_in_aera_app(cx: &mut gpui::TestAppContext) {
         if !app.workspace.panel(PanelId::Right).visible {
             app.workspace.toggle(PanelId::Right);
         }
+        app.toggle_editing_lock(cx);
         app
     });
     cx.run_until_parked();
@@ -2329,6 +2344,7 @@ fn apply_file_updates_ignores_unrelated_clean_files_without_rebuilding_display_m
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.apply_repo_snapshot(snapshot, cx);
         app.ensure_editor_panel_visible(cx);
+        app.toggle_editing_lock(cx);
         app
     });
     cx.run_until_parked();
@@ -3674,6 +3690,7 @@ fn remote_clean_file_reload_preserves_diff_baseline_when_sha_matches(
         app.files.manually_opened.insert("readme.md".to_string());
         app.refresh_display_map(cx);
         app.ensure_editor_panel_visible(cx);
+        app.toggle_editing_lock(cx);
         app
     });
     cx.run_until_parked();
