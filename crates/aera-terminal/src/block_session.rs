@@ -181,6 +181,7 @@ pub struct BlockTerminalSession {
     pub alt_screen: TerminalScreen,
 
     pty: Option<PtySession>,
+    headless: bool,
     shell_override: Option<String>,
     shell_kind: ShellKind,
     pub event_rx: async_channel::Receiver<PtyEvent>,
@@ -239,6 +240,7 @@ impl BlockTerminalSession {
             is_alternate_buffer_active: false,
             alt_screen,
             pty: None,
+            headless: false,
             shell_override,
             shell_kind,
             event_rx,
@@ -277,6 +279,7 @@ impl BlockTerminalSession {
             is_alternate_buffer_active: false,
             alt_screen,
             pty: None,
+            headless: true,
             shell_override: None,
             shell_kind: ShellKind::default(),
             event_rx,
@@ -302,7 +305,7 @@ impl BlockTerminalSession {
         (&self.start_marker, &self.prompt_marker)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) const fn has_pty(&self) -> bool {
         self.pty.is_some()
     }
@@ -352,7 +355,16 @@ impl BlockTerminalSession {
     pub fn restart(&mut self) {
         self.finish_active_block(Some(130), BlockStatus::Cancelled);
         self.pending_commands.clear();
-        self.start_shell();
+        if self.headless {
+            self.is_shell_ready = false;
+            self.has_seen_start_marker = false;
+            self.stream_buffer.clear();
+            self.is_alternate_buffer_active = false;
+            self.osc_parser.reset();
+            self.ready_completion_batches.clear();
+        } else {
+            self.start_shell();
+        }
     }
 
     pub fn clear(&mut self) {
@@ -419,18 +431,19 @@ impl BlockTerminalSession {
 
     pub fn execute(&mut self, command: &str) {
         let trimmed = command.trim();
+        let eol = self.shell_kind.line_ending();
         if trimmed.is_empty() {
             if self.is_process_running
                 && let Some(pty) = &self.pty
             {
-                pty.write_str("\n");
+                pty.write_str(eol);
             }
             return;
         }
 
         if self.is_process_running {
             if let Some(pty) = &self.pty {
-                pty.write_str(&format!("{command}\n"));
+                pty.write_str(&format!("{command}{eol}"));
             }
             return;
         }
@@ -679,10 +692,11 @@ impl BlockTerminalSession {
     }
 
     fn handle_prompt_meta(&mut self, meta: &str) {
-        // Format: :<exit_code>:<pwd>
-        let trimmed = meta.trim_start_matches(':').trim_end_matches('\r');
+        // Format: :<exit_code>:<pwd> (ConPTY may inject trailing ANSI CSI/OSC codes before `\r\n`).
+        let cleaned = strip_ansi_escapes(meta);
+        let trimmed = cleaned.trim_start_matches(':').trim_end_matches('\r');
         let mut parts = trimmed.splitn(2, ':');
-        let exit_code = parts.next().and_then(|s| s.parse::<i32>().ok());
+        let exit_code = parts.next().and_then(|s| s.trim().parse::<i32>().ok());
         if let Some(pwd) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
             let new_dir = PathBuf::from(pwd);
             if new_dir != self.current_directory {
@@ -761,4 +775,62 @@ impl BlockTerminalSession {
         self.has_seen_start_marker = false;
         self.is_alternate_buffer_active = false;
     }
+}
+
+/// Strips ANSI CSI (`ESC [ ... final`), OSC (`ESC ] ... BEL/ST`), and 2-byte ESC sequences.
+fn strip_ansi_escapes(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.as_bytes().contains(&0x1b) {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut plain_start = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        out.push_str(&input[plain_start..i]);
+        i += 1;
+        if i >= bytes.len() {
+            plain_start = i;
+            break;
+        }
+        match bytes[i] {
+            b'[' => {
+                // CSI sequence: parameters + intermediates + final byte in 0x40..=0x7E.
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b']' => {
+                // OSC sequence: terminated by BEL (0x07) or ST (`ESC \`).
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+        plain_start = i;
+    }
+    if plain_start < input.len() {
+        out.push_str(&input[plain_start..]);
+    }
+    std::borrow::Cow::Owned(out)
 }

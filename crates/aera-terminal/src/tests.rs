@@ -669,6 +669,12 @@ fn block_session_strips_pty_crlf_around_markers() {
 
     assert_eq!(session.blocks[0].lines.len(), 1);
     assert_eq!(session.blocks[0].lines[0].raw_text, "/workspace/aera");
+
+    // ConPTY may inject trailing ANSI CSI/OSC sequences before `\r\n` on the prompt marker line.
+    session.handle_pty_event(PtyEvent::Output(
+        format!("\r\n{prompt_marker}:0:C:\\work\\repo\x1b[?25h\x1b[K\r\n").into_bytes(),
+    ));
+    assert_eq!(session.current_directory, PathBuf::from(r"C:\work\repo"));
 }
 
 #[test]
@@ -1040,8 +1046,9 @@ fn terminal_panel_inline_quote_lifecycle_and_removal_events(cx: &mut TestAppCont
     let removed_ids: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
 
     let panel = cx.new(|cx| {
-        let mut p = TerminalPanel::new(PathBuf::from("/repo"), TerminalTheme::default(), cx)
-            .with_inline_quote_enabled(true);
+        let mut p =
+            TerminalPanel::new_headless(PathBuf::from("/repo"), TerminalTheme::default(), cx)
+                .with_inline_quote_enabled(true);
         let tab = p.active_tab_mut().expect("active tab");
         tab.block_session.blocks.push(TerminalBlock {
             id: 500,
@@ -1454,7 +1461,7 @@ fn shell_kind_detection_and_dialect_formatting() {
     );
     assert_eq!(
         ShellKind::Pwsh.format_complete_invocation(9, "git 'diff'"),
-        Some("__aera_complete '9' 'git ''diff'''\n".to_owned())
+        Some("__aera_complete '9' 'git ''diff'''\r".to_owned())
     );
     assert_eq!(ShellKind::Bash.format_complete_invocation(9, "git"), None);
 
@@ -1464,7 +1471,7 @@ fn shell_kind_detection_and_dialect_formatting() {
     );
     assert_eq!(
         ShellKind::Pwsh.format_cd_command(Path::new("C:\\a'b")),
-        "Set-Location -LiteralPath 'C:\\a''b'\n"
+        "Set-Location -LiteralPath 'C:\\a''b'\r"
     );
 
     let zsh_init = ShellKind::Zsh.init_script("STARTMARK", "PROMPTMARK");

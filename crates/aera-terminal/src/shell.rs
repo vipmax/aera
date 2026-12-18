@@ -97,6 +97,17 @@ impl ShellKind {
         }
     }
 
+    /// Line terminator sent to submit a command line in this shell's PTY.
+    ///
+    /// PowerShell (`PSReadLine`) inside Windows `ConPTY` treats `\r` (Enter) as `AcceptLine`,
+    /// whereas `\n` (`Ctrl+J`) enters multi-line continuation (`>> `).
+    pub const fn line_ending(self) -> &'static str {
+        match self {
+            Self::Pwsh => "\r",
+            Self::Zsh | Self::Bash | Self::Fish | Self::Unknown => "\n",
+        }
+    }
+
     /// Whether this shell supports in-process native `Tab` completion via `OSC 9280`.
     pub const fn supports_native_completion(self) -> bool {
         matches!(self, Self::Zsh | Self::Fish | Self::Pwsh)
@@ -236,7 +247,9 @@ impl ShellKind {
                 $global:__aera_sm='{s1}'+'{s2}'; \
                 $global:__aera_m='{p1}'+'{p2}'; \
                 function global:prompt {{ \
-                    $ec = if ($null -ne $LASTEXITCODE) {{ $LASTEXITCODE }} else {{ 0 }}; \
+                    $ok = $?; \
+                    $ec = if ($ok) {{ 0 }} elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} else {{ 1 }}; \
+                    $global:LASTEXITCODE = 0; \
                     [Console]::Write(\"`n$($global:__aera_m):$ec:$((Get-Location).Path)`n\"); \
                     return ' '; \
                 }}; \
@@ -252,7 +265,7 @@ impl ShellKind {
                     }}; \
                     [Console]::Write(\"$esc]9280;B;$id$bel\"); \
                 }}; \
-                }}\n"
+                }}\r"
             ),
             Self::Unknown => format!(
                 "stty -echo 2>/dev/null; \
@@ -266,7 +279,7 @@ impl ShellKind {
     /// Formats a command dispatch string for shells that require explicit start-marker emission.
     pub fn format_command(self, command: &str) -> String {
         match self {
-            Self::Pwsh => format!("[Console]::Write(\"`n$($global:__aera_sm)`n\"); {command}\n"),
+            Self::Pwsh => format!("[Console]::Write(\"`n$($global:__aera_sm)`n\"); {command}\r"),
             Self::Unknown => format!("printf '\\n%s\\n' \"$__sm\"; {command}\n"),
             Self::Zsh | Self::Bash | Self::Fish => format!("{command}\n"),
         }
@@ -278,7 +291,7 @@ impl ShellKind {
         match self {
             Self::Pwsh => {
                 let escaped = raw.replace('\'', "''");
-                format!("Set-Location -LiteralPath '{escaped}'\n")
+                format!("Set-Location -LiteralPath '{escaped}'\r")
             }
             Self::Zsh | Self::Bash | Self::Fish | Self::Unknown => {
                 let escaped = raw.replace('\'', "'\\''");
@@ -300,7 +313,7 @@ impl ShellKind {
             }
             Self::Pwsh => {
                 let escaped = command_line.replace('\'', "''");
-                Some(format!("__aera_complete '{req_id}' '{escaped}'\n"))
+                Some(format!("__aera_complete '{req_id}' '{escaped}'\r"))
             }
             Self::Bash | Self::Unknown => None,
         }
