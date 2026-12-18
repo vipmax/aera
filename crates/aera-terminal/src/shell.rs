@@ -243,6 +243,7 @@ impl ShellKind {
             ),
             Self::Pwsh => format!(
                 "& {{ \
+                Remove-Module PSReadLine -ErrorAction SilentlyContinue; \
                 $env:GIT_PAGER='cat'; \
                 $global:__aera_sm='{s1}'+'{s2}'; \
                 $global:__aera_m='{p1}'+'{p2}'; \

@@ -425,19 +425,19 @@ impl AeraApp {
             .child(
                 div()
                     .id("win-caption-close")
+                    .group("win-caption-close")
                     .w(px(46.0))
                     .h_full()
                     .flex()
                     .items_center()
                     .justify_center()
                     .window_control_area(gpui::WindowControlArea::Close)
-                    .text_color(icon_color)
-                    .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_icon))
+                    .hover(move |s| s.bg(close_hover_bg))
                     .child(
-                        gpui::svg()
-                            .data(Icon::Close.bytes())
-                            .size(px(11.0))
-                            .flex_shrink_0(),
+                        crate::icons::render_icon(Icon::Close, 11.0, icon_color)
+                            .group_hover("win-caption-close", move |s| {
+                                s.text_color(close_hover_icon)
+                            }),
                     ),
             )
     }

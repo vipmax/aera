@@ -1481,6 +1481,7 @@ fn shell_kind_detection_and_dialect_formatting() {
     assert!(zsh_init.contains("__aera_complete"));
 
     let pwsh_init = ShellKind::Pwsh.init_script("STARTMARK", "PROMPTMARK");
+    assert!(pwsh_init.contains("Remove-Module PSReadLine"));
     assert!(pwsh_init.contains("TabExpansion2"));
     assert!(pwsh_init.contains("__aera_complete"));
 }
