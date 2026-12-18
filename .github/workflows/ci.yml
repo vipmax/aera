@@ -51,17 +51,19 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked
       - name: Test
         run: cargo test --workspace --locked
-      - name: Build Windows release binary
+      - name: Build Windows dist binary
         if: github.ref_name == 'windows' || github.event_name == 'workflow_dispatch'
-        run: cargo build --release --locked
+        run: cargo build --profile dist --locked
       - name: Collect Windows binary and D3D11 shaders
         if: github.ref_name == 'windows' || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist/windows-test, dist/gpui-d3d11-shaders | Out-Null
-          Copy-Item target/release/aera.exe dist/windows-test/aera.exe
-          Get-ChildItem -Path target/release/build -Recurse -Filter "*.cso" | ForEach-Object {
+          Copy-Item target/dist/aera.exe dist/windows-test/aera.exe
+          $sizeMb = [math]::Round((Get-Item dist/windows-test/aera.exe).Length / 1MB, 2)
+          Write-Host "aera.exe size: $sizeMb MB"
+          Get-ChildItem -Path target/dist/build -Recurse -Filter "*.cso" | ForEach-Object {
             Copy-Item $_.FullName -Destination (Join-Path dist/gpui-d3d11-shaders $_.Name) -Force
           }
       - name: Upload Windows test binary
