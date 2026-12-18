@@ -107,6 +107,8 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Build Windows release binary
         run: cargo build --profile dist --locked --target x86_64-pc-windows-msvc
@@ -123,7 +125,10 @@ jobs:
           }
           $zipPath = "dist/Aera-$version-windows-x86_64.zip"
           if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-          Compress-Archive -Path $exe -DestinationPath $zipPath
+          Compress-Archive -Path $exe -DestinationPath $zipPath -CompressionLevel Optimal
+          $exeSizeMb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          $zipSizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+          Write-Host "Packaged $zipPath ($zipSizeMb MB; aera.exe $exeSizeMb MB)"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -157,12 +162,15 @@ jobs:
         shell: zsh {0}
         run: |
           set -euo pipefail
+          setopt NULL_GLOB
           : > SHA256SUMS.txt
           for f in Aera-${{ needs.meta.outputs.version }}-*.dmg Aera-${{ needs.meta.outputs.version }}-*.tar.gz Aera-${{ needs.meta.outputs.version }}-*.zip aera-remote-*; do
             [[ -e "$f" ]] || continue
             [[ "$f" == *.sha256 ]] && continue
             shasum -a 256 "$f" >> SHA256SUMS.txt
           done
+          test -s SHA256SUMS.txt
+          grep -q "Aera-${{ needs.meta.outputs.version }}-windows-x86_64.zip" SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
