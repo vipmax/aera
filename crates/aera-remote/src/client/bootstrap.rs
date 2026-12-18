@@ -245,6 +245,44 @@ fn unversioned_local_daemon_path(platform: RemotePlatform) -> Option<PathBuf> {
 /// Blocking: call via `spawn_blocking`. Each writer gets its own unique temp file in `dir`,
 /// so concurrent caching (several hosts connecting at once) never interleaves writes, and
 /// the old entries are only removed once the new one is in place.
+fn persist_cache_file(
+    #[cfg_attr(not(windows), allow(unused_mut))] mut tmp: tempfile::NamedTempFile,
+    dest: &Path,
+    expected_len: u64,
+) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        let _ = expected_len;
+        tmp.persist(dest).map(|_| ()).map_err(|err| err.error)
+    }
+
+    #[cfg(windows)]
+    {
+        // On Windows, concurrent MoveFileExW calls onto the same versioned cache file can
+        // transiently fail with PermissionDenied while another writer is replacing `dest`.
+        for attempt in 0..8 {
+            match tmp.persist(dest) {
+                Ok(_) => return Ok(()),
+                Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    if dest
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == expected_len)
+                    {
+                        return Ok(());
+                    }
+                    if attempt == 7 {
+                        return Err(err.error);
+                    }
+                    tmp = err.file;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err.error),
+            }
+        }
+        unreachable!()
+    }
+}
+
 fn cache_binary_in_dir(
     dir: &Path,
     platform: RemotePlatform,
@@ -261,7 +299,7 @@ fn cache_binary_in_dir(
         .tempfile_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(&dest).map_err(|err| err.error)?;
+    persist_cache_file(tmp, &dest, bytes.len() as u64)?;
 
     let triple = DaemonBootstrap::target_triple(platform);
     if let Ok(entries) = std::fs::read_dir(dir) {
