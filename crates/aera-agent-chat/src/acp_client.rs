@@ -12,10 +12,12 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification, ClientCapabilities,
-    ContentBlock, FileSystemCapabilities, InitializeRequest, LoadSessionRequest, NewSessionRequest,
-    PermissionOptionKind, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
+    CompleteElicitationNotification, ContentBlock, CreateElicitationRequest,
+    CreateElicitationResponse, ElicitationAction, ElicitationCapabilities,
+    ElicitationFormCapabilities, ElicitationUrlCapabilities, FileSystemCapabilities,
+    InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
     SessionConfigOption as AcpSchemaConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
     SessionNotification, SetSessionConfigOptionRequest, SystemPrompt, SystemPromptMode,
@@ -26,6 +28,10 @@ use futures::FutureExt as _;
 use serde::{Deserialize, Serialize};
 
 use crate::acp_registry::InstalledAgent;
+use crate::elicitation::{
+    ElicitationDecision, ElicitationRequestData, from_acp_elicitation_request,
+    to_acp_elicitation_response,
+};
 use crate::model::{ConfigOptionValue, SessionConfigOption};
 
 /// How client-provided instructions are combined with an ACP agent's built-in prompt.
@@ -432,6 +438,13 @@ pub enum AcpEvent {
         options: Vec<PermissionOptionChoice>,
         reply: async_channel::Sender<Option<String>>,
     },
+    ElicitationPrompt {
+        request: ElicitationRequestData,
+        reply: async_channel::Sender<ElicitationDecision>,
+    },
+    ElicitationCompleted {
+        elicitation_id: String,
+    },
     ConfigOptionsUpdated(Vec<SessionConfigOption>),
     TurnFinished {
         stop_reason: String,
@@ -565,9 +578,15 @@ pub(crate) async fn drive_acp_connection(
     conn_tx: async_channel::Sender<AcpEvent>,
     auth_active: Arc<AtomicBool>,
 ) -> Result<(), agent_client_protocol::Error> {
-    let capabilities = ClientCapabilities::new().fs(FileSystemCapabilities::new()
-        .read_text_file(true)
-        .write_text_file(true));
+    let capabilities = ClientCapabilities::new()
+        .fs(FileSystemCapabilities::new()
+            .read_text_file(true)
+            .write_text_file(true))
+        .elicitation(
+            ElicitationCapabilities::new()
+                .form(ElicitationFormCapabilities::new())
+                .url(ElicitationUrlCapabilities::new()),
+        );
     let init_resp = connection
         .send_request(InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities))
         .block_task()
@@ -828,8 +847,10 @@ pub async fn run_acp_connection(
     });
 
     let notif_tx = event_tx.clone();
+    let elicit_complete_tx = event_tx.clone();
     let fs_tx = event_tx.clone();
     let perm_tx = event_tx.clone();
+    let elicit_tx = event_tx.clone();
     let conn_tx = event_tx.clone();
     let auth_active_conn = Arc::clone(&auth_active);
 
@@ -851,6 +872,40 @@ pub async fn run_acp_connection(
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            async move |notification: CompleteElicitationNotification, _cx| {
+                let _ = elicit_complete_tx
+                    .send(AcpEvent::ElicitationCompleted {
+                        elicitation_id: notification.elicitation_id.0.to_string(),
+                    })
+                    .await;
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: CreateElicitationRequest, responder, _cx| {
+                let Some(parsed) = from_acp_elicitation_request(&request) else {
+                    return responder
+                        .respond(CreateElicitationResponse::new(ElicitationAction::Decline));
+                };
+                let (reply_tx, reply_rx) = async_channel::bounded(1);
+                if elicit_tx
+                    .send(AcpEvent::ElicitationPrompt {
+                        request: parsed,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return responder
+                        .respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
+                }
+                let decision = reply_rx.recv().await.unwrap_or(ElicitationDecision::Cancel);
+                responder.respond(to_acp_elicitation_response(decision))
+            },
+            agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _cx| {
@@ -1697,5 +1752,259 @@ mod tests {
                 agent_task.abort();
             });
         }
+    }
+
+    #[test]
+    fn acp_client_advertises_elicitation_and_roundtrips_form_request() {
+        use crate::elicitation::ElicitationValue;
+        use agent_client_protocol::v1::schema::{
+            ElicitationFormMode, ElicitationSchema, ElicitationSessionScope, EnumOption,
+            StringPropertySchema,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let (client_to_agent, agent_from_client) = tokio::io::duplex(64 * 1024);
+            let (agent_to_client, client_from_agent) = tokio::io::duplex(64 * 1024);
+
+            let (c_read, _c_write) = tokio::io::split(client_from_agent);
+            let (_a_read_unused, c_tx) = tokio::io::split(client_to_agent);
+            let (a_read, _a_write_unused) = tokio::io::split(agent_from_client);
+            let (_a_read2, a_write) = tokio::io::split(agent_to_client);
+
+            let (caps_tx, caps_rx) = async_channel::bounded(1);
+            let (elicit_resp_tx, elicit_resp_rx) = async_channel::bounded(1);
+
+            let agent_task = tokio::spawn(async move {
+                let mut reader = BufReader::new(a_read).lines();
+                let mut writer = a_write;
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let msg: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+                    if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
+                        let id = msg.get("id").cloned();
+                        let reply = match method {
+                            "initialize" => {
+                                let caps = msg
+                                    .pointer("/params/clientCapabilities/elicitation")
+                                    .cloned()
+                                    .unwrap_or(serde_json::Value::Null);
+                                let _ = caps_tx.send(caps).await;
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": InitializeResponse::new(ProtocolVersion::V1)
+                                        .agent_info(Implementation::new("elicit-agent", "1.0.0"))
+                                        .agent_capabilities(AgentCapabilities::new())
+                                })
+                            }
+                            "session/new" => {
+                                let resp = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": NewSessionResponse::new(SessionId::new("sess-elicit"))
+                                });
+                                let mut bytes = serde_json::to_vec(&resp).expect("serialize");
+                                bytes.push(b'\n');
+                                writer.write_all(&bytes).await.expect("write session/new");
+                                writer.flush().await.expect("flush");
+
+                                // Immediately send an `elicitation/create` request to the client.
+                                let schema = ElicitationSchema::new().property(
+                                    "mode",
+                                    StringPropertySchema::new()
+                                        .title("Choose mode")
+                                        .one_of(vec![
+                                            EnumOption::new("fast", "Fast"),
+                                            EnumOption::new("safe", "Safe"),
+                                        ]),
+                                    true,
+                                );
+                                let req = CreateElicitationRequest::new(
+                                    ElicitationFormMode::new(
+                                        ElicitationSessionScope::new("sess-elicit"),
+                                        schema,
+                                    ),
+                                    "Pick an option",
+                                );
+                                let rpc_req = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 99,
+                                    "method": "elicitation/create",
+                                    "params": req
+                                });
+                                let mut req_bytes =
+                                    serde_json::to_vec(&rpc_req).expect("serialize req");
+                                req_bytes.push(b'\n');
+                                writer.write_all(&req_bytes).await.expect("write elicit");
+                                writer.flush().await.expect("flush");
+                                continue;
+                            }
+                            _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        };
+                        let mut bytes = serde_json::to_vec(&reply).expect("serialize reply");
+                        bytes.push(b'\n');
+                        if writer.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                        let _ = writer.flush().await;
+                    } else if msg.get("id") == Some(&serde_json::json!(99)) {
+                        let _ = elicit_resp_tx.send(msg).await;
+                        let complete = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "elicitation/complete",
+                            "params": CompleteElicitationNotification::new("elic_url_1")
+                        });
+                        let mut cbytes = serde_json::to_vec(&complete).expect("serialize complete");
+                        cbytes.push(b'\n');
+                        let _ = writer.write_all(&cbytes).await;
+                        let _ = writer.flush().await;
+                    }
+                }
+            });
+
+            let (in_tx, in_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+            let (out_tx, mut out_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+            tokio::spawn(async move {
+                let mut reader = c_read;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+                    if n == 0 || in_tx.unbounded_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let mut writer = c_tx;
+                while let Some(chunk) = futures::StreamExt::next(&mut out_rx).await {
+                    if writer.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    let _ = writer.flush().await;
+                }
+            });
+
+            let stream = ChannelStream {
+                rx: in_rx,
+                tx: out_tx,
+                buf: Vec::new(),
+                pos: 0,
+            };
+            let (r, w) = stream.split();
+            let transport = ByteStreams::new(w, r);
+
+            let (cmd_tx, cmd_rx) = async_channel::unbounded();
+            let (event_tx, event_rx) = async_channel::unbounded();
+            let elicit_tx = event_tx.clone();
+            let elicit_complete_tx = event_tx.clone();
+            let auth_active = Arc::new(AtomicBool::new(false));
+            let config = AcpLaunchConfig {
+                agent_id: None,
+                agent_version: None,
+                command: "test".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: PathBuf::from("/tmp"),
+                remote_cwd: None,
+                resume_session_id: None,
+                attach_session_id: None,
+                system_prompt: None,
+                transport: AcpTransport::Local,
+            };
+
+            let conn_task = tokio::spawn(async move {
+                Client
+                    .v1()
+                    .name("aera-test")
+                    .on_receive_notification(
+                        async move |notification: CompleteElicitationNotification, _cx| {
+                            let _ = elicit_complete_tx
+                                .send(AcpEvent::ElicitationCompleted {
+                                    elicitation_id: notification.elicitation_id.0.to_string(),
+                                })
+                                .await;
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_notification!(),
+                    )
+                    .on_receive_request(
+                        async move |request: CreateElicitationRequest, responder, _cx| {
+                            let Some(parsed) = from_acp_elicitation_request(&request) else {
+                                return responder.respond(CreateElicitationResponse::new(
+                                    ElicitationAction::Decline,
+                                ));
+                            };
+                            let (reply_tx, reply_rx) = async_channel::bounded(1);
+                            let _ = elicit_tx
+                                .send(AcpEvent::ElicitationPrompt {
+                                    request: parsed,
+                                    reply: reply_tx,
+                                })
+                                .await;
+                            let decision =
+                                reply_rx.recv().await.unwrap_or(ElicitationDecision::Cancel);
+                            responder.respond(to_acp_elicitation_response(decision))
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .connect_with(transport, |connection| async move {
+                        drive_acp_connection(connection, config, cmd_rx, event_tx, auth_active)
+                            .await
+                    })
+                    .await
+            });
+
+            let caps = caps_rx.recv().await.expect("caps received");
+            assert!(
+                caps.get("form").is_some(),
+                "expected elicitation.form capability"
+            );
+            assert!(
+                caps.get("url").is_some(),
+                "expected elicitation.url capability"
+            );
+
+            // Wait for ElicitationPrompt event and respond with Accept.
+            let mut got_complete = false;
+            for _ in 0..10 {
+                let ev = event_rx.recv().await.expect("event");
+                match ev {
+                    AcpEvent::ElicitationPrompt { request, reply } => {
+                        assert_eq!(request.message(), "Pick an option");
+                        reply
+                            .send(ElicitationDecision::Accept(BTreeMap::from([(
+                                "mode".to_string(),
+                                ElicitationValue::String("fast".to_string()),
+                            )])))
+                            .await
+                            .expect("send decision");
+                    }
+                    AcpEvent::ElicitationCompleted { elicitation_id } => {
+                        assert_eq!(elicitation_id, "elic_url_1");
+                        got_complete = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(got_complete, "expected ElicitationCompleted event");
+
+            let resp = elicit_resp_rx.recv().await.expect("elicit response");
+            assert_eq!(
+                resp.pointer("/result/action"),
+                Some(&serde_json::json!("accept"))
+            );
+            assert_eq!(
+                resp.pointer("/result/content/mode"),
+                Some(&serde_json::json!("fast"))
+            );
+
+            let _ = cmd_tx.send(AcpCommand::Shutdown).await;
+            let _ = conn_task.await;
+            agent_task.abort();
+        });
     }
 }

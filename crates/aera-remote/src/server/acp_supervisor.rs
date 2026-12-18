@@ -9,10 +9,12 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification, ClientCapabilities,
-    ContentBlock, FileSystemCapabilities, InitializeRequest, LoadSessionRequest, NewSessionRequest,
-    PermissionOptionKind, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
+    CompleteElicitationNotification, ContentBlock, CreateElicitationRequest,
+    CreateElicitationResponse, ElicitationAction, ElicitationCapabilities,
+    ElicitationFormCapabilities, ElicitationUrlCapabilities, FileSystemCapabilities,
+    InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
     SessionConfigOption as AcpSchemaConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt,
@@ -30,9 +32,10 @@ use crate::protocol::rpc::{
     RemoteSystemPromptMode,
 };
 use crate::protocol::stream::{
-    AcpFsWritePayload, AcpLifecyclePayload, AcpPermissionReqPayload, RemoteAuthMethod,
-    RemoteAuthMethodKind, RemoteConfigOption, RemoteConfigOptionValue, RemotePermissionKind,
-    RemotePermissionOption, ReplayCompletePayload, StreamEventTag,
+    AcpElicitationCompletePayload, AcpElicitationReqPayload, AcpFsWritePayload,
+    AcpLifecyclePayload, AcpPermissionReqPayload, RemoteAuthMethod, RemoteAuthMethodKind,
+    RemoteConfigOption, RemoteConfigOptionValue, RemotePermissionKind, RemotePermissionOption,
+    ReplayCompletePayload, StreamEventTag,
 };
 use crate::server::event_log::{LoggedEvent, SessionEventLog};
 
@@ -55,6 +58,10 @@ struct PendingPermissionEntry {
     responder: tokio::sync::oneshot::Sender<Option<String>>,
 }
 
+struct PendingElicitationEntry {
+    responder: tokio::sync::oneshot::Sender<Option<String>>,
+}
+
 pub struct ManagedAcpSession {
     pub session_id: String,
     pub agent_id: String,
@@ -65,6 +72,7 @@ pub struct ManagedAcpSession {
     pub cmd_tx: async_channel::Sender<LocalAcpCommand>,
     event_log: Mutex<SessionEventLog>,
     pending_permissions: Mutex<HashMap<u64, PendingPermissionEntry>>,
+    pending_elicitations: Mutex<HashMap<u64, PendingElicitationEntry>>,
     subscribers: Mutex<HashMap<u64, async_channel::Sender<SupervisorStreamItem>>>,
     next_perm_req_id: Arc<AtomicU64>,
 }
@@ -94,7 +102,8 @@ impl ManagedAcpSession {
     #[must_use]
     pub fn summary(&self) -> RemoteSessionSummary {
         let head_seq = self.event_log.lock().map_or(0, |g| g.head_seq());
-        let pending_permissions = self.pending_permissions.lock().map_or(0, |g| g.len());
+        let pending_permissions = self.pending_permissions.lock().map_or(0, |g| g.len())
+            + self.pending_elicitations.lock().map_or(0, |g| g.len());
         let agent_name = self.agent_name.lock().ok().and_then(|g| g.clone());
 
         RemoteSessionSummary {
@@ -182,6 +191,14 @@ impl ManagedAcpSession {
         }
     }
 
+    fn update_attention_status_if_clear(&self) {
+        let perms_empty = self.pending_permissions.lock().is_ok_and(|g| g.is_empty());
+        let elicits_empty = self.pending_elicitations.lock().is_ok_and(|g| g.is_empty());
+        if perms_empty && elicits_empty && self.status() == RemoteSessionStatus::NeedsAttention {
+            self.set_status(RemoteSessionStatus::Streaming);
+        }
+    }
+
     pub fn reply_permission(
         &self,
         permission_req_id: u64,
@@ -191,12 +208,9 @@ impl ManagedAcpSession {
             let mut pending = self.pending_permissions.lock().map_err(|_| {
                 RemoteError::new(RemoteErrorCode::Internal, "pending_permissions poisoned")
             })?;
-            let removed = pending.remove(&permission_req_id);
-            if pending.is_empty() && self.status() == RemoteSessionStatus::NeedsAttention {
-                self.set_status(RemoteSessionStatus::Streaming);
-            }
-            removed
+            pending.remove(&permission_req_id)
         };
+        self.update_attention_status_if_clear();
 
         let Some(entry) = entry else {
             return Err(RemoteError::new(
@@ -216,6 +230,52 @@ impl ManagedAcpSession {
         }
         self.set_status(RemoteSessionStatus::NeedsAttention);
         (req_id, rx)
+    }
+
+    pub fn reply_elicitation(
+        &self,
+        elicitation_req_id: u64,
+        response_json: Option<String>,
+    ) -> Result<(), RemoteError> {
+        let entry = {
+            let mut pending = self.pending_elicitations.lock().map_err(|_| {
+                RemoteError::new(RemoteErrorCode::Internal, "pending_elicitations poisoned")
+            })?;
+            pending.remove(&elicitation_req_id)
+        };
+        self.update_attention_status_if_clear();
+
+        let Some(entry) = entry else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::NotFound,
+                format!("elicitation request {elicitation_req_id} not found or already resolved"),
+            ));
+        };
+        let _ = entry.responder.send(response_json);
+        Ok(())
+    }
+
+    fn park_elicitation(&self) -> (u64, tokio::sync::oneshot::Receiver<Option<String>>) {
+        let req_id = self.next_perm_req_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if let Ok(mut pending) = self.pending_elicitations.lock() {
+            pending.insert(req_id, PendingElicitationEntry { responder: tx });
+        }
+        self.set_status(RemoteSessionStatus::NeedsAttention);
+        (req_id, rx)
+    }
+
+    fn clear_pending_requests(&self) {
+        if let Ok(mut pending) = self.pending_permissions.lock() {
+            for (_, entry) in pending.drain() {
+                let _ = entry.responder.send(None);
+            }
+        }
+        if let Ok(mut pending) = self.pending_elicitations.lock() {
+            for (_, entry) in pending.drain() {
+                let _ = entry.responder.send(None);
+            }
+        }
     }
 }
 
@@ -297,6 +357,7 @@ impl SessionSupervisor {
             cmd_tx,
             event_log: Mutex::new(event_log),
             pending_permissions: Mutex::new(HashMap::new()),
+            pending_elicitations: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(HashMap::new()),
             next_perm_req_id: Arc::clone(&self.next_perm_req_id),
         });
@@ -338,11 +399,7 @@ impl SessionSupervisor {
         })?;
         let _ = session.cmd_tx.try_send(LocalAcpCommand::Shutdown);
         session.set_status(RemoteSessionStatus::Exited);
-        if let Ok(mut pending) = session.pending_permissions.lock() {
-            for (_, entry) in pending.drain() {
-                let _ = entry.responder.send(None);
-            }
-        }
+        session.clear_pending_requests();
         Ok(())
     }
 }
@@ -458,7 +515,9 @@ async fn run_supervised_acp(
     });
 
     let session_notif = Arc::clone(&session);
+    let session_elicit_complete = Arc::clone(&session);
     let session_perm = Arc::clone(&session);
+    let session_elicit = Arc::clone(&session);
     let session_fs = Arc::clone(&session);
     let session_drive = Arc::clone(&session);
     let auth_active_conn = Arc::clone(&auth_active);
@@ -482,6 +541,50 @@ async fn run_supervised_acp(
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            async move |notification: CompleteElicitationNotification, _cx| {
+                session_elicit_complete.emit_json(
+                    StreamEventTag::AcpElicitationComplete,
+                    &AcpElicitationCompletePayload {
+                        elicitation_id: notification.elicitation_id.0.to_string(),
+                    },
+                );
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: CreateElicitationRequest, responder, _cx| {
+                let Ok(request_json) = serde_json::to_string(&request) else {
+                    return responder
+                        .respond(CreateElicitationResponse::new(ElicitationAction::Decline));
+                };
+                let (elicitation_req_id, reply_rx) = session_elicit.park_elicitation();
+                session_elicit.emit_json(
+                    StreamEventTag::AcpElicitationReq,
+                    &AcpElicitationReqPayload {
+                        elicitation_req_id,
+                        request_json,
+                    },
+                );
+                match reply_rx.await {
+                    Ok(Some(raw_json)) => {
+                        if let Ok(resp) =
+                            serde_json::from_str::<CreateElicitationResponse>(&raw_json)
+                        {
+                            responder.respond(resp)
+                        } else {
+                            responder
+                                .respond(CreateElicitationResponse::new(ElicitationAction::Cancel))
+                        }
+                    }
+                    _ => {
+                        responder.respond(CreateElicitationResponse::new(ElicitationAction::Cancel))
+                    }
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _cx| {
@@ -567,6 +670,7 @@ async fn run_supervised_acp(
         );
     }
     session.set_status(RemoteSessionStatus::Exited);
+    session.clear_pending_requests();
     session.emit_json(
         StreamEventTag::AcpLifecycle,
         &AcpLifecyclePayload::Disconnected,
@@ -636,9 +740,15 @@ async fn drive_supervised_connection(
     cmd_rx: async_channel::Receiver<LocalAcpCommand>,
     auth_active: Arc<AtomicBool>,
 ) -> Result<(), agent_client_protocol::Error> {
-    let capabilities = ClientCapabilities::new().fs(FileSystemCapabilities::new()
-        .read_text_file(true)
-        .write_text_file(true));
+    let capabilities = ClientCapabilities::new()
+        .fs(FileSystemCapabilities::new()
+            .read_text_file(true)
+            .write_text_file(true))
+        .elicitation(
+            ElicitationCapabilities::new()
+                .form(ElicitationFormCapabilities::new())
+                .url(ElicitationUrlCapabilities::new()),
+        );
     let init_resp = connection
         .send_request(InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities))
         .block_task()

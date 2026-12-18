@@ -86,6 +86,7 @@ enum IdempotencyScope {
     SessionStart,
     SendPrompt(String),
     PermissionReply(String, u64),
+    ElicitationReply(String, u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -953,6 +954,38 @@ impl ProxyConnection {
                     .map(|()| RpcResponse::Ack);
                 self.store_idempotency(
                     IdempotencyScope::PermissionReply(session_id, permission_req_id),
+                    idempotency_key,
+                    outcome.clone(),
+                );
+                outcome
+            }
+            RpcRequest::SessionElicitationReply {
+                idempotency_key,
+                session_id,
+                elicitation_req_id,
+                response_json,
+            } => {
+                if let Some(cached) = self.check_idempotency(
+                    IdempotencyScope::ElicitationReply(session_id.clone(), elicitation_req_id),
+                    idempotency_key,
+                ) {
+                    return cached;
+                }
+                let session = self
+                    .daemon
+                    .supervisor
+                    .get_session(&session_id)
+                    .ok_or_else(|| {
+                        RemoteError::new(
+                            RemoteErrorCode::SessionNotFound,
+                            format!("session {session_id} not found"),
+                        )
+                    })?;
+                let outcome = session
+                    .reply_elicitation(elicitation_req_id, response_json)
+                    .map(|()| RpcResponse::Ack);
+                self.store_idempotency(
+                    IdempotencyScope::ElicitationReply(session_id, elicitation_req_id),
                     idempotency_key,
                     outcome.clone(),
                 );

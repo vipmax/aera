@@ -293,7 +293,8 @@ impl ChatView {
                 matches!(next.kind(), BlockKind::ToolCall | BlockKind::ToolGroup)
             });
         let followed_by_permission = next_item.is_none()
-            && self.queue.pending_permission.is_some()
+            && (self.queue.pending_permission.is_some()
+                || self.queue.pending_elicitation.is_some())
             && item.author == AuthorRole::Agent;
         let enforce_avatar_min_h =
             item.is_first_in_turn && !next_is_same_turn && !followed_by_permission;

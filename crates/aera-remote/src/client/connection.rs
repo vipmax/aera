@@ -2861,6 +2861,7 @@ fn rpc_priority(req: &RpcRequest) -> OutboundPriority {
         | RpcRequest::SessionAuthenticate { .. }
         | RpcRequest::SessionSetConfig { .. }
         | RpcRequest::SessionPermissionReply { .. }
+        | RpcRequest::SessionElicitationReply { .. }
         | RpcRequest::SessionKill { .. }
         | RpcRequest::PtyInput { .. }
         | RpcRequest::PtyResize { .. }

@@ -291,6 +291,13 @@ pub enum RpcRequest {
         permission_req_id: u64,
         option_id: Option<String>,
     },
+    SessionElicitationReply {
+        idempotency_key: u64,
+        session_id: String,
+        elicitation_req_id: u64,
+        /// Raw JSON `CreateElicitationResponse` (or `None` to cancel).
+        response_json: Option<String>,
+    },
     SessionKill {
         session_id: String,
     },

@@ -811,7 +811,8 @@ impl ChatView {
                 matches!(next.kind(), BlockKind::ToolCall | BlockKind::ToolGroup)
             });
         let followed_by_permission = next_item.is_none()
-            && self.queue.pending_permission.is_some()
+            && (self.queue.pending_permission.is_some()
+                || self.queue.pending_elicitation.is_some())
             && item.author == AuthorRole::Agent;
         let has_turn_diff_backend = self.turn_diff.backend.is_some();
         let has_user_checkpoint = item.author == AuthorRole::User

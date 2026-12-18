@@ -24,6 +24,8 @@ pub enum StreamEventTag {
     ReplayComplete = 9,
     PtyOutput = 12,
     PtyExited = 13,
+    AcpElicitationReq = 14,
+    AcpElicitationComplete = 15,
 }
 
 impl TryFrom<u8> for StreamEventTag {
@@ -42,6 +44,8 @@ impl TryFrom<u8> for StreamEventTag {
             9 => Ok(Self::ReplayComplete),
             12 => Ok(Self::PtyOutput),
             13 => Ok(Self::PtyExited),
+            14 => Ok(Self::AcpElicitationReq),
+            15 => Ok(Self::AcpElicitationComplete),
             other => bail!("unknown StreamEventTag: {other}"),
         }
     }
@@ -175,6 +179,18 @@ pub struct AcpPermissionReqPayload {
     pub tool_kind: Option<String>,
     pub detail: Option<String>,
     pub options: Vec<RemotePermissionOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpElicitationReqPayload {
+    pub elicitation_req_id: u64,
+    /// Raw JSON `CreateElicitationRequest` forwarded losslessly from the ACP agent.
+    pub request_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpElicitationCompletePayload {
+    pub elicitation_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

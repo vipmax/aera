@@ -274,6 +274,7 @@ impl ChatView {
             || self.turn_diff.finalizing
             || self.acp.pending_replay_clear
             || self.queue.pending_permission.is_some()
+            || self.queue.pending_elicitation.is_some()
         {
             self.enqueue_parts(combined_parts, cx);
             if needs_reconnect {
@@ -555,6 +556,7 @@ impl ChatView {
             || self.turn_diff.finalizing
             || self.acp.pending_replay_clear
             || self.queue.pending_permission.is_some()
+            || self.queue.pending_elicitation.is_some()
             || (self.acp.is_acp && self.acp.cmd_tx.is_none())
         {
             return false;
@@ -588,6 +590,7 @@ impl ChatView {
             || self.model.is_streaming
             || self.acp.pending_replay_clear
             || self.queue.pending_permission.is_some()
+            || self.queue.pending_elicitation.is_some()
             || (self.acp.is_acp && self.acp.cmd_tx.is_none())
         {
             return;
@@ -958,7 +961,8 @@ impl ChatView {
             && !self.turn_diff.finalizing
             && !self.acp.is_connecting
             && !self.acp.pending_replay_clear
-            && self.queue.pending_permission.is_none();
+            && self.queue.pending_permission.is_none()
+            && self.queue.pending_elicitation.is_none();
         let can_dispatch_now = is_paused
             && !self.acp.is_auth_required()
             && (!self.acp.is_acp || self.acp.cmd_tx.is_some());

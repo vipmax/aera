@@ -709,6 +709,7 @@ impl AcpRuntimeState {
 
 pub(crate) struct ComposerQueueState {
     pub(crate) pending_permission: Option<PendingPermission>,
+    pub(crate) pending_elicitation: Option<PendingElicitation>,
     pub(crate) queued_prompts: Vec<QueuedPrompt>,
     pub(crate) next_queued_id: u64,
     pub(crate) inline_quote_drafts: Vec<InlineQuoteDraft>,
@@ -771,6 +772,7 @@ pub(super) fn tool_multibuffer_theme(chat_theme: &ChatTheme) -> aera_multibuffer
 
 mod acp;
 mod auth;
+mod elicitation_ui;
 mod inline_quotes;
 pub(crate) mod popovers;
 pub(crate) mod queue;
@@ -783,6 +785,8 @@ mod turn_diff_ui;
 
 #[cfg(test)]
 pub(crate) use queue::{primary_allow_option_index, should_stack_permission_options};
+
+use elicitation_ui::PendingElicitation;
 
 impl ChatView {
     pub fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
@@ -1217,7 +1221,7 @@ impl ChatView {
     }
 
     pub fn has_pending_permission(&self) -> bool {
-        self.queue.pending_permission.is_some()
+        self.queue.pending_permission.is_some() || self.queue.pending_elicitation.is_some()
     }
 
     pub fn with_theme(mut self, theme: ChatTheme) -> Self {
@@ -1468,6 +1472,7 @@ impl ChatView {
             acp: init.acp,
             queue: ComposerQueueState {
                 pending_permission: None,
+                pending_elicitation: None,
                 queued_prompts: Vec::new(),
                 next_queued_id: 1,
                 inline_quote_drafts: Vec::new(),

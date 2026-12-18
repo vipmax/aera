@@ -16,6 +16,7 @@ mod chat_list;
 mod chat_search;
 mod chat_selection;
 mod chat_view;
+pub mod elicitation;
 mod image_viewer;
 mod inline_image;
 mod markdown;
@@ -52,6 +53,15 @@ pub use chat_view::{
     ChatView, DEFAULT_CUSTOM_CHAT_TEXT_WIDTH, DEFAULT_CUSTOM_CHAT_TOOL_WIDTH,
     MAX_CHAT_CONTENT_WIDTH, MIN_CHAT_CONTENT_WIDTH, OpenFileRequested, PreviewMarkdownRequested,
     RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged, clamp_optional_chat_width,
+};
+pub use elicitation::{
+    ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldGroup,
+    ElicitationFieldKind, ElicitationFormDraft, ElicitationRequestData, ElicitationValue,
+    from_acp_elicitation_request, group_elicitation_fields, into_grouped_elicitation_fields,
+    is_elicitation_group_answered, parse_elicitation_request_json,
+    serialize_elicitation_decision_json, should_paginate_elicitation_groups,
+    split_recommended_label, to_acp_elicitation_response, validate_and_collect_elicitation_form,
+    validate_and_collect_elicitation_groups,
 };
 pub use image_viewer::{
     ImageViewerClosed, ImageViewerItem, ImageViewerModal, OpenImageViewerRequested, ZoomMode,

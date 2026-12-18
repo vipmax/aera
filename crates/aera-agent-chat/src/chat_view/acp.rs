@@ -213,6 +213,21 @@ impl ChatView {
         cx.notify();
     }
 
+    fn cancel_pending_prompts(&mut self) -> bool {
+        let mut had = false;
+        if let Some(perm) = self.queue.pending_permission.take() {
+            let _ = perm.reply.try_send(None);
+            had = true;
+        }
+        if let Some(elicit) = self.queue.pending_elicitation.take() {
+            let _ = elicit
+                .reply
+                .try_send(crate::elicitation::ElicitationDecision::Cancel);
+            had = true;
+        }
+        had
+    }
+
     fn reset_state_on_session_change(&mut self, cx: &mut Context<Self>) {
         self.render_cache.clear_for_session_reset(Some(&mut *cx));
         self.overlays.zoom_pill.clear();
@@ -222,9 +237,7 @@ impl ChatView {
         self.acp.cancel_cleanup_task = None;
         self.acp.active_prompt_task = None;
         self.acp.disconnect_error = None;
-        if let Some(perm) = self.queue.pending_permission.take() {
-            let _ = perm.reply.try_send(None);
-        }
+        let _ = self.cancel_pending_prompts();
         self.selection_state.clear();
         self.turn_diff.reset();
         self.queue.inline_quote_drafts.retain_mut(|d| {
@@ -715,6 +728,42 @@ impl ChatView {
                     sound_enabled: self.notifications_enabled,
                 });
             }
+            AcpEvent::ElicitationPrompt { request, reply } => {
+                if let Some(prev) = self.queue.pending_elicitation.take() {
+                    let _ = prev
+                        .reply
+                        .try_send(crate::elicitation::ElicitationDecision::Cancel);
+                }
+                let at_bottom = self.is_at_bottom();
+                self.queue.pending_elicitation = Some(PendingElicitation::new(request, reply, cx));
+                if at_bottom {
+                    self.scroll.follow_tail_on_overflow = true;
+                }
+                self.sync_input_placeholder(cx);
+                self.remeasure_permission_rows();
+                cx.emit(AgentAttentionRequested {
+                    reason: AgentAttentionReason::PermissionRequested,
+                    sound_enabled: self.notifications_enabled,
+                });
+            }
+            AcpEvent::ElicitationCompleted { elicitation_id } => {
+                let matches_pending = self
+                    .queue
+                    .pending_elicitation
+                    .as_ref()
+                    .and_then(|e| e.url_elicitation_id())
+                    == Some(elicitation_id.as_str());
+                if matches_pending && let Some(elicit) = self.queue.pending_elicitation.take() {
+                    let _ = elicit
+                        .reply
+                        .try_send(crate::elicitation::ElicitationDecision::Accept(
+                            BTreeMap::new(),
+                        ));
+                    self.sync_input_placeholder(cx);
+                    self.remeasure_permission_rows();
+                    let _ = self.dispatch_next_queued_if_ready(cx);
+                }
+            }
             AcpEvent::ConfigOptionsUpdated(opts) => {
                 self.model.config_options = opts;
             }
@@ -774,12 +823,7 @@ impl ChatView {
                 }
                 self.start_aura_fade_if_needed(prev_turn, cx);
                 self.finalize_turn_diff(prev_turn, false, cx);
-                let had_perm = if let Some(perm) = self.queue.pending_permission.take() {
-                    let _ = perm.reply.try_send(None);
-                    true
-                } else {
-                    false
-                };
+                let had_perm = self.cancel_pending_prompts();
                 self.sync_input_placeholder(cx);
                 if had_perm {
                     self.remeasure_permission_rows();
@@ -822,12 +866,7 @@ impl ChatView {
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
                 self.finalize_turn_diff(prev_turn, false, cx);
-                let had_perm = if let Some(perm) = self.queue.pending_permission.take() {
-                    let _ = perm.reply.try_send(None);
-                    true
-                } else {
-                    false
-                };
+                let had_perm = self.cancel_pending_prompts();
                 self.sync_input_placeholder(cx);
                 if had_perm {
                     self.remeasure_permission_rows();
@@ -845,12 +884,7 @@ impl ChatView {
             return;
         }
         self.overlays.last_escape_at = None;
-        let had_perm = if let Some(perm) = self.queue.pending_permission.take() {
-            let _ = perm.reply.try_send(None);
-            true
-        } else {
-            false
-        };
+        let had_perm = self.cancel_pending_prompts();
         let cancel_sent = self
             .acp
             .cmd_tx
@@ -906,6 +940,11 @@ impl ChatView {
         self.acp.cancel_cleanup_task = None;
         self.turn_diff.reset();
         self.queue.pending_permission = None;
+        if let Some(elicit) = self.queue.pending_elicitation.take() {
+            let _ = elicit
+                .reply
+                .try_send(crate::elicitation::ElicitationDecision::Cancel);
+        }
         self.queue.queued_prompts.clear();
         self.queue.inline_quote_drafts.clear();
         self.scroll.restore_tail_on_inline_quote_dismiss = false;

@@ -218,6 +218,30 @@ impl ChatView {
                         .w_full()
                         .pl(px(text_pl))
                         .pr(px(12.))
+                        .pb(
+                            if self.queue.queued_prompts.is_empty()
+                                && self.queue.pending_elicitation.is_none()
+                            {
+                                px(14.)
+                            } else {
+                                px(10.)
+                            },
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
+                                .child(self.render_permission_card(perm, cx)),
+                        ),
+                )
+            })
+            .when_some(self.queue.pending_elicitation.as_ref(), |d, elicit| {
+                d.child(
+                    div()
+                        .w_full()
+                        .pl(px(text_pl))
+                        .pr(px(12.))
                         .pb(if self.queue.queued_prompts.is_empty() {
                             px(14.)
                         } else {
@@ -228,7 +252,7 @@ impl ChatView {
                                 .w_full()
                                 .min_w_0()
                                 .when_some(text_max_width, |d, w| d.max_w(px(w)))
-                                .child(self.render_permission_card(perm, cx)),
+                                .child(self.render_elicitation_card(elicit, cx)),
                         ),
                 )
             })

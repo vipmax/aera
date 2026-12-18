@@ -10,8 +10,9 @@ use std::time::Duration;
 use aera_agent_chat::acp_profiles;
 use aera_agent_chat::{
     AcpAuthMethod, AcpAuthMethodKind, AcpCommand, AcpEvent, AcpLaunchConfig, AgentSystemPromptMode,
-    ConfigOptionValue, PermissionKind, PermissionOptionChoice, RemoteAcpConnector,
-    SessionConfigOption, acp_session_id, parse_session_notification_json, serialize_prompt_blocks,
+    ConfigOptionValue, ElicitationDecision, PermissionKind, PermissionOptionChoice,
+    RemoteAcpConnector, SessionConfigOption, acp_session_id, parse_elicitation_request_json,
+    parse_session_notification_json, serialize_elicitation_decision_json, serialize_prompt_blocks,
 };
 use aera_remote::client::{
     BootstrapOptions, ClientOptions, ConnectionState, DaemonBootstrap, IncomingStreamMsg,
@@ -24,9 +25,10 @@ use aera_remote::protocol::rpc::{
     RemoteSessionSummary, RemoteSystemPrompt, RemoteSystemPromptMode, RpcRequest, RpcResponse,
 };
 use aera_remote::protocol::stream::{
-    AcpFsWritePayload, AcpLifecyclePayload, AcpPermissionReqPayload, RemoteAuthMethod,
-    RemoteAuthMethodKind, RemoteConfigOption, RemotePermissionKind, RemotePermissionOption,
-    ReplayCompletePayload, StreamEventTag,
+    AcpElicitationCompletePayload, AcpElicitationReqPayload, AcpFsWritePayload,
+    AcpLifecyclePayload, AcpPermissionReqPayload, RemoteAuthMethod, RemoteAuthMethodKind,
+    RemoteConfigOption, RemotePermissionKind, RemotePermissionOption, ReplayCompletePayload,
+    StreamEventTag,
 };
 use anyhow::Context as _;
 use futures::future::BoxFuture;
@@ -1038,6 +1040,78 @@ async fn drive_remote_acp(
                                             }
                                         });
                                     }
+                                }
+                            }
+                            StreamEventTag::AcpElicitationReq => {
+                                if let Ok(req) = serde_json::from_slice::<AcpElicitationReqPayload>(&payload) {
+                                    let client_reply = Arc::clone(&client);
+                                    let sid = remote_session_id.clone();
+                                    let elicit_req_id = req.elicitation_req_id;
+                                    let ev_tx_err = event_tx.clone();
+                                    if let Some(parsed) = parse_elicitation_request_json(&req.request_json) {
+                                        let (reply_tx, reply_rx) = async_channel::bounded(1);
+                                        if event_tx
+                                            .send(AcpEvent::ElicitationPrompt {
+                                                request: parsed,
+                                                reply: reply_tx,
+                                            })
+                                            .await
+                                            .is_ok()
+                                        {
+                                            tokio::spawn(async move {
+                                                let decision = reply_rx
+                                                    .recv()
+                                                    .await
+                                                    .unwrap_or(ElicitationDecision::Cancel);
+                                                let response_json =
+                                                    serialize_elicitation_decision_json(decision).ok();
+                                                let idempotency_key =
+                                                    client_reply.next_idempotency_key();
+                                                if let Err(err) = client_reply
+                                                    .call(RpcRequest::SessionElicitationReply {
+                                                        idempotency_key,
+                                                        session_id: sid,
+                                                        elicitation_req_id: elicit_req_id,
+                                                        response_json,
+                                                    })
+                                                    .await
+                                                {
+                                                    let _ = ev_tx_err
+                                                        .send(AcpEvent::Error(format!(
+                                                            "Failed delivering elicitation decision: {err}"
+                                                        )))
+                                                        .await;
+                                                }
+                                            });
+                                        }
+                                    } else {
+                                        tokio::spawn(async move {
+                                            let response_json = serialize_elicitation_decision_json(
+                                                ElicitationDecision::Decline,
+                                            )
+                                            .ok();
+                                            let idempotency_key = client_reply.next_idempotency_key();
+                                            let _ = client_reply
+                                                .call(RpcRequest::SessionElicitationReply {
+                                                    idempotency_key,
+                                                    session_id: sid,
+                                                    elicitation_req_id: elicit_req_id,
+                                                    response_json,
+                                                })
+                                                .await;
+                                        });
+                                    }
+                                }
+                            }
+                            StreamEventTag::AcpElicitationComplete => {
+                                if let Ok(done) =
+                                    serde_json::from_slice::<AcpElicitationCompletePayload>(&payload)
+                                {
+                                    let _ = event_tx
+                                        .send(AcpEvent::ElicitationCompleted {
+                                            elicitation_id: done.elicitation_id,
+                                        })
+                                        .await;
                                 }
                             }
                             StreamEventTag::AcpConfigUpdated => {
