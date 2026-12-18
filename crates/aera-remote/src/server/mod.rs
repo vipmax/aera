@@ -1,24 +1,29 @@
 //! Server subcommands (`run`, `proxy`, `exec`, `version`) and directory resolution.
 
 pub mod acp_supervisor;
+#[cfg(unix)]
 pub mod daemon;
 pub mod event_log;
+#[cfg(unix)]
 pub mod exec;
 pub mod fs_service;
 pub mod git_service;
 pub mod installer;
 pub mod profile_store;
+#[cfg(unix)]
 pub mod proxy;
 pub mod pty_supervisor;
 pub mod search_service;
 pub mod watcher;
 
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
 
 use anyhow::{Context as _, bail};
 
 use crate::protocol::{DAEMON_VERSION, PROTOCOL_VERSION};
+#[cfg(unix)]
 use crate::server::daemon::DaemonServer;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +120,9 @@ impl ServerCommand {
 
 #[must_use]
 pub fn remote_home_dir() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned())
 }
 
 #[must_use]
@@ -169,16 +176,19 @@ pub fn default_agent_bins_dir() -> PathBuf {
     base_aera_dir().join("agent-bins")
 }
 
+#[cfg_attr(not(unix), allow(clippy::unused_async))]
 pub async fn run_cli(cmd: ServerCommand) -> anyhow::Result<i32> {
     match cmd {
         ServerCommand::Version => {
             println!("protocol={PROTOCOL_VERSION} version={DAEMON_VERSION}");
             Ok(0)
         }
+        #[cfg(unix)]
         ServerCommand::Exec => {
             exec::execute_command()?;
             Ok(0)
         }
+        #[cfg(unix)]
         ServerCommand::Run {
             identifier: _,
             socket_dir,
@@ -191,6 +201,7 @@ pub async fn run_cli(cmd: ServerCommand) -> anyhow::Result<i32> {
             server.run().await?;
             Ok(0)
         }
+        #[cfg(unix)]
         ServerCommand::Proxy {
             identifier,
             socket_dir,
@@ -199,6 +210,12 @@ pub async fn run_cli(cmd: ServerCommand) -> anyhow::Result<i32> {
         } => {
             let dir = socket_dir.unwrap_or_else(|| default_socket_dir(&identifier));
             proxy::execute_proxy(&identifier, &dir, reconnect, replace_daemon).await
+        }
+        #[cfg(not(unix))]
+        ServerCommand::Exec | ServerCommand::Run { .. } | ServerCommand::Proxy { .. } => {
+            bail!(
+                "aera-remote daemon server (`run`/`proxy`/`exec`) is only supported on Unix hosts"
+            )
         }
     }
 }

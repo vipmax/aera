@@ -108,29 +108,44 @@ pub fn bind_keys_for_context(cx: &mut App, key_context: &'static str) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some(key_context)),
         KeyBinding::new("delete", Delete, Some(key_context)),
-        KeyBinding::new("alt-backspace", DeleteToPrevWord, Some(key_context)),
-        KeyBinding::new("alt-delete", DeleteToNextWord, Some(key_context)),
         KeyBinding::new("left", Left, Some(key_context)),
         KeyBinding::new("right", Right, Some(key_context)),
-        KeyBinding::new("alt-left", MoveToPrevWord, Some(key_context)),
-        KeyBinding::new("alt-right", MoveToNextWord, Some(key_context)),
         KeyBinding::new("up", Up, Some(key_context)),
         KeyBinding::new("down", Down, Some(key_context)),
         KeyBinding::new("shift-left", SelectLeft, Some(key_context)),
         KeyBinding::new("shift-right", SelectRight, Some(key_context)),
-        KeyBinding::new("alt-shift-left", SelectToPrevWord, Some(key_context)),
-        KeyBinding::new("alt-shift-right", SelectToNextWord, Some(key_context)),
-        KeyBinding::new("cmd-a", SelectAll, Some(key_context)),
-        KeyBinding::new("cmd-v", Paste, Some(key_context)),
-        KeyBinding::new("cmd-c", Copy, Some(key_context)),
-        KeyBinding::new("cmd-x", Cut, Some(key_context)),
-        KeyBinding::new("cmd-z", Undo, Some(key_context)),
-        KeyBinding::new("cmd-shift-z", Redo, Some(key_context)),
         KeyBinding::new("home", Home, Some(key_context)),
         KeyBinding::new("end", End, Some(key_context)),
         KeyBinding::new("enter", Submit, Some(key_context)),
         KeyBinding::new("shift-enter", Newline, Some(key_context)),
         KeyBinding::new("alt-enter", Newline, Some(key_context)),
+        crate::key_binding(cx, "secondary-a", SelectAll, Some(key_context)),
+        crate::key_binding(cx, "secondary-v", Paste, Some(key_context)),
+        crate::key_binding(cx, "secondary-c", Copy, Some(key_context)),
+        crate::key_binding(cx, "secondary-x", Cut, Some(key_context)),
+        crate::key_binding(cx, "secondary-z", Undo, Some(key_context)),
+        crate::key_binding(cx, "secondary-shift-z", Redo, Some(key_context)),
+    ]);
+
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("alt-backspace", DeleteToPrevWord, Some(key_context)),
+        KeyBinding::new("alt-delete", DeleteToNextWord, Some(key_context)),
+        KeyBinding::new("alt-left", MoveToPrevWord, Some(key_context)),
+        KeyBinding::new("alt-right", MoveToNextWord, Some(key_context)),
+        KeyBinding::new("alt-shift-left", SelectToPrevWord, Some(key_context)),
+        KeyBinding::new("alt-shift-right", SelectToNextWord, Some(key_context)),
+    ]);
+
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-backspace", DeleteToPrevWord, Some(key_context)),
+        KeyBinding::new("ctrl-delete", DeleteToNextWord, Some(key_context)),
+        KeyBinding::new("ctrl-left", MoveToPrevWord, Some(key_context)),
+        KeyBinding::new("ctrl-right", MoveToNextWord, Some(key_context)),
+        KeyBinding::new("ctrl-shift-left", SelectToPrevWord, Some(key_context)),
+        KeyBinding::new("ctrl-shift-right", SelectToNextWord, Some(key_context)),
+        KeyBinding::new("ctrl-y", Redo, Some(key_context)),
     ]);
 }
 

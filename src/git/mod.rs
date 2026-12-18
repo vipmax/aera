@@ -75,9 +75,16 @@ pub struct SingleFileDiff {
     pub excerpts: Vec<Excerpt>,
 }
 
+/// Creates a `git` subprocess configured to avoid flashing a console window on Windows.
+pub(crate) fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    aera_ui::hide_console_window(&mut cmd);
+    cmd
+}
+
 /// Resolves the git repository root for `dir`, if any.
 pub fn find_repo_root(dir: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let output = git_command()
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(dir)
         .output()

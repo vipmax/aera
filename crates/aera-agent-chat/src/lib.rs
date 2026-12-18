@@ -124,7 +124,7 @@ mod tests {
         cx.simulate_mouse_move(target.1, MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(target.1, MouseButton::Left, gpui::Modifiers::default());
 
-        cx.simulate_keystrokes("cmd-c");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
         cx.update(|_, cx| {
             let clip = cx
                 .read_from_clipboard()
@@ -133,7 +133,7 @@ mod tests {
             assert_ne!(clip, "");
         });
 
-        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f"));
         assert!(view.read_with(cx, |v, _| v.search.open));
     }
 }

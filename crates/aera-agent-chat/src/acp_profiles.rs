@@ -266,24 +266,21 @@ pub fn resolve_environment(env: &BTreeMap<String, String>) -> BTreeMap<String, S
         return BTreeMap::new();
     }
 
-    let home_dir = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
-    let home_str = home_dir.to_string_lossy();
+    let home_dir = aera_ui::home_dir().unwrap_or_else(std::env::temp_dir);
+    let profiles_dir = home_dir.join("aera").join("profiles");
 
     let mut resolved = BTreeMap::new();
     for (key, val) in env {
-        let expanded = if val == "~" {
-            home_str.to_string()
-        } else if let Some(rest) = val.strip_prefix("~/") {
-            home_dir.join(rest).to_string_lossy().into_owned()
-        } else {
-            val.clone()
-        };
+        let expanded_path = aera_ui::expand_tilde_with_home(val, Some(&home_dir));
 
-        if key.ends_with("_HOME") || key.ends_with("_DIR") || expanded.contains("/aera/profiles/") {
-            let _ = fs::create_dir_all(&expanded);
+        if key.ends_with("_HOME")
+            || key.ends_with("_DIR")
+            || expanded_path.starts_with(&profiles_dir)
+        {
+            let _ = fs::create_dir_all(&expanded_path);
         }
 
-        resolved.insert(key.clone(), expanded);
+        resolved.insert(key.clone(), expanded_path.to_string_lossy().into_owned());
     }
 
     resolved

@@ -123,9 +123,13 @@ impl AcpLaunchConfig {
 
     fn into_local_agent_config(mut self) -> AcpAgentConfig {
         self.resolve_profile_launch();
-        AcpAgentConfig::new(self.command)
-            .args(self.args)
-            .envs(self.env)
+        #[cfg(windows)]
+        let command = which::which(&self.command)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(self.command);
+        #[cfg(not(windows))]
+        let command = self.command;
+        AcpAgentConfig::new(command).args(self.args).envs(self.env)
     }
 }
 

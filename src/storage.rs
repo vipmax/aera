@@ -30,8 +30,8 @@ pub fn default_db_path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("aera").join("aera.db"))
+    let home = aera_ui::home_dir()?;
+    Some(home.join("aera").join("aera.db"))
 }
 
 /// Thin wrapper around a SQLite connection managing the `aera` schema.

@@ -345,7 +345,16 @@ impl BlockViewState {
         let ks = &event.keystroke;
         let mods = &ks.modifiers;
 
-        if mods.control && ks.key.eq_ignore_ascii_case("c") {
+        if mods.control && !mods.shift && ks.key.eq_ignore_ascii_case("c") {
+            #[cfg(not(target_os = "macos"))]
+            if !session.is_process_running
+                && let Some(selected) = self
+                    .selected_input_text()
+                    .or_else(|| self.scroll_state.selected_text(&session.blocks))
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                return true;
+            }
             if session.is_process_running {
                 session.cancel_running();
             } else if !self.input_text.is_empty() {
@@ -361,11 +370,18 @@ impl BlockViewState {
             return true;
         }
 
-        if mods.platform {
+        if aera_ui::is_primary_modifier(mods) {
             match ks.key.as_str() {
                 "z" => {
                     let changed = if mods.shift { self.redo() } else { self.undo() };
                     if changed {
+                        self.refresh_completions(session);
+                    }
+                    return true;
+                }
+                #[cfg(not(target_os = "macos"))]
+                "y" => {
+                    if self.redo() {
                         self.refresh_completions(session);
                     }
                     return true;
@@ -407,7 +423,7 @@ impl BlockViewState {
                     }
                     return true;
                 }
-                "f" => {
+                "f" if !mods.shift && !mods.alt => {
                     self.open_search(session);
                     return true;
                 }
@@ -417,19 +433,27 @@ impl BlockViewState {
                     return true;
                 }
                 "left" => {
+                    #[cfg(target_os = "macos")]
                     let target = self.line_start_at(self.cursor_pos);
+                    #[cfg(not(target_os = "macos"))]
+                    let target = self.prev_word_boundary(self.cursor_pos);
                     self.move_cursor_to(target, mods.shift, true);
                     return true;
                 }
                 "right" => {
+                    #[cfg(target_os = "macos")]
                     let target = self.line_end_at(self.cursor_pos);
+                    #[cfg(not(target_os = "macos"))]
+                    let target = self.next_word_boundary(self.cursor_pos);
                     self.move_cursor_to(target, mods.shift, true);
                     return true;
                 }
+                #[cfg(target_os = "macos")]
                 "up" => {
                     self.move_cursor_to(0, mods.shift, true);
                     return true;
                 }
+                #[cfg(target_os = "macos")]
                 "down" => {
                     self.move_cursor_to(self.input_text.len(), mods.shift, true);
                     return true;
@@ -440,7 +464,10 @@ impl BlockViewState {
                         self.delete_selection();
                         self.refresh_completions(session);
                     } else {
+                        #[cfg(target_os = "macos")]
                         let start = self.line_start_at(self.cursor_pos);
+                        #[cfg(not(target_os = "macos"))]
+                        let start = self.prev_word_boundary(self.cursor_pos);
                         if start < self.cursor_pos {
                             self.push_undo();
                             self.input_text.drain(start..self.cursor_pos);
@@ -1050,18 +1077,13 @@ pub fn render_block_terminal<V: 'static>(
                     } else if no_mods && ks.key == "down" {
                         on_search_action(this, SearchAction::Next, window, cx);
                         cx.stop_propagation();
-                    } else if ks.modifiers.platform
-                        && !ks.modifiers.shift
-                        && !ks.modifiers.control
-                        && !ks.modifiers.alt
-                        && ks.key == "f"
-                    {
+                    } else if aera_ui::is_primary_modifier_only(&ks.modifiers) && ks.key == "f" {
                         on_search_action(this, SearchAction::SelectAll, window, cx);
                         cx.stop_propagation();
-                    } else if ks.modifiers.platform
-                        && !ks.modifiers.control
+                    } else if (aera_ui::is_primary_modifier(&ks.modifiers)
                         && !ks.modifiers.alt
-                        && ks.key == "g"
+                        && ks.key == "g")
+                        || (no_non_shift && ks.key == "f3")
                     {
                         let action = if ks.modifiers.shift {
                             SearchAction::Prev

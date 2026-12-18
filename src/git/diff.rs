@@ -1,9 +1,9 @@
 use std::io::Read;
 
 use super::{
-    Arc, Buffer, Command, ComparisonTarget, DiffHunk, DiffLineKind, DiffLineMeta, Excerpt,
-    FileDiffStatus, FileDiskState, GitChangeStatus, GitChangedFile, GitRepoSnapshot, HashSet,
-    MultiBuffer, Path, SingleFileDiff, Stdio, Write,
+    Arc, Buffer, ComparisonTarget, DiffHunk, DiffLineKind, DiffLineMeta, Excerpt, FileDiffStatus,
+    FileDiskState, GitChangeStatus, GitChangedFile, GitRepoSnapshot, HashSet, MultiBuffer, Path,
+    SingleFileDiff, Stdio, Write,
 };
 
 const BINARY_CHECK_LEN: u64 = 8192;
@@ -35,7 +35,7 @@ pub fn load_repo_snapshot_for_target(
 
 /// Loads the unified patch diff of a single commit (`hash`) into a [`GitRepoSnapshot`].
 pub fn load_commit_diff_snapshot(repo_root: &Path, hash: &str) -> GitRepoSnapshot {
-    let raw_bytes = Command::new("git")
+    let raw_bytes = crate::git::git_command()
         .args(["show", "--format=", "--patch", "-m", "--first-parent", hash])
         .current_dir(repo_root)
         .output()
@@ -59,7 +59,7 @@ pub fn load_file_diff(repo_root: &Path, rel_path: &str, collapsed: bool) -> Sing
         };
     }
 
-    let mut raw_bytes = Command::new("git")
+    let mut raw_bytes = crate::git::git_command()
         .args(["diff", "HEAD", "--", rel_path])
         .current_dir(repo_root)
         .output()
@@ -68,7 +68,7 @@ pub fn load_file_diff(repo_root: &Path, rel_path: &str, collapsed: bool) -> Sing
         .map_or_default(|out| out.stdout);
 
     if raw_bytes.is_empty() {
-        let is_untracked = Command::new("git")
+        let is_untracked = crate::git::git_command()
             .args([
                 "ls-files",
                 "--others",
@@ -108,7 +108,7 @@ pub fn load_file_diff(repo_root: &Path, rel_path: &str, collapsed: bool) -> Sing
 }
 
 fn read_branch_diff_bytes(repo_path: &Path, branch: &str) -> Vec<u8> {
-    let mut raw_bytes = Command::new("git")
+    let mut raw_bytes = crate::git::git_command()
         .args(["diff", branch])
         .current_dir(repo_path)
         .output()
@@ -120,14 +120,14 @@ fn read_branch_diff_bytes(repo_path: &Path, branch: &str) -> Vec<u8> {
 }
 
 fn read_repo_diff_bytes(repo_path: &Path) -> Vec<u8> {
-    let output = Command::new("git")
+    let output = crate::git::git_command()
         .args(["diff", "HEAD"])
         .current_dir(repo_path)
         .output();
 
     let mut raw_bytes = match output {
         Ok(out) if out.status.success() && !out.stdout.is_empty() => out.stdout,
-        _ => Command::new("git")
+        _ => crate::git::git_command()
             .args(["diff"])
             .current_dir(repo_path)
             .output()
@@ -139,7 +139,7 @@ fn read_repo_diff_bytes(repo_path: &Path) -> Vec<u8> {
 }
 
 fn append_untracked_diff_bytes(repo_path: &Path, raw_bytes: &mut Vec<u8>) {
-    let Ok(untracked_out) = Command::new("git")
+    let Ok(untracked_out) = crate::git::git_command()
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .current_dir(repo_path)
         .output()
@@ -251,7 +251,7 @@ fn append_untracked_file_diff_bytes(repo_path: &Path, rel_path: &str, raw_bytes:
 }
 
 fn is_ignored_path(repo_path: &Path, rel_path: &str) -> bool {
-    Command::new("git")
+    crate::git::git_command()
         .args(["check-ignore", "-q", "--no-index", "--", rel_path])
         .current_dir(repo_path)
         .stdout(Stdio::null())
@@ -301,7 +301,7 @@ fn query_check_ignore(repo_path: &Path, raw_bytes: &[u8]) -> HashSet<String> {
         return HashSet::new();
     }
 
-    let Ok(mut child) = Command::new("git")
+    let Ok(mut child) = crate::git::git_command()
         .args(["check-ignore", "--no-index", "--stdin"])
         .current_dir(repo_path)
         .stdin(Stdio::piped())

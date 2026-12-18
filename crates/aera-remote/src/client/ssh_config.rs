@@ -61,10 +61,9 @@ impl SshConfigParser {
         if cfg!(test) {
             return Vec::new();
         }
-        let Some(home) = std::env::var_os("HOME") else {
+        let Some(home_path) = crate::client::home_dir() else {
             return Vec::new();
         };
-        let home_path = PathBuf::from(home);
         let ssh_dir = home_path.join(".ssh");
         let config_path = ssh_dir.join("config");
         if !config_path.is_file() {
@@ -328,7 +327,10 @@ fn unquote(s: &str) -> String {
 }
 
 fn expand_include_paths(pattern: &str, ssh_dir: &Path, home_dir: Option<&Path>) -> Vec<PathBuf> {
-    let expanded = if let Some(rest) = pattern.strip_prefix("~/") {
+    let expanded = if let Some(rest) = pattern
+        .strip_prefix("~/")
+        .or_else(|| pattern.strip_prefix("~\\"))
+    {
         if let Some(home) = home_dir {
             home.join(rest)
         } else {

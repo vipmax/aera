@@ -181,7 +181,7 @@ fn test_cross_block_mouse_selection_and_copy(cx: &mut TestAppContext) {
         assert_ne!(sel.anchor.item_id, sel.focus.item_id);
     });
 
-    cx.simulate_keystrokes("cmd-c");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     cx.update(|_, cx| {
         let clip = cx
             .read_from_clipboard()
@@ -1386,7 +1386,7 @@ fn test_prompt_input_double_click_word_and_triple_click_line_selection(cx: &mut 
         gpui::MouseButton::Left,
         gpui::Modifiers::default(),
     );
-    cx.simulate_keystrokes("cmd-c");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     cx.update(|_, cx| {
         let clip = cx.read_from_clipboard().and_then(|c| c.text());
         assert_eq!(clip.as_deref(), Some("world again"));
@@ -1405,7 +1405,7 @@ fn test_prompt_input_double_click_word_and_triple_click_line_selection(cx: &mut 
         gpui::MouseButton::Left,
         gpui::Modifiers::default(),
     );
-    cx.simulate_keystrokes("cmd-c");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     cx.update(|_, cx| {
         let clip = cx.read_from_clipboard().and_then(|c| c.text());
         assert_eq!(

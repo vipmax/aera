@@ -1246,7 +1246,9 @@ impl Render for TerminalPanel {
                             .block_view_state
                             .handle_key_down(ev, &mut tab.block_session, cx)
                     {
-                        if ev.keystroke.modifiers.platform && ev.keystroke.key == "f" {
+                        if aera_ui::is_primary_modifier_only(&ev.keystroke.modifiers)
+                            && ev.keystroke.key == "f"
+                        {
                             let query = tab.block_view_state.scroll_state.search_query.clone();
                             tab.search_input.update(cx, |input, cx| {
                                 if input.value() != query {
@@ -1387,7 +1389,7 @@ impl Render for TerminalPanel {
                             let cwd = tab.block_session.current_directory.clone();
                             tab.block_view_state.folder_menu_open = false;
                             tab.block_view_state.folder_submenu = None;
-                            let _ = std::process::Command::new("open").arg(&cwd).spawn();
+                            cx.open_with_system(&cwd);
                             cx.notify();
                         }
                         FolderMenuAction::CopyPath => {
@@ -1411,11 +1413,8 @@ impl Render for TerminalPanel {
                             cx.notify();
                         }
                         FolderMenuAction::GoToHome => {
-                            if let Some(home) =
-                                std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-                            {
-                                tab.block_session
-                                    .change_directory(std::path::Path::new(&home));
+                            if let Some(home) = aera_ui::home_dir() {
+                                tab.block_session.change_directory(&home);
                             }
                             tab.block_view_state.folder_menu_open = false;
                             tab.block_view_state.folder_submenu = None;
@@ -1486,7 +1485,15 @@ impl Render for TerminalPanel {
                     return;
                 };
                 let ks = &ev.keystroke;
-                if ks.modifiers.platform {
+                let terminal_shortcut_mod = if cfg!(target_os = "macos") {
+                    ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt
+                } else {
+                    ks.modifiers.control
+                        && ks.modifiers.shift
+                        && !ks.modifiers.platform
+                        && !ks.modifiers.alt
+                };
+                if terminal_shortcut_mod {
                     match ks.key.as_str() {
                         "c" => {
                             let screen = if tab.block_session.is_alternate_buffer_active {
@@ -1513,7 +1520,11 @@ impl Render for TerminalPanel {
                             }
                             return;
                         }
-                        _ => return,
+                        _ => {
+                            if cfg!(target_os = "macos") {
+                                return;
+                            }
+                        }
                     }
                 }
 

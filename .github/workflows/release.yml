@@ -19,15 +19,14 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  release:
-    name: Build & Publish macOS Release
+  meta:
+    name: Resolve Release Metadata
     runs-on: [self-hosted, macOS, ARM64]
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Configure local Cargo target dir
-        run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE%/*}/_cargo_target" >> "$GITHUB_ENV"
-
       - name: Resolve and verify version
         id: meta
         shell: zsh {0}
@@ -54,6 +53,16 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
+  build-macos:
+    name: Build macOS & Remote Daemons
+    needs: meta
+    runs-on: [self-hosted, macOS, ARM64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure local Cargo target dir
+        run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE%/*}/_cargo_target" >> "$GITHUB_ENV"
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
@@ -76,13 +85,79 @@ jobs:
           just build-remote x86_64-unknown-linux-musl dist
           just build-remote aarch64-unknown-linux-musl dist
 
+      - name: Upload macOS & remote artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/Aera-${{ needs.meta.outputs.version }}-*.dmg
+            dist/Aera-${{ needs.meta.outputs.version }}-*.tar.gz
+            dist/aera-remote-*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x86_64)
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build Windows release binary
+        run: cargo build --profile dist --locked --target x86_64-pc-windows-msvc
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ needs.meta.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exe = "target/x86_64-pc-windows-msvc/dist/aera.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Missing binary at $exe"
+          }
+          $zipPath = "dist/Aera-$version-windows-x86_64.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path $exe -DestinationPath $zipPath
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/Aera-${{ needs.meta.outputs.version }}-windows-*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [meta, build-macos, build-windows]
+    runs-on: [self-hosted, macOS, ARM64]
+    steps:
+      - name: Prepare dist directory
+        run: rm -rf dist && mkdir -p dist
+
+      - name: Download macOS & remote artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: dist
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: dist
+
       - name: Generate SHA256 checksums
         working-directory: dist
         shell: zsh {0}
         run: |
           set -euo pipefail
           : > SHA256SUMS.txt
-          for f in Aera-${{ steps.meta.outputs.version }}-*.dmg Aera-${{ steps.meta.outputs.version }}-*.tar.gz aera-remote-*; do
+          for f in Aera-${{ needs.meta.outputs.version }}-*.dmg Aera-${{ needs.meta.outputs.version }}-*.tar.gz Aera-${{ needs.meta.outputs.version }}-*.zip aera-remote-*; do
+            [[ -e "$f" ]] || continue
             [[ "$f" == *.sha256 ]] && continue
             shasum -a 256 "$f" >> SHA256SUMS.txt
           done
@@ -91,20 +166,24 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Aera ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Aera ${{ needs.meta.outputs.tag }}
           generate_release_notes: true
           body: |
             ### macOS Installation
-            - **Apple Silicon (M1–M4)**: `Aera-${{ steps.meta.outputs.version }}-macos-arm64.dmg` (or `Aera-${{ steps.meta.outputs.version }}-macos-arm64.tar.gz`)
-            - **Intel (`x86_64`)**: `Aera-${{ steps.meta.outputs.version }}-macos-x86_64.dmg` (or `Aera-${{ steps.meta.outputs.version }}-macos-x86_64.tar.gz`)
+            - **Apple Silicon (M1–M4)**: `Aera-${{ needs.meta.outputs.version }}-macos-arm64.dmg` (or `Aera-${{ needs.meta.outputs.version }}-macos-arm64.tar.gz`)
+            - **Intel (`x86_64`)**: `Aera-${{ needs.meta.outputs.version }}-macos-x86_64.dmg` (or `Aera-${{ needs.meta.outputs.version }}-macos-x86_64.tar.gz`)
 
             > **Note (Ad-hoc signed build):** This release is not notarized with an Apple Developer ID yet. If macOS Gatekeeper blocks the first launch, drag `Aera.app` to `/Applications` and run:
             > ```sh
             > xattr -cr /Applications/Aera.app
             > ```
+
+            ### Windows Installation
+            - **Windows (`x86_64`)**: `Aera-${{ needs.meta.outputs.version }}-windows-x86_64.zip` — extract `aera.exe` to a folder of your choice and run it.
           files: |
-            dist/Aera-${{ steps.meta.outputs.version }}-*.dmg
-            dist/Aera-${{ steps.meta.outputs.version }}-*.tar.gz
+            dist/Aera-${{ needs.meta.outputs.version }}-*.dmg
+            dist/Aera-${{ needs.meta.outputs.version }}-*.tar.gz
+            dist/Aera-${{ needs.meta.outputs.version }}-*.zip
             dist/aera-remote-*
             dist/SHA256SUMS.txt

@@ -20,10 +20,9 @@ use agent_client_protocol::v1::schema::{
 use gpui::{
     Anchor, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Entity,
     EntityInputHandler as _, EventEmitter, FocusHandle, Focusable as _, Font, FontWeight, Hsla,
-    Image, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListOffset, MouseButton,
-    OngoingScroll, Pixels, Point, ScrollEvent, ScrollHandle, ShapedLine, SharedString,
-    Subscription, TouchPhase, WeakEntity, Window, WindowControlArea, actions, anchored, deferred,
-    div, prelude::*, px, svg,
+    Image, IntoElement, KeyDownEvent, ListAlignment, ListOffset, MouseButton, OngoingScroll,
+    Pixels, Point, ScrollEvent, ScrollHandle, ShapedLine, SharedString, Subscription, TouchPhase,
+    WeakEntity, Window, WindowControlArea, actions, anchored, deferred, div, prelude::*, px, svg,
 };
 
 use crate::acp_client::{
@@ -73,11 +72,17 @@ actions!(
 
 pub fn bind_chat_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-c", CopySelection, Some("ChatView")),
-        KeyBinding::new("escape", ClearSelection, Some("ChatView")),
-        KeyBinding::new("cmd-f", Find, Some("ChatView")),
-        KeyBinding::new("cmd-g", FindNext, Some("ChatView")),
-        KeyBinding::new("cmd-shift-g", FindPrev, Some("ChatView")),
+        aera_ui::key_binding(cx, "escape", ClearSelection, Some("ChatView")),
+        aera_ui::key_binding(cx, "secondary-c", CopySelection, Some("ChatView")),
+        aera_ui::key_binding(cx, "secondary-f", Find, Some("ChatView")),
+        aera_ui::key_binding(cx, "secondary-g", FindNext, Some("ChatView")),
+        aera_ui::key_binding(cx, "secondary-shift-g", FindPrev, Some("ChatView")),
+    ]);
+
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        aera_ui::key_binding(cx, "f3", FindNext, Some("ChatView")),
+        aera_ui::key_binding(cx, "shift-f3", FindPrev, Some("ChatView")),
     ]);
 }
 

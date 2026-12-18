@@ -1258,7 +1258,7 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
     });
 
     // Copy image to clipboard.
-    cx.simulate_keystrokes("cmd-c");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
     });
@@ -1597,7 +1597,7 @@ fn test_image_viewer_gallery_arrow_keys_and_buttons_in_chat(cx: &mut TestAppCont
 
     // Zoom in, pan, and copy before switching so we verify switching resets transient state.
     cx.simulate_keystrokes("=");
-    cx.simulate_keystrokes("cmd-c");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     viewer.read_with(cx, |m, _| {
         assert!(matches!(m.zoom_mode(), ZoomMode::Custom(_)));
         assert!(m.is_copied());

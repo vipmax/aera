@@ -198,7 +198,7 @@ impl ProfileSyncClient {
         local_profile_dir: &Path,
         profile_id: &str,
         rel_path: &str,
-        unix_mode: Option<u32>,
+        #[cfg_attr(not(unix), allow(unused_variables))] unix_mode: Option<u32>,
     ) -> Result<(), RemoteError> {
         let target = resolve_safe_local_rel(local_profile_dir, rel_path)?;
         let resp = client

@@ -141,17 +141,7 @@ impl AeraApp {
         if raw.is_empty() {
             return;
         }
-        let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-            if let Some(home) = std::env::var_os("HOME") {
-                PathBuf::from(home).join(rest)
-            } else {
-                PathBuf::from(&raw)
-            }
-        } else if raw == "~" {
-            std::env::var_os("HOME").map_or_else(|| PathBuf::from(&raw), PathBuf::from)
-        } else {
-            PathBuf::from(&raw)
-        };
+        let expanded = aera_ui::expand_tilde(&raw);
 
         if !expanded.is_dir() {
             self.project_popover.error = Some(format!("Folder not found: {}", expanded.display()));
@@ -449,19 +439,13 @@ impl AeraApp {
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
         };
-        let home = std::env::var("HOME").ok();
+        let home = aera_ui::home_dir_string();
         let entries = self.unified_recent_projects("");
         let mut projects = Vec::with_capacity(entries.len());
         for entry in entries {
             match entry {
                 UnifiedRecentProject::Local { path, name } => {
-                    let subtitle = if let Some(ref h) = home
-                        && let Some(rest) = path.strip_prefix(h)
-                    {
-                        format!("~{rest}")
-                    } else {
-                        path.clone()
-                    };
+                    let subtitle = aera_ui::abbreviate_home_path(&path, home.as_deref());
                     projects.push(aera_agent_chat::ProjectOption {
                         key: path,
                         name,

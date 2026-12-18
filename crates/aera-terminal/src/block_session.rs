@@ -93,8 +93,8 @@ impl TerminalBlock {
 }
 
 pub fn folder_display_name(path: &Path) -> String {
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-        && path == Path::new(&home)
+    if let Some(home) = aera_ui::home_dir()
+        && path == home
     {
         return "~".to_owned();
     }
@@ -105,7 +105,9 @@ pub fn folder_display_name(path: &Path) -> String {
 }
 
 fn resolve_git_branch(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    aera_ui::hide_console_window(&mut cmd);
+    let out = cmd
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(dir)
         .output()

@@ -7,7 +7,56 @@ pub mod ssh_config;
 pub mod ssh_transport;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(profile));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(home));
+        }
+        let drive = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
+        let path = std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?;
+        let mut combined = std::ffi::OsString::with_capacity(drive.len() + path.len());
+        combined.push(drive);
+        combined.push(path);
+        Some(PathBuf::from(combined))
+    }
+
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+#[inline]
+pub(crate) fn hide_console_window_tokio(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+#[inline]
+pub(crate) fn hide_console_window_std(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
 
 pub use bootstrap::{
     BootstrapOptions, DEFAULT_RELEASE_REPO_URL, DaemonBootstrap, RemoteDaemonInfo,

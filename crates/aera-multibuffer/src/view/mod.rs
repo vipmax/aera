@@ -64,25 +64,10 @@ actions!(
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-f", Find, Some("MultiBuffer")),
-        KeyBinding::new("cmd-g", FindNext, Some("MultiBuffer")),
-        KeyBinding::new("cmd-shift-g", FindPrev, Some("MultiBuffer")),
-        KeyBinding::new("cmd-g", FindNext, Some("MultiBufferSearch")),
-        KeyBinding::new("cmd-shift-g", FindPrev, Some("MultiBufferSearch")),
-        KeyBinding::new("cmd-c", Copy, Some("MultiBuffer")),
-        KeyBinding::new("cmd-x", Cut, Some("MultiBuffer")),
-        KeyBinding::new("cmd-v", Paste, Some("MultiBuffer")),
-        KeyBinding::new("cmd-z", Undo, Some("MultiBuffer")),
-        KeyBinding::new("cmd-shift-z", Redo, Some("MultiBuffer")),
-        KeyBinding::new("cmd-s", Save, Some("MultiBuffer")),
         KeyBinding::new("backspace", Backspace, Some("MultiBuffer")),
         KeyBinding::new("delete", Delete, Some("MultiBuffer")),
-        KeyBinding::new("alt-backspace", DeleteWordBackward, Some("MultiBuffer")),
-        KeyBinding::new("alt-delete", DeleteWordForward, Some("MultiBuffer")),
-        KeyBinding::new("cmd-backspace", DeleteToLineStart, Some("MultiBuffer")),
         KeyBinding::new("enter", InsertNewline, Some("MultiBuffer")),
         KeyBinding::new("tab", InsertTab, Some("MultiBuffer")),
-        KeyBinding::new("cmd-a", SelectAll, Some("MultiBuffer")),
         KeyBinding::new("escape", ClearSelection, Some("MultiBuffer")),
         KeyBinding::new("left", MoveLeft, Some("MultiBuffer")),
         KeyBinding::new("right", MoveRight, Some("MultiBuffer")),
@@ -92,18 +77,52 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-right", SelectRight, Some("MultiBuffer")),
         KeyBinding::new("shift-up", SelectUp, Some("MultiBuffer")),
         KeyBinding::new("shift-down", SelectDown, Some("MultiBuffer")),
+        KeyBinding::new("home", MoveToLineStart, Some("MultiBuffer")),
+        KeyBinding::new("end", MoveToLineEnd, Some("MultiBuffer")),
+        KeyBinding::new("shift-home", SelectToLineStart, Some("MultiBuffer")),
+        KeyBinding::new("shift-end", SelectToLineEnd, Some("MultiBuffer")),
+        aera_ui::key_binding(cx, "secondary-f", Find, Some("MultiBuffer")),
+        aera_ui::key_binding(cx, "secondary-g", FindNext, Some("MultiBuffer")),
+        aera_ui::key_binding(cx, "secondary-shift-g", FindPrev, Some("MultiBuffer")),
+        aera_ui::key_binding(cx, "secondary-g", FindNext, Some("MultiBufferSearch")),
+        aera_ui::key_binding(cx, "secondary-shift-g", FindPrev, Some("MultiBufferSearch")),
+        aera_ui::key_binding(cx, "secondary-c", Copy, Some("MultiBuffer")),
+        aera_ui::key_binding(cx, "secondary-x", Cut, Some("MultiBuffer")),
+        aera_ui::key_binding(cx, "secondary-v", Paste, Some("MultiBuffer")),
+        aera_ui::key_binding(cx, "secondary-z", Undo, Some("MultiBuffer")),
+        aera_ui::key_binding(cx, "secondary-shift-z", Redo, Some("MultiBuffer")),
+        aera_ui::key_binding(cx, "secondary-s", Save, Some("MultiBuffer")),
+        aera_ui::key_binding(cx, "secondary-a", SelectAll, Some("MultiBuffer")),
+    ]);
+
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("alt-backspace", DeleteWordBackward, Some("MultiBuffer")),
+        KeyBinding::new("alt-delete", DeleteWordForward, Some("MultiBuffer")),
+        KeyBinding::new("cmd-backspace", DeleteToLineStart, Some("MultiBuffer")),
         KeyBinding::new("alt-left", MoveToPrevWord, Some("MultiBuffer")),
         KeyBinding::new("alt-right", MoveToNextWord, Some("MultiBuffer")),
         KeyBinding::new("alt-shift-left", SelectToPrevWord, Some("MultiBuffer")),
         KeyBinding::new("alt-shift-right", SelectToNextWord, Some("MultiBuffer")),
-        KeyBinding::new("home", MoveToLineStart, Some("MultiBuffer")),
         KeyBinding::new("cmd-left", MoveToLineStart, Some("MultiBuffer")),
-        KeyBinding::new("end", MoveToLineEnd, Some("MultiBuffer")),
         KeyBinding::new("cmd-right", MoveToLineEnd, Some("MultiBuffer")),
-        KeyBinding::new("shift-home", SelectToLineStart, Some("MultiBuffer")),
         KeyBinding::new("cmd-shift-left", SelectToLineStart, Some("MultiBuffer")),
-        KeyBinding::new("shift-end", SelectToLineEnd, Some("MultiBuffer")),
         KeyBinding::new("cmd-shift-right", SelectToLineEnd, Some("MultiBuffer")),
+    ]);
+
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("f3", FindNext, Some("MultiBuffer")),
+        KeyBinding::new("shift-f3", FindPrev, Some("MultiBuffer")),
+        KeyBinding::new("f3", FindNext, Some("MultiBufferSearch")),
+        KeyBinding::new("shift-f3", FindPrev, Some("MultiBufferSearch")),
+        KeyBinding::new("ctrl-y", Redo, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-backspace", DeleteWordBackward, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-left", MoveToPrevWord, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-right", MoveToNextWord, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-shift-left", SelectToPrevWord, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-shift-right", SelectToNextWord, Some("MultiBuffer")),
     ]);
 }
 

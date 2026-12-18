@@ -23,10 +23,10 @@ use aera_ui::text_input::{
 use gpui::{
     Anchor, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle,
     EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat,
-    InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, UTF16Selection, Window, actions, anchored,
-    deferred, div, point, prelude::FluentBuilder as _, px, rgb, size,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, UTF16Selection, Window, actions, anchored, deferred, div,
+    point, prelude::FluentBuilder as _, px, rgb, size,
 };
 use smallvec::SmallVec;
 
@@ -63,8 +63,9 @@ pub struct OpenImageRequested {
 pub fn bind_keys(cx: &mut App) {
     aera_ui::init(cx);
     aera_ui::text_input::bind_keys_for_context(cx, "PromptInput");
-    cx.bind_keys([KeyBinding::new(
-        "cmd-shift-v",
+    cx.bind_keys([aera_ui::key_binding(
+        cx,
+        "secondary-shift-v",
         PastePlainText,
         Some("PromptInput"),
     )]);
@@ -1293,38 +1294,53 @@ impl PromptInput {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .child(menu_row("prompt-ctx-cut", "Cut", "⌘X", can_cut).when(
-                            can_cut,
-                            |d| {
+                        .child(
+                            menu_row(
+                                "prompt-ctx-cut",
+                                "Cut",
+                                aera_ui::shortcut_label!("X"),
+                                can_cut,
+                            )
+                            .when(can_cut, |d| {
                                 d.on_click(cx.listener(|this, _, window, cx| {
                                     this.cut_selection(window, cx);
                                     this.close_context_menu(cx);
                                 }))
-                            },
-                        ))
-                        .child(menu_row("prompt-ctx-copy", "Copy", "⌘C", can_copy).when(
-                            can_copy,
-                            |d| {
+                            }),
+                        )
+                        .child(
+                            menu_row(
+                                "prompt-ctx-copy",
+                                "Copy",
+                                aera_ui::shortcut_label!("C"),
+                                can_copy,
+                            )
+                            .when(can_copy, |d| {
                                 d.on_click(cx.listener(|this, _, _, cx| {
                                     this.copy_selection_to_clipboard(cx);
                                     this.close_context_menu(cx);
                                 }))
-                            },
-                        ))
-                        .child(menu_row("prompt-ctx-paste", "Paste", "⌘V", can_paste).when(
-                            can_paste,
-                            |d| {
+                            }),
+                        )
+                        .child(
+                            menu_row(
+                                "prompt-ctx-paste",
+                                "Paste",
+                                aera_ui::shortcut_label!("V"),
+                                can_paste,
+                            )
+                            .when(can_paste, |d| {
                                 d.on_click(cx.listener(|this, _, window, cx| {
                                     this.paste_from_clipboard(window, cx);
                                     this.close_context_menu(cx);
                                 }))
-                            },
-                        ))
+                            }),
+                        )
                         .child(
                             menu_row(
                                 "prompt-ctx-paste-plain",
                                 "Paste as Plain Text",
-                                "⇧⌘V",
+                                aera_ui::shortcut_label!(shift + "V"),
                                 can_paste_plain,
                             )
                             .when(can_paste_plain, |d| {
@@ -1342,13 +1358,18 @@ impl PromptInput {
                                 .bg(theme.border_subtle),
                         )
                         .child(
-                            menu_row("prompt-ctx-select-all", "Select All", "⌘A", can_select_all)
-                                .when(can_select_all, |d| {
-                                    d.on_click(cx.listener(|this, _, _, cx| {
-                                        this.select_all_text(cx);
-                                        this.close_context_menu(cx);
-                                    }))
-                                }),
+                            menu_row(
+                                "prompt-ctx-select-all",
+                                "Select All",
+                                aera_ui::shortcut_label!("A"),
+                                can_select_all,
+                            )
+                            .when(can_select_all, |d| {
+                                d.on_click(cx.listener(|this, _, _, cx| {
+                                    this.select_all_text(cx);
+                                    this.close_context_menu(cx);
+                                }))
+                            }),
                         ),
                 ),
         )

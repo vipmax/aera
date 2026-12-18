@@ -936,7 +936,7 @@ fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
         window.draw(cx).clear(cx);
     });
     cx.simulate_keystrokes("shift-right shift-right shift-right shift-right shift-right");
-    cx.simulate_keystrokes("cmd-c");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         assert_eq!(view.read(cx).selected_text(), "alpha");
@@ -946,7 +946,7 @@ fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
         });
         window.draw(cx).clear(cx);
     });
-    cx.simulate_keystrokes("space cmd-v");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("space cmd-v"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -966,7 +966,7 @@ fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
         });
         window.draw(cx).clear(cx);
     });
-    cx.simulate_keystrokes("cmd-x");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-x"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -1003,7 +1003,7 @@ fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
         });
         window.draw(cx).clear(cx);
     });
-    cx.simulate_keystrokes("cmd-x");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-x"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -1021,8 +1021,8 @@ fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
         );
     });
     // Undo Cut -> Undo Enter -> Undo Paste -> restores clean 2 lines without Deleted rows.
-    cx.simulate_keystrokes("cmd-z");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -1034,8 +1034,8 @@ fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
     });
 
     // Undo Paste ("alpha"), then Undo typing (" ") -> restores clean 2 lines without Deleted rows.
-    cx.simulate_keystrokes("cmd-z");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -1043,14 +1043,14 @@ fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
     });
 
     // Select All + type replacement overwrites entire buffer in one edit, then Redo/Undo works.
-    cx.simulate_keystrokes("cmd-a o k");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-a o k"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
         let b = v.display_map.multi_buffer.buffer(id).expect("buf");
         assert_eq!(b.lines_vec(), vec!["ok".to_string()]);
     });
-    cx.simulate_keystrokes("cmd-z cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z cmd-z"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -1060,7 +1060,7 @@ fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
             vec!["alpha beta".to_string(), "gamma delta".to_string()]
         );
     });
-    cx.simulate_keystrokes("cmd-shift-z cmd-shift-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-shift-z cmd-shift-z"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -1105,7 +1105,7 @@ fn test_editable_backspace_delete_word_tab_enter_and_line_joining(cx: &mut gpui:
         });
         window.draw(cx).clear(cx);
     });
-    cx.simulate_keystrokes("tab alt-delete");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("tab alt-delete"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -1121,7 +1121,7 @@ fn test_editable_backspace_delete_word_tab_enter_and_line_joining(cx: &mut gpui:
         });
         window.draw(cx).clear(cx);
     });
-    cx.simulate_keystrokes("alt-backspace");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("alt-backspace"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -1160,7 +1160,7 @@ fn test_editable_backspace_delete_word_tab_enter_and_line_joining(cx: &mut gpui:
         assert_eq!(b.line_count(), 1);
         assert_eq!(b.line(0), Some("     bar second"));
     });
-    cx.simulate_keystrokes("end cmd-backspace");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("end cmd-backspace"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -1230,12 +1230,14 @@ fn test_editable_unicode_and_read_only_guard(cx: &mut gpui::TestAppContext) {
     });
 
     // Copy still works in read-only mode, while typing/cut/paste/backspace/enter/undo are blocked.
-    cx.simulate_keystrokes("cmd-c");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     assert_eq!(
         cx.read_from_clipboard().and_then(|c| c.text()),
         Some("Привет".to_string())
     );
-    cx.simulate_keystrokes("x backspace enter tab cmd-x cmd-v cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+        "x backspace enter tab cmd-x cmd-v cmd-z",
+    ));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -1299,12 +1301,12 @@ fn test_editable_cross_excerpt_guard_and_live_search_matches(cx: &mut gpui::Test
         });
         window.draw(cx).clear(cx);
     });
-    cx.simulate_keystrokes("x backspace cmd-x");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("x backspace cmd-x"));
     assert_eq!(*edited_events.borrow(), 0);
 
     // Open search for "needle" (2 matches), keep search bar visible while editing buffer,
     // and verify search match count updates live on edit and reverts on undo.
-    cx.simulate_keystrokes("cmd-f n e e d l e");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f n e e d l e"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         assert_eq!(
@@ -1379,8 +1381,9 @@ fn test_1m_line_multibuffer_editing_latency_and_correctness(cx: &mut gpui::TestA
 
     let mut max_key = Duration::ZERO;
     for ch in ["x", "y", "z", "backspace", "enter", "w", "cmd-z"] {
+        let adapted = aera_ui::adapt_test_keystrokes(ch);
         let t = Instant::now();
-        cx.simulate_keystrokes(ch);
+        cx.simulate_keystrokes(&adapted);
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });

@@ -12,11 +12,10 @@ use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ClipboardItem, Context, Corners, CursorStyle, Element,
     ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
     GlobalElementId, HighlightStyle, Hsla, ImageSource, InspectorElementId, InteractiveElement,
-    IntoElement, KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, ObjectFit,
-    ParentElement, Render, RenderImage, Resource, RetainAllImageCache, ScrollEvent, ScrollHandle,
-    SharedString, SharedUri, StatefulInteractiveElement, StrikethroughStyle, Style, Styled,
-    StyledText, Task, UnderlineStyle, Window, actions, div, font, point,
-    prelude::FluentBuilder as _, px, size, svg,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
+    Render, RenderImage, Resource, RetainAllImageCache, ScrollEvent, ScrollHandle, SharedString,
+    SharedUri, StatefulInteractiveElement, StrikethroughStyle, Style, Styled, StyledText, Task,
+    UnderlineStyle, Window, actions, div, font, point, prelude::FluentBuilder as _, px, size, svg,
 };
 
 use crate::parser::{
@@ -52,16 +51,24 @@ actions!(
 /// Registers key bindings for [`MarkdownPreviewView`].
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-c", CopySelection, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-a", SelectAll, Some(KEY_CONTEXT)),
-        KeyBinding::new("escape", ClearSelection, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-f", Find, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-g", FindNext, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-shift-g", FindPrev, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-f", Find, Some(SEARCH_KEY_CONTEXT)),
-        KeyBinding::new("cmd-g", FindNext, Some(SEARCH_KEY_CONTEXT)),
-        KeyBinding::new("cmd-shift-g", FindPrev, Some(SEARCH_KEY_CONTEXT)),
-        KeyBinding::new("escape", ClearSelection, Some(SEARCH_KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "escape", ClearSelection, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "escape", ClearSelection, Some(SEARCH_KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-c", CopySelection, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-a", SelectAll, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-f", Find, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-g", FindNext, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-shift-g", FindPrev, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-f", Find, Some(SEARCH_KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-g", FindNext, Some(SEARCH_KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-shift-g", FindPrev, Some(SEARCH_KEY_CONTEXT)),
+    ]);
+
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        aera_ui::key_binding(cx, "f3", FindNext, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "shift-f3", FindPrev, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "f3", FindNext, Some(SEARCH_KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "shift-f3", FindPrev, Some(SEARCH_KEY_CONTEXT)),
     ]);
 }
 
@@ -813,7 +820,7 @@ impl MarkdownPreviewView {
         cx: &mut Context<Self>,
     ) {
         let key = ev.keystroke.key.as_str();
-        if ev.keystroke.modifiers.platform && key.eq_ignore_ascii_case("v") {
+        if aera_ui::is_primary_modifier(&ev.keystroke.modifiers) && key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {

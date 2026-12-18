@@ -1703,11 +1703,17 @@ impl AeraApp {
             theme.gutter_foreground
         };
         let quote_tooltip = if is_branch_target {
-            "Quote mode (read-only in branch comparison)"
+            "Quote mode (read-only in branch comparison)".to_string()
         } else if self.is_editing_locked {
-            "Quote mode active (⇧⌘L to enable editing)"
+            format!(
+                "Quote mode active ({} to enable editing)",
+                aera_ui::shortcut_label!(shift + "L")
+            )
         } else {
-            "Editing enabled (⇧⌘L for quote mode)"
+            format!(
+                "Editing enabled ({} for quote mode)",
+                aera_ui::shortcut_label!(shift + "L")
+            )
         };
 
         div()

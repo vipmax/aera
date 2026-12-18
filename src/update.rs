@@ -1,12 +1,15 @@
-//! Background update check, checksum verification, and in-app macOS DMG installer.
+//! Background update check, checksum verification, and in-app installer (macOS DMG / Windows ZIP).
 
 use std::ffi::OsStr;
 use std::fmt;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::AsyncReadExt as _;
 use gpui::SharedString;
@@ -148,13 +151,25 @@ struct GitHubLatestRelease {
 }
 
 pub const fn target_dmg_suffix() -> &'static str {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         "-macos-arm64.dmg"
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
     {
         "-macos-x86_64.dmg"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "-windows-arm64.zip"
+    }
+    #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+    {
+        "-windows-x86_64.zip"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "-linux-x86_64.tar.gz"
     }
 }
 
@@ -279,8 +294,15 @@ pub fn resolve_github_token() -> Option<String> {
         }
     }
 
-    for gh_bin in ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
-        let Ok(output) = Command::new(gh_bin)
+    #[cfg(windows)]
+    let candidates: &[&str] = &["gh", "gh.exe"];
+    #[cfg(not(windows))]
+    let candidates: &[&str] = &["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
+
+    for gh_bin in candidates {
+        let mut cmd = Command::new(gh_bin);
+        aera_ui::hide_console_window(&mut cmd);
+        let Ok(output) = cmd
             .args(["auth", "token"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -657,32 +679,53 @@ pub fn verify_sha256(data: &[u8], expected: &[u8; 32]) -> bool {
     actual.as_slice() == expected
 }
 
-/// Determines the `.app` bundle path to install or replace on macOS.
+/// Determines the installation target path (`.app` bundle on macOS, `aera.exe` on Windows).
 pub fn resolve_install_target() -> PathBuf {
     let exe = std::env::current_exe().ok();
     resolve_install_target_from(exe.as_deref())
 }
 
 fn resolve_install_target_from(exe_path: Option<&Path>) -> PathBuf {
-    if let Some(exe) = exe_path
-        && let Some(macos_dir) = exe.parent()
-        && macos_dir.file_name() == Some(OsStr::new("MacOS"))
-        && let Some(contents_dir) = macos_dir.parent()
-        && contents_dir.file_name() == Some(OsStr::new("Contents"))
-        && let Some(bundle_dir) = contents_dir.parent()
-        && bundle_dir.extension() == Some(OsStr::new("app"))
-        && !bundle_dir.starts_with("/Volumes")
+    #[cfg(target_os = "macos")]
     {
-        return bundle_dir.to_path_buf();
+        if let Some(exe) = exe_path
+            && let Some(macos_dir) = exe.parent()
+            && macos_dir.file_name() == Some(OsStr::new("MacOS"))
+            && let Some(contents_dir) = macos_dir.parent()
+            && contents_dir.file_name() == Some(OsStr::new("Contents"))
+            && let Some(bundle_dir) = contents_dir.parent()
+            && bundle_dir.extension() == Some(OsStr::new("app"))
+            && !bundle_dir.starts_with("/Volumes")
+        {
+            return bundle_dir.to_path_buf();
+        }
+        PathBuf::from("/Applications/Aera.app")
     }
-    PathBuf::from("/Applications/Aera.app")
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(exe) = exe_path {
+            return exe.to_path_buf();
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app_data).join("Aera").join("aera.exe");
+        }
+        PathBuf::from("aera.exe")
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        exe_path.map_or_else(|| PathBuf::from("aera"), Path::to_path_buf)
+    }
 }
 
+#[cfg(target_os = "macos")]
 struct TempUpdateDir {
     path: PathBuf,
     mount_point: Option<PathBuf>,
 }
 
+#[cfg(target_os = "macos")]
 impl TempUpdateDir {
     fn create() -> Result<Self, String> {
         let nanos = SystemTime::now()
@@ -710,6 +753,7 @@ impl TempUpdateDir {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for TempUpdateDir {
     fn drop(&mut self) {
         self.detach();
@@ -717,6 +761,7 @@ impl Drop for TempUpdateDir {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn run_checked(program: &str, args: &[&OsStr], label: &str) -> Result<(), String> {
     let output = Command::new(program)
         .args(args)
@@ -735,6 +780,7 @@ fn run_checked(program: &str, args: &[&OsStr], label: &str) -> Result<(), String
     }
 }
 
+#[cfg(target_os = "macos")]
 fn install_dmg_bytes_blocking(
     dmg_bytes: &[u8],
     dmg_name: &str,
@@ -848,6 +894,102 @@ fn install_dmg_bytes_blocking(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn install_dmg_bytes_blocking(
+    zip_bytes: &[u8],
+    _archive_name: &str,
+    target_exe: &Path,
+) -> Result<(), String> {
+    use std::io::Read as _;
+
+    let Some(parent_dir) = target_exe.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(format!("invalid install path: {}", target_exe.display()));
+    };
+    if !parent_dir.is_dir() {
+        fs::create_dir_all(parent_dir).map_err(|err| {
+            format!(
+                "cannot create target directory {}: {err}",
+                parent_dir.display()
+            )
+        })?;
+    }
+
+    let cursor = std::io::Cursor::new(zip_bytes);
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|err| format!("downloaded Windows archive is not a valid ZIP: {err}"))?;
+
+    let mut exe_bytes = Vec::new();
+    let mut found = false;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|err| format!("failed reading ZIP entry: {err}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name();
+        let file_name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        if file_name.eq_ignore_ascii_case("aera.exe") {
+            let mut limited = entry.by_ref().take((MAX_DMG_BYTES + 1) as u64);
+            limited
+                .read_to_end(&mut exe_bytes)
+                .map_err(|err| format!("failed extracting aera.exe: {err}"))?;
+            if exe_bytes.len() > MAX_DMG_BYTES {
+                return Err("extracted aera.exe exceeds size limit".to_string());
+            }
+            found = true;
+            break;
+        }
+    }
+    if !found || exe_bytes.is_empty() {
+        return Err("downloaded ZIP does not contain aera.exe".to_string());
+    }
+
+    let pid = std::process::id();
+    let staged_exe = parent_dir.join(format!("aera.exe.staged-{pid}"));
+    if staged_exe.exists() {
+        let _ = fs::remove_file(&staged_exe);
+    }
+    fs::write(&staged_exe, &exe_bytes)
+        .map_err(|err| format!("failed writing staged executable: {err}"))?;
+
+    let backup_exe = parent_dir.join("aera.exe.old");
+    if backup_exe.exists() {
+        let _ = fs::remove_file(&backup_exe);
+    }
+
+    let had_existing = target_exe.exists();
+    if had_existing && let Err(err) = fs::rename(target_exe, &backup_exe) {
+        let _ = fs::remove_file(&staged_exe);
+        return Err(format!(
+            "cannot replace {} (check directory permissions): {err}",
+            target_exe.display()
+        ));
+    }
+
+    if let Err(err) = fs::rename(&staged_exe, target_exe) {
+        if had_existing {
+            let _ = fs::rename(&backup_exe, target_exe);
+        }
+        let _ = fs::remove_file(&staged_exe);
+        return Err(format!(
+            "failed to activate updated executable at {}: {err}",
+            target_exe.display()
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn install_dmg_bytes_blocking(
+    _bytes: &[u8],
+    _name: &str,
+    _target_app: &Path,
+) -> Result<(), String> {
+    Err("in-app update installation is not supported on this platform".to_string())
+}
+
 /// Fetches and parses the expected SHA-256 digest for the current architecture's DMG.
 ///
 /// # Errors
@@ -861,7 +1003,7 @@ pub async fn fetch_expected_sha256(
 ) -> Result<[u8; 32], UpdateError> {
     let dmg_asset = update.dmg_asset.as_ref().ok_or_else(|| {
         UpdateError::Message(format!(
-            "release v{} has no macOS installer for this architecture",
+            "release v{} has no installer for this platform/architecture",
             update.version
         ))
     })?;
@@ -906,7 +1048,7 @@ pub async fn download_dmg_bytes_with_progress(
 ) -> Result<(String, Vec<u8>), UpdateError> {
     let dmg_asset = update.dmg_asset.as_ref().ok_or_else(|| {
         UpdateError::Message(format!(
-            "release v{} has no macOS installer for this architecture",
+            "release v{} has no installer for this platform/architecture",
             update.version
         ))
     })?;
@@ -952,18 +1094,54 @@ pub async fn verify_and_install_dmg(
 ///
 /// # Errors
 ///
-/// Returns an error if `/bin/sh` fails to spawn the relaunch helper process.
+/// Returns an error if the platform relaunch helper fails to spawn.
 pub fn spawn_relaunch_helper(target_app: &Path) -> Result<(), String> {
-    let pid = std::process::id().to_string();
-    Command::new("/bin/sh")
-        .args([
-            OsStr::new("-c"),
-            OsStr::new(
-                r#"pid="$1"; app="$2"; while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done; open "$app""#,
-            ),
-            OsStr::new("aera-relaunch"),
-            OsStr::new(&pid),
-            target_app.as_os_str(),
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        Command::new("/bin/sh")
+            .args([
+                OsStr::new("-c"),
+                OsStr::new(
+                    r#"pid="$1"; app="$2"; while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done; open "$app""#,
+                ),
+                OsStr::new("aera-relaunch"),
+                OsStr::new(&pid),
+                target_app.as_os_str(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("failed to schedule relaunch: {err}"))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let pid = std::process::id();
+        let escaped_target = target_app.to_string_lossy().replace('\'', "''");
+        let backup_cleanup = target_app
+            .parent()
+            .map(|dir| dir.join("aera.exe.old"))
+            .map_or_default(|p| {
+                let escaped = p.to_string_lossy().replace('\'', "''");
+                format!(
+                    "Remove-Item -LiteralPath '{escaped}' -Force -ErrorAction SilentlyContinue; "
+                )
+            });
+        let script = format!(
+            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; {backup_cleanup}Start-Process -FilePath '{escaped_target}'"
+        );
+        let mut cmd = Command::new("powershell.exe");
+        aera_ui::hide_console_window(&mut cmd);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -971,6 +1149,13 @@ pub fn spawn_relaunch_helper(target_app: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|err| format!("failed to schedule relaunch: {err}"))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = target_app;
+        Err("relaunch helper is not supported on this platform".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -1146,6 +1331,7 @@ mod tests {
         assert!(parse_sha256_for_asset(&sums, "Aera-0.0.2-other.dmg").is_none());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn resolve_install_target_handles_app_bundle_volumes_and_dev_binary() {
         assert_eq!(
@@ -1169,6 +1355,15 @@ mod tests {
         assert_eq!(
             resolve_install_target_from(Some(Path::new("/Users/max/dev/target/profiling/aera"))),
             PathBuf::from("/Applications/Aera.app")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn resolve_install_target_returns_current_windows_executable() {
+        assert_eq!(
+            resolve_install_target_from(Some(Path::new(r"C:\Users\max\Aera\aera.exe"))),
+            PathBuf::from(r"C:\Users\max\Aera\aera.exe")
         );
     }
 

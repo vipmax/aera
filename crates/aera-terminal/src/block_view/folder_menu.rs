@@ -88,7 +88,14 @@ pub(super) fn render_folder_menu<
         ))
         .child(menu_item(
             ("fm-reveal", tab_id),
-            "Reveal in Finder".to_owned(),
+            if cfg!(target_os = "macos") {
+                "Reveal in Finder"
+            } else if cfg!(target_os = "windows") {
+                "Reveal in Explorer"
+            } else {
+                "Open Folder"
+            }
+            .to_owned(),
             FolderMenuAction::RevealInFinder,
             false,
             true,

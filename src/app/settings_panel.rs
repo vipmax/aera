@@ -174,7 +174,7 @@ impl AeraApp {
     }
 
     pub(super) fn default_yaml_dialog_dir(&self) -> PathBuf {
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Some(home) = aera_ui::home_dir() {
             let desktop = home.join("Desktop");
             if desktop.is_dir() {
                 return desktop;
@@ -668,7 +668,10 @@ impl AeraApp {
         )
         .icon_size(14.5)
         .frame(22.0, 22.0, 5.0)
-        .tooltip("Settings (⌘,)", theme)
+        .tooltip(
+            format!("Settings ({})", aera_ui::shortcut_label!(",")),
+            theme,
+        )
     }
 }
 

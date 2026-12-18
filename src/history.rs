@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -429,7 +428,7 @@ pub fn read_commits(repo_root: &Path, limit: usize, skip: usize) -> Vec<GitCommi
     let limit_str = limit.to_string();
     let skip_str = skip.to_string();
 
-    let output = Command::new("git")
+    let output = crate::git::git_command()
         .args([
             "log",
             "-n",
@@ -468,7 +467,7 @@ pub fn read_single_commit(
     }
     args.push(hash);
 
-    let out = Command::new("git")
+    let out = crate::git::git_command()
         .args(args)
         .current_dir(repo_root)
         .output()
@@ -490,7 +489,7 @@ pub fn search_commits_git(repo_root: &Path, query: &str, limit: usize) -> Vec<Gi
     let limit_str = limit.to_string();
     let grep_arg = format!("--grep={query}");
 
-    let output = Command::new("git")
+    let output = crate::git::git_command()
         .args([
             "log",
             "-n",
@@ -589,7 +588,7 @@ pub fn read_commit_files(repo_root: &Path, hash: &str) -> Vec<CommitFileChange> 
     if hash.trim().is_empty() {
         return Vec::new();
     }
-    let output = Command::new("git")
+    let output = crate::git::git_command()
         .args([
             "diff-tree",
             "--no-commit-id",
@@ -643,7 +642,7 @@ pub fn parse_commit_files_numstat(text: &str) -> Vec<CommitFileChange> {
 pub fn fetch_refs_by_commit_hash(repo_root: &Path) -> HashMap<String, Vec<GitRef>> {
     let mut result: HashMap<String, Vec<GitRef>> = HashMap::new();
 
-    let current_head_ref = Command::new("git")
+    let current_head_ref = crate::git::git_command()
         .args(["symbolic-ref", "--short", "HEAD"])
         .current_dir(repo_root)
         .output()
@@ -652,7 +651,7 @@ pub fn fetch_refs_by_commit_hash(repo_root: &Path) -> HashMap<String, Vec<GitRef
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let output = Command::new("git")
+    let output = crate::git::git_command()
         .args([
             "for-each-ref",
             "--format=%(objectname)%x1f%(refname:short)%x1f%(refname)",

@@ -328,56 +328,67 @@ pub struct ShortcutEntry {
 
 pub const SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
-        keys: "⌘1 / ⌘2 / ⌘3",
+        keys: if cfg!(target_os = "macos") {
+            "⌘1 / ⌘2 / ⌘3"
+        } else {
+            "Ctrl+1 / Ctrl+2 / Ctrl+3"
+        },
         label: "Toggle Left / Center / Right panel",
         keywords: &[
-            "cmd-1", "cmd-2", "cmd-3", "panel", "toggle", "left", "center", "right",
+            "cmd-1", "cmd-2", "cmd-3", "ctrl-1", "ctrl-2", "ctrl-3", "panel", "toggle", "left",
+            "center", "right",
         ],
     },
     ShortcutEntry {
-        keys: "⌘0",
+        keys: aera_ui::shortcut_label!("0"),
         label: "Show all panels & reset widths",
-        keywords: &["cmd-0", "reset", "panels", "show"],
+        keywords: &["cmd-0", "ctrl-0", "reset", "panels", "show"],
     },
     ShortcutEntry {
-        keys: "⌘O",
+        keys: aera_ui::shortcut_label!("O"),
         label: "Open project switcher",
-        keywords: &["cmd-o", "open", "project", "folder"],
+        keywords: &["cmd-o", "ctrl-o", "open", "project", "folder"],
     },
     ShortcutEntry {
-        keys: "⌘E",
+        keys: aera_ui::shortcut_label!("E"),
         label: "Toggle Markdown Preview",
-        keywords: &["cmd-e", "markdown", "preview", "source", "md"],
+        keywords: &["cmd-e", "ctrl-e", "markdown", "preview", "source", "md"],
     },
     ShortcutEntry {
-        keys: "⌘S",
+        keys: aera_ui::shortcut_label!("S"),
         label: "Save modified files",
-        keywords: &["cmd-s", "save", "write", "disk", "file"],
+        keywords: &["cmd-s", "ctrl-s", "save", "write", "disk", "file"],
     },
     ShortcutEntry {
-        keys: "⌘Z / ⇧⌘Z",
+        keys: if cfg!(target_os = "macos") {
+            "⌘Z / ⇧⌘Z"
+        } else {
+            "Ctrl+Z / Ctrl+Y"
+        },
         label: "Undo / Redo in editor",
-        keywords: &["cmd-z", "undo", "redo", "edit", "history"],
+        keywords: &[
+            "cmd-z", "ctrl-z", "ctrl-y", "undo", "redo", "edit", "history",
+        ],
     },
     ShortcutEntry {
-        keys: "⇧⌘L",
+        keys: aera_ui::shortcut_label!(shift + "L"),
         label: "Toggle editor read-only lock",
-        keywords: &["cmd-shift-l", "lock", "readonly", "edit"],
+        keywords: &["cmd-shift-l", "ctrl-shift-l", "lock", "readonly", "edit"],
     },
     ShortcutEntry {
-        keys: "⌘⇧F",
+        keys: aera_ui::shortcut_label!(shift + "F"),
         label: "Global search across project",
-        keywords: &["cmd-shift-f", "search", "find", "global"],
+        keywords: &["cmd-shift-f", "ctrl-shift-f", "search", "find", "global"],
     },
     ShortcutEntry {
-        keys: "⌘,",
+        keys: aera_ui::shortcut_label!(","),
         label: "Toggle Settings panel",
-        keywords: &["cmd-,", "settings", "preferences", "config"],
+        keywords: &["cmd-,", "ctrl-,", "settings", "preferences", "config"],
     },
     ShortcutEntry {
-        keys: "⌘Q",
+        keys: aera_ui::shortcut_label!("Q"),
         label: "Quit aera",
-        keywords: &["cmd-q", "quit", "exit"],
+        keywords: &["cmd-q", "ctrl-q", "quit", "exit"],
     },
 ];
 

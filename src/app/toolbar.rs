@@ -90,9 +90,12 @@ impl AeraApp {
     pub(super) fn render_toolbar(
         &self,
         left_inset: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
+        let is_maximized = window.is_maximized();
+        let show_windows_controls = cfg!(target_os = "windows") && !window.is_fullscreen();
         let buttons = PanelId::ALL.map(|id| self.render_panel_button(id, cx));
         let project_name = self.current_project_name();
         let has_branch =
@@ -113,7 +116,7 @@ impl AeraApp {
             .justify_start()
             .gap_2()
             .pl(px(left_inset))
-            .pr_3()
+            .when(!show_windows_controls, gpui::Styled::pr_3)
             .bg(theme.toolbar_bg())
             .on_mouse_down(
                 MouseButton::Left,
@@ -339,6 +342,104 @@ impl AeraApp {
                     }),
             )
             .when_some(self.render_update_badge(cx), gpui::ParentElement::child)
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(gpui::WindowControlArea::Drag),
+            )
+            .when(show_windows_controls, |bar| {
+                bar.child(Self::render_windows_caption_buttons(theme, is_maximized))
+            })
+    }
+
+    fn render_windows_caption_buttons(theme: &Theme, is_maximized: bool) -> impl IntoElement {
+        let icon_color = theme.foreground.alpha(0.85);
+        let hover_bg = theme.button_hover_bg();
+        let close_hover_bg = gpui::rgb(0xC42B1C);
+        let close_hover_icon = gpui::rgb(0xFFFFFF);
+
+        div()
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .items_stretch()
+            .child(
+                div()
+                    .id("win-caption-min")
+                    .w(px(46.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .window_control_area(gpui::WindowControlArea::Min)
+                    .hover(move |s| s.bg(hover_bg))
+                    .child(div().w(px(10.0)).h(px(1.0)).bg(icon_color)),
+            )
+            .child(
+                div()
+                    .id("win-caption-max")
+                    .w(px(46.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .window_control_area(gpui::WindowControlArea::Max)
+                    .hover(move |s| s.bg(hover_bg))
+                    .child(if is_maximized {
+                        div()
+                            .relative()
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .right(px(0.0))
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .border_1()
+                                    .border_color(icon_color),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(0.0))
+                                    .left(px(0.0))
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .bg(theme.toolbar_bg())
+                                    .border_1()
+                                    .border_color(icon_color),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(9.0))
+                            .h(px(9.0))
+                            .border_1()
+                            .border_color(icon_color)
+                            .into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .id("win-caption-close")
+                    .w(px(46.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .window_control_area(gpui::WindowControlArea::Close)
+                    .text_color(icon_color)
+                    .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_icon))
+                    .child(
+                        gpui::svg()
+                            .data(Icon::Close.bytes())
+                            .size(px(11.0))
+                            .flex_shrink_0(),
+                    ),
+            )
     }
 
     fn render_update_badge(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {

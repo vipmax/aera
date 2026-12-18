@@ -78,20 +78,20 @@ fn test_prompt_input_keyboard_editing_word_ops_and_unicode_emoji(cx: &mut TestAp
         assert_eq!(inp.core.cursor_offset(), inp.value().len());
     });
 
-    cx.simulate_keystrokes("alt-left");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("alt-left"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(&inp.value()[inp.core.cursor_offset()..], "world");
     });
 
-    cx.simulate_keystrokes("alt-left");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("alt-left"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(&inp.value()[inp.core.cursor_offset()..], "😀 world");
     });
 
     // Alt+Shift+Right selects emoji.
-    cx.simulate_keystrokes("alt-shift-right");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("alt-shift-right"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(&inp.value()[inp.core.selected_range.clone()], "😀");
@@ -104,19 +104,19 @@ fn test_prompt_input_keyboard_editing_word_ops_and_unicode_emoji(cx: &mut TestAp
         assert_eq!(&inp.value()[..inp.core.cursor_offset()], "hello привет");
     });
 
-    cx.simulate_keystrokes("alt-backspace");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("alt-backspace"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.value(), "hello  😀 world");
     });
 
     // Home, Alt+Delete deletes "hello", Cmd+A + Backspace clears buffer cleanly.
-    cx.simulate_keystrokes("home alt-delete");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("home alt-delete"));
     cx.update(|_, cx| {
         assert_eq!(input.read(cx).value(), "  😀 world");
     });
 
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-a backspace"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.value(), "");
@@ -151,8 +151,10 @@ fn test_prompt_input_newline_submit_and_empty_guard(cx: &mut TestAppContext) {
     });
 
     // Clear, type real multiline message using Shift+Enter & Alt+Enter, then submit via Enter.
-    cx.simulate_keystrokes("cmd-a backspace");
-    cx.simulate_keystrokes("f i r s t shift-enter s e c o n d alt-enter t h i r d");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-a backspace"));
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+        "f i r s t shift-enter s e c o n d alt-enter t h i r d",
+    ));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.value(), "first\nsecond\nthird");
@@ -190,7 +192,7 @@ fn test_prompt_input_clipboard_copy_cut_paste_crlf_and_marker_sanitization(
         )));
     });
 
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.images().len(), 1, "real image must remain intact");
@@ -218,14 +220,14 @@ fn test_prompt_input_clipboard_copy_cut_paste_crlf_and_marker_sanitization(
     });
 
     // Select all ("one...four!?" + image) -> Cmd+C copies clean text without U+FFFC.
-    cx.simulate_keystrokes("cmd-a cmd-c");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-a cmd-c"));
     cx.update(|_, cx| {
         let clip = cx.read_from_clipboard().and_then(|c| c.text());
         assert_eq!(clip.as_deref(), Some("one\ntwothree\nfour!?"));
     });
 
     // Cmd+X cuts both text and the attached image, and Cmd+Z restores both.
-    cx.simulate_keystrokes("cmd-x");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-x"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.value(), "");
@@ -233,7 +235,7 @@ fn test_prompt_input_clipboard_copy_cut_paste_crlf_and_marker_sanitization(
         assert!(!inp.has_sendable_content());
     });
 
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(
@@ -258,7 +260,7 @@ fn test_prompt_input_clipboard_image_paste_and_parts_roundtrip(cx: &mut TestAppC
         });
     });
 
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.images().len(), 1);
@@ -398,7 +400,7 @@ fn test_prompt_input_undo_redo_with_images_and_typing_bursts(cx: &mut TestAppCon
     });
 
     // Undo "de" (coalesced burst) -> "abc \u{FFFC}".
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.value(), format!("abc {INLINE_IMAGE_MARKER}"));
@@ -406,7 +408,7 @@ fn test_prompt_input_undo_redo_with_images_and_typing_bursts(cx: &mut TestAppCon
     });
 
     // Undo image insertion -> "abc ".
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.value(), "abc ");
@@ -414,17 +416,19 @@ fn test_prompt_input_undo_redo_with_images_and_typing_bursts(cx: &mut TestAppCon
     });
 
     // Undo space -> "abc", undo "abc" -> "".
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.update(|_, cx| {
         assert_eq!(input.read(cx).value(), "abc");
     });
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.update(|_, cx| {
         assert_eq!(input.read(cx).value(), "");
     });
 
     // Redo back to image present.
-    cx.simulate_keystrokes("cmd-shift-z cmd-shift-z cmd-shift-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+        "cmd-shift-z cmd-shift-z cmd-shift-z",
+    ));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.value(), format!("abc {INLINE_IMAGE_MARKER}"));
@@ -438,7 +442,7 @@ fn test_prompt_input_undo_redo_with_images_and_typing_bursts(cx: &mut TestAppCon
         assert_eq!(inp.value(), "abc ");
         assert!(inp.images().is_empty());
     });
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.value(), format!("abc {INLINE_IMAGE_MARKER}"));
@@ -446,7 +450,7 @@ fn test_prompt_input_undo_redo_with_images_and_typing_bursts(cx: &mut TestAppCon
     });
 
     // New edit clears redo stack.
-    cx.simulate_keystrokes("cmd-z x cmd-shift-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z x cmd-shift-z"));
     cx.update(|_, cx| {
         assert_eq!(input.read(cx).value(), "abc x");
     });
@@ -717,7 +721,9 @@ fn test_prompt_input_shaping_cache_skips_reshaping_on_blink_nav_and_selection(
     });
 
     // Cursor navigation and selection changes must perform ZERO additional shaping.
-    cx.simulate_keystrokes("home right alt-right shift-right cmd-a");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+        "home right alt-right shift-right cmd-a",
+    ));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         assert_eq!(
@@ -777,7 +783,7 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
             ],
         });
     });
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
     cx.run_until_parked();
     cx.update(|_, cx| {
         let inp = input.read(cx);
@@ -793,7 +799,7 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
             ))],
         });
     });
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
     cx.run_until_parked();
     cx.update(|_, cx| {
         let inp = input.read(cx);
@@ -839,7 +845,7 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
             ))],
         });
     });
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
     cx.run_until_parked();
     cx.update(|_, cx| {
         let inp = input.read(cx);
@@ -1065,15 +1071,19 @@ fn test_prompt_input_mid_ime_image_only_clipboard_soft_wrap_and_actions(cx: &mut
     });
 
     // 2. Empty-edge & selection-collapse keyboard actions on PromptInput.
-    cx.simulate_keystrokes("home backspace alt-backspace");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+        "home backspace alt-backspace",
+    ));
     cx.simulate_keystrokes("shift-right shift-left");
-    cx.simulate_keystrokes("end delete alt-delete");
-    cx.simulate_keystrokes("alt-left alt-shift-right");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("end delete alt-delete"));
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("alt-left alt-shift-right"));
     cx.update(|_, cx| {
         assert!(!input.read(cx).core.selected_range.is_empty());
     });
     // Non-empty selection collapsed via right / alt-left / alt-right + select_to_prev_word.
-    cx.simulate_keystrokes("right alt-shift-left alt-left cmd-a alt-right");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+        "right alt-shift-left alt-left cmd-a alt-right",
+    ));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.core.cursor_offset(), inp.value().len());
@@ -1102,14 +1112,14 @@ fn test_prompt_input_mid_ime_image_only_clipboard_soft_wrap_and_actions(cx: &mut
         });
         window.draw(cx).clear(cx);
     });
-    cx.simulate_keystrokes("cmd-c");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     cx.update(|_, cx| {
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("preserve-clipboard")
         );
     });
-    cx.simulate_keystrokes("cmd-x");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-x"));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert!(inp.images().is_empty());
@@ -1242,19 +1252,23 @@ fn test_plain_text_input_full_lifecycle(cx: &mut TestAppContext) {
     cx.background_executor
         .advance_clock(Duration::from_millis(600));
     cx.run_until_parked();
-    cx.simulate_keystrokes("left right alt-left alt-right shift-left shift-right alt-shift-left alt-shift-right home end");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("left right alt-left alt-right shift-left shift-right alt-shift-left alt-shift-right home end"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         assert_eq!(input.read(cx).shape_count(), shapes_settled);
     });
 
     // Up/Down on multiline text, Delete / Alt+Backspace / Alt+Delete / Undo / Redo.
-    cx.simulate_keystrokes("cmd-a backspace a b shift-enter c d up down");
-    cx.simulate_keystrokes("home delete alt-delete end alt-backspace cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+        "cmd-a backspace a b shift-enter c d up down",
+    ));
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+        "home delete alt-delete end alt-backspace cmd-z",
+    ));
     cx.update(|_, cx| {
         assert_eq!(input.read(cx).value(), "\ncd");
     });
-    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-shift-z"));
     cx.update(|_, cx| {
         assert_eq!(input.read(cx).value(), "\n");
     });
@@ -1268,7 +1282,7 @@ fn test_plain_text_input_full_lifecycle(cx: &mut TestAppContext) {
             inp.select_all_text(cx);
         });
     });
-    cx.simulate_keystrokes("cmd-c cmd-x");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c cmd-x"));
     cx.update(|_, cx| {
         assert_eq!(input.read(cx).value(), "");
         assert_eq!(
@@ -1277,7 +1291,7 @@ fn test_plain_text_input_full_lifecycle(cx: &mut TestAppContext) {
         );
         cx.write_to_clipboard(ClipboardItem::new_string("one\r\ntwo".to_string()));
     });
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
     cx.update(|_, cx| {
         assert_eq!(input.read(cx).value(), "one\ntwo");
     });
@@ -1543,14 +1557,16 @@ fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) 
         assert!(inp.context_menu_anchor().is_none());
     });
 
-    cx.simulate_keystrokes("cmd-a backspace cmd-shift-v");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+        "cmd-a backspace cmd-shift-v",
+    ));
     cx.update(|_, cx| {
         let inp = input.read(cx);
         assert_eq!(inp.value(), expected_path);
         assert!(inp.images().is_empty());
     });
 
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-a backspace"));
     right_click(cx, empty_pt);
     click_menu_row(cx, "prompt-ctx-paste");
     cx.run_until_parked();

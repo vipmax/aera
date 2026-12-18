@@ -49,12 +49,28 @@ pub(crate) fn classify_chat_link(url: &str) -> Option<ChatLinkTarget> {
             .strip_prefix("localhost")
             .filter(|s| s.starts_with('/'))
             .unwrap_or(rest);
+        // On Windows, `file:///C:/Users/...` leaves a leading `/` before the drive letter.
+        let raw = strip_leading_slash_before_windows_drive(raw);
         return parse_file_target(raw).map(|(path, line)| ChatLinkTarget::File { path, line });
     }
     if has_external_scheme(trimmed) {
         return Some(ChatLinkTarget::External(trimmed.to_string()));
     }
     parse_file_target(trimmed).map(|(path, line)| ChatLinkTarget::File { path, line })
+}
+
+fn strip_leading_slash_before_windows_drive(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        &raw[1..]
+    } else {
+        raw
+    }
 }
 
 fn parse_file_target(raw: &str) -> Option<(String, Option<usize>)> {
@@ -503,15 +519,20 @@ impl ChatView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .child(menu_row("chat-ctx-copy", "Copy", "⌘C", can_copy).when(
-                            can_copy,
-                            |d| {
+                        .child(
+                            menu_row(
+                                "chat-ctx-copy",
+                                "Copy",
+                                aera_ui::shortcut_label!("C"),
+                                can_copy,
+                            )
+                            .when(can_copy, |d| {
                                 d.on_click(cx.listener(|this, _, _, cx| {
                                     this.copy_chat_selection_to_clipboard(cx);
                                     this.close_selection_menu(cx);
                                 }))
-                            },
-                        ))
+                            }),
+                        )
                         .child(
                             menu_row("chat-ctx-reply", "Reply to Selection", "", can_reply).when(
                                 can_reply,
@@ -524,15 +545,18 @@ impl ChatView {
                             ),
                         )
                         .child(
-                            menu_row("chat-ctx-find", "Find in Chat", "⌘F", can_find).when(
+                            menu_row(
+                                "chat-ctx-find",
+                                "Find in Chat",
+                                aera_ui::shortcut_label!("F"),
                                 can_find,
-                                |d| {
-                                    d.on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_selection_menu(cx);
-                                        this.find(&Find, window, cx);
-                                    }))
-                                },
-                            ),
+                            )
+                            .when(can_find, |d| {
+                                d.on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_selection_menu(cx);
+                                    this.find(&Find, window, cx);
+                                }))
+                            }),
                         )
                         .child(div().h(px(1.)).my(px(2.)).mx(px(4.)).bg(t.border_subtle))
                         .child(
@@ -1009,6 +1033,24 @@ mod tests {
         assert_eq!(clamp_hit_y(px(50.0), px(10.0), px(11.0)), px(12.0));
         assert_eq!(clamp_hit_y(px(f32::NAN), px(10.0), px(100.0)), px(12.0));
         assert_eq!(clamp_hit_y(px(50.0), px(f32::NAN), px(f32::NAN)), px(0.0));
+    }
+
+    #[test]
+    fn classify_chat_link_parses_windows_drive_paths_and_file_urls() {
+        assert_eq!(
+            classify_chat_link("file:///C:/Users/max/dev/aera/src/main.rs#L42"),
+            Some(ChatLinkTarget::File {
+                path: "C:/Users/max/dev/aera/src/main.rs".to_string(),
+                line: Some(42),
+            })
+        );
+        assert_eq!(
+            classify_chat_link(r"C:\Users\max\dev\aera\src\main.rs:15:3"),
+            Some(ChatLinkTarget::File {
+                path: r"C:\Users\max\dev\aera\src\main.rs".to_string(),
+                line: Some(15),
+            })
+        );
     }
 
     #[test]

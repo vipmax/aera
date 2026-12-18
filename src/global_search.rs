@@ -873,7 +873,13 @@ impl AeraApp {
                 if ev.keystroke.key == "escape" {
                     this.close_global_search(panel_id, window, cx);
                     cx.stop_propagation();
-                } else if ev.keystroke.modifiers.platform && ev.keystroke.key == "g" {
+                } else if (aera_ui::is_primary_modifier(&ev.keystroke.modifiers)
+                    && ev.keystroke.key == "g")
+                    || (!ev.keystroke.modifiers.platform
+                        && !ev.keystroke.modifiers.control
+                        && !ev.keystroke.modifiers.alt
+                        && ev.keystroke.key == "f3")
+                {
                     if let Some(gs) = &this.slots[idx].global_search {
                         gs.view.update(cx, |v, cx| {
                             v.step_search_match(!ev.keystroke.modifiers.shift, cx);

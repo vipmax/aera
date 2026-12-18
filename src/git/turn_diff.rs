@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::diff::parse_diff_git_header;
-use super::{Command, HashSet, Path, PathBuf, Stdio, Write};
+use super::{HashSet, Path, PathBuf, Stdio, Write};
 
 const HASH_OBJECT_CHUNK: usize = 200;
 /// Cap each `git cat-file --batch*` stdin payload to 4 KiB (~95 SHA lines),
@@ -104,7 +104,7 @@ fn file_mtime_ms(path: &Path) -> Option<u128> {
 }
 
 fn run_git_bytes(working_dir: &Path, args: &[&str], allow_statuses: &[i32]) -> Option<Vec<u8>> {
-    let output = Command::new("git")
+    let output = crate::git::git_command()
         .arg("-C")
         .arg(working_dir)
         .args(["-c", "user.name=Aera", "-c", "user.email=aera@local"])
@@ -218,7 +218,7 @@ fn run_git_with_stdin_lines(working_dir: &Path, args: &[&str], lines: &[&str]) -
         payload.push('\n');
     }
 
-    let mut child = Command::new("git")
+    let mut child = crate::git::git_command()
         .arg("-C")
         .arg(working_dir)
         .args(args)
@@ -1076,7 +1076,7 @@ fn extract_diff_sections_for_paths(raw_diff: &str, target_paths: &[String]) -> O
 }
 
 fn apply_diff_data(working_dir: &Path, raw_diff: &str) -> bool {
-    let Ok(mut child) = Command::new("git")
+    let Ok(mut child) = crate::git::git_command()
         .arg("-C")
         .arg(working_dir)
         .args(["apply", "--whitespace=nowarn", "-"])

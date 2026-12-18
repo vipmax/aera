@@ -878,7 +878,7 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     });
 
     // Cmd+C must still copy the selected chat text without opening a quote.
-    cx.simulate_keystrokes("cmd-c");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(v.queue.inline_quote_drafts.is_empty());
@@ -891,7 +891,7 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     });
 
     // Cmd+F must open search and accept typing into search.input without starting a quote.
-    cx.simulate_keystrokes("cmd-f q u e r y");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f q u e r y"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);

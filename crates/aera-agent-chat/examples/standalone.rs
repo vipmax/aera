@@ -12,8 +12,8 @@ fn main() {
     application().run(|cx: &mut App| {
         aera_agent_chat::init(cx);
         cx.bind_keys([
-            gpui::KeyBinding::new("cmd-q", Quit, None),
-            gpui::KeyBinding::new("cmd-w", CloseWindow, None),
+            aera_ui::key_binding(cx, "secondary-q", Quit, None),
+            aera_ui::key_binding(cx, "secondary-w", CloseWindow, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &CloseWindow, cx| {

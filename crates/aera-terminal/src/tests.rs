@@ -1333,7 +1333,7 @@ fn terminal_search_bar_uses_text_input_with_focus_and_sync(cx: &mut TestAppConte
     .expect("focus input");
     cx.run_until_parked();
 
-    cx.simulate_keystrokes(window.into(), "cmd-f");
+    cx.simulate_keystrokes(window.into(), &aera_ui::adapt_test_keystrokes("cmd-f"));
     cx.run_until_parked();
 
     let (search_open, search_focused) = cx

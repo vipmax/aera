@@ -234,8 +234,8 @@ pub struct AvatarPopoverState {
 }
 
 pub fn default_avatars_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("aera").join("avatars"))
+    let home = aera_ui::home_dir()?;
+    Some(home.join("aera").join("avatars"))
 }
 
 pub fn avatar_file_name(key: &str) -> String {

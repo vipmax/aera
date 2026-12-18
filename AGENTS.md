@@ -4,10 +4,10 @@ Guidance for coding agents working in the `aera` workspace.
 
 ## Overview
 
-`aera` is a macOS-first, GPU-accelerated, panel-based workspace and AI coding shell built on [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui).
+`aera` is a GPU-accelerated, panel-based workspace and AI coding shell built on [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui).
 
 - **Edition / MSRV**: Rust `2024` edition, `rust-version = "1.98"` (see root `Cargo.toml`).
-- **Platform**: macOS (`macos-latest` in CI; uses `objc2` / AppKit in `src/main.rs`).
+- **Platforms**: macOS & Windows (`macos` uses `objc2` / AppKit in `src/main.rs`; `windows` uses `build.rs` to embed `assets/AppIcon.ico`, version metadata, and an 8 MiB stack, plus custom caption controls in `src/app/toolbar.rs`).
 - **Pinned GPUI dependency**: `gpui` and `gpui_platform` are pinned to an exact `zed` git revision in `Cargo.toml`, and `Cargo.lock` is committed. Do not update the `gpui` revision or unlock dependencies unless explicitly requested.
 
 ## Workspace Layout

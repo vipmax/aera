@@ -356,20 +356,15 @@ impl ChatView {
                 } else if no_mods && ks.key == "down" {
                     this.step_match(true, cx);
                     cx.stop_propagation();
-                } else if ks.modifiers.platform
-                    && !ks.modifiers.shift
-                    && !ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && ks.key == "f"
-                {
+                } else if aera_ui::is_primary_modifier_only(&ks.modifiers) && ks.key == "f" {
                     this.search.input.update(cx, |input, cx| {
                         input.select_all_text(cx);
                     });
                     cx.stop_propagation();
-                } else if ks.modifiers.platform
-                    && !ks.modifiers.control
+                } else if (aera_ui::is_primary_modifier(&ks.modifiers)
                     && !ks.modifiers.alt
-                    && ks.key == "g"
+                    && ks.key == "g")
+                    || (no_non_shift && ks.key == "f3")
                 {
                     this.step_match(!ks.modifiers.shift, cx);
                     cx.stop_propagation();

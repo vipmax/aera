@@ -26,7 +26,7 @@ const STATUS_RIPPLE_DURATION_MS: u64 = 1800;
 
 fn cached_home_dir() -> Option<&'static str> {
     static HOME: OnceLock<Option<String>> = OnceLock::new();
-    HOME.get_or_init(|| std::env::var("HOME").ok()).as_deref()
+    HOME.get_or_init(aera_ui::home_dir_string).as_deref()
 }
 
 #[derive(Clone, Debug)]
@@ -1456,7 +1456,10 @@ impl AeraApp {
                         )
                         .icon_size(13.5)
                         .frame(22.0, 22.0, 5.0)
-                        .tooltip("Open Project Folder (⌘O)", theme),
+                        .tooltip(
+                            format!("Open Project Folder ({})", aera_ui::shortcut_label!("O")),
+                            theme,
+                        ),
                     ),
             )
     }

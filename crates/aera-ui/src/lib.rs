@@ -1,7 +1,14 @@
 //! Shared GPUI primitives used across Aera panels and components.
 
+pub mod platform;
 pub mod text_input;
 
+pub use platform::{
+    abbreviate_home_path, adapt_test_keystrokes, expand_tilde, expand_tilde_with_home,
+    has_tilde_prefix, hide_console_window, home_dir, home_dir_string, is_primary_modifier,
+    is_primary_modifier_only, is_word_modifier, key_binding, primary_keystroke,
+    primary_keystroke_modifier, primary_shortcut_symbol, word_keystroke_modifier,
+};
 pub use text_input::{SubmitPrompt, TextInput, TextInputTheme};
 
 /// Registers global key bindings required by `aera_ui` components (such as [`TextInput`]).

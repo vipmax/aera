@@ -539,7 +539,7 @@ impl ImageViewerModal {
                 cx.stop_propagation();
                 self.set_actual_size(cx);
             }
-            "c" if mods.platform && !mods.control && !mods.alt => {
+            "c" if aera_ui::is_primary_modifier(mods) && !mods.alt => {
                 cx.stop_propagation();
                 self.copy_image(cx);
             }

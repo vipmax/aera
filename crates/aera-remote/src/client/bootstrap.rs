@@ -212,7 +212,7 @@ pub fn parse_probe_output(stdout: &str, expected_banner: &str) -> anyhow::Result
 }
 
 fn local_bin_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".aera").join("bin"))
+    crate::client::home_dir().map(|home| home.join(".aera").join("bin"))
 }
 
 fn versioned_cache_filename(platform: RemotePlatform, daemon_version: &str) -> String {
@@ -304,12 +304,13 @@ async fn evict_if_versioned_cache(platform: RemotePlatform, uploaded: &Path) {
 }
 
 fn local_binary_matches_expected_version(bin_path: &Path) -> bool {
-    let Ok(out) = std::process::Command::new(bin_path)
+    let mut version_cmd = std::process::Command::new(bin_path);
+    version_cmd
         .arg("version")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+        .stderr(Stdio::null());
+    crate::client::hide_console_window_std(&mut version_cmd);
+    let Ok(out) = version_cmd.output() else {
         return false;
     };
     if !out.status.success() {
@@ -642,8 +643,19 @@ mod tests {
 
     #[tokio::test]
     async fn run_ssh_command_with_timeout_reaps_timed_out_child() {
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c").arg("sleep 30");
+        #[cfg(unix)]
+        let cmd = {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg("sleep 30");
+            c
+        };
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            crate::client::hide_console_window_tokio(&mut c);
+            c
+        };
         let err = run_ssh_command_with_timeout(
             cmd,
             Duration::from_millis(50),

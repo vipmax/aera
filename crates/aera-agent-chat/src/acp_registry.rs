@@ -284,8 +284,8 @@ impl ACPRegistryAgentEntry {
 }
 
 pub fn default_aera_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home).join("aera")
+    if let Some(home) = aera_ui::home_dir() {
+        home.join("aera")
     } else {
         std::env::temp_dir().join("aera")
     }
@@ -391,7 +391,11 @@ pub fn sanitize_segment(raw: &str) -> String {
 
 pub fn sanitize_cmd(cmd: &str) -> String {
     let trimmed = cmd.trim();
-    trimmed.strip_prefix("./").unwrap_or(trimmed).to_string()
+    trimmed
+        .strip_prefix("./")
+        .or_else(|| trimmed.strip_prefix(".\\"))
+        .unwrap_or(trimmed)
+        .to_string()
 }
 
 pub fn agent_bin_dir(base_bin_dir: &Path, agent_id: &str, version: &str) -> PathBuf {
@@ -413,17 +417,14 @@ pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -710,6 +711,16 @@ fn find_executable(dir: &Path, cmd: &str) -> Option<PathBuf> {
     if direct.is_file() {
         return Some(direct);
     }
+    #[cfg(windows)]
+    {
+        if !cleaned.to_ascii_lowercase().ends_with(".exe") {
+            let direct_exe = dir.join(format!("{cleaned}.exe"));
+            if direct_exe.is_file() {
+                return Some(direct_exe);
+            }
+        }
+    }
+    let cleaned_exe = format!("{cleaned}.exe");
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         let Ok(entries) = fs::read_dir(&cur) else {
@@ -720,10 +731,17 @@ fn find_executable(dir: &Path, cmd: &str) -> Option<PathBuf> {
             if path.is_dir() {
                 stack.push(path);
             } else if path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n == cleaned)
+                && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    #[cfg(windows)]
+                    {
+                        n.eq_ignore_ascii_case(&cleaned) || n.eq_ignore_ascii_case(&cleaned_exe)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = &cleaned_exe;
+                        n == cleaned
+                    }
+                })
             {
                 return Some(path);
             }
@@ -732,7 +750,10 @@ fn find_executable(dir: &Path, cmd: &str) -> Option<PathBuf> {
     None
 }
 
-fn make_executable(path: &Path) -> Result<(), String> {
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+fn make_executable(
+    #[cfg_attr(not(unix), allow(unused_variables))] path: &Path,
+) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

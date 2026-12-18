@@ -200,7 +200,7 @@ pub(crate) enum SearchCommand<'a> {
 }
 
 pub(crate) fn parse_search_command(ks: &Keystroke) -> Option<SearchCommand<'_>> {
-    if ks.modifiers.platform {
+    if aera_ui::is_primary_modifier(&ks.modifiers) {
         return match ks.key.as_str() {
             "f" => Some(SearchCommand::Consume),
             "a" => Some(SearchCommand::SelectAll),
@@ -212,22 +212,41 @@ pub(crate) fn parse_search_command(ks: &Keystroke) -> Option<SearchCommand<'_>> 
             } else {
                 SearchCommand::Undo
             }),
+            #[cfg(not(target_os = "macos"))]
+            "y" => Some(SearchCommand::Redo),
+            #[cfg(target_os = "macos")]
             "left" => Some(SearchCommand::Move {
                 forward: false,
                 unit: SearchMoveUnit::Line,
                 extend: ks.modifiers.shift,
             }),
+            #[cfg(target_os = "macos")]
             "right" => Some(SearchCommand::Move {
                 forward: true,
                 unit: SearchMoveUnit::Line,
                 extend: ks.modifiers.shift,
             }),
+            #[cfg(target_os = "macos")]
             "backspace" => Some(SearchCommand::Backspace(SearchMoveUnit::Line)),
+            #[cfg(not(target_os = "macos"))]
+            "left" => Some(SearchCommand::Move {
+                forward: false,
+                unit: SearchMoveUnit::Word,
+                extend: ks.modifiers.shift,
+            }),
+            #[cfg(not(target_os = "macos"))]
+            "right" => Some(SearchCommand::Move {
+                forward: true,
+                unit: SearchMoveUnit::Word,
+                extend: ks.modifiers.shift,
+            }),
+            #[cfg(not(target_os = "macos"))]
+            "backspace" => Some(SearchCommand::Backspace(SearchMoveUnit::Word)),
             _ => None,
         };
     }
 
-    let unit = if ks.modifiers.alt {
+    let unit = if aera_ui::is_word_modifier(&ks.modifiers) {
         SearchMoveUnit::Word
     } else {
         SearchMoveUnit::Char

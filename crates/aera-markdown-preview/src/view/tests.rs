@@ -121,16 +121,16 @@ fn keyboard_search_navigation_and_escape_hierarchy(cx: &mut TestAppContext) {
         window.draw(cx).clear(cx);
     });
 
-    // Open search via Cmd+F, type query, cycle matches with Cmd+G / Cmd+Shift+G.
-    cx.simulate_keystrokes("cmd-f a l p h a");
+    // Open search via Cmd+F / Ctrl+F, type query, cycle matches with Cmd+G / Ctrl+G.
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f a l p h a"));
     assert!(view.read_with(cx, |v, _| v.is_search_open()));
     assert_eq!(view.read_with(cx, |v, _| v.search_match_count()), 2);
     assert_eq!(view.read_with(cx, |v, _| v.current_match_index()), Some(0));
 
-    cx.simulate_keystrokes("cmd-g");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-g"));
     assert_eq!(view.read_with(cx, |v, _| v.current_match_index()), Some(1));
 
-    cx.simulate_keystrokes("cmd-shift-g");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-shift-g"));
     assert_eq!(view.read_with(cx, |v, _| v.current_match_index()), Some(0));
 
     // Select all while search is open, then verify Esc layers:

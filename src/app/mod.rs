@@ -23,10 +23,10 @@ use aera_terminal::{
 use aera_ui::{SubmitPrompt, TextInput};
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
-    Render, StatefulInteractiveElement as _, Styled, Window, actions, div,
-    prelude::FluentBuilder as _, px, uniform_list,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, Menu, MenuItem, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Render,
+    StatefulInteractiveElement as _, Styled, Window, actions, div, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
 
 use crate::content::PanelContent;
@@ -112,17 +112,22 @@ pub fn init(cx: &mut App) {
 
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-o", OpenProject, None),
-        KeyBinding::new("cmd-1", ToggleLeftPanel, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-2", ToggleCenterPanel, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-3", ToggleRightPanel, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-0", ResetPanels, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-shift-f", GlobalSearch, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-e", ToggleMarkdownPreview, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-shift-l", ToggleEditingLock, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-s", SaveFiles, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-q", Quit, None),
+        aera_ui::key_binding(cx, "secondary-o", OpenProject, None),
+        aera_ui::key_binding(cx, "secondary-1", ToggleLeftPanel, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-2", ToggleCenterPanel, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-3", ToggleRightPanel, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-0", ResetPanels, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-shift-f", GlobalSearch, None),
+        aera_ui::key_binding(cx, "secondary-,", OpenSettings, None),
+        aera_ui::key_binding(cx, "secondary-e", ToggleMarkdownPreview, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(
+            cx,
+            "secondary-shift-l",
+            ToggleEditingLock,
+            Some(KEY_CONTEXT),
+        ),
+        aera_ui::key_binding(cx, "secondary-s", SaveFiles, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -2042,7 +2047,7 @@ impl Render for AeraApp {
                 cx.entity(),
                 self.workspace.is_dragging(),
             ))
-            .child(self.render_toolbar(toolbar_left_inset, cx))
+            .child(self.render_toolbar(toolbar_left_inset, window, cx))
             .child(body)
             .when(self.project_popover.open, |root| {
                 root.child(self.render_project_popover(toolbar_left_inset, cx))

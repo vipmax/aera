@@ -8,15 +8,17 @@ use std::time::Duration;
 use anyhow::Context as _;
 use futures::future::BoxFuture;
 use tempfile::TempDir;
+#[cfg(not(windows))]
 use tokio::io::AsyncReadExt as _;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::client::RemoteHostConfig;
-use crate::client::connection::{
-    ProxySpawnMode, ProxyTransportFactory, ProxyTransportProcess, spawn_stderr_drain_task,
-};
+#[cfg(not(windows))]
+use crate::client::connection::spawn_stderr_drain_task;
+use crate::client::connection::{ProxySpawnMode, ProxyTransportFactory, ProxyTransportProcess};
 
+#[cfg(not(windows))]
 const SSH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const SSH_CONNECT_TIMEOUT_SECS: &str = "10";
 
@@ -76,63 +78,115 @@ impl SshControlMaster {
     }
 
     async fn spawn_master(&mut self) -> anyhow::Result<()> {
-        if self.control_socket.exists() {
-            let _ = std::fs::remove_file(&self.control_socket);
-        }
-
-        let mut cmd = Command::new("ssh");
-        append_base_ssh_args(&mut cmd, &self.config, &self.control_socket, true);
-        cmd.arg("-N")
-            .arg(&self.config.ssh_target)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = cmd.spawn().with_context(|| {
-            format!("failed spawning ssh master for {}", self.config.ssh_target)
-        })?;
-
-        // Wait briefly for `ctrl.sock` to come online (or surface immediate auth/connection errors).
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
-        loop {
-            if self.control_socket.exists() {
-                break;
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                let stderr_text = read_child_stderr(child.stderr.take()).await;
+        #[cfg(windows)]
+        {
+            // Windows OpenSSH does not support ControlMaster/ControlPath Unix sockets.
+            // Verify connectivity with a single non-interactive probe and run subsequent
+            // SSH commands directly without socket multiplexing.
+            let mut cmd = Command::new("ssh");
+            crate::client::hide_console_window_tokio(&mut cmd);
+            append_base_ssh_args(&mut cmd, &self.config, &self.control_socket, false);
+            cmd.arg("-T")
+                .arg(&self.config.ssh_target)
+                .arg("true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let child = cmd.spawn().with_context(|| {
+                format!("failed spawning ssh probe for {}", self.config.ssh_target)
+            })?;
+            let output = tokio::time::timeout(Duration::from_secs(12), child.wait_with_output())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "timed out connecting over SSH to {}",
+                        self.config.ssh_target
+                    )
+                })?
+                .with_context(|| {
+                    format!("failed waiting for ssh probe to {}", self.config.ssh_target)
+                })?;
+            if !output.status.success() {
+                let stderr_text = String::from_utf8_lossy(&output.stderr);
                 anyhow::bail!(
-                    "ssh master exited immediately ({status}): {}",
+                    "ssh connection failed ({}): {}",
+                    output.status,
                     stderr_text.trim()
                 );
             }
-            if tokio::time::Instant::now() >= deadline {
-                let _ = child.kill().await;
-                anyhow::bail!(
-                    "timed out waiting for SSH ControlMaster socket for {}",
-                    self.config.ssh_target
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(())
         }
 
-        if let Some(prev) = self.stderr_drain_task.take() {
-            prev.abort();
+        #[cfg(not(windows))]
+        {
+            if self.control_socket.exists() {
+                let _ = std::fs::remove_file(&self.control_socket);
+            }
+
+            let mut cmd = Command::new("ssh");
+            append_base_ssh_args(&mut cmd, &self.config, &self.control_socket, true);
+            cmd.arg("-N")
+                .arg(&self.config.ssh_target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            let mut child = cmd.spawn().with_context(|| {
+                format!("failed spawning ssh master for {}", self.config.ssh_target)
+            })?;
+
+            // Wait briefly for `ctrl.sock` to come online (or surface immediate auth/connection errors).
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            loop {
+                if self.control_socket.exists() {
+                    break;
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    let stderr_text = read_child_stderr(child.stderr.take()).await;
+                    anyhow::bail!(
+                        "ssh master exited immediately ({status}): {}",
+                        stderr_text.trim()
+                    );
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = child.kill().await;
+                    anyhow::bail!(
+                        "timed out waiting for SSH ControlMaster socket for {}",
+                        self.config.ssh_target
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            if let Some(prev) = self.stderr_drain_task.take() {
+                prev.abort();
+            }
+            self.stderr_drain_task = child.stderr.take().map(spawn_stderr_drain_task);
+            self.master_child = Some(child);
+            Ok(())
         }
-        self.stderr_drain_task = child.stderr.take().map(spawn_stderr_drain_task);
-        self.master_child = Some(child);
-        Ok(())
     }
 
     /// Checks master socket liveness (`ssh -O check` within 2s); kills & respawns if stale.
+    #[cfg_attr(windows, allow(clippy::unused_async, clippy::unused_async_trait_impl))]
     pub async fn ensure_alive(&mut self) -> anyhow::Result<()> {
-        if self.check_once().await {
-            return Ok(());
+        #[cfg(windows)]
+        {
+            Ok(())
         }
-        self.kill_master().await;
-        self.spawn_master().await
+        #[cfg(not(windows))]
+        {
+            if self.check_once().await {
+                return Ok(());
+            }
+            self.kill_master().await;
+            self.spawn_master().await
+        }
     }
 
+    #[cfg(not(windows))]
     async fn check_once(&self) -> bool {
         if !self.control_socket.exists() {
             return false;
@@ -157,6 +211,7 @@ impl SshControlMaster {
         )
     }
 
+    #[cfg(not(windows))]
     async fn kill_master(&mut self) {
         let mut exit_cmd = Command::new("ssh");
         exit_cmd
@@ -186,6 +241,7 @@ impl SshControlMaster {
     #[must_use]
     pub fn command(&self, remote_cmd: &str, allocate_tty: bool) -> Command {
         let mut cmd = Command::new("ssh");
+        crate::client::hide_console_window_tokio(&mut cmd);
         append_base_ssh_args(&mut cmd, &self.config, &self.control_socket, false);
         if allocate_tty {
             cmd.arg("-tt");
@@ -199,7 +255,12 @@ impl SshControlMaster {
     /// Builds raw `ssh` CLI args for `aera-terminal` interactive PTYs in `remote_cwd`.
     #[must_use]
     pub fn build_terminal_ssh_args(&self, remote_cwd: &str) -> Vec<String> {
-        build_terminal_ssh_args_for(&self.config, Some(&self.control_socket), remote_cwd)
+        let control_socket = if cfg!(windows) {
+            None
+        } else {
+            Some(self.control_socket.as_path())
+        };
+        build_terminal_ssh_args_for(&self.config, control_socket, remote_cwd)
     }
 }
 
@@ -266,8 +327,8 @@ pub fn posix_single_quote(raw: &str) -> String {
 fn append_base_ssh_args(
     cmd: &mut Command,
     config: &RemoteHostConfig,
-    control_socket: &Path,
-    is_master: bool,
+    #[cfg_attr(windows, allow(unused_variables))] control_socket: &Path,
+    #[cfg_attr(windows, allow(unused_variables))] is_master: bool,
 ) {
     cmd.arg("-o")
         .arg("BatchMode=yes")
@@ -276,18 +337,22 @@ fn append_base_ssh_args(
         .arg("-o")
         .arg("ServerAliveInterval=3")
         .arg("-o")
-        .arg("ServerAliveCountMax=3")
-        .arg("-o")
-        .arg(format!("ControlPath={}", control_socket.display()))
-        .arg("-o")
-        .arg(if is_master {
-            "ControlMaster=yes"
-        } else {
-            "ControlMaster=no"
-        });
+        .arg("ServerAliveCountMax=3");
 
-    if is_master {
-        cmd.arg("-o").arg("ControlPersist=60");
+    #[cfg(not(windows))]
+    {
+        cmd.arg("-o")
+            .arg(format!("ControlPath={}", control_socket.display()))
+            .arg("-o")
+            .arg(if is_master {
+                "ControlMaster=yes"
+            } else {
+                "ControlMaster=no"
+            });
+
+        if is_master {
+            cmd.arg("-o").arg("ControlPersist=60");
+        }
     }
     if let Some(port) = config.port {
         cmd.arg("-p").arg(port.to_string());
@@ -302,6 +367,7 @@ fn append_base_ssh_args(
     }
 }
 
+#[cfg(not(windows))]
 async fn read_child_stderr(stderr: Option<tokio::process::ChildStderr>) -> String {
     let Some(mut err_pipe) = stderr else {
         return String::new();

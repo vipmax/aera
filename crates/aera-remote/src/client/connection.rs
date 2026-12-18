@@ -224,7 +224,7 @@ impl ProxyTransportProcess {
 }
 
 enum ProxyLifecycle {
-    Process(Child),
+    Process(Box<Child>),
     InMemory,
 }
 
@@ -2043,7 +2043,7 @@ impl RemoteHostClient {
                     let reader_handle = self.spawn_reader_task(stdout, conn_dead_tx);
                     let stderr_handle = child.stderr.take().map(spawn_stderr_drain_task);
                     (
-                        ProxyLifecycle::Process(child),
+                        ProxyLifecycle::Process(Box::new(child)),
                         writer_handle,
                         reader_handle,
                         stderr_handle,

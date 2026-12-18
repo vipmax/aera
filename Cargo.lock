@@ -81,6 +81,7 @@ dependencies = [
  "aera-ui",
  "anyhow",
  "async-channel",
+ "embed-resource",
  "flate2",
  "futures",
  "gpui",
@@ -97,6 +98,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "zip",
 ]
 
 [[package]]
@@ -122,6 +124,7 @@ dependencies = [
  "smallvec",
  "tar",
  "tokio",
+ "which",
  "zip",
 ]
 

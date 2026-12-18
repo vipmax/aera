@@ -2186,7 +2186,10 @@ impl AgentSessionStore {
             return raw_path.to_string();
         }
         let trimmed = raw_path.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with("~/") && Path::new(trimmed).is_relative() {
+        if !trimmed.is_empty()
+            && !aera_ui::has_tilde_prefix(trimmed)
+            && Path::new(trimmed).is_relative()
+        {
             return sess.cwd.join(trimmed).to_string_lossy().into_owned();
         }
         raw_path.to_string()

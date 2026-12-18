@@ -609,7 +609,7 @@ mod tests {
             let focus = view.read(cx).focus_handle.clone();
             focus.focus(window, cx);
         });
-        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f"));
         view.update(cx, |v, cx| {
             v.search
                 .input
@@ -639,7 +639,7 @@ mod tests {
             assert_eq!(v.search.results.as_ref().and_then(|r| r.current), Some(2));
         });
 
-        cx.simulate_keystrokes("cmd-g");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-g"));
         cx.update(|window, cx| window.draw(cx).clear(cx));
         view.read_with(cx, |v, _| {
             assert_eq!(v.search.results.as_ref().and_then(|r| r.current), Some(3));
@@ -899,7 +899,7 @@ mod tests {
             let focus = view.read(cx).focus_handle.clone();
             focus.focus(window, cx);
         });
-        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f"));
         view.update(cx, |v, cx| {
             v.search
                 .input
@@ -969,7 +969,7 @@ mod tests {
             let focus = view.read(cx).focus_handle.clone();
             focus.focus(window, cx);
         });
-        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f"));
         view.update(cx, |v, cx| {
             v.search
                 .input
@@ -1027,7 +1027,7 @@ mod tests {
             let focus = view.read(cx).focus_handle.clone();
             focus.focus(window, cx);
         });
-        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f"));
         view.update(cx, |v, cx| {
             v.search
                 .input
@@ -1123,7 +1123,7 @@ mod tests {
             let focus = view.read(cx).focus_handle.clone();
             focus.focus(window, cx);
         });
-        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f"));
         view.update(cx, |v, cx| {
             v.search
                 .input
@@ -1194,7 +1194,7 @@ mod tests {
             let focus = view.read(cx).input_focus_handle(cx);
             focus.focus(window, cx);
         });
-        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f"));
         view.update(cx, |v, cx| {
             assert!(v.search.open, "Cmd+F from composer must open search");
             v.search
@@ -1224,7 +1224,7 @@ mod tests {
             let focus = view.read(cx).focus_handle.clone();
             focus.focus(window, cx);
         });
-        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f"));
         settle_frames(cx, 3);
         view.read_with(cx, |v, _| {
             assert_eq!(
@@ -1298,7 +1298,7 @@ mod tests {
         });
         settle_frames(cx, 1);
 
-        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f"));
         settle_frames(cx, 3);
         view.read_with(cx, |v, cx| {
             assert!(v.search.open);
@@ -1355,14 +1355,14 @@ mod tests {
             let focus = view.read(cx).focus_handle.clone();
             focus.focus(window, cx);
         });
-        cx.simulate_keystrokes("cmd-g");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-g"));
         settle_frames(cx, 4);
         view.read_with(cx, |v, _| {
             assert_eq!(v.search.results.as_ref().and_then(|r| r.current), Some(2));
         });
         assert_current_match_visible(&view, cx, "cmd-g from chat-viewport");
 
-        cx.simulate_keystrokes("cmd-shift-g");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-shift-g"));
         settle_frames(cx, 4);
         view.read_with(cx, |v, _| {
             assert_eq!(v.search.results.as_ref().and_then(|r| r.current), Some(1));
@@ -1418,7 +1418,9 @@ mod tests {
             let focus = view.read(cx).focus_handle.clone();
             focus.focus(window, cx);
         });
-        cx.simulate_keystrokes("cmd-f s t r e a m t o k e n");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+            "cmd-f s t r e a m t o k e n",
+        ));
         settle_frames(cx, 4);
         view.read_with(cx, |v, _| {
             let res = v.search.results.as_ref().expect("results");
@@ -1539,7 +1541,9 @@ mod tests {
             focus.focus(window, cx);
         });
         // Search for missing token -> 0/0, Enter must not panic or move unexpectedly.
-        cx.simulate_keystrokes("cmd-f m i s s i n g _ t o k");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+            "cmd-f m i s s i n g _ t o k",
+        ));
         settle_frames(cx, 3);
         view.read_with(cx, |v, _| {
             assert!(v.search.results.is_none());
@@ -1573,7 +1577,7 @@ mod tests {
         assert_current_match_visible(&view, cx, "streamed match after 0/0");
 
         // Now replace query via Cmd+F -> type Cyrillic query matching focused Quote & ListItem.
-        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f"));
         view.update(cx, |v, cx| {
             v.search
                 .input

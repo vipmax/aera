@@ -239,7 +239,10 @@ pub(crate) fn render_markdown_preview_header_extra(
                     )
                     .icon_size(12.5)
                     .frame(22.0, 22.0, 5.0)
-                    .tooltip("Find in Preview (⌘F)", theme),
+                    .tooltip(
+                        format!("Find in Preview ({})", aera_ui::shortcut_label!("F")),
+                        theme,
+                    ),
                 )
                 .child(
                     IconButton::new(
@@ -254,7 +257,10 @@ pub(crate) fn render_markdown_preview_header_extra(
                     )
                     .icon_size(13.0)
                     .frame(22.0, 22.0, 5.0)
-                    .tooltip("View Source (⌘E)", theme),
+                    .tooltip(
+                        format!("View Source ({})", aera_ui::shortcut_label!("E")),
+                        theme,
+                    ),
                 )
                 .child(
                     IconButton::new(

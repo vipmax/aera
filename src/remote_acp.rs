@@ -786,7 +786,7 @@ async fn drive_remote_acp(
     let agent_id = derive_agent_id(&config);
     let root_agent_id = acp_profiles::root_agent_id(&agent_id, None);
     let local_profiles_dir = acp_profiles::base_profiles_dir();
-    let local_home = std::env::var_os("HOME").map(PathBuf::from);
+    let local_home = aera_ui::home_dir();
     let prepared_env = prepare_remote_env_and_profile(
         &config.env,
         &local_profiles_dir,

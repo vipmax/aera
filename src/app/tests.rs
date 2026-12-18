@@ -175,13 +175,13 @@ fn markdown_preview_end_to_end_toggle_watcher_and_escape(cx: &mut gpui::TestAppC
         window.focus(&focus, cx);
         window.draw(cx).clear(cx);
     });
-    cx.simulate_keystrokes("cmd-e");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-e"));
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| {
         app.slots[preview_panel.index()].markdown_preview.is_none()
     }));
 
-    cx.simulate_keystrokes("cmd-e");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-e"));
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| {
         app.slots[preview_panel.index()].markdown_preview.is_some()
@@ -292,7 +292,7 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
         window.focus(&focus, cx);
         window.draw(cx).clear(cx);
     });
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-f"));
     cx.run_until_parked();
     assert!(right_pv.read_with(cx, |v, _| v.is_search_open()));
     assert!(!center_pv.read_with(cx, |v, _| v.is_search_open()));
@@ -309,7 +309,7 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
     }));
 
     // Cmd+E while focused on Right closes only Right preview, keeping Center open.
-    cx.simulate_keystrokes("cmd-e");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-e"));
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| {
         app.slots[PanelId::Center.index()]
@@ -600,7 +600,7 @@ fn editor_lock_save_self_save_suppression_and_dirty_preservation(cx: &mut gpui::
     );
 
     // Save explicitly via Cmd+S and confirm disk content + trailing newline + cleared dirty flag.
-    cx.simulate_keystrokes("cmd-s");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-s"));
     cx.run_until_parked();
     assert!(!app.read_with(cx, |app, _| app.multi_buffer.has_dirty_buffers()));
     assert_eq!(
@@ -623,7 +623,7 @@ fn editor_lock_save_self_save_suppression_and_dirty_preservation(cx: &mut gpui::
 
     // Undo via Cmd+Z restores original text cleanly, then Cmd+Shift+L locks read-only
     // after flushing pending dirty saves.
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.run_until_parked();
     assert_eq!(
         editor.read_with(cx, |v, _| {
@@ -639,7 +639,7 @@ fn editor_lock_save_self_save_suppression_and_dirty_preservation(cx: &mut gpui::
         window.focus(&focus, cx);
         window.draw(cx).clear(cx);
     });
-    cx.simulate_keystrokes("cmd-shift-l");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-shift-l"));
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| app.is_editing_locked));
     assert!(!editor.read_with(cx, |v, _| v.is_editing_enabled()));
@@ -650,7 +650,7 @@ fn editor_lock_save_self_save_suppression_and_dirty_preservation(cx: &mut gpui::
     );
 
     // Toggle back unlocked.
-    cx.simulate_keystrokes("cmd-shift-l");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-shift-l"));
     cx.run_until_parked();
     assert!(!app.read_with(cx, |app, _| app.is_editing_locked));
     assert!(editor.read_with(cx, |v, _| v.is_editing_enabled()));
@@ -795,7 +795,7 @@ fn git_diff_lazy_file_promotion_multi_hunk_edit_undo_and_save(cx: &mut gpui::Tes
     });
 
     // Save via Cmd+S and verify untouched lines 1..10 & 12 stayed intact on disk.
-    cx.simulate_keystrokes("cmd-s");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-s"));
     cx.run_until_parked();
     let saved = std::fs::read_to_string(&file).expect("read saved");
     assert!(saved.contains("let line_6 = 6;\n"));
@@ -803,7 +803,7 @@ fn git_diff_lazy_file_promotion_multi_hunk_edit_undo_and_save(cx: &mut gpui::Tes
     assert!(saved.ends_with("let line_12 = 12;\n"));
 
     // Undo restores "let line_11 = 1100;" on line 11.
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.run_until_parked();
     assert_eq!(
         app.read_with(cx, |app, _| app
@@ -951,7 +951,7 @@ fn clean_file_edit_renders_live_diff_and_promotes_to_git_changes_on_save(
 
     // Save via Cmd+S -> background git check promotes clean.rs into git_files + Modified status
     // while keeping full-file buffer and undo stack intact.
-    cx.simulate_keystrokes("cmd-s");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-s"));
     cx.run_until_parked();
 
     app.read_with(cx, |app, _| {
@@ -973,14 +973,14 @@ fn clean_file_edit_renders_live_diff_and_promotes_to_git_changes_on_save(
     });
 
     // Undo clears the live diff hunk immediately (even before save), and save reverts git_files.
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
         assert!(app.multi_buffer.excerpts[0].hunk.is_none());
         assert_eq!(app.changes.git_files[0].additions, 0);
         assert_eq!(app.changes.git_files[0].deletions, 0);
     });
-    cx.simulate_keystrokes("cmd-s");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-s"));
     cx.run_until_parked();
 
     app.read_with(cx, |app, _| {
@@ -1206,7 +1206,7 @@ fn two_editor_panels_sync_edits_undo_and_selection_across_panels(cx: &mut gpui::
     });
 
     // Undo in Center also clears hunk in Right editor.
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
     cx.run_until_parked();
     right_editor.read_with(cx, |v, _| {
         assert!(v.display_map.multi_buffer.excerpts[0].hunk.is_none());
@@ -1276,7 +1276,9 @@ fn branch_comparison_mode_blocks_editing_and_ignores_save(cx: &mut gpui::TestApp
         window.draw(cx).clear(cx);
     });
 
-    cx.simulate_keystrokes("x backspace enter tab cmd-s");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
+        "x backspace enter tab cmd-s",
+    ));
     cx.run_until_parked();
 
     assert!(!app.read_with(cx, |app, _| app.multi_buffer.has_dirty_buffers()));
@@ -1617,7 +1619,7 @@ fn settings_popup_toggles_without_replacing_panels_and_closes_on_escape(
     });
 
     // Cmd+, opens the settings popup and focuses the search input without altering panels.
-    cx.simulate_keystrokes("cmd-,");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-,"));
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -1671,10 +1673,10 @@ fn settings_popup_toggles_without_replacing_panels_and_closes_on_escape(
     });
 
     // Opening another toolbar popover closes the settings popup.
-    cx.simulate_keystrokes("cmd-,");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-,"));
     cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| app.settings_ui.popup_open));
-    cx.simulate_keystrokes("cmd-o");
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-o"));
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
         assert!(!app.settings_ui.popup_open);

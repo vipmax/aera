@@ -1,5 +1,10 @@
 //! aera — a GPU-accelerated, panel-based workspace shell.
 
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod app;
 mod content;
 mod empty_panel;
@@ -42,6 +47,7 @@ use settings::{AppSettings, DockBounceMode};
 
 const WINDOW_SIZE: (f32, f32) = (1160.0, 760.0);
 const WINDOW_MIN_SIZE: (f32, f32) = (720.0, 420.0);
+#[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_POSITION: (f32, f32) = (14.0, 14.0);
 
 #[cfg(any(target_os = "macos", test))]
@@ -220,10 +226,13 @@ fn main() {
             titlebar: Some(TitlebarOptions {
                 title: Some("aera".into()),
                 appears_transparent: true,
+                #[cfg(target_os = "macos")]
                 traffic_light_position: Some(point(
                     px(TRAFFIC_LIGHT_POSITION.0),
                     px(TRAFFIC_LIGHT_POSITION.1),
                 )),
+                #[cfg(not(target_os = "macos"))]
+                traffic_light_position: None,
             }),
             ..Default::default()
         };

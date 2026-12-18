@@ -229,6 +229,24 @@ package profile="dist" sign="-" target="":
     printf 'TAR: %s\n' "$tar_path"
     printf 'DMG: %s\n' "$dmg_path"
 
+# Cross-check the workspace against Windows (x86_64-pc-windows-gnu) from macOS using cargo-zigbuild.
+check-windows:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+        printf 'Missing cargo-zigbuild. Install: cargo install cargo-zigbuild\n' >&2
+        exit 1
+    fi
+    rc_bin="${RC:-}"
+    if [[ -z "$rc_bin" ]]; then
+        rc_bin="$(command -v llvm-windres || find /opt/homebrew/Cellar /usr/local/Cellar -name llvm-windres 2>/dev/null | head -n 1 || true)"
+    fi
+    if [[ -z "$rc_bin" ]]; then
+        printf 'Missing llvm-windres (set RC=/path/to/llvm-windres or install llvm).\n' >&2
+        exit 1
+    fi
+    RC="$rc_bin" RUSTFLAGS="-D warnings" cargo-zigbuild clippy --workspace --all-targets --target x86_64-pc-windows-gnu --locked
+
 # Attach Instruments (xctrace) to a running aera process and record a trace.
 trace duration="20s" template="Time Profiler":
     #!/usr/bin/env zsh

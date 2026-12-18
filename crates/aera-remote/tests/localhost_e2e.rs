@@ -3,6 +3,8 @@
 //! Uses `CARGO_BIN_EXE_aera-remote` and an isolated `TempDir` (`AERA_REMOTE_HOME`),
 //! never touching `~/aera/` or `~/.ssh/`.
 
+#![cfg(unix)]
+
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead as _, Write as _};
 use std::path::Path;

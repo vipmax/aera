@@ -541,7 +541,7 @@ impl AgentPanel {
             .collect();
         let current_target = store.work_in_target().cloned();
         let is_new_selected = matches!(current_target, Some(WorkInTarget::NewWorktree));
-        let home = std::env::var("HOME").ok();
+        let home = aera_ui::home_dir_string();
 
         let rows: Vec<gpui::AnyElement> = filtered
             .into_iter()
@@ -552,13 +552,7 @@ impl AgentPanel {
                     Some(WorkInTarget::Existing(p)) if *p == wt.path
                 );
                 let raw_path = wt.path.to_string_lossy().to_string();
-                let display_path = if let Some(ref h) = home
-                    && let Some(rest) = raw_path.strip_prefix(h)
-                {
-                    format!("~{rest}")
-                } else {
-                    raw_path
-                };
+                let display_path = aera_ui::abbreviate_home_path(&raw_path, home.as_deref());
                 let wt_path = wt.path.clone();
 
                 div()

@@ -1,8 +1,8 @@
-use super::{Command, GitBranchMetadata, GitWorktree, Path, PathBuf};
+use super::{GitBranchMetadata, GitWorktree, Path, PathBuf};
 
 /// Loads current branch, local branches, and worktrees for `repo_root`.
 pub fn load_branch_metadata(repo_root: &Path) -> GitBranchMetadata {
-    let current_branch = Command::new("git")
+    let current_branch = crate::git::git_command()
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(repo_root)
         .output()
@@ -11,7 +11,7 @@ pub fn load_branch_metadata(repo_root: &Path) -> GitBranchMetadata {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty() && s != "HEAD")
         .unwrap_or_else(|| {
-            Command::new("git")
+            crate::git::git_command()
                 .args(["rev-parse", "--short", "HEAD"])
                 .current_dir(repo_root)
                 .output()
@@ -22,7 +22,7 @@ pub fn load_branch_metadata(repo_root: &Path) -> GitBranchMetadata {
                 .unwrap_or_else(|| "HEAD".to_string())
         });
 
-    let local_branches = Command::new("git")
+    let local_branches = crate::git::git_command()
         .args([
             "for-each-ref",
             "--sort=-committerdate",
@@ -42,7 +42,7 @@ pub fn load_branch_metadata(repo_root: &Path) -> GitBranchMetadata {
                 .collect::<Vec<_>>()
         });
 
-    let worktrees = Command::new("git")
+    let worktrees = crate::git::git_command()
         .args(["worktree", "list", "--porcelain"])
         .current_dir(repo_root)
         .output()
@@ -118,7 +118,7 @@ pub fn create_worktree(
     if branch.is_empty() {
         return Err("Branch name is required".to_string());
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| "HOME not set".to_string())?;
+    let home = aera_ui::home_dir().ok_or_else(|| "Home directory not set".to_string())?;
     let repo_name = repo_root
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -134,7 +134,7 @@ pub fn create_worktree(
             }
         })
         .collect();
-    let target_dir = PathBuf::from(home)
+    let target_dir = home
         .join("aera")
         .join("worktrees")
         .join(repo_name)
@@ -144,7 +144,7 @@ pub fn create_worktree(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    let branch_exists = Command::new("git")
+    let branch_exists = crate::git::git_command()
         .args([
             "show-ref",
             "--verify",
@@ -155,7 +155,7 @@ pub fn create_worktree(
         .status()
         .is_ok_and(|s| s.success());
 
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git::git_command();
     cmd.current_dir(repo_root);
     let target_str = target_dir.to_string_lossy().to_string();
     if branch_exists {
@@ -189,7 +189,7 @@ pub fn remove_worktree(repo_root: &Path, worktree_path: &Path, force: bool) -> R
     let path_str = worktree_path.to_string_lossy().to_string();
     args.push(&path_str);
 
-    let out = Command::new("git")
+    let out = crate::git::git_command()
         .args(args)
         .current_dir(repo_root)
         .output()
