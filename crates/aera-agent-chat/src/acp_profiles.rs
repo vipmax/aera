@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::acp_registry::default_aera_dir;
 
@@ -22,14 +22,17 @@ impl CliDirFlag {
     /// Returns `true` if `command`'s basename matches one of the target CLI binaries.
     #[must_use]
     pub fn matches_binary(&self, command: &str) -> bool {
-        Path::new(command)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| {
-                self.binaries
-                    .iter()
-                    .any(|bin| name.eq_ignore_ascii_case(bin))
-            })
+        let base = command
+            .trim()
+            .trim_matches('"')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("");
+        !base.is_empty()
+            && self
+                .binaries
+                .iter()
+                .any(|bin| base.eq_ignore_ascii_case(bin))
     }
 
     /// Returns `true` if `args` already provides any flag alias (either `--flag val` or `--flag=val`).
@@ -74,7 +77,18 @@ const KNOWN_PROFILES: &[ProfileSpec] = &[
         cli_dir_flag: Some(CliDirFlag {
             flag: "--gemini-dir",
             aliases: &["--gemini-dir", "--gemini_dir"],
-            binaries: &["antigravity", "antigravity.exe"],
+            binaries: &[
+                "antigravity",
+                "antigravity.exe",
+                "agy",
+                "agy.exe",
+                "cli_windows_x64.exe",
+                "cli_windows_arm64.exe",
+                "cli_darwin_arm64",
+                "cli_darwin_x64",
+                "cli_linux_x64",
+                "cli_linux_arm64",
+            ],
         }),
     },
     ProfileSpec {
@@ -390,6 +404,33 @@ mod tests {
         );
         assert_eq!(
             launch_env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let mut win_args = vec!["acp".to_string(), "--process-per-session".to_string()];
+        let mut win_env = BTreeMap::from([(
+            "GEMINI_HOME".to_string(),
+            r"C:\Users\max\aera\profiles\antigravity-acp-work".to_string(),
+        )]);
+        apply_launch_spec(
+            Some("antigravity-acp-work"),
+            r"C:\Users\max\aera\bin\antigravity-acp\1.5.32\cli_windows_x64.exe",
+            &mut win_args,
+            &mut win_env,
+        );
+        assert_eq!(
+            win_args,
+            vec![
+                "acp",
+                "--process-per-session",
+                "--gemini-dir",
+                r"C:\Users\max\aera\profiles\antigravity-acp-work",
+            ]
+        );
+        assert_eq!(
+            win_env
                 .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
                 .map(String::as_str),
             Some("1")
