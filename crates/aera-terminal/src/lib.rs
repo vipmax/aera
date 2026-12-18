@@ -20,8 +20,10 @@ pub use block_element::{
     TerminalQuoteHighlightRange, TerminalQuoteSelection,
 };
 pub use color::TerminalTheme;
-pub use panel::{TerminalDisplayMode, TerminalOptions, TerminalPanel, TerminalPanelEvent};
-pub use pty::TerminalCommandSpec;
+pub use panel::{
+    RemotePtyAdoptSpec, TerminalDisplayMode, TerminalOptions, TerminalPanel, TerminalPanelEvent,
+};
+pub use pty::{InteractivePtyBackend, PtyEvent, RemotePtyConnector, TerminalCommandSpec};
 
 pub(crate) use aera_text::{clamp_finite_f32, clamp_finite_f64};
 

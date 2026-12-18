@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::color::TerminalTheme;
-use crate::pty::PtySession;
+use crate::pty::InteractivePtyBackend;
 use crate::screen::{MouseTrackingMode, TerminalCell, TerminalScreen};
 use crate::vt_input::TermMouseButton;
 use gpui::{
@@ -622,14 +622,19 @@ pub fn copy_selection_to_clipboard(
 }
 
 /// Reads clipboard text and writes it to `pty` (wrapping in bracketed paste if enabled).
-pub fn paste_from_clipboard(screen: &TerminalScreen, pty: &PtySession, cx: &mut gpui::App) {
+pub fn paste_from_clipboard(
+    screen: &TerminalScreen,
+    pty: &dyn InteractivePtyBackend,
+    cx: &mut gpui::App,
+) {
     if let Some(item) = cx.read_from_clipboard()
         && let Some(text) = item.text()
     {
         if screen.bracketed_paste {
-            pty.write_str(&format!("\x1b[200~{text}\x1b[201~"));
+            let wrapped = format!("\x1b[200~{text}\x1b[201~");
+            pty.write_bytes(wrapped.as_bytes());
         } else {
-            pty.write_str(&text);
+            pty.write_bytes(text.as_bytes());
         }
     }
 }

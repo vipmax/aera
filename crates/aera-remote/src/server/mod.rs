@@ -9,6 +9,7 @@ pub mod git_service;
 pub mod installer;
 pub mod profile_store;
 pub mod proxy;
+pub mod pty_supervisor;
 pub mod search_service;
 pub mod watcher;
 

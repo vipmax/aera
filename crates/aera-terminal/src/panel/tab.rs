@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{AppContext as _, Focusable as _};
@@ -6,9 +7,10 @@ use crate::block_view::CompletionSource;
 use crate::completion::native_matches_to_result;
 
 use super::{
-    BlockTerminalSession, BlockViewState, Context, FocusHandle, InteractiveState, PathBuf,
-    PtyEvent, PtySession, TerminalCommandSpec, TerminalDisplayMode, TerminalInlineQuoteSlot,
-    TerminalOptions, TerminalPanel, TerminalScreen, TextInput, folder_display_name, next_tab_id,
+    BlockTerminalSession, BlockViewState, Context, FocusHandle, InteractivePtyBackend,
+    InteractiveState, PathBuf, PtyEvent, PtySession, RemotePtyConnector, TerminalCommandSpec,
+    TerminalDisplayMode, TerminalInlineQuoteSlot, TerminalOptions, TerminalPanel, TerminalScreen,
+    TextInput, folder_display_name, next_tab_id,
 };
 
 const NATIVE_COMPLETION_TIMEOUT: Duration = Duration::from_millis(450);
@@ -27,7 +29,7 @@ pub struct TerminalTab {
     search_sub: gpui::Subscription,
     pub interactive_focus: FocusHandle,
 
-    pub interactive_pty: Option<PtySession>,
+    pub interactive_pty: Option<Arc<dyn InteractivePtyBackend>>,
     pub interactive_rx: Option<async_channel::Receiver<PtyEvent>>,
     pub interactive_screen: TerminalScreen,
     pub interactive_parser: vte::Parser,
@@ -37,10 +39,21 @@ pub struct TerminalTab {
     pub inline_quote_slots: Vec<TerminalInlineQuoteSlot>,
     pub shell_override: Option<String>,
     pub command_override: Option<TerminalCommandSpec>,
+    pub remote_pty_connector: Option<Arc<dyn RemotePtyConnector>>,
+    pub(super) pending_remote_pty_id: Option<String>,
     pub display_cwd: Option<String>,
     pub(super) block_session_started: bool,
     pub(super) interactive_generation: u64,
     sync_flush_generation: u64,
+}
+
+impl Drop for TerminalTab {
+    fn drop(&mut self) {
+        // Detach rather than kill on drop so closing the window preserves persistent remote PTYs.
+        if let Some(pty) = self.interactive_pty.take() {
+            pty.detach();
+        }
+    }
 }
 
 impl std::fmt::Debug for TerminalTab {
@@ -62,7 +75,7 @@ impl TerminalTab {
         options: &TerminalOptions,
         cx: &mut Context<TerminalPanel>,
     ) -> Self {
-        Self::new_with_options_inner(working_dir, options, true, cx)
+        Self::new_with_options_inner(working_dir, options, true, None, true, cx)
     }
 
     pub(super) fn new_headless(
@@ -70,23 +83,39 @@ impl TerminalTab {
         options: &TerminalOptions,
         cx: &mut Context<TerminalPanel>,
     ) -> Self {
-        Self::new_with_options_inner(working_dir, options, false, cx)
+        Self::new_with_options_inner(working_dir, options, false, None, true, cx)
+    }
+
+    pub(super) fn new_with_remote_pty(
+        working_dir: PathBuf,
+        options: &TerminalOptions,
+        remote_pty_id: Option<String>,
+        custom_title: Option<String>,
+        spawn_pty: bool,
+        cx: &mut Context<TerminalPanel>,
+    ) -> Self {
+        let mut tab =
+            Self::new_with_options_inner(working_dir, options, spawn_pty, remote_pty_id, false, cx);
+        tab.custom_title = custom_title;
+        tab
     }
 
     fn new_with_options_inner(
         working_dir: PathBuf,
         options: &TerminalOptions,
         spawn_pty: bool,
+        pending_remote_pty_id: Option<String>,
+        allow_defer_remote_spawn: bool,
         cx: &mut Context<TerminalPanel>,
     ) -> Self {
         let id = next_tab_id();
-        let has_override = options.command_override.is_some();
-        let display_mode = if has_override {
+        let is_remote = options.is_remote();
+        let display_mode = if is_remote {
             TerminalDisplayMode::Interactive
         } else {
             options.default_display_mode
         };
-        let block_session_started = spawn_pty && !has_override;
+        let block_session_started = spawn_pty && !is_remote;
         let block_session = if block_session_started {
             let session = BlockTerminalSession::new_with_shell(working_dir, options.shell.clone());
             let rx = session.event_rx.clone();
@@ -138,12 +167,15 @@ impl TerminalTab {
             inline_quote_slots: Vec::new(),
             shell_override: options.shell.clone(),
             command_override: options.command_override.clone(),
+            remote_pty_connector: options.remote_pty_connector.clone(),
+            pending_remote_pty_id,
             display_cwd: options.display_cwd.clone(),
             block_session_started,
             interactive_generation: 0,
             sync_flush_generation: 0,
         };
-        if spawn_pty && tab.display_mode == TerminalDisplayMode::Interactive {
+        let defer_spawn = allow_defer_remote_spawn && options.defer_initial_remote_spawn;
+        if spawn_pty && tab.display_mode == TerminalDisplayMode::Interactive && !defer_spawn {
             tab.ensure_interactive_started(cx);
         }
         tab
@@ -272,6 +304,17 @@ impl TerminalTab {
         .detach();
     }
 
+    pub(super) fn is_remote_tab(&self) -> bool {
+        self.remote_pty_connector.is_some() || self.command_override.is_some()
+    }
+
+    pub fn remote_pty_id(&self) -> Option<String> {
+        self.interactive_pty
+            .as_ref()
+            .and_then(|p| p.remote_pty_id())
+            .or_else(|| self.pending_remote_pty_id.clone())
+    }
+
     pub(super) fn ensure_interactive_started(&mut self, cx: &mut Context<TerminalPanel>) {
         if self.interactive_pty.is_some() && self.interactive_running {
             return;
@@ -279,15 +322,30 @@ impl TerminalTab {
         let (tx, rx) = async_channel::unbounded();
         let cols = u16::try_from(self.interactive_screen.cols).unwrap_or(100);
         let rows = u16::try_from(self.interactive_screen.rows).unwrap_or(30);
-        if let Ok(pty) = PtySession::spawn_with_command_spec(
-            &self.block_session.current_directory,
-            cols,
-            rows,
-            tx,
-            &[],
-            self.shell_override.as_deref(),
-            self.command_override.as_ref(),
-        ) {
+
+        let pty_res: Result<Arc<dyn InteractivePtyBackend>, String> =
+            if let Some(ref connector) = self.remote_pty_connector {
+                connector.open_pty(
+                    cols,
+                    rows,
+                    self.shell_override.as_deref(),
+                    self.pending_remote_pty_id.as_deref(),
+                    tx,
+                )
+            } else {
+                PtySession::spawn_with_command_spec(
+                    &self.block_session.current_directory,
+                    cols,
+                    rows,
+                    tx,
+                    &[],
+                    self.shell_override.as_deref(),
+                    self.command_override.as_ref(),
+                )
+                .map(|p| Arc::new(p) as Arc<dyn InteractivePtyBackend>)
+            };
+
+        if let Ok(pty) = pty_res {
             let tab_id = self.id;
             self.interactive_generation = self.interactive_generation.wrapping_add(1);
             let pty_gen = self.interactive_generation;
@@ -330,6 +388,15 @@ impl TerminalTab {
                                         }
                                     }
                                     tab.interactive_state.scroll_offset = 0;
+                                    had_output = true;
+                                }
+                                PtyEvent::ResetScreen => {
+                                    let cols = tab.interactive_screen.cols;
+                                    let rows = tab.interactive_screen.rows;
+                                    tab.interactive_screen = TerminalScreen::new(cols, rows);
+                                    tab.interactive_parser = vte::Parser::new();
+                                    tab.interactive_state.scroll_offset = 0;
+                                    tab.interactive_state.row_shape_cache.borrow_mut().clear();
                                     had_output = true;
                                 }
                                 PtyEvent::Exited(code) => {
@@ -390,9 +457,26 @@ impl TerminalTab {
     }
 
     pub(super) fn stop_interactive(&mut self) {
+        self.stop_interactive_inner(false);
+    }
+
+    pub(super) fn kill_interactive(&mut self) {
+        self.stop_interactive_inner(true);
+    }
+
+    fn stop_interactive_inner(&mut self, kill_remote: bool) {
         self.interactive_generation = self.interactive_generation.wrapping_add(1);
         self.sync_flush_generation = self.sync_flush_generation.wrapping_add(1);
-        self.interactive_pty = None;
+        if let Some(pty) = self.interactive_pty.take() {
+            if kill_remote {
+                pty.kill();
+            } else {
+                pty.detach();
+            }
+        }
+        if kill_remote {
+            self.pending_remote_pty_id = None;
+        }
         self.interactive_rx = None;
         self.interactive_running = false;
         self.interactive_exit_code = None;
@@ -410,7 +494,7 @@ impl TerminalTab {
     }
 
     pub fn restart_interactive(&mut self, cx: &mut Context<TerminalPanel>) {
-        self.stop_interactive();
+        self.kill_interactive();
         self.ensure_interactive_started(cx);
     }
 

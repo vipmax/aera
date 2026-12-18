@@ -15,7 +15,7 @@ pub use bootstrap::{
 };
 pub use connection::{
     ClientOptions, ConnectionState, IncomingStreamMsg, LocalProxyTransport, ProxySpawnMode,
-    ProxyTransportFactory, ProxyTransportProcess, RemoteFsStat, RemoteHostClient,
+    ProxyTransportFactory, ProxyTransportProcess, RemoteFsStat, RemoteHostClient, RemotePtyHandle,
     RemoteReadFileResult, RemoteSessionHandle, RemoteWatchHandle,
 };
 pub use profile_sync::{ProfileSyncClient, ProfileSyncReport};

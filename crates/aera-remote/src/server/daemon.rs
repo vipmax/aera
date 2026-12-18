@@ -18,7 +18,10 @@ use tokio::sync::Notify;
 use crate::protocol::rpc::{
     RemoteError, RemoteErrorCode, RemotePlatform, RemoteSessionStatus, RpcRequest, RpcResponse,
 };
-use crate::protocol::stream::{RemoteRepoWatchEvent, StreamEventTag, encode_stream_event};
+use crate::protocol::stream::{
+    PtyExitedPayload, RemoteRepoWatchEvent, ReplayCompletePayload, StreamEventTag,
+    encode_stream_event,
+};
 use crate::protocol::{DAEMON_VERSION, FILE_CHUNK_SIZE, FrameCodec, FrameKind, PROTOCOL_VERSION};
 use crate::server::acp_supervisor::{
     LocalAcpCommand, SessionSupervisor, StartSessionParams, SupervisorStreamItem,
@@ -27,6 +30,9 @@ use crate::server::fs_service::{ActiveFsUpload, RemoteFsService};
 use crate::server::git_service::RemoteGitService;
 use crate::server::installer::RemoteAgentInstaller;
 use crate::server::profile_store::{ActiveProfileUpload, ProfileStore};
+use crate::server::pty_supervisor::{
+    PtyAttachOutcome, PtyStreamEvent, PtySupervisor, StartPtyParams,
+};
 use crate::server::search_service::{
     RemoteSearchService, ServerSearchParams, run_streaming_search,
 };
@@ -149,6 +155,7 @@ pub struct DaemonServer {
     watch_hub: Arc<RemoteWatchHub>,
     profile_store: Arc<ProfileStore>,
     installer: Arc<RemoteAgentInstaller>,
+    pty_supervisor: Arc<PtySupervisor>,
     idempotency_cache: Mutex<IdempotencyRing<256>>,
     next_stream_id: AtomicU64,
     shutdown: Arc<Notify>,
@@ -179,6 +186,7 @@ impl DaemonServer {
         ));
         let profile_store = Arc::new(ProfileStore::new(profiles_dir));
         let installer = Arc::new(RemoteAgentInstaller::new(agent_bins_dir));
+        let pty_supervisor = Arc::new(PtySupervisor::new(boot_id, remote_home.clone()));
         Self {
             boot_id,
             remote_home,
@@ -190,6 +198,7 @@ impl DaemonServer {
             watch_hub,
             profile_store,
             installer,
+            pty_supervisor,
             idempotency_cache: Mutex::new(IdempotencyRing::default()),
             next_stream_id: AtomicU64::new(1),
             shutdown: Arc::new(Notify::new()),
@@ -281,6 +290,8 @@ impl DaemonServer {
             }
         }
 
+        self.pty_supervisor.shutdown_all();
+
         for p in [&stdin_path, &stdout_path, &stderr_path, &pid_path] {
             let _ = std::fs::remove_file(p);
         }
@@ -345,6 +356,7 @@ impl DaemonServer {
             out_normal: normal_tx,
             out_bulk: bulk_tx,
             active_streams: Mutex::new(HashMap::new()),
+            active_pty_streams: Mutex::new(HashMap::new()),
             active_watches: Mutex::new(HashMap::new()),
             active_searches: Mutex::new(HashMap::new()),
             active_uploads: Mutex::new(HashMap::new()),
@@ -523,6 +535,11 @@ struct ActiveStreamHandle {
     pump_task: tokio::task::JoinHandle<()>,
 }
 
+struct ActivePtyStreamHandle {
+    pty_id: String,
+    pump_task: tokio::task::JoinHandle<()>,
+}
+
 struct ActiveSearchHandle {
     cancel_flag: Arc<AtomicBool>,
     pump_task: tokio::task::JoinHandle<()>,
@@ -564,6 +581,7 @@ struct ProxyConnection {
     out_normal: async_channel::Sender<ServerOutboundFrame>,
     out_bulk: async_channel::Sender<ServerOutboundFrame>,
     active_streams: Mutex<HashMap<u64, ActiveStreamHandle>>,
+    active_pty_streams: Mutex<HashMap<u64, ActivePtyStreamHandle>>,
     active_watches: Mutex<HashMap<u64, tokio::task::JoinHandle<()>>>,
     active_searches: Mutex<HashMap<u64, ActiveSearchHandle>>,
     active_uploads: Mutex<HashMap<u64, ActiveUpload>>,
@@ -618,6 +636,12 @@ impl ProxyConnection {
                 if let Some(sess) = self.daemon.supervisor.get_session(&handle.session_id) {
                     sess.detach_subscriber(stream_id);
                 }
+            }
+        }
+        if let Ok(mut pty_streams) = self.active_pty_streams.lock() {
+            for (stream_id, handle) in pty_streams.drain() {
+                handle.pump_task.abort();
+                self.daemon.pty_supervisor.detach(&handle.pty_id, stream_id);
             }
         }
         if let Ok(mut watches) = self.active_watches.lock() {
@@ -1311,6 +1335,115 @@ impl ProxyConnection {
                 self.daemon.watch_hub.stop_stream(stream_id);
                 Ok(RpcResponse::Ack)
             }
+            RpcRequest::PtyStart {
+                cwd,
+                cols,
+                rows,
+                shell,
+                title,
+            } => {
+                let stream_id = self.daemon.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                let sup = Arc::clone(&self.daemon.pty_supervisor);
+                let outcome = tokio::task::spawn_blocking(move || {
+                    sup.start_pty(
+                        StartPtyParams {
+                            cwd,
+                            cols,
+                            rows,
+                            shell,
+                            title,
+                        },
+                        stream_id,
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    RemoteError::new(
+                        RemoteErrorCode::Internal,
+                        format!("pty start task failed: {err}"),
+                    )
+                })??;
+                let resp = RpcResponse::PtyStarted {
+                    pty_id: outcome.pty_id.clone(),
+                    stream_id,
+                    cwd: outcome.cwd.clone(),
+                    cols: outcome.cols,
+                    rows: outcome.rows,
+                    running: outcome.running,
+                    exit_code: outcome.exit_code,
+                    last_seq: outcome.last_seq,
+                };
+                self.spawn_pty_pumper(stream_id, 0, outcome);
+                Ok(resp)
+            }
+            RpcRequest::PtyAttach {
+                pty_id,
+                after_seq,
+                cols,
+                rows,
+            } => {
+                let stream_id = self.daemon.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                let outcome = self
+                    .daemon
+                    .pty_supervisor
+                    .attach_pty(&pty_id, after_seq, cols, rows, stream_id)?;
+                let resp = RpcResponse::PtyAttached {
+                    pty_id: outcome.pty_id.clone(),
+                    stream_id,
+                    cwd: outcome.cwd.clone(),
+                    cols: outcome.cols,
+                    rows: outcome.rows,
+                    running: outcome.running,
+                    exit_code: outcome.exit_code,
+                    last_seq: outcome.last_seq,
+                    truncated: outcome.truncated,
+                };
+                self.spawn_pty_pumper(stream_id, after_seq, outcome);
+                Ok(resp)
+            }
+            RpcRequest::PtyInput { pty_id, data } => {
+                let sup = Arc::clone(&self.daemon.pty_supervisor);
+                tokio::task::spawn_blocking(move || sup.write_input(&pty_id, &data))
+                    .await
+                    .map_err(|err| {
+                        RemoteError::new(
+                            RemoteErrorCode::Internal,
+                            format!("pty input task failed: {err}"),
+                        )
+                    })??;
+                Ok(RpcResponse::Ack)
+            }
+            RpcRequest::PtyResize { pty_id, cols, rows } => {
+                self.daemon.pty_supervisor.resize(&pty_id, cols, rows)?;
+                Ok(RpcResponse::Ack)
+            }
+            RpcRequest::PtyDetach { pty_id, stream_id } => {
+                if let Ok(mut pty_streams) = self.active_pty_streams.lock()
+                    && let Some(handle) = pty_streams.remove(&stream_id)
+                {
+                    handle.pump_task.abort();
+                }
+                self.daemon.pty_supervisor.detach(&pty_id, stream_id);
+                Ok(RpcResponse::Ack)
+            }
+            RpcRequest::PtyKill { pty_id } => {
+                if let Ok(mut pty_streams) = self.active_pty_streams.lock() {
+                    let matching: Vec<u64> = pty_streams
+                        .iter()
+                        .filter_map(|(&sid, h)| (h.pty_id == pty_id).then_some(sid))
+                        .collect();
+                    for sid in matching {
+                        if let Some(handle) = pty_streams.remove(&sid) {
+                            handle.pump_task.abort();
+                        }
+                    }
+                }
+                self.daemon.pty_supervisor.kill(&pty_id)?;
+                Ok(RpcResponse::Ack)
+            }
+            RpcRequest::PtyList { cwd } => Ok(RpcResponse::PtyList {
+                sessions: self.daemon.pty_supervisor.list(cwd.as_deref()),
+            }),
         }
     }
 
@@ -1445,6 +1578,148 @@ impl ProxyConnection {
     ) {
         if let Ok(mut g) = self.daemon.idempotency_cache.lock() {
             g.insert(scope, key, outcome);
+        }
+    }
+
+    fn spawn_pty_pumper(
+        self: &Arc<Self>,
+        stream_id: u64,
+        after_seq: u64,
+        outcome: PtyAttachOutcome,
+    ) {
+        let conn = Arc::clone(self);
+        let pty_id = outcome.pty_id.clone();
+        let pump_task = tokio::spawn(async move {
+            let mut last_sent_seq = after_seq;
+
+            for (seq, data) in outcome.replay_chunks {
+                if seq <= last_sent_seq {
+                    continue;
+                }
+                last_sent_seq = seq;
+                let payload = encode_stream_event(seq, StreamEventTag::PtyOutput, &data);
+                if conn
+                    .out_normal
+                    .send(ServerOutboundFrame {
+                        priority: ServerOutboundPriority::Normal,
+                        kind: FrameKind::StreamEvent,
+                        id: stream_id,
+                        raw_bytes: true,
+                        payload,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+
+            let replay_complete = ReplayCompletePayload {
+                after_seq,
+                head_seq: outcome.last_seq,
+                agent_name: None,
+                config_options: Vec::new(),
+                is_streaming: outcome.running,
+            };
+            if let Ok(body) = serde_json::to_vec(&replay_complete) {
+                let payload =
+                    encode_stream_event(outcome.last_seq, StreamEventTag::ReplayComplete, &body);
+                if conn
+                    .out_normal
+                    .send(ServerOutboundFrame {
+                        priority: ServerOutboundPriority::Normal,
+                        kind: FrameKind::StreamEvent,
+                        id: stream_id,
+                        raw_bytes: true,
+                        payload,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+
+            if outcome.running {
+                while let Ok(ev) = outcome.live_rx.recv().await {
+                    match ev {
+                        PtyStreamEvent::Output { seq, data } => {
+                            if seq <= last_sent_seq {
+                                continue;
+                            }
+                            last_sent_seq = seq;
+                            let payload =
+                                encode_stream_event(seq, StreamEventTag::PtyOutput, &data);
+                            if conn
+                                .out_normal
+                                .send(ServerOutboundFrame {
+                                    priority: ServerOutboundPriority::Normal,
+                                    kind: FrameKind::StreamEvent,
+                                    id: stream_id,
+                                    raw_bytes: true,
+                                    payload,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        PtyStreamEvent::Exited { seq, exit_code } => {
+                            if seq <= last_sent_seq {
+                                continue;
+                            }
+                            if let Ok(body) = serde_json::to_vec(&PtyExitedPayload { exit_code }) {
+                                let payload =
+                                    encode_stream_event(seq, StreamEventTag::PtyExited, &body);
+                                let _ = conn
+                                    .out_normal
+                                    .send(ServerOutboundFrame {
+                                        priority: ServerOutboundPriority::Normal,
+                                        kind: FrameKind::StreamEvent,
+                                        id: stream_id,
+                                        raw_bytes: true,
+                                        payload,
+                                    })
+                                    .await;
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else if let Ok(body) = serde_json::to_vec(&PtyExitedPayload {
+                exit_code: outcome.exit_code,
+            }) {
+                let payload =
+                    encode_stream_event(outcome.last_seq, StreamEventTag::PtyExited, &body);
+                let _ = conn
+                    .out_normal
+                    .send(ServerOutboundFrame {
+                        priority: ServerOutboundPriority::Normal,
+                        kind: FrameKind::StreamEvent,
+                        id: stream_id,
+                        raw_bytes: true,
+                        payload,
+                    })
+                    .await;
+            }
+
+            let _ = conn
+                .out_normal
+                .send(ServerOutboundFrame {
+                    priority: ServerOutboundPriority::Normal,
+                    kind: FrameKind::StreamEnd,
+                    id: stream_id,
+                    raw_bytes: true,
+                    payload: Bytes::new(),
+                })
+                .await;
+            if let Ok(mut map) = conn.active_pty_streams.lock() {
+                map.remove(&stream_id);
+            }
+        });
+        if let Ok(mut map) = self.active_pty_streams.lock() {
+            map.insert(stream_id, ActivePtyStreamHandle { pty_id, pump_task });
         }
     }
 

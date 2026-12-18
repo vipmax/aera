@@ -17,9 +17,8 @@ use aera_multibuffer::{
     DisplayMap, FileDiffStatus, MultiBuffer, MultiBufferEvent, MultiBufferTheme, MultiBufferView,
 };
 use aera_terminal::{
-    LINE_HEIGHT as TERMINAL_LINE_HEIGHT, TerminalCommandSpec, TerminalInlineQuoteBlock,
-    TerminalInlineQuoteSlot, TerminalOptions, TerminalPanel, TerminalPanelEvent,
-    TerminalQuoteHighlightRange, TerminalTheme,
+    LINE_HEIGHT as TERMINAL_LINE_HEIGHT, TerminalInlineQuoteBlock, TerminalInlineQuoteSlot,
+    TerminalOptions, TerminalPanel, TerminalPanelEvent, TerminalQuoteHighlightRange, TerminalTheme,
 };
 use aera_ui::{SubmitPrompt, TextInput};
 use gpui::{
@@ -365,6 +364,10 @@ pub struct AeraApp {
     pub(crate) settings_ui: SettingsUiState,
     pub(crate) agent_store: Entity<AgentSessionStore>,
     pub(crate) slots: PanelSlots,
+    /// Per-project terminal panel pool so switching between local and remote projects
+    /// preserves live terminal tabs, running processes, and scrollback.
+    pub(crate) terminal_panels_by_project: HashMap<(PanelId, String), Entity<TerminalPanel>>,
+    pub(crate) active_terminal_project_key: Option<String>,
     pub(crate) project_path: Option<PathBuf>,
     pub(crate) active_remote_project: Option<crate::remote_acp::RemoteProjectTarget>,
     pub(crate) remote_registry: Arc<crate::remote_acp::SharedRemoteHosts>,
@@ -1042,6 +1045,8 @@ impl AeraApp {
             },
             agent_store,
             slots: PanelSlots::default(),
+            terminal_panels_by_project: HashMap::new(),
+            active_terminal_project_key: None,
             project_path,
             active_remote_project: None,
             remote_registry,
@@ -1317,6 +1322,8 @@ impl AeraApp {
             },
             agent_store,
             slots: PanelSlots::default(),
+            terminal_panels_by_project: HashMap::new(),
+            active_terminal_project_key: None,
             project_path: Some(project_dir.clone()),
             active_remote_project: None,
             remote_registry: Arc::default(),
@@ -1615,8 +1622,14 @@ impl AeraApp {
                 self.slots[id].editor = Some(entity);
             }
             PanelContent::Terminal if self.slots[id].terminal.is_none() => {
-                let entity = self.create_terminal_entity(cx);
-                self.slots[id].terminal = Some(entity);
+                let key = self.current_terminal_project_key();
+                self.active_terminal_project_key = Some(key.clone());
+                let entity = self
+                    .terminal_panels_by_project
+                    .remove(&(id, key))
+                    .unwrap_or_else(|| self.create_terminal_entity(cx));
+                self.slots[id].terminal = Some(entity.clone());
+                self.adopt_remote_ptys_for_panel(entity, cx);
             }
             _ => {}
         }

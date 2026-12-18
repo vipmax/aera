@@ -1,6 +1,7 @@
 //! Multi-tab `TerminalPanel` GPUI entity with `MultiBuffer` and Interactive modes.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aera_ui::{SubmitPrompt, TextInput};
@@ -33,7 +34,9 @@ use crate::interactive_view::{
     InteractiveState, copy_selection_to_clipboard, paste_from_clipboard,
     render_interactive_terminal,
 };
-use crate::pty::{PtyEvent, PtySession, TerminalCommandSpec};
+use crate::pty::{
+    InteractivePtyBackend, PtyEvent, PtySession, RemotePtyConnector, TerminalCommandSpec,
+};
 use crate::screen::{MouseTrackingMode, TerminalScreen};
 use crate::vt_input::{TermMouseButton, TermMouseEventType, encode_key_event, encode_mouse_event};
 
@@ -72,14 +75,52 @@ pub enum TerminalDisplayMode {
     Interactive,
 }
 
+/// Descriptor of an existing remote daemon PTY to adopt into [`TerminalPanel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePtyAdoptSpec {
+    pub pty_id: String,
+    pub title: Option<String>,
+}
+
 /// Configurable defaults for [`TerminalPanel`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct TerminalOptions {
     pub default_display_mode: TerminalDisplayMode,
     pub font_size: f32,
     pub shell: Option<String>,
     pub command_override: Option<TerminalCommandSpec>,
+    pub remote_pty_connector: Option<Arc<dyn RemotePtyConnector>>,
+    /// When `true`, the initial tab is created in Interactive mode without spawning a PTY
+    /// immediately, waiting for [`TerminalPanel::sync_adopted_remote_ptys`] to either attach
+    /// to existing daemon PTYs or spawn a fresh one.
+    pub defer_initial_remote_spawn: bool,
     pub display_cwd: Option<String>,
+}
+
+impl PartialEq for TerminalOptions {
+    fn eq(&self, other: &Self) -> bool {
+        let same_connector = match (&self.remote_pty_connector, &other.remote_pty_connector) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.default_display_mode == other.default_display_mode
+            && self.font_size == other.font_size
+            && self.shell == other.shell
+            && self.command_override == other.command_override
+            && same_connector
+            && self.defer_initial_remote_spawn == other.defer_initial_remote_spawn
+            && self.display_cwd == other.display_cwd
+    }
+}
+
+impl TerminalOptions {
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.remote_pty_connector.is_some()
+            || self.command_override.is_some()
+            || self.defer_initial_remote_spawn
+    }
 }
 
 impl Default for TerminalOptions {
@@ -89,6 +130,8 @@ impl Default for TerminalOptions {
             font_size: 12.0,
             shell: None,
             command_override: None,
+            remote_pty_connector: None,
+            defer_initial_remote_spawn: false,
             display_cwd: None,
         }
     }
@@ -486,12 +529,115 @@ impl TerminalPanel {
         }
     }
 
+    /// Updates the daemon-backed [`RemotePtyConnector`] for this panel without killing
+    /// already-attached remote tabs.
+    pub fn set_remote_pty_connector(
+        &mut self,
+        connector: Option<&Arc<dyn RemotePtyConnector>>,
+        display_cwd: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.options.remote_pty_connector = connector.cloned();
+        self.options.command_override = None;
+        if let Some(cwd) = display_cwd {
+            self.options.display_cwd = Some(cwd.to_owned());
+        }
+        for tab in &mut self.tabs {
+            tab.remote_pty_connector = connector.cloned();
+            tab.command_override = None;
+            if let Some(cwd) = display_cwd {
+                tab.display_cwd = Some(cwd.to_owned());
+            }
+            if connector.is_some() {
+                tab.display_mode = TerminalDisplayMode::Interactive;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Adopts existing persistent daemon PTYs into tabs (skipping any `pty_id` already attached).
+    ///
+    /// If `ptys` is empty and the panel has a deferred unstarted initial tab, starts a fresh
+    /// remote PTY in that tab so the user immediately gets a live remote shell.
+    pub fn sync_adopted_remote_ptys(
+        &mut self,
+        ptys: Vec<RemotePtyAdoptSpec>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.options.remote_pty_connector.is_none() {
+            return;
+        }
+        self.options.defer_initial_remote_spawn = false;
+
+        let already_attached: std::collections::HashSet<String> = self
+            .tabs
+            .iter()
+            .filter_map(TerminalTab::remote_pty_id)
+            .collect();
+
+        let to_adopt: Vec<RemotePtyAdoptSpec> = ptys
+            .into_iter()
+            .filter(|spec| !already_attached.contains(&spec.pty_id))
+            .collect();
+
+        if to_adopt.is_empty() {
+            // No pre-existing daemon PTYs to adopt: start any deferred unstarted tab.
+            let spawn_pty = self.spawn_pty;
+            if spawn_pty {
+                for tab in &mut self.tabs {
+                    if tab.interactive_pty.is_none() && !tab.interactive_running {
+                        tab.ensure_interactive_started(cx);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let mut iter = to_adopt.into_iter();
+        // Reuse a single unstarted deferred placeholder tab if one exists.
+        if let Some(placeholder) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.interactive_pty.is_none() && !t.interactive_running)
+            && let Some(first) = iter.next()
+        {
+            placeholder.pending_remote_pty_id = Some(first.pty_id);
+            if placeholder.custom_title.is_none() {
+                placeholder.custom_title = first.title;
+            }
+            if self.spawn_pty {
+                placeholder.ensure_interactive_started(cx);
+            }
+        }
+
+        for spec in iter {
+            let tab = TerminalTab::new_with_remote_pty(
+                self.working_dir.clone(),
+                &self.options,
+                Some(spec.pty_id),
+                spec.title,
+                self.spawn_pty,
+                cx,
+            );
+            let id = tab.id;
+            self.tabs.push(tab);
+            if self.active_tab_id == 0 {
+                self.active_tab_id = id;
+            }
+        }
+        cx.notify();
+    }
+
     pub fn create_tab(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let tab = if self.spawn_pty {
-            TerminalTab::new_with_options(self.working_dir.clone(), &self.options, cx)
-        } else {
-            TerminalTab::new_headless(self.working_dir.clone(), &self.options, cx)
-        };
+        let tab = TerminalTab::new_with_remote_pty(
+            self.working_dir.clone(),
+            &self.options,
+            None,
+            None,
+            self.spawn_pty,
+            cx,
+        );
         let id = tab.id;
         let focus = if tab.is_showing_interactive() {
             tab.interactive_focus.clone()
@@ -508,10 +654,12 @@ impl TerminalPanel {
 
     pub fn close_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
-            let removed = self.tabs.remove(pos);
+            let mut removed = self.tabs.remove(pos);
+            // Explicitly closing a tab terminates its PTY (including persistent remote daemon PTYs).
+            removed.kill_interactive();
             let removed_ids: Vec<u64> = removed
                 .inline_quote_slots
-                .into_iter()
+                .drain(..)
                 .map(|s| s.block.id)
                 .collect();
             if self.renaming_tab_id == Some(tab_id) {
@@ -551,8 +699,8 @@ impl TerminalPanel {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        // Remote SSH tabs run exclusively in Interactive PTY mode (BlockTerminalSession is local-only).
-        if tab.command_override.is_some() {
+        // Remote tabs run exclusively in Interactive PTY mode (BlockTerminalSession is local-only).
+        if tab.is_remote_tab() {
             return;
         }
         tab.block_view_state.scroll_state.output_selection_armed = false;
@@ -845,9 +993,7 @@ impl TerminalPanel {
                 ),
         );
 
-        let has_command_override = self
-            .active_tab()
-            .is_some_and(|tab| tab.command_override.is_some());
+        let has_command_override = self.active_tab().is_some_and(TerminalTab::is_remote_tab);
         let is_interactive = self
             .active_tab()
             .is_some_and(TerminalTab::is_showing_interactive);
@@ -1355,7 +1501,7 @@ impl Render for TerminalPanel {
                             if !tab.block_session.is_alternate_buffer_active
                                 && let Some(pty) = &tab.interactive_pty
                             {
-                                paste_from_clipboard(&tab.interactive_screen, pty, cx);
+                                paste_from_clipboard(&tab.interactive_screen, pty.as_ref(), cx);
                             }
                             return;
                         }

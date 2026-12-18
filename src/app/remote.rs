@@ -211,17 +211,122 @@ impl AeraApp {
         }
     }
 
-    pub(crate) fn sync_open_terminals_target(&self, cx: &mut Context<Self>) {
-        let opts = self.terminal_options();
-        let cwd = self.terminal_cwd();
-        for terminal_panel in self.slots.iter().filter_map(|s| s.terminal.as_ref()) {
-            let cmd = opts.command_override.clone();
-            let display_cwd = opts.display_cwd.clone();
-            let dir = cwd.clone();
-            terminal_panel.update(cx, |tp, cx| {
-                tp.set_working_dir(dir);
-                tp.set_command_override(cmd, display_cwd, cx);
+    pub(crate) fn current_terminal_project_key(&self) -> String {
+        if let Some(ref remote) = self.active_remote_project {
+            return remote.storage_key();
+        }
+        if let Some(ref path) = self.canonical_repo_root {
+            return format!("local:{}", path.display());
+        }
+        if let Some(ref path) = self.repo_root {
+            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            return format!("local:{}", canon.display());
+        }
+        if let Some(ref path) = self.project_path {
+            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            return format!("local:{}", canon.display());
+        }
+        "local:~".to_string()
+    }
+
+    pub(crate) fn adopt_remote_ptys_for_panel(
+        &self,
+        panel: Entity<TerminalPanel>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref remote) = self.active_remote_project else {
+            return;
+        };
+        let Some(client) = self.remote_registry.get_client(&remote.host_id) else {
+            return;
+        };
+        if !matches!(
+            client.state(),
+            ConnectionState::Connected { .. } | ConnectionState::Degraded { .. }
+        ) {
+            return;
+        }
+        let host_id = remote.host_id.clone();
+        let remote_path = remote.remote_path.clone();
+        let display_cwd = format!("{}:{}", remote.host_name, remote.remote_path);
+        let connector = Arc::new(crate::remote_terminal::DaemonRemotePtyConnector::new(
+            Arc::clone(&client),
+            remote_path.clone(),
+        )) as Arc<dyn aera_terminal::RemotePtyConnector>;
+        panel.update(cx, |tp, cx| {
+            tp.set_remote_pty_connector(Some(&connector), Some(&display_cwd), cx);
+        });
+
+        let expected_storage_key = remote.storage_key();
+        cx.spawn(async move |this, cx| {
+            let list_res =
+                spawn_on_tokio(async move { client.pty_list(Some(remote_path)).await }).await;
+            let specs = match list_res {
+                Ok(Ok(sessions)) => crate::remote_terminal::adopt_specs_from_remote_ptys(sessions),
+                _ => Vec::new(),
+            };
+            let _ = this.update(cx, |app, cx| {
+                let still_same_remote = app.active_remote_project.as_ref().is_some_and(|p| {
+                    p.host_id == host_id && p.storage_key() == expected_storage_key
+                });
+                if !still_same_remote {
+                    return;
+                }
+                panel.update(cx, |tp, cx| {
+                    tp.sync_adopted_remote_ptys(specs, cx);
+                });
+                cx.notify();
             });
+        })
+        .detach();
+    }
+
+    pub(crate) fn sync_open_terminals_target(&mut self, cx: &mut Context<Self>) {
+        let new_key = self.current_terminal_project_key();
+        let switched_project =
+            self.active_terminal_project_key.as_deref() != Some(new_key.as_str());
+
+        if switched_project {
+            if let Some(old_key) = self.active_terminal_project_key.take() {
+                for id in PanelId::ALL {
+                    if let Some(old_term) = self.slots[id].terminal.take() {
+                        self.terminal_panels_by_project
+                            .insert((id, old_key.clone()), old_term);
+                    }
+                }
+            }
+            self.active_terminal_project_key = Some(new_key.clone());
+
+            for id in PanelId::ALL {
+                if let Some(restored) = self
+                    .terminal_panels_by_project
+                    .remove(&(id, new_key.clone()))
+                {
+                    self.slots[id].terminal = Some(restored);
+                } else if self.workspace.panel(id).content == Some(PanelContent::Terminal) {
+                    let created = self.create_terminal_entity(cx);
+                    self.slots[id].terminal = Some(created);
+                }
+            }
+        }
+
+        if self.active_remote_project.is_some() {
+            let active_terminals: Vec<Entity<TerminalPanel>> = self
+                .slots
+                .iter()
+                .filter_map(|s| s.terminal.clone())
+                .collect();
+            for panel in active_terminals {
+                self.adopt_remote_ptys_for_panel(panel, cx);
+            }
+        } else {
+            let cwd = self.terminal_cwd();
+            for terminal_panel in self.slots.iter().filter_map(|s| s.terminal.as_ref()) {
+                let dir = cwd.clone();
+                terminal_panel.update(cx, |tp, _| {
+                    tp.set_working_dir(dir);
+                });
+            }
         }
     }
 
@@ -556,6 +661,7 @@ impl AeraApp {
                                             .as_ref()
                                             .is_some_and(|p| p.host_id == hid)
                                         {
+                                            app.sync_open_terminals_target(cx);
                                             app.sync_remote_project_files_root(cx);
                                             app.sync_remote_project_git_and_watcher(cx);
                                         }
@@ -2305,6 +2411,86 @@ mod tests {
             })),
             RemoteOpenAction::Connect
         );
+    }
+
+    #[gpui::test]
+    fn switching_between_local_and_remote_projects_preserves_terminal_panels(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(init);
+
+        let dir_a = std::env::temp_dir().join(format!(
+            "aera-term-preserve-a-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        let dir_b = std::env::temp_dir().join(format!(
+            "aera-term-preserve-b-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(2, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir_a).expect("mkdir a");
+        std::fs::create_dir_all(&dir_b).expect("mkdir b");
+
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AeraApp::new_for_test(dir_a.clone(), window, cx);
+            app.disable_terminal_pty = true;
+            app.select_panel_content(PanelId::Right, PanelContent::Terminal, cx);
+            app
+        });
+        cx.run_until_parked();
+
+        // Record the exact terminal EntityId for project A and add a custom tab title.
+        let first_term_id = app.update(cx, |app, cx| {
+            let term = app.slots[PanelId::Right]
+                .terminal
+                .clone()
+                .expect("terminal in Right slot");
+            term.update(cx, |tp, _| {
+                tp.tabs[0].custom_title = Some("local-a-shell".to_string());
+            });
+            term.entity_id()
+        });
+
+        // Switch to local project B -> gets its own distinct TerminalPanel entity.
+        app.update(cx, |app, cx| {
+            app.open_project(dir_b.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        let second_term_id = app.read_with(cx, |app, cx| {
+            let term = app.slots[PanelId::Right]
+                .terminal
+                .as_ref()
+                .expect("terminal for project B");
+            assert_eq!(term.read(cx).tabs[0].custom_title, None);
+            term.entity_id()
+        });
+        assert_ne!(first_term_id, second_term_id);
+
+        // Switch back to project A -> exact original TerminalPanel entity and tab are restored!
+        app.update(cx, |app, cx| {
+            app.open_project(dir_a.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        app.read_with(cx, |app, cx| {
+            let term = app.slots[PanelId::Right]
+                .terminal
+                .as_ref()
+                .expect("restored terminal for project A");
+            assert_eq!(term.entity_id(), first_term_id);
+            assert_eq!(
+                term.read(cx).tabs[0].custom_title.as_deref(),
+                Some("local-a-shell")
+            );
+        });
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     #[test]

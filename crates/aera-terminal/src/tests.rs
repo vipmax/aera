@@ -2028,3 +2028,136 @@ fn remote_command_override_locks_interactive_mode_and_focuses_new_tab(cx: &mut T
         assert_eq!(tab.interactive_screen.lines[0].cells[1].ch(), 'k');
     });
 }
+
+#[gpui::test]
+fn remote_pty_connector_adopts_existing_and_distinguishes_close_kill_from_drop_detach(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::{InteractivePtyBackend, RemotePtyAdoptSpec, RemotePtyConnector, TerminalOptions};
+
+    #[derive(Debug)]
+    struct MockBackend {
+        id: String,
+        kills: Arc<AtomicUsize>,
+        detaches: Arc<AtomicUsize>,
+    }
+
+    impl InteractivePtyBackend for MockBackend {
+        fn write_bytes(&self, _bytes: &[u8]) {}
+        fn resize(&self, _cols: u16, _rows: u16) {}
+        fn kill(&self) {
+            self.kills.fetch_add(1, Ordering::AcqRel);
+        }
+        fn detach(&self) {
+            self.detaches.fetch_add(1, Ordering::AcqRel);
+        }
+        fn remote_pty_id(&self) -> Option<String> {
+            Some(self.id.clone())
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockConnector {
+        opened: Arc<Mutex<Vec<Option<String>>>>,
+        kills: Arc<AtomicUsize>,
+        detaches: Arc<AtomicUsize>,
+    }
+
+    impl RemotePtyConnector for MockConnector {
+        fn open_pty(
+            &self,
+            _cols: u16,
+            _rows: u16,
+            _shell: Option<&str>,
+            existing_pty_id: Option<&str>,
+            _event_tx: async_channel::Sender<PtyEvent>,
+        ) -> Result<Arc<dyn InteractivePtyBackend>, String> {
+            self.opened
+                .lock()
+                .expect("lock")
+                .push(existing_pty_id.map(ToOwned::to_owned));
+            let id = existing_pty_id.map_or_else(|| "pty-fresh".to_string(), ToOwned::to_owned);
+            Ok(Arc::new(MockBackend {
+                id,
+                kills: Arc::clone(&self.kills),
+                detaches: Arc::clone(&self.detaches),
+            }))
+        }
+    }
+
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let kills = Arc::new(AtomicUsize::new(0));
+    let detaches = Arc::new(AtomicUsize::new(0));
+    let connector: Arc<dyn RemotePtyConnector> = Arc::new(MockConnector {
+        opened: Arc::clone(&opened),
+        kills: Arc::clone(&kills),
+        detaches: Arc::clone(&detaches),
+    });
+
+    let opts = TerminalOptions {
+        remote_pty_connector: Some(connector),
+        defer_initial_remote_spawn: true,
+        display_cwd: Some("air:~/proj".to_string()),
+        ..TerminalOptions::default()
+    };
+
+    let (panel, cx) = cx.add_window_view(|_, cx| {
+        TerminalPanel::new_with_options(PathBuf::from("/tmp"), TerminalTheme::default(), opts, cx)
+    });
+    cx.run_until_parked();
+
+    // Deferred initial spawn must not have opened a shell yet.
+    assert!(opened.lock().expect("lock").is_empty());
+
+    // Adopting two pre-existing daemon PTYs reuses the placeholder tab + creates one more.
+    panel.update(cx, |p, cx| {
+        p.sync_adopted_remote_ptys(
+            vec![
+                RemotePtyAdoptSpec {
+                    pty_id: "pty-1".to_string(),
+                    title: Some("server".to_string()),
+                },
+                RemotePtyAdoptSpec {
+                    pty_id: "pty-2".to_string(),
+                    title: None,
+                },
+            ],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        *opened.lock().expect("lock"),
+        vec![Some("pty-1".to_string()), Some("pty-2".to_string())]
+    );
+    let (tab1_id, tab_count) = panel.read_with(cx, |p, _| (p.tabs[0].id, p.tabs.len()));
+    assert_eq!(tab_count, 2);
+
+    // Calling sync_adopted_remote_ptys again with the same IDs must be idempotent.
+    panel.update(cx, |p, cx| {
+        p.sync_adopted_remote_ptys(
+            vec![RemotePtyAdoptSpec {
+                pty_id: "pty-1".to_string(),
+                title: None,
+            }],
+            cx,
+        );
+    });
+    assert_eq!(opened.lock().expect("lock").len(), 2);
+
+    // Explicit tab close must kill the remote PTY (not detach).
+    panel.update(cx, |p, cx| p.close_tab(tab1_id, cx));
+    assert_eq!(kills.load(Ordering::Acquire), 1);
+    assert_eq!(detaches.load(Ordering::Acquire), 0);
+
+    // Dropping the remaining tab (e.g. closing the window) must detach without killing.
+    panel.update(cx, |p, _| {
+        p.tabs.clear();
+    });
+    assert_eq!(kills.load(Ordering::Acquire), 1);
+    assert_eq!(detaches.load(Ordering::Acquire), 1);
+}

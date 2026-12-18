@@ -184,6 +184,7 @@ dependencies = [
  "ignore",
  "imara-diff",
  "notify",
+ "portable-pty",
  "regex",
  "reqwest",
  "rustix",

@@ -16,7 +16,7 @@ use aera_agent_chat::{
 use aera_remote::client::{
     BootstrapOptions, ClientOptions, ConnectionState, DaemonBootstrap, IncomingStreamMsg,
     ProfileSyncClient, RemoteDaemonInfo, RemoteHostClient, RemoteHostConfig, SshConfigHostEntry,
-    SshControlMaster, SshProxyTransport, build_terminal_ssh_args_for, default_release_base_url,
+    SshControlMaster, SshProxyTransport, default_release_base_url,
 };
 use aera_remote::protocol::profile::ProfileSyncMode;
 use aera_remote::protocol::rpc::{
@@ -36,7 +36,7 @@ use crate::storage::{RemoteHostRecord, RemoteProjectRecord};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 static TOKIO_RUNTIME: OnceLock<anyhow::Result<tokio::runtime::Runtime>> = OnceLock::new();
 
-fn tokio_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
+pub(crate) fn tokio_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
     let res = TOKIO_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -348,21 +348,6 @@ impl SharedRemoteHosts {
             .read()
             .ok()
             .and_then(|g| g.get(host_id).cloned())
-    }
-
-    pub(crate) fn terminal_ssh_command(
-        &self,
-        host_id: &str,
-        remote_cwd: &str,
-    ) -> Option<(String, Vec<String>)> {
-        if let Some(entry) = self.get_entry(host_id) {
-            let args =
-                build_terminal_ssh_args_for(&entry.config, Some(&entry.control_socket), remote_cwd);
-            return Some(("ssh".to_string(), args));
-        }
-        let cfg = self.saved_config(host_id)?;
-        let args = build_terminal_ssh_args_for(&cfg, None, remote_cwd);
-        Some(("ssh".to_string(), args))
     }
 
     pub(crate) fn take_all_entries(&self) -> Vec<HostRuntimeEntry> {
@@ -1114,7 +1099,10 @@ async fn drive_remote_acp(
                                         .await;
                                 }
                             }
-                            StreamEventTag::RepoWatch | StreamEventTag::SearchMatchBatch => {}
+                            StreamEventTag::RepoWatch
+                            | StreamEventTag::SearchMatchBatch
+                            | StreamEventTag::PtyOutput
+                            | StreamEventTag::PtyExited => {}
                         }
                     }
                     Ok(

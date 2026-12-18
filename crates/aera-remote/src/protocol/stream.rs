@@ -22,6 +22,8 @@ pub enum StreamEventTag {
     SearchMatchBatch = 7,
     ProfileUpdated = 8,
     ReplayComplete = 9,
+    PtyOutput = 12,
+    PtyExited = 13,
 }
 
 impl TryFrom<u8> for StreamEventTag {
@@ -38,6 +40,8 @@ impl TryFrom<u8> for StreamEventTag {
             7 => Ok(Self::SearchMatchBatch),
             8 => Ok(Self::ProfileUpdated),
             9 => Ok(Self::ReplayComplete),
+            12 => Ok(Self::PtyOutput),
+            13 => Ok(Self::PtyExited),
             other => bail!("unknown StreamEventTag: {other}"),
         }
     }
@@ -219,6 +223,11 @@ pub enum RemoteSearchStreamEvent {
         is_truncated: bool,
         regex_error: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyExitedPayload {
+    pub exit_code: Option<i32>,
 }
 
 #[cfg(test)]

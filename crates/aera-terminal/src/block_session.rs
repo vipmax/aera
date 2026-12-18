@@ -569,6 +569,7 @@ impl BlockTerminalSession {
                 }
                 true
             }
+            PtyEvent::ResetScreen => false,
             PtyEvent::Exited(code) => {
                 self.finish_active_block(code, BlockStatus::Failure);
                 self.is_shell_ready = false;

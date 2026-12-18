@@ -13,7 +13,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const APP_VERSION: &str = env!("AERA_APP_VERSION");
 pub const DAEMON_VERSION: &str = env!("AERA_DAEMON_VERSION");
 pub const FRAME_HEADER_LEN: usize = 14;

@@ -19,7 +19,50 @@ pub struct TerminalCommandSpec {
 #[derive(Debug)]
 pub enum PtyEvent {
     Output(Vec<u8>),
+    /// Clears the terminal screen & VT parser before replaying a fresh/truncated buffer.
+    ResetScreen,
     Exited(Option<i32>),
+}
+
+/// Backend-agnostic handle to a live interactive PTY (local `portable-pty` or remote daemon).
+pub trait InteractivePtyBackend: Send + Sync + std::fmt::Debug {
+    /// Writes raw bytes to the PTY stdin.
+    fn write_bytes(&self, bytes: &[u8]);
+
+    /// Resizes the PTY window dimensions.
+    fn resize(&self, cols: u16, rows: u16);
+
+    /// Permanently terminates the underlying PTY process (explicit tab close or restart).
+    fn kill(&self);
+
+    /// Detaches from the PTY without terminating a persistent remote shell (called on Drop).
+    fn detach(&self) {
+        self.kill();
+    }
+
+    /// Sends Ctrl+C (`ETX`) to interrupt the foreground process.
+    fn send_interrupt(&self) {
+        self.write_bytes(&[0x03]);
+    }
+
+    /// Returns the persistent remote daemon PTY identifier, if backed by `aera-remote`.
+    fn remote_pty_id(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Factory used by [`TerminalPanel`](crate::TerminalPanel) to open or attach to daemon-managed remote PTYs.
+pub trait RemotePtyConnector: Send + Sync + std::fmt::Debug {
+    /// Opens a new remote PTY (`existing_pty_id == None`) or attaches to an existing persistent
+    /// remote PTY (`existing_pty_id == Some(id)`) and streams events into `event_tx`.
+    fn open_pty(
+        &self,
+        cols: u16,
+        rows: u16,
+        shell: Option<&str>,
+        existing_pty_id: Option<&str>,
+        event_tx: async_channel::Sender<PtyEvent>,
+    ) -> Result<Arc<dyn InteractivePtyBackend>, String>;
 }
 
 /// Manages a live pseudo-terminal child process.
@@ -39,38 +82,6 @@ impl std::fmt::Debug for PtySession {
 }
 
 impl PtySession {
-    /// Spawns an interactive shell in `working_dir` with initial `(cols, rows)`.
-    pub fn spawn(
-        working_dir: &Path,
-        cols: u16,
-        rows: u16,
-        event_tx: async_channel::Sender<PtyEvent>,
-    ) -> Result<Self, String> {
-        Self::spawn_with_shell_and_env(working_dir, cols, rows, event_tx, &[], None)
-    }
-
-    /// Spawns an interactive shell in `working_dir` with an optional shell override.
-    pub fn spawn_with_shell(
-        working_dir: &Path,
-        cols: u16,
-        rows: u16,
-        event_tx: async_channel::Sender<PtyEvent>,
-        shell_override: Option<&str>,
-    ) -> Result<Self, String> {
-        Self::spawn_with_shell_and_env(working_dir, cols, rows, event_tx, &[], shell_override)
-    }
-
-    /// Spawns an interactive shell in `working_dir` with initial `(cols, rows)` and extra env vars.
-    pub fn spawn_with_env(
-        working_dir: &Path,
-        cols: u16,
-        rows: u16,
-        event_tx: async_channel::Sender<PtyEvent>,
-        extra_env: &[(&str, &str)],
-    ) -> Result<Self, String> {
-        Self::spawn_with_shell_and_env(working_dir, cols, rows, event_tx, extra_env, None)
-    }
-
     /// Spawns an interactive shell with custom env vars and an optional shell executable override.
     pub fn spawn_with_shell_and_env(
         working_dir: &Path,
@@ -232,5 +243,19 @@ impl PtySession {
 impl Drop for PtySession {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+impl InteractivePtyBackend for PtySession {
+    fn write_bytes(&self, bytes: &[u8]) {
+        PtySession::write_bytes(self, bytes);
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        PtySession::resize(self, cols, rows);
+    }
+
+    fn kill(&self) {
+        PtySession::kill(self);
     }
 }

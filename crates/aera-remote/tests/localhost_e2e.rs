@@ -2463,3 +2463,138 @@ async fn e2e_noisy_proxy_stderr_does_not_deadlock_connection() {
     let _ = client.call(RpcRequest::ShutdownDaemon).await;
     client.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_pty_persists_across_detach_reattach_and_reconnect_with_replay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace_dir = tmp.path().join("project-pty");
+    std::fs::create_dir_all(&workspace_dir).expect("mkdir");
+    let cwd = workspace_dir.to_string_lossy().to_string();
+
+    let client = build_client(tmp.path(), "e2e-pty-persist", ClientOptions::default());
+    client
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("connect");
+
+    // 1. Start persistent daemon PTY and verify live output.
+    let (handle, rx) = client
+        .pty_start(
+            cwd.clone(),
+            80,
+            24,
+            Some("/bin/sh".to_string()),
+            Some("dev-shell".to_string()),
+        )
+        .await
+        .expect("pty_start");
+    let pty_id = handle.pty_id.clone();
+
+    client
+        .pty_input(pty_id.clone(), b"echo HELLO_PERSIST_1\n".to_vec())
+        .await
+        .expect("pty_input 1");
+
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !collected.contains("HELLO_PERSIST_1") {
+        if let Ok(Ok(IncomingStreamMsg::Event {
+            tag: StreamEventTag::PtyOutput,
+            payload,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            collected.push_str(&String::from_utf8_lossy(&payload));
+        }
+    }
+    assert!(
+        collected.contains("HELLO_PERSIST_1"),
+        "expected initial live PTY output, got: {collected:?}"
+    );
+
+    // 2. Detach (simulating closing Aera) -> PTY must remain alive on the daemon.
+    client.pty_detach(&handle).await.expect("pty_detach");
+    drop(rx);
+
+    let listed = client
+        .pty_list(Some(cwd.clone()))
+        .await
+        .expect("pty_list after detach");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].pty_id, pty_id);
+    assert!(listed[0].running);
+    assert_eq!(listed[0].title.as_deref(), Some("dev-shell"));
+
+    // 3. Re-attach from scratch (after_seq = 0) -> ring buffer replays previous output.
+    let (handle2, rx2) = client
+        .pty_attach(pty_id.clone(), 0, 100, 30)
+        .await
+        .expect("pty_attach");
+
+    let mut replayed = String::new();
+    let mut saw_replay_complete = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_replay_complete {
+        if let Ok(Ok(IncomingStreamMsg::Event { tag, payload, .. })) =
+            tokio::time::timeout(Duration::from_millis(200), rx2.recv()).await
+        {
+            match tag {
+                StreamEventTag::PtyOutput => {
+                    replayed.push_str(&String::from_utf8_lossy(&payload));
+                }
+                StreamEventTag::ReplayComplete => {
+                    saw_replay_complete = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_replay_complete, "expected ReplayComplete on PtyAttach");
+    assert!(
+        replayed.contains("HELLO_PERSIST_1"),
+        "expected ring-buffer replay to include prior output, got: {replayed:?}"
+    );
+
+    // 4. Force transport reconnect -> resubscribe_all auto-reattaches the PTY seamlessly.
+    client.force_reconnect();
+    client
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("reconnected");
+
+    // Wait briefly for resubscribe_all to re-attach the PTY stream.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    client
+        .pty_input(pty_id.clone(), b"echo HELLO_AFTER_DROP_2\n".to_vec())
+        .await
+        .expect("pty_input after reconnect");
+
+    let mut after_drop = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !after_drop.contains("HELLO_AFTER_DROP_2") {
+        if let Ok(Ok(IncomingStreamMsg::Event {
+            tag: StreamEventTag::PtyOutput,
+            payload,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(200), rx2.recv()).await
+        {
+            after_drop.push_str(&String::from_utf8_lossy(&payload));
+        }
+    }
+    assert!(
+        after_drop.contains("HELLO_AFTER_DROP_2"),
+        "expected live output after reconnect, got: {after_drop:?}"
+    );
+
+    // 5. Explicit kill terminates the remote PTY and removes it from pty_list.
+    client.pty_kill(pty_id).await.expect("pty_kill");
+    drop(handle2);
+    let listed_after_kill = client
+        .pty_list(Some(cwd))
+        .await
+        .expect("pty_list after kill");
+    assert_eq!(listed_after_kill, Vec::new());
+
+    let _ = client.call(RpcRequest::ShutdownDaemon).await;
+    client.shutdown().await;
+}

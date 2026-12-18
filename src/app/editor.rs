@@ -1272,21 +1272,36 @@ impl AeraApp {
     }
 
     pub(super) fn terminal_options(&self) -> TerminalOptions {
-        let (command_override, display_cwd) = if let Some(ref remote) = self.active_remote_project {
-            let cmd = self
-                .remote_registry
-                .terminal_ssh_command(&remote.host_id, &remote.remote_path)
-                .map(|(program, args)| TerminalCommandSpec { program, args });
-            let display = Some(format!("{}:{}", remote.host_name, remote.remote_path));
-            (cmd, display)
-        } else {
-            (None, None)
-        };
+        let (remote_pty_connector, defer_initial_remote_spawn, display_cwd) =
+            if let Some(ref remote) = self.active_remote_project {
+                let connector = self
+                    .remote_registry
+                    .get_client(&remote.host_id)
+                    .filter(|c| {
+                        matches!(
+                            c.state(),
+                            aera_remote::client::ConnectionState::Connected { .. }
+                                | aera_remote::client::ConnectionState::Degraded { .. }
+                        )
+                    })
+                    .map(|client| {
+                        Arc::new(crate::remote_terminal::DaemonRemotePtyConnector::new(
+                            client,
+                            remote.remote_path.clone(),
+                        )) as Arc<dyn aera_terminal::RemotePtyConnector>
+                    });
+                let display = Some(format!("{}:{}", remote.host_name, remote.remote_path));
+                (connector, true, display)
+            } else {
+                (None, false, None)
+            };
         TerminalOptions {
             default_display_mode: self.settings.terminal_default_mode.into(),
             font_size: self.settings.terminal_font_size,
             shell: self.settings.terminal_shell_override(),
-            command_override,
+            command_override: None,
+            remote_pty_connector,
+            defer_initial_remote_spawn,
             display_cwd,
         }
     }

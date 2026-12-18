@@ -124,6 +124,20 @@ pub struct RemoteInstalledAgentStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePtySummary {
+    pub pty_id: String,
+    pub cwd: String,
+    pub shell: Option<String>,
+    pub title: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub last_seq: u64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteDirEntry {
     pub name: String,
     pub path: String,
@@ -444,6 +458,43 @@ pub enum RpcRequest {
     WatchStop {
         stream_id: u64,
     },
+
+    // --- Remote Persistent PTY ---
+    PtyStart {
+        cwd: String,
+        cols: u16,
+        rows: u16,
+        #[serde(default)]
+        shell: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    PtyAttach {
+        pty_id: String,
+        after_seq: u64,
+        cols: u16,
+        rows: u16,
+    },
+    PtyInput {
+        pty_id: String,
+        data: Vec<u8>,
+    },
+    PtyResize {
+        pty_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    PtyDetach {
+        pty_id: String,
+        stream_id: u64,
+    },
+    PtyKill {
+        pty_id: String,
+    },
+    PtyList {
+        #[serde(default)]
+        cwd: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,6 +583,30 @@ pub enum RpcResponse {
     },
     WatchStarted {
         stream_id: u64,
+    },
+    PtyStarted {
+        pty_id: String,
+        stream_id: u64,
+        cwd: String,
+        cols: u16,
+        rows: u16,
+        running: bool,
+        exit_code: Option<i32>,
+        last_seq: u64,
+    },
+    PtyAttached {
+        pty_id: String,
+        stream_id: u64,
+        cwd: String,
+        cols: u16,
+        rows: u16,
+        running: bool,
+        exit_code: Option<i32>,
+        last_seq: u64,
+        truncated: bool,
+    },
+    PtyList {
+        sessions: Vec<RemotePtySummary>,
     },
 }
 

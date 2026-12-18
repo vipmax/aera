@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,9 +20,9 @@ use tokio::sync::{Notify, oneshot, watch};
 use crate::client::RemoteHostConfig;
 use crate::protocol::rpc::{
     RemoteCommitFileChange, RemoteComparisonTarget, RemoteDirListing, RemoteError, RemoteErrorCode,
-    RemoteGitCommit, RemoteHostId, RemotePlatform, RemoteSessionSummary, RemoteSystemPrompt,
-    RemoteTurnDiffSummary, RemoteTurnFallbackDiff, RemoteTurnRevertOutcome, RemoteWorktree,
-    RpcRequest, RpcResponse,
+    RemoteGitCommit, RemoteHostId, RemotePlatform, RemotePtySummary, RemoteSessionSummary,
+    RemoteSystemPrompt, RemoteTurnDiffSummary, RemoteTurnFallbackDiff, RemoteTurnRevertOutcome,
+    RemoteWorktree, RpcRequest, RpcResponse,
 };
 use crate::protocol::stream::{
     RemoteRepoWatchEvent, RemoteSearchStreamEvent, StreamEventTag, decode_stream_event,
@@ -320,10 +320,41 @@ impl ProxyTransportFactory for LocalProxyTransport {
 }
 
 #[derive(Debug, Clone)]
+pub struct RemotePtyHandle {
+    pub pty_id: String,
+    pub cwd: String,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub truncated: bool,
+    current_stream_id: Arc<AtomicU64>,
+    cols: Arc<AtomicU16>,
+    rows: Arc<AtomicU16>,
+}
+
+impl RemotePtyHandle {
+    #[must_use]
+    pub fn stream_id(&self) -> u64 {
+        self.current_stream_id.load(Ordering::Acquire)
+    }
+
+    pub fn update_size(&self, cols: u16, rows: u16) {
+        self.cols.store(cols.max(1), Ordering::Release);
+        self.rows.store(rows.max(1), Ordering::Release);
+    }
+}
+
+#[derive(Debug, Clone)]
 enum SubscriptionKind {
     AcpSession {
         session_id: String,
         last_seq: Arc<AtomicU64>,
+        current_stream_id: Arc<AtomicU64>,
+    },
+    PtySession {
+        pty_id: String,
+        last_seq: Arc<AtomicU64>,
+        cols: Arc<AtomicU16>,
+        rows: Arc<AtomicU16>,
         current_stream_id: Arc<AtomicU64>,
     },
     RepoWatch {
@@ -1523,6 +1554,202 @@ impl RemoteHostClient {
         }
     }
 
+    /// Starts a new persistent PTY session on the remote daemon and attaches a live stream.
+    pub async fn pty_start(
+        &self,
+        cwd: impl Into<String>,
+        cols: u16,
+        rows: u16,
+        shell: Option<String>,
+        title: Option<String>,
+    ) -> Result<(RemotePtyHandle, async_channel::Receiver<IncomingStreamMsg>), RemoteError> {
+        self.ensure_not_disconnected()?;
+        let resp = self
+            .call(RpcRequest::PtyStart {
+                cwd: cwd.into(),
+                cols: cols.max(1),
+                rows: rows.max(1),
+                shell,
+                title,
+            })
+            .await?;
+        let RpcResponse::PtyStarted {
+            pty_id,
+            stream_id,
+            cwd,
+            cols,
+            rows,
+            running,
+            exit_code,
+            last_seq,
+        } = resp
+        else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to PtyStart: {resp:?}"),
+            ));
+        };
+        Ok(self.register_pty_subscription(
+            stream_id, pty_id, cwd, cols, rows, running, exit_code, last_seq, false,
+        ))
+    }
+
+    /// Attaches to an existing persistent PTY on the remote daemon, replaying bytes with `seq > after_seq`.
+    pub async fn pty_attach(
+        &self,
+        pty_id: impl Into<String>,
+        after_seq: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(RemotePtyHandle, async_channel::Receiver<IncomingStreamMsg>), RemoteError> {
+        self.ensure_not_disconnected()?;
+        let resp = self
+            .call(RpcRequest::PtyAttach {
+                pty_id: pty_id.into(),
+                after_seq,
+                cols: cols.max(1),
+                rows: rows.max(1),
+            })
+            .await?;
+        let RpcResponse::PtyAttached {
+            pty_id,
+            stream_id,
+            cwd,
+            cols,
+            rows,
+            running,
+            exit_code,
+            last_seq,
+            truncated,
+        } = resp
+        else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to PtyAttach: {resp:?}"),
+            ));
+        };
+        Ok(self.register_pty_subscription(
+            stream_id, pty_id, cwd, cols, rows, running, exit_code, last_seq, truncated,
+        ))
+    }
+
+    /// Writes raw terminal input bytes into a remote persistent PTY.
+    pub async fn pty_input(
+        &self,
+        pty_id: impl Into<String>,
+        data: Vec<u8>,
+    ) -> Result<(), RemoteError> {
+        self.ensure_not_disconnected()?;
+        let resp = self
+            .call(RpcRequest::PtyInput {
+                pty_id: pty_id.into(),
+                data,
+            })
+            .await?;
+        let RpcResponse::Ack = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to PtyInput: {resp:?}"),
+            ));
+        };
+        Ok(())
+    }
+
+    /// Resizes a remote persistent PTY and updates the cached size for auto-reconnect.
+    pub async fn pty_resize(
+        &self,
+        handle: &RemotePtyHandle,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), RemoteError> {
+        handle.update_size(cols, rows);
+        self.ensure_not_disconnected()?;
+        let resp = self
+            .call(RpcRequest::PtyResize {
+                pty_id: handle.pty_id.clone(),
+                cols: cols.max(1),
+                rows: rows.max(1),
+            })
+            .await?;
+        let RpcResponse::Ack = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to PtyResize: {resp:?}"),
+            ));
+        };
+        Ok(())
+    }
+
+    /// Detaches from a remote PTY stream without killing the remote shell process.
+    pub async fn pty_detach(&self, handle: &RemotePtyHandle) -> Result<(), RemoteError> {
+        let stream_id = self.unregister_handle(&handle.current_stream_id);
+        let resp = self
+            .call(RpcRequest::PtyDetach {
+                pty_id: handle.pty_id.clone(),
+                stream_id,
+            })
+            .await?;
+        let RpcResponse::Ack = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to PtyDetach: {resp:?}"),
+            ));
+        };
+        Ok(())
+    }
+
+    /// Permanently kills a remote persistent PTY session on the daemon.
+    pub async fn pty_kill(&self, pty_id: impl Into<String>) -> Result<(), RemoteError> {
+        self.ensure_not_disconnected()?;
+        let resp = self
+            .call(RpcRequest::PtyKill {
+                pty_id: pty_id.into(),
+            })
+            .await?;
+        let RpcResponse::Ack = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to PtyKill: {resp:?}"),
+            ));
+        };
+        Ok(())
+    }
+
+    /// Lists persistent PTY sessions on the remote daemon, optionally filtered by `cwd`.
+    pub async fn pty_list(
+        &self,
+        cwd: Option<String>,
+    ) -> Result<Vec<RemotePtySummary>, RemoteError> {
+        self.ensure_not_disconnected()?;
+        let resp = self.call(RpcRequest::PtyList { cwd }).await?;
+        let RpcResponse::PtyList { sessions } = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to PtyList: {resp:?}"),
+            ));
+        };
+        Ok(sessions)
+    }
+
+    fn ensure_not_disconnected(&self) -> Result<(), RemoteError> {
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Disconnected,
+                "remote host client is shut down",
+            ));
+        }
+        match self.state() {
+            ConnectionState::Disconnected => Err(RemoteError::new(
+                RemoteErrorCode::Disconnected,
+                "remote host client is disconnected",
+            )),
+            ConnectionState::Failed { error } => {
+                Err(RemoteError::new(RemoteErrorCode::Disconnected, error))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn force_reconnect(&self) {
         self.force_reconnect_notify.notify_one();
     }
@@ -1584,6 +1811,71 @@ impl RemoteHostClient {
             );
         }
         (RemoteSessionHandle { current_stream_id }, rx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_pty_subscription(
+        &self,
+        stream_id: u64,
+        pty_id: String,
+        cwd: String,
+        cols: u16,
+        rows: u16,
+        running: bool,
+        exit_code: Option<i32>,
+        initial_seq: u64,
+        truncated: bool,
+    ) -> (RemotePtyHandle, async_channel::Receiver<IncomingStreamMsg>) {
+        let (tx, rx) = async_channel::unbounded();
+        let last_seq = Arc::new(AtomicU64::new(initial_seq));
+        let current_stream_id = Arc::new(AtomicU64::new(stream_id));
+        let cols_arc = Arc::new(AtomicU16::new(cols.max(1)));
+        let rows_arc = Arc::new(AtomicU16::new(rows.max(1)));
+
+        let mut subs = self.subscriptions.lock().ok();
+        let early = self
+            .early_stream_events
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&stream_id));
+
+        if let Some(early_msgs) = early {
+            for msg in early_msgs {
+                if let IncomingStreamMsg::Event { seq, .. } = &msg {
+                    last_seq.fetch_max(*seq, Ordering::AcqRel);
+                }
+                let _ = tx.try_send(msg);
+            }
+        }
+
+        if let Some(ref mut map) = subs {
+            map.insert(
+                stream_id,
+                ActiveSubscription {
+                    kind: SubscriptionKind::PtySession {
+                        pty_id: pty_id.clone(),
+                        last_seq,
+                        cols: Arc::clone(&cols_arc),
+                        rows: Arc::clone(&rows_arc),
+                        current_stream_id: Arc::clone(&current_stream_id),
+                    },
+                    tx,
+                },
+            );
+        }
+        (
+            RemotePtyHandle {
+                pty_id,
+                cwd,
+                running,
+                exit_code,
+                truncated,
+                current_stream_id,
+                cols: cols_arc,
+                rows: rows_arc,
+            },
+            rx,
+        )
     }
 
     fn register_watch_subscription(
@@ -1985,6 +2277,14 @@ impl RemoteHostClient {
                 after_seq: u64,
                 current_stream_id: Arc<AtomicU64>,
             },
+            Pty {
+                old_stream_id: u64,
+                pty_id: String,
+                after_seq: u64,
+                cols: u16,
+                rows: u16,
+                current_stream_id: Arc<AtomicU64>,
+            },
             Watch {
                 old_stream_id: u64,
                 root: String,
@@ -2007,6 +2307,20 @@ impl RemoteHostClient {
                         old_stream_id: *stream_id,
                         session_id: session_id.clone(),
                         after_seq: last_seq.load(Ordering::Acquire),
+                        current_stream_id: Arc::clone(current_stream_id),
+                    }),
+                    SubscriptionKind::PtySession {
+                        pty_id,
+                        last_seq,
+                        cols,
+                        rows,
+                        current_stream_id,
+                    } => Some(Target::Pty {
+                        old_stream_id: *stream_id,
+                        pty_id: pty_id.clone(),
+                        after_seq: last_seq.load(Ordering::Acquire),
+                        cols: cols.load(Ordering::Acquire),
+                        rows: rows.load(Ordering::Acquire),
                         current_stream_id: Arc::clone(current_stream_id),
                     }),
                     SubscriptionKind::RepoWatch {
@@ -2085,6 +2399,74 @@ impl RemoteHostClient {
                         {
                             let _ = sub.tx.try_send(IncomingStreamMsg::Closed(format!(
                                 "failed re-attaching session {session_id}"
+                            )));
+                        }
+                    }
+                },
+                Target::Pty {
+                    old_stream_id,
+                    pty_id,
+                    after_seq,
+                    cols,
+                    rows,
+                    current_stream_id,
+                } => match self
+                    .call(RpcRequest::PtyAttach {
+                        pty_id: pty_id.clone(),
+                        after_seq,
+                        cols,
+                        rows,
+                    })
+                    .await
+                {
+                    Ok(RpcResponse::PtyAttached {
+                        stream_id: new_stream_id,
+                        ..
+                    }) => {
+                        let migrated = {
+                            let mut subs = self.subscriptions.lock().ok();
+                            let early = self
+                                .early_stream_events
+                                .lock()
+                                .ok()
+                                .and_then(|mut g| g.remove(&new_stream_id));
+
+                            if let Some(ref mut map) = subs
+                                && let Some(sub) = map.remove(&old_stream_id)
+                            {
+                                if let Some(early_msgs) = early {
+                                    for msg in early_msgs {
+                                        if let IncomingStreamMsg::Event { seq, .. } = &msg
+                                            && let SubscriptionKind::PtySession { last_seq, .. } =
+                                                &sub.kind
+                                        {
+                                            last_seq.fetch_max(*seq, Ordering::AcqRel);
+                                        }
+                                        let _ = sub.tx.try_send(msg);
+                                    }
+                                }
+                                map.insert(new_stream_id, sub);
+                                current_stream_id.store(new_stream_id, Ordering::Release);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !migrated {
+                            let _ = self
+                                .call(RpcRequest::PtyDetach {
+                                    pty_id,
+                                    stream_id: new_stream_id,
+                                })
+                                .await;
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        if let Ok(mut subs) = self.subscriptions.lock()
+                            && let Some(sub) = subs.remove(&old_stream_id)
+                        {
+                            let _ = sub.tx.try_send(IncomingStreamMsg::Closed(format!(
+                                "failed re-attaching PTY {pty_id}"
                             )));
                         }
                     }
@@ -2382,7 +2764,8 @@ impl RemoteHostClient {
             && let Some(sub) = subs.get(&stream_id)
         {
             if let Some(s) = seq
-                && let SubscriptionKind::AcpSession { last_seq, .. } = &sub.kind
+                && let SubscriptionKind::AcpSession { last_seq, .. }
+                | SubscriptionKind::PtySession { last_seq, .. } = &sub.kind
             {
                 last_seq.fetch_max(s, Ordering::AcqRel);
             }
@@ -2478,7 +2861,11 @@ fn rpc_priority(req: &RpcRequest) -> OutboundPriority {
         | RpcRequest::SessionAuthenticate { .. }
         | RpcRequest::SessionSetConfig { .. }
         | RpcRequest::SessionPermissionReply { .. }
-        | RpcRequest::SessionKill { .. } => OutboundPriority::High,
+        | RpcRequest::SessionKill { .. }
+        | RpcRequest::PtyInput { .. }
+        | RpcRequest::PtyResize { .. }
+        | RpcRequest::PtyDetach { .. }
+        | RpcRequest::PtyKill { .. } => OutboundPriority::High,
         _ => OutboundPriority::Normal,
     }
 }

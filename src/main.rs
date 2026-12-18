@@ -15,6 +15,7 @@ mod markdown_preview;
 mod panel;
 mod project_backend;
 mod remote_acp;
+mod remote_terminal;
 mod settings;
 mod settings_view;
 mod storage;

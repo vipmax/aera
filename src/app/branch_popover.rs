@@ -322,10 +322,7 @@ impl AeraApp {
         self.repo_watcher = None;
         self.watcher_task = None;
 
-        for terminal_panel in self.slots.iter().filter_map(|s| s.terminal.as_ref()) {
-            let cwd = resolved.clone();
-            terminal_panel.update(cx, |tp, _| tp.set_working_dir(cwd));
-        }
+        self.sync_open_terminals_target(cx);
 
         let root_clone = resolved.clone();
         cx.spawn(async move |this, cx| {

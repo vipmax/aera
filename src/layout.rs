@@ -21,7 +21,7 @@ pub const MIN_SIDE_WIDTH: f32 = 180.0;
 pub const MIN_CENTER_WIDTH: f32 = 220.0;
 
 /// One of the three workspace slots.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PanelId {
     Left,
     Center,
