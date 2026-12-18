@@ -1505,6 +1505,10 @@ impl AeraApp {
             && selected_host_id.is_some()
             && self.project_popover.remote_browser.host_id.as_deref()
                 == selected_host_id.as_deref();
+        let ssh_candidates = super::remote::filter_unadded_ssh_candidates(
+            &self.project_popover.ssh_config_candidates,
+            &self.remote_hosts,
+        );
 
         div()
             .flex()
@@ -1570,10 +1574,9 @@ impl AeraApp {
                             ),
                     ),
             )
-            .when(
-                !self.project_popover.ssh_config_candidates.is_empty(),
-                |card| card.child(self.render_ssh_import_candidates(cx)),
-            )
+            .when(!ssh_candidates.is_empty(), |card| {
+                card.child(self.render_ssh_import_candidates(&ssh_candidates, cx))
+            })
             .when(self.project_popover.add_host_open, |card| {
                 card.child(self.render_add_host_form(cx))
             })
@@ -1699,7 +1702,11 @@ impl AeraApp {
             })
     }
 
-    fn render_ssh_import_candidates(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_ssh_import_candidates(
+        &self,
+        candidates: &[&aera_remote::client::SshConfigHostEntry],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = self.theme;
         let border_color = theme.gutter_foreground.alpha(0.24);
         div()
@@ -1722,7 +1729,7 @@ impl AeraApp {
                             .text_size(px(10.0))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme.gutter_foreground)
-                            .child("SSH CONFIG HOSTS"),
+                            .child(format!("SSH CONFIG HOSTS ({})", candidates.len())),
                     )
                     .child(
                         div()
@@ -1738,70 +1745,88 @@ impl AeraApp {
                             .child("Dismiss"),
                     ),
             )
-            .children(
-                self.project_popover
-                    .ssh_config_candidates
-                    .iter()
-                    .take(8)
-                    .enumerate()
-                    .map(|(ix, entry)| {
-                        let entry_clone = entry.clone();
-                        let subtitle = match (&entry.user, &entry.hostname) {
-                            (Some(u), Some(h)) => format!("{u}@{h}"),
-                            (None, Some(h)) => h.clone(),
-                            _ => entry.alias.clone(),
-                        };
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(
                         div()
-                            .id(("ssh-import-row", ix))
+                            .id("ssh-candidates-scroll")
                             .w_full()
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
+                            .max_h(px(200.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.project_popover.ssh_candidates_scroll_handle)
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .hover(|s| s.bg(theme.row_hover_bg()))
-                            .child(
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(candidates.iter().enumerate().map(|(ix, entry)| {
+                                let entry_clone = (*entry).clone();
+                                let subtitle = match (&entry.user, &entry.hostname) {
+                                    (Some(u), Some(h)) => format!("{u}@{h}"),
+                                    (None, Some(h)) => h.clone(),
+                                    _ => entry.alias.clone(),
+                                };
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .id(("ssh-import-row", ix))
+                                    .w_full()
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .gap(px(6.0))
+                                    .hover(|s| s.bg(theme.row_hover_bg()))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child(entry.alias.clone()),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child(entry.alias.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.gutter_foreground)
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .child(subtitle),
+                                            ),
                                     )
                                     .child(
                                         div()
+                                            .id(("ssh-import-add", ix))
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.accent.alpha(0.18))
                                             .text_size(px(10.5))
-                                            .text_color(theme.gutter_foreground)
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
-                                            .child(subtitle),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(("ssh-import-add", ix))
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme.accent.alpha(0.18))
-                                    .text_size(px(10.5))
-                                    .text_color(theme.foreground)
-                                    .cursor(CursorStyle::PointingHand)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.add_imported_ssh_host(&entry_clone, cx);
-                                    }))
-                                    .child("Add"),
-                            )
-                    }),
+                                            .text_color(theme.foreground)
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(|s| s.bg(theme.accent.alpha(0.28)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.add_imported_ssh_host(&entry_clone, cx);
+                                            }))
+                                            .child("Add"),
+                                    )
+                            })),
+                    )
+                    .child(OverlayScrollbar::scroll(
+                        "ssh-candidates-scrollbar",
+                        self.project_popover.ssh_candidates_scroll_handle.clone(),
+                        theme.foreground.alpha(0.30).into(),
+                    )),
             )
     }
 

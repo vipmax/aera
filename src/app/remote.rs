@@ -1059,16 +1059,40 @@ impl AeraApp {
         self.open_remote_project(host_id, &path, cx);
     }
 
-    pub(crate) fn import_ssh_config_hosts(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn apply_ssh_config_candidates(
+        &mut self,
+        entries: Vec<SshConfigHostEntry>,
+        cx: &mut Context<Self>,
+    ) {
         self.project_popover.error = None;
-        let entries = SshConfigParser::parse_user_ssh_config();
         if entries.is_empty() {
+            self.project_popover.ssh_config_candidates.clear();
             self.project_popover.error =
                 Some("No concrete Host entries found in ~/.ssh/config.".to_string());
         } else {
-            self.project_popover.ssh_config_candidates = entries;
+            let remaining: Vec<SshConfigHostEntry> = entries
+                .into_iter()
+                .filter(|entry| {
+                    !self
+                        .remote_hosts
+                        .iter()
+                        .any(|host| ssh_entry_matches_host(entry, host))
+                })
+                .collect();
+            if remaining.is_empty() {
+                self.project_popover.ssh_config_candidates.clear();
+                self.project_popover.error =
+                    Some("All hosts from ~/.ssh/config are already added.".to_string());
+            } else {
+                self.project_popover.ssh_config_candidates = remaining;
+            }
         }
         cx.notify();
+    }
+
+    pub(crate) fn import_ssh_config_hosts(&mut self, cx: &mut Context<Self>) {
+        let entries = SshConfigParser::parse_user_ssh_config();
+        self.apply_ssh_config_candidates(entries, cx);
     }
 
     pub(crate) fn add_imported_ssh_host(
@@ -1079,7 +1103,7 @@ impl AeraApp {
         if let Some(existing) = self
             .remote_hosts
             .iter()
-            .find(|h| h.ssh_target == entry.alias || h.name == entry.alias)
+            .find(|h| ssh_entry_matches_host(entry, h))
         {
             self.project_popover.selected_host_id = Some(existing.id.clone());
             self.project_popover.ssh_config_candidates.clear();
@@ -1656,6 +1680,24 @@ impl AeraApp {
     }
 }
 
+pub(crate) fn ssh_entry_matches_host(entry: &SshConfigHostEntry, host: &RemoteHostRecord) -> bool {
+    host.ssh_target == entry.alias || host.name == entry.alias
+}
+
+pub(crate) fn filter_unadded_ssh_candidates<'a>(
+    entries: &'a [SshConfigHostEntry],
+    remote_hosts: &[RemoteHostRecord],
+) -> Vec<&'a SshConfigHostEntry> {
+    entries
+        .iter()
+        .filter(|entry| {
+            !remote_hosts
+                .iter()
+                .any(|host| ssh_entry_matches_host(entry, host))
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteOpenAction {
     SyncNow,
@@ -2176,5 +2218,132 @@ mod tests {
             })),
             RemoteOpenAction::Connect
         );
+    }
+
+    fn test_ssh_entry(alias: &str) -> SshConfigHostEntry {
+        SshConfigHostEntry {
+            alias: alias.to_string(),
+            hostname: Some(format!("{alias}.example.com")),
+            user: Some("dev".to_string()),
+            port: None,
+            identity_files: Vec::new(),
+            proxy_jump: None,
+            forward_agent: None,
+        }
+    }
+
+    fn test_remote_host(id: &str, name: &str, ssh_target: &str) -> RemoteHostRecord {
+        RemoteHostRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            ssh_target: ssh_target.to_string(),
+            port: None,
+            identity_file: None,
+            extra_ssh_args: Vec::new(),
+            default_cwd: None,
+            auto_sync_profiles: true,
+            upload_binary_over_ssh: false,
+            last_connected_at: None,
+        }
+    }
+
+    #[test]
+    fn filter_unadded_ssh_candidates_excludes_existing_and_keeps_all_remaining() {
+        let existing = vec![
+            test_remote_host("ssh-alpha", "alpha", "alpha"),
+            test_remote_host("custom-beta", "beta", "user@10.0.0.2"),
+            test_remote_host("custom-gamma", "My Server", "gamma.example.com"),
+        ];
+        let mut entries = vec![
+            test_ssh_entry("alpha"),
+            test_ssh_entry("beta"),
+            test_ssh_entry("gamma.example.com"),
+        ];
+        for i in 1..=10 {
+            entries.push(test_ssh_entry(&format!("node-{i}")));
+        }
+
+        let remaining = filter_unadded_ssh_candidates(&entries, &existing);
+        let aliases: Vec<&str> = remaining.iter().map(|e| e.alias.as_str()).collect();
+        assert_eq!(
+            aliases,
+            vec![
+                "node-1", "node-2", "node-3", "node-4", "node-5", "node-6", "node-7", "node-8",
+                "node-9", "node-10",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn apply_ssh_config_candidates_filters_existing_and_reports_empty_states(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(init);
+
+        let dir = std::env::temp_dir().join(format!(
+            "aera-ssh-import-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let (app, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+            app.remote_hosts
+                .push(test_remote_host("ssh-alpha", "alpha", "alpha"));
+            app.remote_hosts
+                .push(test_remote_host("ssh-beta", "beta", "beta"));
+            app
+        });
+        cx.run_until_parked();
+
+        // Mixed list with >8 unadded hosts keeps all unadded hosts and hides already-added ones.
+        let mut entries = vec![test_ssh_entry("alpha"), test_ssh_entry("beta")];
+        for i in 1..=10 {
+            entries.push(test_ssh_entry(&format!("host-{i}")));
+        }
+        app.update(cx, |app, cx| {
+            app.apply_ssh_config_candidates(entries, cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.project_popover.error, None);
+            assert_eq!(app.project_popover.ssh_config_candidates.len(), 10);
+            assert_eq!(app.project_popover.ssh_config_candidates[0].alias, "host-1");
+            assert_eq!(
+                app.project_popover.ssh_config_candidates[9].alias,
+                "host-10"
+            );
+        });
+
+        // If every entry is already added, clear stale candidates and show a clear message.
+        app.update(cx, |app, cx| {
+            app.apply_ssh_config_candidates(
+                vec![test_ssh_entry("alpha"), test_ssh_entry("beta")],
+                cx,
+            );
+        });
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.project_popover.ssh_config_candidates, Vec::new());
+            assert_eq!(
+                app.project_popover.error.as_deref(),
+                Some("All hosts from ~/.ssh/config are already added.")
+            );
+        });
+
+        // If config has no entries at all, show the empty-config message.
+        app.update(cx, |app, cx| {
+            app.apply_ssh_config_candidates(Vec::new(), cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.project_popover.ssh_config_candidates, Vec::new());
+            assert_eq!(
+                app.project_popover.error.as_deref(),
+                Some("No concrete Host entries found in ~/.ssh/config.")
+            );
+        });
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
