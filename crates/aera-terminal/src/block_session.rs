@@ -365,7 +365,7 @@ impl BlockTerminalSession {
         if !dir.is_dir() {
             return;
         }
-        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let canonical = aera_ui::canonicalize_path(dir).unwrap_or_else(|_| dir.to_path_buf());
         if let Some(pty) = &self.pty {
             let cmd = self.shell_kind.format_cd_command(&canonical);
             pty.write_str(&cmd);

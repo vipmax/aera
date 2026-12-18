@@ -387,7 +387,7 @@ impl FileTreeState {
         let valid_dir = dir.filter(|p| p.is_dir());
         let canonical = valid_dir
             .as_deref()
-            .and_then(|p| std::fs::canonicalize(p).ok());
+            .and_then(|p| aera_ui::canonicalize_path(p).ok());
         self.set_root_inner(valid_dir, canonical)
     }
 
@@ -1354,7 +1354,7 @@ mod tests {
     #[test]
     fn repo_path_resolution_avoids_syscalls_with_cached_canonical_root() {
         let root = make_temp_tree("repo-prefix");
-        let canon = std::fs::canonicalize(&root).expect("canonicalize root");
+        let canon = aera_ui::canonicalize_path(&root).expect("canonicalize root");
 
         // Subdir tree inside repo root, even with non-canonical vs canonical mismatch.
         let sub = root.join("src");

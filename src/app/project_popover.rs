@@ -185,7 +185,7 @@ impl AeraApp {
     }
 
     pub(super) fn open_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+        let resolved = aera_ui::canonicalize_path(&path).unwrap_or(path);
         if !resolved.is_dir() {
             self.project_popover.error = Some(format!("Not a directory: {}", resolved.display()));
             cx.notify();
@@ -564,7 +564,7 @@ impl AeraApp {
         }
 
         let raw_path = PathBuf::from(key);
-        let resolved = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+        let resolved = aera_ui::canonicalize_path(&raw_path).unwrap_or(raw_path);
         if !resolved.is_dir() {
             return;
         }
@@ -640,7 +640,7 @@ impl AeraApp {
                 && let Some(path) = paths.into_iter().next()
             {
                 let _ = this.update(cx, |app, cx| {
-                    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+                    let resolved = aera_ui::canonicalize_path(&path).unwrap_or(path);
                     if !resolved.is_dir() {
                         return;
                     }

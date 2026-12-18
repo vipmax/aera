@@ -283,7 +283,7 @@ impl AeraApp {
             cx.notify();
             return;
         }
-        let resolved = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
+        let resolved = aera_ui::canonicalize_path(&wt_path).unwrap_or(wt_path);
         if !resolved.is_dir() {
             return;
         }

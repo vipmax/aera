@@ -41,6 +41,22 @@ pub fn home_dir_string() -> Option<String> {
     home_dir().map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Canonicalizes `path` while avoiding unnecessary Windows `\\?\` verbatim prefixes.
+///
+/// # Errors
+///
+/// Returns any underlying I/O error from canonicalizing `path`.
+pub fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        dunce::canonicalize(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::canonicalize(path)
+    }
+}
+
 /// Returns `true` if `raw` is `~` or begins with `~/` or `~\`.
 #[must_use]
 pub fn has_tilde_prefix(raw: &str) -> bool {

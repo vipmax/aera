@@ -96,7 +96,8 @@ pub fn find_repo_root(dir: &Path) -> Option<PathBuf> {
     if raw.is_empty() {
         None
     } else {
-        Some(PathBuf::from(raw))
+        let path = PathBuf::from(raw);
+        Some(aera_ui::canonicalize_path(&path).unwrap_or(path))
     }
 }
 

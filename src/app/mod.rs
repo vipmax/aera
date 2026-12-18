@@ -753,7 +753,7 @@ impl AeraApp {
         let repo_root = project_path.as_deref().and_then(crate::git::find_repo_root);
         let canonical_repo_root = repo_root
             .as_deref()
-            .and_then(|p| std::fs::canonicalize(p).ok());
+            .and_then(|p| aera_ui::canonicalize_path(p).ok());
         let mut empty_mb = MultiBuffer::new();
         empty_mb.base_directory = repo_root.clone().or_else(|| project_path.clone());
         let empty_mb = Arc::new(empty_mb);
@@ -1430,7 +1430,7 @@ impl AeraApp {
                 worktree_error: None,
                 scroll_handle: gpui::ScrollHandle::new(),
             },
-            canonical_repo_root: std::fs::canonicalize(&project_dir).ok(),
+            canonical_repo_root: aera_ui::canonicalize_path(&project_dir).ok(),
             repo_root: Some(project_dir),
             remote_git_probed_target: None,
             repo_generation: 0,
@@ -1528,7 +1528,8 @@ impl AeraApp {
         self.canonical_repo_root = if self.active_remote_project.is_some() {
             root.clone()
         } else {
-            root.as_deref().and_then(|p| std::fs::canonicalize(p).ok())
+            root.as_deref()
+                .and_then(|p| aera_ui::canonicalize_path(p).ok())
         };
         self.repo_root = root;
     }

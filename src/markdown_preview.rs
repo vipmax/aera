@@ -313,7 +313,12 @@ pub(crate) fn relative_display_path(
 ) -> String {
     for base in [repo_root, project_path, files_root].into_iter().flatten() {
         if let Ok(rel) = full_path.strip_prefix(base) {
-            return rel.to_string_lossy().to_string();
+            let s = rel.to_string_lossy();
+            return if s.contains('\\') {
+                s.replace('\\', "/")
+            } else {
+                s.into_owned()
+            };
         }
     }
     full_path.to_string_lossy().to_string()

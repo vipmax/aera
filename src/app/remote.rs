@@ -219,11 +219,11 @@ impl AeraApp {
             return format!("local:{}", path.display());
         }
         if let Some(ref path) = self.repo_root {
-            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let canon = aera_ui::canonicalize_path(path).unwrap_or_else(|_| path.clone());
             return format!("local:{}", canon.display());
         }
         if let Some(ref path) = self.project_path {
-            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let canon = aera_ui::canonicalize_path(path).unwrap_or_else(|_| path.clone());
             return format!("local:{}", canon.display());
         }
         "local:~".to_string()

@@ -2859,7 +2859,7 @@ fn git_state_changed_and_reload_repo_sync_agent_store_branch_label(cx: &mut gpui
             .map_or(1, |d| d.as_nanos())
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let canonical_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let canonical_dir = aera_ui::canonicalize_path(&dir).unwrap_or_else(|_| dir.clone());
 
     let run_git = |args: &[&str]| {
         assert!(
@@ -3048,8 +3048,8 @@ fn agent_store_project_selection_updates_launch_target_without_changing_app_proj
     let proj_two = base.join("project-two");
     std::fs::create_dir_all(&proj_one).expect("proj_one");
     std::fs::create_dir_all(&proj_two).expect("proj_two");
-    let canonical_one = std::fs::canonicalize(&proj_one).unwrap_or_else(|_| proj_one.clone());
-    let canonical_two = std::fs::canonicalize(&proj_two).unwrap_or_else(|_| proj_two.clone());
+    let canonical_one = aera_ui::canonicalize_path(&proj_one).unwrap_or_else(|_| proj_one.clone());
+    let canonical_two = aera_ui::canonicalize_path(&proj_two).unwrap_or_else(|_| proj_two.clone());
 
     let run_git = |dir: &std::path::Path, args: &[&str]| {
         assert!(
@@ -3148,8 +3148,8 @@ fn projects_panel_groups_sessions_paginates_and_opens_target_project(
     let proj_two = base.join("beta-proj");
     std::fs::create_dir_all(&proj_one).expect("proj_one");
     std::fs::create_dir_all(&proj_two).expect("proj_two");
-    let canonical_one = std::fs::canonicalize(&proj_one).unwrap_or_else(|_| proj_one.clone());
-    let canonical_two = std::fs::canonicalize(&proj_two).unwrap_or_else(|_| proj_two.clone());
+    let canonical_one = aera_ui::canonicalize_path(&proj_one).unwrap_or_else(|_| proj_one.clone());
+    let canonical_two = aera_ui::canonicalize_path(&proj_two).unwrap_or_else(|_| proj_two.clone());
     let one_key = canonical_one.to_string_lossy().to_string();
     let two_key = canonical_two.to_string_lossy().to_string();
 
@@ -3279,7 +3279,7 @@ fn projects_panel_opens_session_in_last_focused_agent_panel(cx: &mut gpui::TestA
             .map_or(1, |d| d.as_nanos())
     ));
     std::fs::create_dir_all(&base).expect("base dir");
-    let canonical = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+    let canonical = aera_ui::canonicalize_path(&base).unwrap_or_else(|_| base.clone());
 
     let (app, cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(canonical.clone(), window, cx);
@@ -3421,7 +3421,7 @@ fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
     ));
     let raw_repo = base.join("repo-ctx");
     std::fs::create_dir_all(&raw_repo).expect("create repo");
-    let repo = std::fs::canonicalize(&raw_repo).unwrap_or(raw_repo);
+    let repo = aera_ui::canonicalize_path(&raw_repo).unwrap_or(raw_repo);
     let repo_key = repo.to_string_lossy().to_string();
 
     let deleted_ids = Arc::new(Mutex::new(Vec::<String>::new()));

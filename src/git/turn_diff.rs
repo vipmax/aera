@@ -107,7 +107,14 @@ fn run_git_bytes(working_dir: &Path, args: &[&str], allow_statuses: &[i32]) -> O
     let output = crate::git::git_command()
         .arg("-C")
         .arg(working_dir)
-        .args(["-c", "user.name=Aera", "-c", "user.email=aera@local"])
+        .args([
+            "-c",
+            "user.name=Aera",
+            "-c",
+            "user.email=aera@local",
+            "-c",
+            "core.autocrlf=false",
+        ])
         .args(args)
         .output()
         .ok()?;
@@ -376,7 +383,7 @@ fn resolve_git_root(working_dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let root = PathBuf::from(top);
-    Some(root.canonicalize().unwrap_or(root))
+    Some(aera_ui::canonicalize_path(&root).unwrap_or(root))
 }
 
 fn parse_porcelain_v2_status(status_bytes: &[u8]) -> (Option<String>, bool, Vec<String>) {
@@ -1039,10 +1046,10 @@ fn compute_turn_summary(
 }
 
 fn remove_empty_parent_dirs(file_path: &Path, root: &Path) {
-    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root_canon = aera_ui::canonicalize_path(root).unwrap_or_else(|_| root.to_path_buf());
     let mut cur = file_path.parent().map(Path::to_path_buf);
     while let Some(dir) = cur {
-        let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        let dir_canon = aera_ui::canonicalize_path(&dir).unwrap_or_else(|_| dir.clone());
         if dir_canon == root_canon || !dir_canon.starts_with(&root_canon) {
             break;
         }
@@ -1079,7 +1086,13 @@ fn apply_diff_data(working_dir: &Path, raw_diff: &str) -> bool {
     let Ok(mut child) = crate::git::git_command()
         .arg("-C")
         .arg(working_dir)
-        .args(["apply", "--whitespace=nowarn", "-"])
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "apply",
+            "--whitespace=nowarn",
+            "-",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

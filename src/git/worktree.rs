@@ -69,11 +69,12 @@ fn parse_worktrees_porcelain(raw: &str) -> Vec<GitWorktree> {
                  cur_path: &mut Option<PathBuf>,
                  cur_branch: &mut Option<String>,
                  is_bare: &mut bool| {
-        if let Some(path) = cur_path.take()
+        if let Some(raw_path) = cur_path.take()
             && !*is_bare
         {
             let is_main = out.is_empty();
-            let canonical_path = std::fs::canonicalize(&path).ok();
+            let canonical_path = aera_ui::canonicalize_path(&raw_path).ok();
+            let path = canonical_path.clone().unwrap_or(raw_path);
             let branch = cur_branch.take().unwrap_or_else(|| "HEAD".to_string());
             out.push(GitWorktree {
                 path,
