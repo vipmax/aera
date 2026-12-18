@@ -250,20 +250,20 @@ impl ShellKind {
                     $ok = $?; \
                     $ec = if ($ok) {{ 0 }} elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} else {{ 1 }}; \
                     $global:LASTEXITCODE = 0; \
-                    [Console]::Write(\"`n$($global:__aera_m):$ec:$((Get-Location).Path)`n\"); \
+                    [Console]::Write(\"`n$($global:__aera_m):${{ec}}:$((Get-Location).Path)`n\"); \
                     return ' '; \
                 }}; \
                 function global:__aera_complete([string]$id, [string]$line) {{ \
                     $esc = [char]27; $bel = [char]7; \
-                    [Console]::Write(\"$esc]9280;A;$id$bel\"); \
+                    [Console]::Write(\"${{esc}}]9280;A;${{id}}${{bel}}\"); \
                     $res = TabExpansion2 -inputScript $line -cursorColumn $line.Length; \
                     $n = 0; \
                     foreach ($m in $res.CompletionMatches) {{ \
                         $n++; \
                         if ($n -gt {MAX_NATIVE_COMPLETION_ITEMS}) {{ break }}; \
-                        [Console]::Write(\"$esc]9280;C;$($m.CompletionText)$bel\"); \
+                        [Console]::Write(\"${{esc}}]9280;C;$($m.CompletionText)${{bel}}\"); \
                     }}; \
-                    [Console]::Write(\"$esc]9280;B;$id$bel\"); \
+                    [Console]::Write(\"${{esc}}]9280;B;${{id}}${{bel}}\"); \
                 }}; \
                 }}\r"
             ),
