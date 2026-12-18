@@ -1067,6 +1067,18 @@ fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
         let b = v.display_map.multi_buffer.buffer(id).expect("buf");
         assert_eq!(b.lines_vec(), vec!["ok".to_string()]);
     });
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Verify Windows/Linux `Ctrl+Y` redo alias works identically to `Ctrl+Shift+Z`.
+        cx.simulate_keystrokes("ctrl-z ctrl-y");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let b = v.display_map.multi_buffer.buffer(id).expect("buf");
+            assert_eq!(b.lines_vec(), vec!["ok".to_string()]);
+        });
+    }
 }
 
 #[gpui::test]

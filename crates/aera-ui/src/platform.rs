@@ -347,4 +347,17 @@ mod tests {
         assert!(has_tilde_prefix(r"~\dev"));
         assert!(!has_tilde_prefix("~other"));
     }
+
+    #[test]
+    fn canonicalize_path_resolves_temp_dir_without_windows_verbatim_prefix() {
+        let dir = std::env::temp_dir();
+        let canonical = canonicalize_path(&dir).expect("canonicalize temp_dir");
+        assert!(canonical.is_dir());
+        #[cfg(windows)]
+        assert!(
+            !canonical.to_string_lossy().starts_with(r"\\?\"),
+            "canonicalize_path must strip Windows verbatim prefix: {}",
+            canonical.display()
+        );
+    }
 }

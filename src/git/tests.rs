@@ -971,3 +971,58 @@ fn turn_summary_splits_distant_edits_in_pre_existing_untracked_file_into_separat
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn turn_diff_and_checkpoint_preserve_lf_when_core_autocrlf_is_true() {
+    use aera_agent_chat::TurnDiffBackend as _;
+
+    let repo = std::env::temp_dir().join(format!(
+        "aera-autocrlf-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run(&["init"]);
+    run(&["config", "core.autocrlf", "true"]);
+    std::fs::write(repo.join("lf.txt"), "line1\nline2\n").expect("write lf");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    let backend = GitTurnDiffBackend;
+    let cp = backend.capture_snapshot(&repo).expect("capture checkpoint");
+    let cp_json = backend
+        .snapshot_to_checkpoint(&cp)
+        .expect("serialize checkpoint");
+    std::fs::write(repo.join("lf.txt"), "line1\nchanged\n").expect("edit lf");
+
+    let mut summary = backend.compute_summary(&repo, &cp).expect("summary");
+    assert!(backend.revert_turn(Some(&repo), &mut summary));
+    assert_eq!(
+        std::fs::read(repo.join("lf.txt")).expect("read bytes"),
+        b"line1\nline2\n",
+        "revert must preserve exact LF bytes even with core.autocrlf=true"
+    );
+
+    std::fs::write(repo.join("lf.txt"), "line1\nchanged-again\n").expect("edit again");
+    assert!(backend.restore_checkpoint(&repo, &cp_json));
+    assert_eq!(
+        std::fs::read(repo.join("lf.txt")).expect("read checkpoint bytes"),
+        b"line1\nline2\n",
+        "checkpoint restore must preserve exact LF bytes even with core.autocrlf=true"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}

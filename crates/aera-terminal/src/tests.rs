@@ -2161,3 +2161,176 @@ fn remote_pty_connector_adopts_existing_and_distinguishes_close_kill_from_drop_d
     assert_eq!(kills.load(Ordering::Acquire), 1);
     assert_eq!(detaches.load(Ordering::Acquire), 1);
 }
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn non_macos_block_view_ctrl_c_copies_or_clears_and_ctrl_shift_f_propagates(
+    cx: &mut gpui::TestAppContext,
+) {
+    let key_event = |key: &str, ch: Option<&str>, mods: Modifiers| KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: mods,
+            key: key.to_string(),
+            key_char: ch.map(str::to_string),
+        },
+        is_held: false,
+        prefer_character_input: false,
+    };
+
+    let mut session = BlockTerminalSession::new_headless(PathBuf::from("."));
+    let mut view = BlockViewState {
+        input_text: "echo hello".to_owned(),
+        selection_anchor: Some(5),
+        cursor_pos: 10,
+        ..Default::default()
+    };
+
+    let ctrl_c = key_event(
+        "c",
+        None,
+        Modifiers {
+            control: true,
+            ..Default::default()
+        },
+    );
+    let ctrl_shift_f = key_event(
+        "f",
+        None,
+        Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        },
+    );
+    let ctrl_f = key_event(
+        "f",
+        None,
+        Modifiers {
+            control: true,
+            ..Default::default()
+        },
+    );
+
+    cx.update(|cx| {
+        // Idle + active selection: Ctrl+C copies selection without clearing input.
+        assert!(view.handle_key_down(&ctrl_c, &mut session, cx));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()),
+            Some("hello".to_owned())
+        );
+        assert_eq!(view.input_text, "echo hello");
+
+        // Idle + no selection: Ctrl+C clears the input line.
+        view.selection_anchor = None;
+        assert!(view.handle_key_down(&ctrl_c, &mut session, cx));
+        assert_eq!(view.input_text, "");
+
+        // Ctrl+Shift+F must NOT be swallowed by terminal search (reserved for Global Search).
+        assert!(!view.handle_key_down(&ctrl_shift_f, &mut session, cx));
+        assert!(!view.scroll_state.search_open);
+
+        // Plain Ctrl+F opens terminal search.
+        assert!(view.handle_key_down(&ctrl_f, &mut session, cx));
+        assert!(view.scroll_state.search_open);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_conpty_powershell_executes_command_changes_dir_and_emits_osc_9280() {
+    use std::time::{Duration, Instant};
+
+    fn drain_until(
+        session: &mut BlockTerminalSession,
+        timeout: Duration,
+        mut pred: impl FnMut(&mut BlockTerminalSession) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            while let Ok(ev) = session.event_rx.try_recv() {
+                session.handle_pty_event(ev);
+            }
+            if pred(session) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
+    let tmp = TempTestDir::new("conpty_pwsh");
+    let root = aera_ui::canonicalize_path(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
+    let sub = root.join("nested_dir");
+    std::fs::create_dir_all(&sub).expect("create nested_dir");
+
+    let mut session =
+        BlockTerminalSession::new_with_shell(root.clone(), Some("powershell.exe".to_owned()));
+    assert_eq!(session.shell_kind(), ShellKind::Pwsh);
+
+    // Execute a command (queued until init_script finishes and emits the initial prompt marker).
+    session.execute("Write-Output 'aera-conpty-ok'");
+    assert!(
+        drain_until(&mut session, Duration::from_secs(20), |s| {
+            s.blocks
+                .first()
+                .is_some_and(|b| b.status == BlockStatus::Success)
+        }),
+        "timed out waiting for PowerShell block completion; blocks={:?}, cwd={:?}",
+        session.blocks.len(),
+        session.current_directory
+    );
+    assert_eq!(session.blocks[0].exit_code, Some(0));
+    assert!(
+        session.blocks[0].plain_output().contains("aera-conpty-ok"),
+        "unexpected block output: {:?}",
+        session.blocks[0].plain_output()
+    );
+    assert!(
+        session
+            .current_directory
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&root.to_string_lossy()),
+        "expected cwd {} got {}",
+        root.display(),
+        session.current_directory.display()
+    );
+
+    // Change directory via Set-Location and verify prompt marker updates cwd.
+    session.change_directory(&sub);
+    assert!(
+        drain_until(&mut session, Duration::from_secs(15), |s| {
+            s.current_directory
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&sub.to_string_lossy())
+        }),
+        "timed out waiting for Set-Location; cwd={}",
+        session.current_directory.display()
+    );
+
+    // Native PowerShell 5.1 OSC 9280 completion (`[char]27` / `[char]7`).
+    let req_id = session
+        .request_native_completions("Get-ChildI")
+        .expect("shell should be idle and support native completion");
+    let mut matched_batch = None;
+    assert!(
+        drain_until(&mut session, Duration::from_secs(15), |s| {
+            for batch in s.take_native_completion_batches() {
+                if batch.request_id == req_id {
+                    matched_batch = Some(batch);
+                    return true;
+                }
+            }
+            false
+        }),
+        "timed out waiting for PowerShell OSC 9280 completion batch"
+    );
+    let batch = matched_batch.expect("completion batch");
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case("Get-ChildItem")),
+        "expected Get-ChildItem in PowerShell completions, got {:?}",
+        batch.items
+    );
+}

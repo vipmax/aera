@@ -483,5 +483,10 @@ mod tests {
         assert!(args.contains(&"~/.ssh/prod".to_string()));
         assert!(args.contains(&"-A".to_string()));
         assert!(args.last().is_some_and(|s| s.contains("'/srv/my app'")));
+
+        let no_mux_args = build_terminal_ssh_args_for(&cfg, None, "/srv/my app");
+        assert!(!no_mux_args.iter().any(|a| a.starts_with("ControlPath=")));
+        assert!(!no_mux_args.iter().any(|a| a.starts_with("ControlMaster=")));
+        assert!(no_mux_args.contains(&"-tt".to_string()));
     }
 }

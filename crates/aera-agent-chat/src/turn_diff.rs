@@ -287,5 +287,10 @@ mod tests {
             normalize_rel_path("relative/file.rs", Some(Path::new("/repo"))),
             "relative/file.rs"
         );
+        #[cfg(windows)]
+        assert_eq!(
+            normalize_rel_path(r"C:\repo\src\lib.rs", Some(Path::new(r"C:\repo"))),
+            "src/lib.rs"
+        );
     }
 }

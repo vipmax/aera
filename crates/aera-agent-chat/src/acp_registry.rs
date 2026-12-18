@@ -850,5 +850,32 @@ mod tests {
             ACPRegistryAgentEntry::platform_key_for("darwin", "arm64"),
             "darwin-aarch64"
         );
+        assert_eq!(
+            ACPRegistryAgentEntry::platform_key_for("windows", "x86_64"),
+            "windows-x86_64"
+        );
+        assert_eq!(
+            ACPRegistryAgentEntry::platform_key_for("windows", "aarch64"),
+            "windows-aarch64"
+        );
+        assert_eq!(sanitize_cmd(r".\agent.exe"), "agent.exe");
+        assert_eq!(sanitize_cmd("./agent"), "agent");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_executable_resolves_windows_exe_and_case_insensitive_nested_binary() {
+        let dir =
+            std::env::temp_dir().join(format!("aera-registry-win-exec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let nested = dir.join("bin");
+        fs::create_dir_all(&nested).expect("mkdir bin");
+        let exe = nested.join("MyAgent.EXE");
+        fs::write(&exe, b"MZ").expect("write exe");
+
+        assert_eq!(find_executable(&dir, r".\myagent"), Some(exe.clone()));
+        assert_eq!(find_executable(&dir, "myagent.exe"), Some(exe));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

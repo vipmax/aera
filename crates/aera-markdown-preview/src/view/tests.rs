@@ -133,6 +133,14 @@ fn keyboard_search_navigation_and_escape_hierarchy(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-shift-g"));
     assert_eq!(view.read_with(cx, |v, _| v.current_match_index()), Some(0));
 
+    #[cfg(not(target_os = "macos"))]
+    {
+        cx.simulate_keystrokes("f3");
+        assert_eq!(view.read_with(cx, |v, _| v.current_match_index()), Some(1));
+        cx.simulate_keystrokes("shift-f3");
+        assert_eq!(view.read_with(cx, |v, _| v.current_match_index()), Some(0));
+    }
+
     // Select all while search is open, then verify Esc layers:
     // 1st Esc closes search, 2nd Esc clears selection, 3rd Esc emits CloseRequested.
     view.update_in(cx, |v, window, cx| {

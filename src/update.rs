@@ -1367,6 +1367,68 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_zip_installer_replaces_binary_handles_nested_case_and_preserves_on_error() {
+        use std::io::Write as _;
+
+        let build_zip = |entry_name: &str, payload: &[u8]| -> Vec<u8> {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut writer = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                writer.start_file(entry_name, opts).expect("start file");
+                writer.write_all(payload).expect("write zip payload");
+                writer.finish().expect("finish zip");
+            }
+            cursor.into_inner()
+        };
+
+        let dir = std::env::temp_dir().join(format!("aera-win-update-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("aera.exe");
+        fs::write(&target, b"old-binary-v1").expect("write v1");
+
+        // Corrupt ZIP must fail without modifying existing executable.
+        let err = install_dmg_bytes_blocking(b"not-a-zip", "bad.zip", &target)
+            .expect_err("corrupt zip should fail");
+        assert!(err.contains("not a valid ZIP"), "unexpected error: {err}");
+        assert_eq!(fs::read(&target).expect("read v1"), b"old-binary-v1");
+
+        // Valid ZIP missing `aera.exe` must fail without modifying existing executable.
+        let missing_zip = build_zip("README.txt", b"hello");
+        let err = install_dmg_bytes_blocking(&missing_zip, "missing.zip", &target)
+            .expect_err("zip without aera.exe should fail");
+        assert!(
+            err.contains("does not contain aera.exe"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read(&target).expect("read v1"), b"old-binary-v1");
+
+        // Valid ZIP with nested uppercase `dist/Aera.EXE` replaces target and backs up v1.
+        let valid_zip = build_zip("dist/Aera.EXE", b"new-binary-v2");
+        install_dmg_bytes_blocking(&valid_zip, "Aera-0.0.5-windows-x86_64.zip", &target)
+            .expect("install v2");
+        assert_eq!(fs::read(&target).expect("read v2"), b"new-binary-v2");
+        assert_eq!(
+            fs::read(dir.join("aera.exe.old")).expect("read backup"),
+            b"old-binary-v1"
+        );
+        let staged_leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".staged-"))
+            .collect();
+        assert!(
+            staged_leftovers.is_empty(),
+            "staged files must not leak: {staged_leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[gpui::test]
     fn check_for_update_at_fetches_and_parses_local_endpoint(_cx: &mut gpui::TestAppContext) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
