@@ -34,7 +34,8 @@ impl AeraApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let x = f32::from(event.position.x);
+        let (left_inset, _) = csd::horizontal_insets(window.window_decorations());
+        let x = f32::from(event.position.x) - left_inset;
         self.workspace
             .begin_drag(divider, x, viewport_width(window));
         cx.notify();
@@ -54,7 +55,8 @@ impl AeraApp {
             self.end_drag(cx);
             return;
         }
-        let x = f32::from(event.position.x);
+        let (left_inset, _) = csd::horizontal_insets(window.window_decorations());
+        let x = f32::from(event.position.x) - left_inset;
         if self.workspace.update_drag(x, viewport_width(window)) {
             cx.notify();
         }
@@ -96,6 +98,35 @@ impl AeraApp {
         let theme = self.theme;
         let is_maximized = window.is_maximized();
         let show_windows_controls = cfg!(target_os = "windows") && !window.is_fullscreen();
+        let show_linux_csd = cfg!(target_os = "linux")
+            && matches!(
+                window.window_decorations(),
+                gpui::Decorations::Client { .. }
+            )
+            && !window.is_fullscreen();
+        let (linux_left_controls, linux_right_controls) = if show_linux_csd {
+            let layout = cx
+                .button_layout()
+                .unwrap_or(csd::DEFAULT_LINUX_BUTTON_LAYOUT);
+            (
+                csd::render_linux_window_controls(
+                    "linux-window-controls-left",
+                    layout.left,
+                    theme,
+                    window,
+                ),
+                csd::render_linux_window_controls(
+                    "linux-window-controls-right",
+                    layout.right,
+                    theme,
+                    window,
+                ),
+            )
+        } else {
+            (None, None)
+        };
+        let can_linux_double_click_zoom =
+            show_linux_csd && window.window_controls().maximize && window.is_resizable();
         let buttons = PanelId::ALL.map(|id| self.render_panel_button(id, cx));
         let project_name = self.current_project_name();
         let has_branch =
@@ -126,6 +157,7 @@ impl AeraApp {
                     this.close_settings_popup(cx);
                 }),
             )
+            .when_some(linux_left_controls, gpui::ParentElement::child)
             .child(
                 div()
                     .flex()
@@ -344,10 +376,44 @@ impl AeraApp {
             .when_some(self.render_update_badge(cx), gpui::ParentElement::child)
             .child(
                 div()
+                    .id("toolbar-window-drag-region")
                     .flex_1()
                     .h_full()
-                    .window_control_area(gpui::WindowControlArea::Drag),
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .when(show_linux_csd, |drag| {
+                        drag.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, _| {
+                                this.toolbar_window_drag_armed = true;
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, _| {
+                                this.toolbar_window_drag_armed = false;
+                            }),
+                        )
+                        .on_mouse_down_out(cx.listener(|this, _, _, _| {
+                            this.toolbar_window_drag_armed = false;
+                        }))
+                        .on_mouse_move(cx.listener(
+                            |this, _, window, _| {
+                                if this.toolbar_window_drag_armed {
+                                    this.toolbar_window_drag_armed = false;
+                                    window.start_window_move();
+                                }
+                            },
+                        ))
+                    })
+                    .when(can_linux_double_click_zoom, |drag| {
+                        drag.on_click(|event, window, _| {
+                            if event.click_count() == 2 {
+                                window.zoom_window();
+                            }
+                        })
+                    }),
             )
+            .when_some(linux_right_controls, gpui::ParentElement::child)
             .when(show_windows_controls, |bar| {
                 bar.child(Self::render_windows_caption_buttons(
                     theme,

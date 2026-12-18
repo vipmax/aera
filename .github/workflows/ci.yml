@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, windows]
+    branches: [main, windows, linux]
   pull_request:
   workflow_dispatch:
 
@@ -80,3 +80,54 @@ jobs:
           name: gpui-d3d11-shaders
           path: dist/gpui-d3d11-shaders/*.cso
           if-no-files-found: warn
+
+  check-linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libvulkan1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+      - name: Check aera-remote server-only build
+        run: cargo check -p aera-remote --no-default-features --features server --bin aera-remote --locked
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build Linux test binary (release, no LTO)
+        if: github.ref_name == 'linux' || github.event_name == 'workflow_dispatch'
+        run: cargo build --release --locked
+      - name: Collect Linux test binary
+        if: github.ref_name == 'linux' || github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          mkdir -p dist/linux-test
+          cp target/release/aera dist/linux-test/aera
+          chmod 0755 dist/linux-test/aera
+          ls -lh dist/linux-test/aera
+      - name: Upload Linux test binary
+        if: github.ref_name == 'linux' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aera-linux-x86_64
+          path: dist/linux-test/aera
+          if-no-files-found: error

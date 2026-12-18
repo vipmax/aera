@@ -156,7 +156,8 @@ use aera_ui::compute_vertical_thumb;
 pub(crate) use aera_ui::OverlayScrollbar;
 
 fn viewport_width(window: &Window) -> f32 {
-    f32::from(window.viewport_size().width).max(1.0)
+    let (left_inset, right_inset) = csd::horizontal_insets(window.window_decorations());
+    (f32::from(window.viewport_size().width) - left_inset - right_inset).max(1.0)
 }
 
 fn terminal_theme_from(theme: &Theme) -> TerminalTheme {
@@ -429,10 +430,12 @@ pub struct AeraApp {
     pub(crate) update_state: crate::update::UpdateState,
     pub(crate) update_badge_dismissed: bool,
     pub(crate) update_generation: u64,
+    pub(crate) toolbar_window_drag_armed: bool,
 }
 
 mod branch_popover;
 mod changes_panel;
+mod csd;
 mod editor;
 mod files_panel;
 mod history_panel;
@@ -1239,6 +1242,7 @@ impl AeraApp {
             update_state: crate::update::UpdateState::Idle,
             update_badge_dismissed: false,
             update_generation: 0,
+            toolbar_window_drag_armed: false,
         };
         if let Some(remote_key) = startup_remote_key {
             app.restore_startup_remote_project_if_any(Some(&remote_key), cx);
@@ -1477,6 +1481,7 @@ impl AeraApp {
             update_state: crate::update::UpdateState::Idle,
             update_badge_dismissed: false,
             update_generation: 0,
+            toolbar_window_drag_armed: false,
         };
         let mut app = app;
         app.sync_panel_entities(cx);
@@ -1863,7 +1868,7 @@ impl Render for AeraApp {
             .as_ref()
             .and_then(|menu| self.render_project_session_context_menu(menu, cx));
 
-        div()
+        let root = div()
             .id("aera-root")
             .relative()
             .track_focus(&self.focus_handle)
@@ -2073,6 +2078,8 @@ impl Render for AeraApp {
             )
             .when_some(self.image_viewer.as_ref(), |root, viewer| {
                 root.child(viewer.clone())
-            })
+            });
+
+        csd::wrap_window_decorations(root, self.theme.header_border, window)
     }
 }

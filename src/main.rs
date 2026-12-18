@@ -223,6 +223,9 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(WINDOW_MIN_SIZE.0), px(WINDOW_MIN_SIZE.1))),
+            app_id: Some("dev.aera.app".into()),
+            #[cfg(target_os = "linux")]
+            window_decorations: Some(gpui::WindowDecorations::Client),
             titlebar: Some(TitlebarOptions {
                 title: Some("aera".into()),
                 appears_transparent: true,

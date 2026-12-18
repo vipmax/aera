@@ -1,8 +1,8 @@
-//! Background update check, checksum verification, and in-app installer (macOS DMG / Windows ZIP).
+//! Background update check, checksum verification, and in-app installer (macOS DMG / Windows ZIP / Linux tar.gz).
 
 use std::ffi::OsStr;
 use std::fmt;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -167,7 +167,15 @@ pub const fn target_dmg_suffix() -> &'static str {
     {
         "-windows-x86_64.zip"
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "-linux-arm64.tar.gz"
+    }
+    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+    {
+        "-linux-x86_64.tar.gz"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         "-linux-x86_64.tar.gz"
     }
@@ -981,7 +989,78 @@ fn install_dmg_bytes_blocking(
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn install_dmg_bytes_blocking(bytes: &[u8], _name: &str, target_exe: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let parent_dir = target_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "cannot determine install directory for target executable".to_string())?;
+    fs::create_dir_all(parent_dir)
+        .map_err(|err| format!("failed creating install directory: {err}"))?;
+
+    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|err| format!("downloaded file is not a valid tar.gz archive: {err}"))?;
+
+    let mut exe_bytes = Vec::new();
+    let mut found = false;
+    for entry_result in entries {
+        let mut entry =
+            entry_result.map_err(|err| format!("failed reading tar.gz entry: {err}"))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .map_err(|err| format!("failed reading tar.gz entry path: {err}"))?;
+        if path.file_name() == Some(OsStr::new("aera")) {
+            let mut limited = entry.by_ref().take((MAX_DMG_BYTES + 1) as u64);
+            limited
+                .read_to_end(&mut exe_bytes)
+                .map_err(|err| format!("failed extracting aera binary: {err}"))?;
+            if exe_bytes.len() > MAX_DMG_BYTES {
+                return Err("extracted aera binary exceeds size limit".to_string());
+            }
+            found = true;
+            break;
+        }
+    }
+    if !found || exe_bytes.is_empty() {
+        return Err("downloaded tar.gz does not contain an aera binary".to_string());
+    }
+
+    let pid = std::process::id();
+    let staged_exe = parent_dir.join(format!(".aera.staged-{pid}"));
+    if staged_exe.exists() {
+        let _ = fs::remove_file(&staged_exe);
+    }
+    fs::write(&staged_exe, &exe_bytes)
+        .map_err(|err| format!("failed writing staged executable: {err}"))?;
+
+    if let Err(err) = fs::set_permissions(&staged_exe, fs::Permissions::from_mode(0o755)) {
+        let _ = fs::remove_file(&staged_exe);
+        return Err(format!(
+            "failed marking staged executable as executable: {err}"
+        ));
+    }
+
+    if let Err(err) = fs::rename(&staged_exe, target_exe) {
+        let _ = fs::remove_file(&staged_exe);
+        return Err(format!(
+            "cannot replace {} (check directory permissions): {err}",
+            target_exe.display()
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn install_dmg_bytes_blocking(
     _bytes: &[u8],
     _name: &str,
@@ -1151,7 +1230,28 @@ pub fn spawn_relaunch_helper(target_app: &Path) -> Result<(), String> {
         .map_err(|err| format!("failed to schedule relaunch: {err}"))
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        let pid = std::process::id().to_string();
+        Command::new("/bin/sh")
+            .args([
+                OsStr::new("-c"),
+                OsStr::new(
+                    r#"pid="$1"; bin="$2"; while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done; exec "$bin""#,
+                ),
+                OsStr::new("aera-relaunch"),
+                OsStr::new(&pid),
+                target_app.as_os_str(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("failed to schedule relaunch: {err}"))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = target_app;
         Err("relaunch helper is not supported on this platform".to_string())
@@ -1416,6 +1516,84 @@ mod tests {
             fs::read(dir.join("aera.exe.old")).expect("read backup"),
             b"old-binary-v1"
         );
+        let staged_leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".staged-"))
+            .collect();
+        assert!(
+            staged_leftovers.is_empty(),
+            "staged files must not leak: {staged_leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_install_target_returns_current_linux_executable() {
+        assert_eq!(
+            resolve_install_target_from(Some(Path::new("/home/max/.local/bin/aera"))),
+            PathBuf::from("/home/max/.local/bin/aera")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tar_gz_installer_replaces_binary_sets_executable_bit_and_preserves_on_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let build_tar_gz = |entry_path: &str, payload: &[u8]| -> Vec<u8> {
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, entry_path, payload)
+                .expect("append tar entry");
+            let encoder = builder.into_inner().expect("finish tar");
+            encoder.finish().expect("finish gzip")
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("aera-linux-update-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("aera");
+        fs::write(&target, b"old-binary-v1").expect("write v1");
+
+        // Corrupt gzip must fail without modifying existing executable.
+        let err = install_dmg_bytes_blocking(b"not-a-tar-gz", "bad.tar.gz", &target)
+            .expect_err("corrupt tar.gz should fail");
+        assert!(
+            err.contains("tar.gz") || err.contains("valid"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read(&target).expect("read v1"), b"old-binary-v1");
+
+        // Valid tar.gz without `aera` binary must fail without modifying existing executable.
+        let missing_tar = build_tar_gz("aera-0.0.6/README.md", b"hello");
+        let err = install_dmg_bytes_blocking(&missing_tar, "missing.tar.gz", &target)
+            .expect_err("tar.gz without aera should fail");
+        assert!(
+            err.contains("does not contain an aera binary"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read(&target).expect("read v1"), b"old-binary-v1");
+
+        // Valid tar.gz with nested `aera-0.0.6/aera` replaces target and marks it executable.
+        let valid_tar = build_tar_gz("aera-0.0.6/aera", b"new-binary-v2");
+        install_dmg_bytes_blocking(&valid_tar, "Aera-0.0.6-linux-x86_64.tar.gz", &target)
+            .expect("install v2");
+        assert_eq!(fs::read(&target).expect("read v2"), b"new-binary-v2");
+        let mode = fs::metadata(&target)
+            .expect("stat target")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "updated binary should be executable (0755)");
         let staged_leftovers: Vec<_> = fs::read_dir(&dir)
             .expect("read_dir")
             .flatten()

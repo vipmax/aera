@@ -38,6 +38,10 @@ pub enum Icon {
     PanelCenterClosed,
     PanelRightOpen,
     PanelRightClosed,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
 }
 
 impl Icon {
@@ -78,6 +82,10 @@ impl Icon {
             Self::PanelCenterClosed => include_bytes!("../assets/icons/panel_center_closed.svg"),
             Self::PanelRightOpen => include_bytes!("../assets/icons/panel_right_open.svg"),
             Self::PanelRightClosed => include_bytes!("../assets/icons/panel_right_closed.svg"),
+            Self::WindowMinimize => include_bytes!("../assets/icons/window_minimize.svg"),
+            Self::WindowMaximize => include_bytes!("../assets/icons/window_maximize.svg"),
+            Self::WindowRestore => include_bytes!("../assets/icons/window_restore.svg"),
+            Self::WindowClose => include_bytes!("../assets/icons/window_close.svg"),
         }
     }
 }
@@ -95,7 +103,7 @@ pub fn render_icon(icon: Icon, size: f32, color: Rgba) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 34] = [
+    const ALL: [Icon; 38] = [
         Icon::Changes,
         Icon::Files,
         Icon::History,
@@ -130,6 +138,10 @@ mod tests {
         Icon::PanelCenterClosed,
         Icon::PanelRightOpen,
         Icon::PanelRightClosed,
+        Icon::WindowMinimize,
+        Icon::WindowMaximize,
+        Icon::WindowRestore,
+        Icon::WindowClose,
     ];
 
     #[test]
