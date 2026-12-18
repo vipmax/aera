@@ -2236,6 +2236,8 @@ mod tests {
                             updated_at: 200,
                             remote_host_id: Some("agy".to_string()),
                             last_seq: 4,
+                            role_id: None,
+                            role_name: None,
                         },
                         window,
                         cx,

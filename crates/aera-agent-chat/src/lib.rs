@@ -22,6 +22,7 @@ mod inline_image;
 mod markdown;
 pub mod model;
 mod quote;
+pub mod roles;
 mod selection;
 mod text_input;
 mod theme;
@@ -40,11 +41,11 @@ pub use acp_client::{
 };
 pub use acp_registry::{ACPRegistryAgentEntry, InstalledAgent};
 pub use agent_panel::{
-    AgentPanel, AgentSession, AgentSessionStore, ProjectOption, ProjectSelectionRequested,
-    RemoteActiveSessionInfo, RemoteAgentContext, RemoteSessionKillRequested,
-    RemoteSessionLiveStatus, RemoteSessionsRefreshRequested, SavedAgentSession,
-    SessionPersistenceCallbacks, WorkInTarget, WorktreeOption, format_relative_time,
-    format_relative_time_at,
+    AgentPanel, AgentSession, AgentSessionStore, ManageRolesRequested, ProjectOption,
+    ProjectSelectionRequested, RemoteActiveSessionInfo, RemoteAgentContext,
+    RemoteSessionKillRequested, RemoteSessionLiveStatus, RemoteSessionsRefreshRequested,
+    SavedAgentSession, SessionPersistenceCallbacks, WorkInTarget, WorktreeOption,
+    format_relative_time, format_relative_time_at,
 };
 pub use aura::{AURA_BREATHE_DURATION_MS, next_synced_pulse_delta};
 pub use blocks_ui::build_review_display_map;
@@ -74,6 +75,10 @@ pub use model::{
     extract_search_snippet,
 };
 pub use quote::{OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks};
+pub use roles::{
+    AgentRole, compose_system_prompt, default_agent_roles, normalize_agent_roles,
+    sanitize_role_slug, unique_role_id,
+};
 pub use text_input::OpenImageRequested;
 pub use theme::ChatTheme;
 pub use turn_diff::{

@@ -23,6 +23,7 @@ use crate::chat_view::{
 };
 use crate::image_viewer::OpenImageViewerRequested;
 use crate::model::AuthorRole;
+use crate::roles::{AgentRole, compose_system_prompt, default_agent_roles};
 use crate::theme::ChatTheme;
 use crate::turn_diff::TurnDiffBackend;
 
@@ -41,6 +42,8 @@ pub struct SavedAgentSession {
     pub updated_at: i64,
     pub remote_host_id: Option<String>,
     pub last_seq: u64,
+    pub role_id: Option<String>,
+    pub role_name: Option<String>,
 }
 
 pub type LoadSavedSessionsFn = Arc<dyn Fn(&[String]) -> Vec<SavedAgentSession> + Send + Sync>;
@@ -97,6 +100,8 @@ pub struct AgentSession {
     pub persistent_id: Option<String>,
     pub agent_name: SharedString,
     pub profile: SharedString,
+    pub role_id: Option<String>,
+    pub role_name: Option<SharedString>,
     pub agent: Option<InstalledAgent>,
     pub cwd: PathBuf,
     pub remote_host_id: Option<String>,
@@ -217,6 +222,9 @@ pub struct ProjectOption {
     /// Optional remote host label for remote projects (`None` for local).
     pub remote_host_label: Option<String>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManageRolesRequested;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectSelectionRequested {
@@ -364,6 +372,8 @@ pub struct AgentSessionStore {
     layout_widths: ChatLayoutWidths,
     smooth_scroll_enabled: bool,
     system_prompt: Option<AgentSystemPromptConfig>,
+    roles: Vec<AgentRole>,
+    selected_roles: HashMap<String, String>,
     external_image_viewer: bool,
     chat_subscriptions: Vec<(usize, Subscription)>,
 }
@@ -388,6 +398,7 @@ impl EventEmitter<AgentAttentionRequested> for AgentSessionStore {}
 impl EventEmitter<RemoteSessionsRefreshRequested> for AgentSessionStore {}
 impl EventEmitter<RemoteSessionKillRequested> for AgentSessionStore {}
 impl EventEmitter<ProjectSelectionRequested> for AgentSessionStore {}
+impl EventEmitter<ManageRolesRequested> for AgentSessionStore {}
 
 impl AgentSessionStore {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -422,6 +433,14 @@ impl AgentSessionStore {
             .filter_map(|(key, value)| {
                 key.strip_prefix("profile:")
                     .map(|root_id| (root_id.to_string(), value.clone()))
+            })
+            .collect();
+        let selected_roles = settings
+            .iter()
+            .filter_map(|(key, value)| {
+                let root_id = key.strip_prefix("role:")?;
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| (root_id.to_string(), trimmed.to_string()))
             })
             .collect();
         let has_persistence = on_save_setting.is_some();
@@ -479,6 +498,8 @@ impl AgentSessionStore {
             layout_widths: ChatLayoutWidths::default(),
             smooth_scroll_enabled: true,
             system_prompt: None,
+            roles: default_agent_roles(),
+            selected_roles,
             external_image_viewer: false,
             chat_subscriptions: Vec::new(),
         };
@@ -648,6 +669,66 @@ impl AgentSessionStore {
         }
         self.system_prompt = system_prompt;
         cx.notify();
+    }
+
+    pub fn roles(&self) -> &[AgentRole] {
+        &self.roles
+    }
+
+    pub fn role_by_id(&self, role_id: &str) -> Option<&AgentRole> {
+        self.roles.iter().find(|r| r.id == role_id)
+    }
+
+    pub fn set_roles(&mut self, roles: Vec<AgentRole>, cx: &mut Context<Self>) {
+        if self.roles == roles {
+            return;
+        }
+        self.roles = roles;
+        let stale_roots: Vec<String> = self
+            .selected_roles
+            .iter()
+            .filter(|(_, role_id)| !self.roles.iter().any(|r| &r.id == *role_id))
+            .map(|(root_id, _)| root_id.clone())
+            .collect();
+        for root_id in stale_roots {
+            self.selected_roles.remove(&root_id);
+            self.save_setting(format!("role:{root_id}"), String::new());
+        }
+        for sess in &mut self.sessions {
+            if let Some(rid) = sess.role_id.as_deref()
+                && let Some(role) = self.roles.iter().find(|r| r.id == rid)
+            {
+                sess.role_name = Some(SharedString::from(role.name.clone()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn selected_role_for(&self, root_id: &str) -> Option<&AgentRole> {
+        let role_id = self.selected_roles.get(root_id)?;
+        self.role_by_id(role_id)
+    }
+
+    pub fn select_role(&mut self, root_id: &str, role_id: Option<&str>, cx: &mut Context<Self>) {
+        let next_id = role_id
+            .and_then(|id| self.role_by_id(id))
+            .map(|r| r.id.clone());
+        let prev_id = self.selected_roles.get(root_id).cloned();
+        if prev_id == next_id {
+            return;
+        }
+        if let Some(ref id) = next_id {
+            self.selected_roles.insert(root_id.to_string(), id.clone());
+            self.save_setting(format!("role:{root_id}"), id.clone());
+        } else {
+            self.selected_roles.remove(root_id);
+            self.save_setting(format!("role:{root_id}"), String::new());
+        }
+        cx.notify();
+    }
+
+    pub fn request_manage_roles(&mut self, cx: &mut Context<Self>) {
+        cx.emit(ManageRolesRequested);
     }
 
     pub fn saved_sessions(&self) -> &[SavedAgentSession] {
@@ -1261,6 +1342,8 @@ impl AgentSessionStore {
             updated_at,
             remote_host_id: sess.remote_host_id.clone(),
             last_seq,
+            role_id: sess.role_id.clone(),
+            role_name: sess.role_name.as_ref().map(ToString::to_string),
         };
 
         self.sessions[ix].updated_at = updated_at;
@@ -2289,6 +2372,8 @@ impl AgentSessionStore {
             persistent_id: Some(format!("mock-{short_id}")),
             agent_name: SharedString::from("Mock Agent"),
             profile: SharedString::from("Default"),
+            role_id: None,
+            role_name: None,
             agent: None,
             cwd,
             remote_host_id: None,
@@ -2316,34 +2401,49 @@ impl AgentSessionStore {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let role = self.selected_role_for(&agent.root_agent_id()).cloned();
+        self.launch_acp_agent_with_role(agent, cwd, role.as_ref(), window, cx)
+    }
+
+    /// Starts a new real ACP agent session using an explicit optional [`AgentRole`].
+    pub fn launch_acp_agent_with_role(
+        &mut self,
+        agent: &InstalledAgent,
+        cwd: PathBuf,
+        role: Option<&AgentRole>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         if let Some(ctx) = self.active_remote_context().cloned()
             && self.remote_connector.is_some()
         {
             let prefix = format!("remote://{}", ctx.host_id);
             let raw = cwd.to_string_lossy();
             if cwd == Path::new(&ctx.storage_key) {
-                return self.launch_remote_acp_agent(
+                return self.launch_remote_acp_agent_with_role(
                     agent,
                     ctx.host_id,
                     ctx.host_label,
                     ctx.remote_cwd,
                     ctx.storage_key,
+                    role,
                     window,
                     cx,
                 );
             } else if let Some(remote_wt) = raw.strip_prefix(&prefix) {
-                return self.launch_remote_acp_agent(
+                return self.launch_remote_acp_agent_with_role(
                     agent,
                     ctx.host_id,
                     ctx.host_label,
                     remote_wt.to_string(),
                     raw.into_owned(),
+                    role,
                     window,
                     cx,
                 );
             }
         }
-        self.launch_acp_with_transport(agent, cwd, None, None, None, window, cx)
+        self.launch_acp_with_transport(agent, cwd, None, None, None, role, window, cx)
     }
 
     /// Starts a new autonomous ACP agent session on a remote host via `RemoteAcpConnector`.
@@ -2358,12 +2458,39 @@ impl AgentSessionStore {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let role = self.selected_role_for(&agent.root_agent_id()).cloned();
+        self.launch_remote_acp_agent_with_role(
+            agent,
+            host_id,
+            host_label,
+            remote_cwd,
+            storage_key,
+            role.as_ref(),
+            window,
+            cx,
+        )
+    }
+
+    /// Starts a new remote ACP agent session with an explicit optional [`AgentRole`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_remote_acp_agent_with_role(
+        &mut self,
+        agent: &InstalledAgent,
+        host_id: String,
+        host_label: String,
+        remote_cwd: String,
+        storage_key: String,
+        role: Option<&AgentRole>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         self.launch_acp_with_transport(
             agent,
             PathBuf::from(storage_key),
             Some(host_id),
             Some(host_label),
             Some(remote_cwd),
+            role,
             window,
             cx,
         )
@@ -2377,6 +2504,7 @@ impl AgentSessionStore {
         remote_host_id: Option<String>,
         remote_host_label: Option<String>,
         remote_cwd: Option<String>,
+        role: Option<&AgentRole>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
@@ -2386,7 +2514,7 @@ impl AgentSessionStore {
         let short_id =
             SharedString::from(format!("{:08x}", 0xA3C0_0000u32.wrapping_add(id as u32)));
         let mut launch_cfg = AcpLaunchConfig::from_installed(agent, cwd.clone());
-        launch_cfg.system_prompt.clone_from(&self.system_prompt);
+        launch_cfg.system_prompt = compose_system_prompt(self.system_prompt.as_ref(), role);
         if remote_host_id.is_some()
             && let Some(connector) = &self.remote_connector
         {
@@ -2404,12 +2532,14 @@ impl AgentSessionStore {
         let user_path = self.saved_user_avatar_path();
         let agent_paths = Arc::clone(&self.saved_agent_paths);
         let preloaded_user = self.user_avatar.clone();
+        let role_id = role.map(|r| r.id.clone());
+        let role_name = role.map(|r| SharedString::from(r.name.clone()));
         let preloaded_agent = self.agent_avatar_pair(&agent.id);
         let avatar_size = self.saved_avatar_size();
         let chat_theme = self.theme.clone();
         let layout_widths = self.layout_widths;
-        let agent_id_str = agent.id.clone();
-        let agent_label_str = agent.name.clone();
+        let avatar_id_str = agent.id.clone();
+        let avatar_label_str = agent.name.clone();
         let remote_ctx_for_backend = remote_host_id.as_ref().map(|hid| RemoteAgentContext {
             host_id: hid.clone(),
             host_label: remote_host_label.clone().unwrap_or_else(|| hid.clone()),
@@ -2441,8 +2571,8 @@ impl AgentSessionStore {
                 .with_saved_config_options(saved_config)
                 .with_preloaded_avatars(preloaded_user, preloaded_agent)
                 .with_avatar_settings(
-                    agent_id_str,
-                    agent_label_str,
+                    avatar_id_str,
+                    avatar_label_str,
                     profiles,
                     user_path,
                     agent_paths,
@@ -2460,6 +2590,8 @@ impl AgentSessionStore {
             persistent_id: None,
             agent_name: SharedString::from(agent.name.clone()),
             profile: SharedString::from(agent.profile_display_name()),
+            role_id,
+            role_name,
             agent: Some(agent.clone()),
             cwd,
             remote_host_id,
@@ -2511,6 +2643,17 @@ impl AgentSessionStore {
             self.match_installed_agent(&saved.agent_id, Some(&saved.agent_name))
         };
 
+        let resolved_role = saved
+            .role_id
+            .as_deref()
+            .and_then(|rid| self.role_by_id(rid))
+            .cloned();
+        let role_id = saved.role_id.clone();
+        let role_name = resolved_role
+            .as_ref()
+            .map(|r| SharedString::from(r.name.clone()))
+            .or_else(|| saved.role_name.clone().map(SharedString::from));
+
         let profiles = self.available_avatar_profiles();
         let user_path = self.saved_user_avatar_path();
         let agent_paths = Arc::clone(&self.saved_agent_paths);
@@ -2558,7 +2701,8 @@ impl AgentSessionStore {
             };
             launch_cfg.agent_id = Some(saved.agent_id.clone());
             launch_cfg.resume_session_id = Some(saved.id.clone());
-            launch_cfg.system_prompt.clone_from(&self.system_prompt);
+            launch_cfg.system_prompt =
+                compose_system_prompt(self.system_prompt.as_ref(), resolved_role.as_ref());
             if let Some(ref hid) = saved.remote_host_id
                 && let Some(connector) = remote_connector_for_restore
             {
@@ -2675,6 +2819,8 @@ impl AgentSessionStore {
             persistent_id: Some(saved.id.clone()),
             agent_name: SharedString::from(saved.agent_name.clone()),
             profile: SharedString::from(saved.profile.clone()),
+            role_id,
+            role_name,
             agent: matched_agent,
             cwd,
             remote_host_id: saved.remote_host_id.clone(),
@@ -2755,12 +2901,32 @@ impl AgentSessionStore {
                 transport: AcpTransport::Local,
             }
         };
+        let saved_role = self
+            .saved_sessions
+            .iter()
+            .find(|s| s.id == info.session_id)
+            .and_then(|s| s.role_id.clone().map(|rid| (rid, s.role_name.clone())));
+        let resolved_role = saved_role
+            .as_ref()
+            .and_then(|(rid, _)| self.role_by_id(rid))
+            .cloned();
+        let (role_id, role_name) = match saved_role {
+            Some((rid, rname)) => {
+                let resolved = resolved_role
+                    .as_ref()
+                    .map(|r| SharedString::from(r.name.clone()))
+                    .or_else(|| rname.map(SharedString::from));
+                (Some(rid), resolved)
+            }
+            None => (None, None),
+        };
         launch_cfg.agent_id = Some(info.agent_id.clone());
         launch_cfg.transport = AcpTransport::Remote(connector);
         launch_cfg.remote_cwd = Some(info.remote_cwd.clone());
         launch_cfg.attach_session_id = Some((info.session_id.clone(), 0));
         launch_cfg.resume_session_id = None;
-        launch_cfg.system_prompt.clone_from(&self.system_prompt);
+        launch_cfg.system_prompt =
+            compose_system_prompt(self.system_prompt.as_ref(), resolved_role.as_ref());
 
         let saved_config = self.config_options_for(&info.agent_id);
         let profiles = self.available_avatar_profiles();
@@ -2814,6 +2980,8 @@ impl AgentSessionStore {
             persistent_id: Some(info.session_id.clone()),
             agent_name: SharedString::from(resolved_name),
             profile: SharedString::from(profile_label),
+            role_id,
+            role_name,
             agent: matched_agent,
             cwd,
             remote_host_id: Some(info.host_id.clone()),

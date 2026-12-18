@@ -5,8 +5,9 @@ use gpui::{
 };
 
 use super::{
-    AgentPanel, ProfileMenuMode, ProfileMenuState, ProjectOption, SEARCH_ICON_SVG,
-    SessionContextMenu, SessionContextTarget, SessionListKind, WorkInTarget, WorktreeOption,
+    AgentPanel, AgentSessionStore, ProfileMenuMode, ProfileMenuState, ProjectOption, RoleMenuState,
+    SEARCH_ICON_SVG, SessionContextMenu, SessionContextTarget, SessionListKind, WorkInTarget,
+    WorktreeOption,
 };
 
 impl AgentPanel {
@@ -212,7 +213,7 @@ impl AgentPanel {
                     .child(
                         div()
                             .id("sessions-popover-card")
-                            .w(px(330.))
+                            .w(px(368.))
                             .rounded(px(12.))
                             .shadow_md()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -242,6 +243,7 @@ impl AgentPanel {
             return;
         }
         self.profile_menu = None;
+        self.close_role_menu(cx);
         self.close_project_menu(cx);
         self.context_menu = None;
         self.work_in_menu = Some(anchor);
@@ -282,6 +284,7 @@ impl AgentPanel {
             return;
         }
         self.profile_menu = None;
+        self.close_role_menu(cx);
         self.close_work_in_menu(cx);
         self.context_menu = None;
         self.project_menu = Some(anchor);
@@ -873,6 +876,236 @@ impl AgentPanel {
             footer,
             Self::toggle_project_search,
             Self::close_project_menu,
+            cx,
+        )
+    }
+
+    pub(super) fn render_role_menu(
+        &self,
+        menu: &RoleMenuState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let store = self.store.read(cx);
+        let theme = store.theme().clone();
+        let hover_bg = theme.hover;
+        let root_id = menu.root_id.clone();
+        let anchor = menu.anchor;
+        let selected_role_id = store.selected_role_for(&root_id).map(|r| r.id.clone());
+        let query = if self.role_search_open {
+            self.role_filter.read(cx).value().trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        let roles = store.roles();
+        let can_search = roles.len() > 5;
+
+        let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(roles.len() + 1);
+        if query.is_empty() || "no role default none".contains(&query) {
+            let is_none = selected_role_id.is_none();
+            let root_for_none = root_id.clone();
+            rows.push(
+                div()
+                    .id("agent-role-option-none")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .when(is_none, |d| d.bg(theme.accent.opacity(0.14)))
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |store, cx| {
+                            store.select_role(&root_for_none, None, cx);
+                        });
+                        this.close_role_menu(cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(if is_none {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_none { theme.accent } else { theme.fg })
+                                    .child("No Role (Default)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(theme.dim)
+                                    .child("Use agent defaults and global prompt"),
+                            ),
+                    )
+                    .when(is_none, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.accent)
+                                .child("✓"),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        for (ix, role) in roles.iter().enumerate() {
+            if !query.is_empty() {
+                let hay_name = role.name.to_lowercase();
+                let hay_desc = role.description.to_lowercase();
+                if !hay_name.contains(&query) && !hay_desc.contains(&query) {
+                    continue;
+                }
+            }
+            let is_selected = selected_role_id.as_deref() == Some(role.id.as_str());
+            let role_id = role.id.clone();
+            let root_for_click = root_id.clone();
+            let is_override = role.mode == crate::AgentSystemPromptMode::Override;
+
+            rows.push(
+                div()
+                    .id(("agent-role-option", ix))
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .when(is_selected, |d| d.bg(theme.accent.opacity(0.14)))
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |store, cx| {
+                            store.select_role(&root_for_click, Some(&role_id), cx);
+                        });
+                        this.close_role_menu(cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(if is_selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if is_selected {
+                                                theme.accent
+                                            } else {
+                                                theme.fg
+                                            })
+                                            .truncate()
+                                            .child(role.name.clone()),
+                                    )
+                                    .when(is_override, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(4.))
+                                                .py(px(0.5))
+                                                .rounded(px(3.))
+                                                .bg(theme.control)
+                                                .text_size(px(9.5))
+                                                .text_color(theme.muted)
+                                                .child("Override"),
+                                        )
+                                    }),
+                            )
+                            .when(!role.description.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(theme.dim)
+                                        .truncate()
+                                        .child(role.description.clone()),
+                                )
+                            }),
+                    )
+                    .when(is_selected, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.accent)
+                                .child("✓"),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        let footer = div()
+            .id("agent-role-manage")
+            .w_full()
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(7.))
+            .bg(theme.control)
+            .hover(move |s| s.bg(hover_bg))
+            .cursor(CursorStyle::PointingHand)
+            .flex()
+            .flex_col()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_role_menu(cx);
+                this.store
+                    .update(cx, AgentSessionStore::request_manage_roles);
+            }))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg)
+                    .child("Manage Roles…"),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme.muted)
+                    .child("Create and edit role prompts"),
+            )
+            .into_any_element();
+
+        self.render_anchored_filter_menu(
+            "role-menu-backdrop",
+            "role-menu-card",
+            "role-search-toggle",
+            "role-menu-scroll",
+            "role-menu-scrollbar",
+            anchor,
+            "Agent Role".to_string(),
+            "Preset",
+            can_search,
+            self.role_search_open,
+            self.role_filter.clone(),
+            self.role_scroll.clone(),
+            rows,
+            "No matching roles",
+            footer,
+            Self::toggle_role_search,
+            Self::close_role_menu,
             cx,
         )
     }

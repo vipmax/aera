@@ -26,6 +26,7 @@ use aera_ui::{SubmitPrompt, TextInput};
 pub(super) use crate::theme::SEARCH_ICON_SVG;
 pub(super) const REFRESH_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.75h-2.75"/></svg>"#;
 pub(super) const PERSON_CIRCLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><circle cx="8" cy="6.2" r="2"/><path d="M4.5 12.6a4.2 4.2 0 0 1 7 0"/></svg>"#;
+pub(super) const ROLE_SPARKLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2l1.35 3.65L13 7.2l-3.65 1.35L8 12.2l-1.35-3.65L3 7.2l3.65-1.35Z"/><path d="M12.5 11.2l.45 1.15 1.15.45-1.15.45-.45 1.15-.45-1.15-1.15-.45 1.15-.45Z"/></svg>"#;
 pub(super) const FOLDER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3l1.35 1.5h5.15A1.25 1.25 0 0 1 14 5.75v6A1.25 1.25 0 0 1 12.75 13H3.25A1.25 1.25 0 0 1 2 11.75z"/></svg>"#;
 pub(super) const PLUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.25V12.75"/><path d="M3.25 8H12.75"/></svg>"#;
 pub(super) const ARROW_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.2V3.8"/><path d="M4.3 7.5L8 3.8L11.7 7.5"/></svg>"#;
@@ -153,6 +154,12 @@ pub(super) struct ProfileMenuState {
 }
 
 #[derive(Clone, Debug)]
+pub(super) struct RoleMenuState {
+    pub(super) root_id: String,
+    pub(super) anchor: Point<Pixels>,
+}
+
+#[derive(Clone, Debug)]
 struct CachedSessionsSearch {
     query: String,
     show_all: bool,
@@ -186,6 +193,10 @@ pub struct AgentPanel {
     armed_session_action: Option<ArmedSessionAction>,
     pub(super) profile_menu: Option<ProfileMenuState>,
     pub(super) profile_name_input: Entity<TextInput>,
+    pub(super) role_menu: Option<RoleMenuState>,
+    pub(super) role_search_open: bool,
+    pub(super) role_filter: Entity<TextInput>,
+    pub(super) role_scroll: ScrollHandle,
     pub(super) work_in_menu: Option<Point<Pixels>>,
     pub(super) work_in_search_open: bool,
     pub(super) work_in_filter: Entity<TextInput>,
@@ -198,6 +209,7 @@ pub struct AgentPanel {
     _search_sub: Subscription,
     _sessions_search_sub: Subscription,
     _profile_sub: Subscription,
+    _role_sub: Subscription,
     _work_in_sub: Subscription,
     _project_sub: Subscription,
     _store_sub: Subscription,
@@ -309,6 +321,16 @@ impl AgentPanel {
             }
         });
 
+        let role_filter = cx.new(|cx| TextInput::new("Filter roles…", cx));
+        let mut last_role_rev = role_filter.read(cx).content_revision();
+        let role_sub = cx.observe(&role_filter, move |_, input, cx| {
+            let rev = input.read(cx).content_revision();
+            if rev != last_role_rev {
+                last_role_rev = rev;
+                cx.notify();
+            }
+        });
+
         Self {
             store,
             self_handle: cx.weak_entity(),
@@ -331,6 +353,10 @@ impl AgentPanel {
             armed_session_action: None,
             profile_menu: None,
             profile_name_input,
+            role_menu: None,
+            role_search_open: false,
+            role_filter,
+            role_scroll: ScrollHandle::new(),
             work_in_menu: None,
             work_in_search_open: false,
             work_in_filter,
@@ -343,6 +369,7 @@ impl AgentPanel {
             _search_sub: search_sub,
             _sessions_search_sub: sessions_search_sub,
             _profile_sub: profile_sub,
+            _role_sub: role_sub,
             _work_in_sub: work_in_sub,
             _project_sub: project_sub,
             _store_sub: sub,
@@ -712,14 +739,20 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let info = self.store.read(cx).get(id).map(|session| {
+            let role = session
+                .role_id
+                .as_deref()
+                .and_then(|rid| self.store.read(cx).role_by_id(rid))
+                .cloned();
             (
                 session.agent.clone(),
                 session.remote_host_id.clone(),
                 session.remote_host_label.clone(),
                 session.cwd.clone(),
+                role,
             )
         });
-        let Some((agent, remote_host_id, remote_host_label, sess_cwd)) = info else {
+        let Some((agent, remote_host_id, remote_host_label, sess_cwd, role)) = info else {
             return;
         };
         match agent {
@@ -727,6 +760,10 @@ impl AgentPanel {
                 if let Some(host_id) = remote_host_id {
                     self.sessions_popover = None;
                     self.work_in_menu = None;
+                    self.work_in_search_open = false;
+                    self.project_menu = None;
+                    self.project_search_open = false;
+                    self.close_role_menu(cx);
                     let storage_key = sess_cwd.to_string_lossy().to_string();
                     let prefix = format!("remote://{host_id}");
                     let remote_cwd = storage_key
@@ -736,12 +773,13 @@ impl AgentPanel {
                     let host_label =
                         remote_host_label.map_or_else(|| host_id.clone(), |s| s.to_string());
                     let new_id = self.store.update(cx, |store, cx| {
-                        store.launch_remote_acp_agent(
+                        store.launch_remote_acp_agent_with_role(
                             &installed,
                             host_id,
                             host_label,
                             remote_cwd,
                             storage_key,
+                            role.as_ref(),
                             window,
                             cx,
                         )
@@ -754,7 +792,24 @@ impl AgentPanel {
                     self.last_selected = Some(new_id);
                     cx.notify();
                 } else {
-                    self.launch_acp_agent(&installed, window, cx);
+                    self.sessions_popover = None;
+                    self.work_in_menu = None;
+                    self.work_in_search_open = false;
+                    self.project_menu = None;
+                    self.project_search_open = false;
+                    self.role_menu = None;
+                    self.role_search_open = false;
+                    let new_id = self.store.update(cx, |store, cx| {
+                        let cwd = store.resolve_launch_cwd(cx);
+                        store.launch_acp_agent_with_role(&installed, cwd, role.as_ref(), window, cx)
+                    });
+                    if let Some(session) = self.store.read(cx).get(new_id) {
+                        let focus = session.chat.read(cx).input_focus_handle(cx);
+                        window.focus(&focus, cx);
+                    }
+                    self.active_session = Some(new_id);
+                    self.last_selected = Some(new_id);
+                    cx.notify();
                 }
             }
             None => self.launch_mock_agent(window, cx),
@@ -821,6 +876,8 @@ impl AgentPanel {
         self.work_in_search_open = false;
         self.project_menu = None;
         self.project_search_open = false;
+        self.role_menu = None;
+        self.role_search_open = false;
         let id = self.store.update(cx, |store, cx| {
             let cwd = store.resolve_launch_cwd(cx);
             store.launch_acp_agent(agent, cwd, window, cx)
@@ -851,6 +908,7 @@ impl AgentPanel {
             self.work_in_search_open = false;
             self.project_menu = None;
             self.project_search_open = false;
+            self.close_role_menu(cx);
             self.profile_menu = Some(ProfileMenuState {
                 root_id,
                 anchor,
@@ -866,6 +924,53 @@ impl AgentPanel {
                 .update(cx, |input, cx| input.set_value("", cx));
             cx.notify();
         }
+    }
+
+    pub fn open_role_menu(
+        &mut self,
+        root_id: String,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .role_menu
+            .as_ref()
+            .is_some_and(|m| m.root_id == root_id)
+        {
+            self.close_role_menu(cx);
+        } else {
+            self.profile_menu = None;
+            self.work_in_menu = None;
+            self.work_in_search_open = false;
+            self.project_menu = None;
+            self.project_search_open = false;
+            self.role_search_open = false;
+            self.role_filter
+                .update(cx, |input, cx| input.set_value("", cx));
+            self.role_menu = Some(RoleMenuState { root_id, anchor });
+            cx.notify();
+        }
+    }
+
+    pub fn close_role_menu(&mut self, cx: &mut Context<Self>) {
+        if self.role_menu.take().is_some() {
+            self.role_search_open = false;
+            self.role_filter
+                .update(cx, |input, cx| input.set_value("", cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_role_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.role_search_open = !self.role_search_open;
+        if self.role_search_open {
+            let focus = self.role_filter.focus_handle(cx);
+            window.focus(&focus, cx);
+        } else {
+            self.role_filter
+                .update(cx, |input, cx| input.set_value("", cx));
+        }
+        cx.notify();
     }
 
     pub fn enter_new_profile_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1148,6 +1253,27 @@ impl AgentPanel {
             )
     }
 
+    pub(super) fn render_session_role_badge(
+        role_name: SharedString,
+        theme: &ChatTheme,
+    ) -> gpui::Div {
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(div().flex_shrink_0().text_color(theme.dim).child("·"))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.accent)
+                    .truncate()
+                    .child(role_name),
+            )
+    }
+
     pub(super) fn render_sessions_box(
         &self,
         kind: SessionListKind,
@@ -1194,6 +1320,7 @@ impl AgentPanel {
                 let avatar = session.chat.read(cx).avatars.agent_avatar.clone();
                 let agent_name = session.agent_name.clone();
                 let profile = session.profile.clone();
+                let role_name = session.role_name.clone();
                 let remote_badge = session.remote_host_id.as_deref().map(|hid| {
                     session
                         .remote_host_label
@@ -1258,11 +1385,18 @@ impl AgentPanel {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
                                     .text_size(px(11.))
-                                    .child(div().text_color(theme.muted).child(agent_name))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(theme.muted)
+                                            .child(agent_name),
+                                    )
                                     .child(
                                         div()
                                             .flex_shrink_0()
@@ -1270,15 +1404,28 @@ impl AgentPanel {
                                             .text_color(theme.accent)
                                             .child(profile),
                                     )
+                                    .when_some(role_name, |d, rname| {
+                                        d.child(Self::render_session_role_badge(rname, &theme))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(10.5))
+                                    .text_color(theme.dim)
                                     .when_some(remote_badge, |d, host| {
                                         d.child(
                                             div()
                                                 .flex_shrink_0()
                                                 .px(px(5.))
-                                                .py(px(1.))
+                                                .py(px(0.5))
                                                 .rounded(px(4.))
                                                 .bg(theme.control)
-                                                .text_size(px(10.))
+                                                .text_size(px(9.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.fg)
                                                 .child(host),
@@ -1288,18 +1435,17 @@ impl AgentPanel {
                                         if let Some(branch) = loc.strip_prefix("⎇ ") {
                                             d.child(
                                                 div()
-                                                    .flex_1()
                                                     .min_w_0()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(4.))
-                                                    .text_color(theme.dim)
+                                                    .gap(px(3.))
+                                                    .text_color(theme.muted)
                                                     .child(
                                                         svg()
                                                             .data(GIT_BRANCH_SVG)
-                                                            .size(px(11.))
+                                                            .size(px(10.5))
                                                             .flex_shrink_0()
-                                                            .text_color(theme.dim),
+                                                            .text_color(theme.muted),
                                                     )
                                                     .child(
                                                         div().truncate().child(branch.to_string()),
@@ -1308,24 +1454,24 @@ impl AgentPanel {
                                         } else {
                                             d.child(
                                                 div()
-                                                    .flex_1()
                                                     .min_w_0()
-                                                    .text_color(theme.dim)
+                                                    .text_color(theme.muted)
                                                     .truncate()
                                                     .child(loc),
                                             )
                                         }
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .text_size(px(10.5))
-                                    .text_color(theme.dim)
-                                    .child(div().font(aera_ui::monospace_font()).child(short_id))
-                                    .child(format!("{msgs} msgs {tools} tools"))
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font(aera_ui::monospace_font())
+                                            .child(short_id),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .child(format!("{msgs} msgs {tools} tools")),
+                                    )
                                     .when_some(connecting_tick, |d, tick| {
                                         let label = match tick % 3 {
                                             0 => "Connecting.",
@@ -1382,6 +1528,7 @@ impl AgentPanel {
                 let title = saved_meta
                     .and_then(|m| crate::model::clean_saved_session_title(&m.title))
                     .unwrap_or_else(|| format!("{agent_name} · {short_id}"));
+                let role_name = saved_meta.and_then(|m| m.role_name.clone());
                 let msg_count = saved_meta.map_or(0, |m| m.message_count);
                 let location = std::path::Path::new(&info.remote_cwd)
                     .file_name()
@@ -1449,11 +1596,18 @@ impl AgentPanel {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
                                     .text_size(px(11.))
-                                    .child(div().text_color(theme.muted).child(agent_name))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(theme.muted)
+                                            .child(agent_name),
+                                    )
                                     .child(
                                         div()
                                             .flex_shrink_0()
@@ -1461,36 +1615,54 @@ impl AgentPanel {
                                             .text_color(theme.accent)
                                             .child(profile),
                                     )
+                                    .when_some(role_name, |d, rname| {
+                                        d.child(Self::render_session_role_badge(
+                                            SharedString::from(rname),
+                                            &theme,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(10.5))
+                                    .text_color(theme.dim)
                                     .child(
                                         div()
                                             .flex_shrink_0()
                                             .px(px(5.))
-                                            .py(px(1.))
+                                            .py(px(0.5))
                                             .rounded(px(4.))
                                             .bg(theme.control)
-                                            .text_size(px(10.))
+                                            .text_size(px(9.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.fg)
                                             .child(host_label),
                                     )
                                     .child(
                                         div()
-                                            .flex_1()
                                             .min_w_0()
-                                            .text_color(theme.dim)
+                                            .text_color(theme.muted)
                                             .truncate()
                                             .child(location),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .text_size(px(10.5))
-                                    .text_color(theme.dim)
-                                    .child(div().font(aera_ui::monospace_font()).child(short_id))
-                                    .when(msg_count > 0, |d| d.child(format!("{msg_count} msgs")))
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font(aera_ui::monospace_font())
+                                            .child(short_id),
+                                    )
+                                    .when(msg_count > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .child(format!("{msg_count} msgs")),
+                                        )
+                                    })
                                     .when(needs_attention, |d| {
                                         d.child(
                                             div()

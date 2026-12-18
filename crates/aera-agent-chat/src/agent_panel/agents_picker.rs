@@ -19,10 +19,14 @@ impl AgentPanel {
         let name = SharedString::from(group.base.name.clone());
         let profile_label = SharedString::from(group.selected.profile_display_name());
         let root_id_for_pill = group.root_id.clone();
+        let root_id_for_role = group.root_id.clone();
         let selected_for_launch = group.selected.clone();
         let pill_bounds = Rc::new(Cell::new(Bounds::default()));
         let pill_bounds_canvas = Rc::clone(&pill_bounds);
         let pill_bounds_click = Rc::clone(&pill_bounds);
+        let role_bounds = Rc::new(Cell::new(Bounds::default()));
+        let role_bounds_canvas = Rc::clone(&role_bounds);
+        let role_bounds_click = Rc::clone(&role_bounds);
         let project_bounds = Rc::new(Cell::new(Bounds::default()));
         let project_bounds_canvas = Rc::clone(&project_bounds);
         let project_bounds_click = Rc::clone(&project_bounds);
@@ -31,6 +35,11 @@ impl AgentPanel {
         let work_bounds_click = Rc::clone(&work_bounds);
         let store_ref = self.store.read(cx);
         let theme = store_ref.theme().clone();
+        let selected_role = store_ref.selected_role_for(&group.root_id);
+        let has_selected_role = selected_role.is_some();
+        let role_label = SharedString::from(
+            selected_role.map_or_else(|| "Role".to_string(), |r| r.name.clone()),
+        );
         let avatar = store_ref.agent_avatar(&group.selected.id);
         let hover_strong = theme.hover_strong;
         let fg_color = theme.fg;
@@ -89,70 +98,158 @@ impl AgentPanel {
                             .w_full()
                             .min_w_0()
                             .flex()
-                            .flex_row()
-                            .flex_wrap()
+                            .flex_col()
                             .items_center()
-                            .justify_center()
-                            .gap_x(px(4.))
-                            .gap_y(px(2.))
+                            .gap(px(2.))
                             .child(
                                 div()
-                                    .id(("agent-profile-pill", ix))
-                                    .relative()
-                                    .px(px(6.))
-                                    .py(px(2.5))
-                                    .rounded(px(6.))
-                                    .hover(move |s| s.bg(hover_strong).text_color(fg_color))
-                                    .cursor(CursorStyle::PointingHand)
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
+                                    .flex_row()
+                                    .flex_wrap()
                                     .items_center()
-                                    .gap(px(5.))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.muted)
+                                    .justify_center()
+                                    .gap_x(px(4.))
+                                    .gap_y(px(2.))
                                     .child(
-                                        canvas(
-                                            move |bounds, _, _| {
-                                                pill_bounds_canvas.set(bounds);
-                                            },
-                                            |_, (), _, _| {},
-                                        )
-                                        .absolute()
-                                        .inset_0(),
+                                        div()
+                                            .id(("agent-profile-pill", ix))
+                                            .relative()
+                                            .px(px(6.))
+                                            .py(px(2.5))
+                                            .rounded(px(6.))
+                                            .hover(move |s| s.bg(hover_strong).text_color(fg_color))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.muted)
+                                            .child(
+                                                canvas(
+                                                    move |bounds, _, _| {
+                                                        pill_bounds_canvas.set(bounds);
+                                                    },
+                                                    |_, (), _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            )
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(
+                                                move |this, ev: &gpui::ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let anchor = pill_menu_anchor(
+                                                        pill_bounds_click.get(),
+                                                        ev,
+                                                    );
+                                                    this.open_profile_menu(
+                                                        root_id_for_pill.clone(),
+                                                        anchor,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child(
+                                                svg()
+                                                    .data(PERSON_CIRCLE_SVG)
+                                                    .size(px(12.))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme.muted),
+                                            )
+                                            .child(profile_label)
+                                            .child(
+                                                svg()
+                                                    .data(CHEVRON_DOWN_SVG)
+                                                    .size(px(10.))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme.muted),
+                                            ),
                                     )
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(
-                                        move |this, ev: &gpui::ClickEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            let anchor =
-                                                pill_menu_anchor(pill_bounds_click.get(), ev);
-                                            this.open_profile_menu(
-                                                root_id_for_pill.clone(),
-                                                anchor,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                    .child(
-                                        svg()
-                                            .data(PERSON_CIRCLE_SVG)
-                                            .size(px(12.))
-                                            .flex_shrink_0()
-                                            .text_color(theme.muted),
-                                    )
-                                    .child(profile_label)
-                                    .child(
-                                        svg()
-                                            .data(CHEVRON_DOWN_SVG)
-                                            .size(px(10.))
-                                            .flex_shrink_0()
-                                            .text_color(theme.muted),
-                                    ),
+                                    .child({
+                                        let role_fg = if has_selected_role {
+                                            theme.accent
+                                        } else {
+                                            theme.muted
+                                        };
+                                        div()
+                                            .id(("agent-role-pill", ix))
+                                            .relative()
+                                            .px(px(6.))
+                                            .py(px(2.5))
+                                            .rounded(px(6.))
+                                            .hover(move |s| s.bg(hover_strong).text_color(fg_color))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(role_fg)
+                                            .child(
+                                                canvas(
+                                                    move |bounds, _, _| {
+                                                        role_bounds_canvas.set(bounds);
+                                                    },
+                                                    |_, (), _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            )
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(
+                                                move |this, ev: &gpui::ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let anchor = pill_menu_anchor(
+                                                        role_bounds_click.get(),
+                                                        ev,
+                                                    );
+                                                    this.open_role_menu(
+                                                        root_id_for_role.clone(),
+                                                        anchor,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child(
+                                                svg()
+                                                    .data(ROLE_SPARKLE_SVG)
+                                                    .size(px(11.5))
+                                                    .flex_shrink_0()
+                                                    .text_color(role_fg),
+                                            )
+                                            .child(
+                                                div().max_w(px(130.)).truncate().child(role_label),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .data(CHEVRON_DOWN_SVG)
+                                                    .size(px(10.))
+                                                    .flex_shrink_0()
+                                                    .text_color(role_fg),
+                                            )
+                                    }),
                             )
-                            .when(show_project_pill, |row| {
-                                row.child(
+                            .when(show_project_pill || has_worktrees, |col| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_x(px(4.))
+                                        .gap_y(px(2.))
+                                        .when(show_project_pill, |row| {
+                                            row.child(
                                     div()
                                         .id(("agent-project-pill", ix))
                                         .relative()
@@ -208,14 +305,14 @@ impl AgentPanel {
                                                 .text_color(theme.muted),
                                         ),
                                 )
-                            })
-                            .when(has_worktrees, |row| {
-                                let work_in_icon_color = if is_new_worktree {
-                                    theme.accent
-                                } else {
-                                    theme.muted
-                                };
-                                row.child(
+                                        })
+                                        .when(has_worktrees, |row| {
+                                            let work_in_icon_color = if is_new_worktree {
+                                                theme.accent
+                                            } else {
+                                                theme.muted
+                                            };
+                                            row.child(
                                     div()
                                         .id(("agent-work-in-pill", ix))
                                         .relative()
@@ -260,6 +357,8 @@ impl AgentPanel {
                                                 .flex_shrink_0()
                                                 .text_color(work_in_icon_color),
                                         ),
+                                )
+                                        }),
                                 )
                             }),
                     ),
@@ -465,6 +564,9 @@ impl AgentPanel {
             })
             .when_some(self.profile_menu.as_ref(), |d, menu| {
                 d.child(self.render_profile_menu(menu, cx))
+            })
+            .when_some(self.role_menu.as_ref(), |d, menu| {
+                d.child(self.render_role_menu(menu, cx))
             })
             .when_some(self.work_in_menu, |d, anchor| {
                 d.child(self.render_work_in_menu(anchor, cx))

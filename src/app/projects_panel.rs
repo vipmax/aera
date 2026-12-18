@@ -154,6 +154,7 @@ pub(crate) struct ProjectAgentItem {
     pub(crate) dedup_key: String,
     pub(crate) agent_name: SharedString,
     pub(crate) profile: Option<SharedString>,
+    pub(crate) role_name: Option<SharedString>,
     pub(crate) title: SharedString,
     pub(crate) status: ProjectAgentStatus,
     pub(crate) is_remote: bool,
@@ -220,6 +221,10 @@ impl ProjectAgentItem {
                 .profile
                 .as_deref()
                 .is_some_and(|p| contains_icase(p, query_lower))
+            || self
+                .role_name
+                .as_deref()
+                .is_some_and(|r| contains_icase(r, query_lower))
             || self
                 .host_label
                 .as_deref()
@@ -290,6 +295,7 @@ pub(crate) struct RunningSessionSeed {
     pub(crate) worktree_branch: Option<String>,
     pub(crate) agent_name: String,
     pub(crate) profile: Option<String>,
+    pub(crate) role_name: Option<String>,
     pub(crate) title: String,
     pub(crate) status: ProjectAgentStatus,
     pub(crate) is_remote: bool,
@@ -304,6 +310,7 @@ pub(crate) struct RemoteLiveSeed {
     pub(crate) project_key: String,
     pub(crate) agent_name: String,
     pub(crate) profile: Option<String>,
+    pub(crate) role_name: Option<String>,
     pub(crate) title: String,
     pub(crate) status: ProjectAgentStatus,
     pub(crate) host_label: Option<String>,
@@ -372,6 +379,10 @@ fn saved_seed_matches_query(entry: &SavedSessionSeed<'_>, query_lower: &str) -> 
     let saved = entry.saved;
     if contains_icase(&saved.agent_name, query_lower)
         || normalize_profile_str(&saved.profile).is_some_and(|p| contains_icase(p, query_lower))
+        || saved
+            .role_name
+            .as_deref()
+            .is_some_and(|r| contains_icase(r, query_lower))
         || entry
             .host_label
             .as_deref()
@@ -413,6 +424,7 @@ fn saved_seed_into_item(entry: SavedSessionSeed<'_>) -> ProjectAgentItem {
         dedup_key: format!("saved:{}", saved.id),
         agent_name: SharedString::from(saved.agent_name.clone()),
         profile,
+        role_name: saved.role_name.clone().map(SharedString::from),
         title,
         status: ProjectAgentStatus::Saved,
         is_remote: saved.remote_host_id.is_some(),
@@ -475,6 +487,7 @@ pub(crate) fn assemble_projects_tree<'a>(
             dedup_key: format!("running:{}", sess.id),
             agent_name: SharedString::from(sess.agent_name),
             profile: sess.profile.map(SharedString::from),
+            role_name: sess.role_name.map(SharedString::from),
             title: SharedString::from(sess.title),
             status: sess.status,
             is_remote: sess.is_remote,
@@ -504,6 +517,7 @@ pub(crate) fn assemble_projects_tree<'a>(
             dedup_key,
             agent_name: SharedString::from(remote.agent_name),
             profile: remote.profile.map(SharedString::from),
+            role_name: remote.role_name.map(SharedString::from),
             title: SharedString::from(remote.title),
             status: remote.status,
             is_remote: true,
@@ -1207,6 +1221,7 @@ impl AeraApp {
                 worktree_branch,
                 agent_name: sess.agent_name.to_string(),
                 profile: normalize_profile(&sess.profile),
+                role_name: sess.role_name.as_ref().map(ToString::to_string),
                 title: sess.title(cx).to_string(),
                 status,
                 is_remote,
@@ -1284,6 +1299,7 @@ impl AeraApp {
                 project_key,
                 agent_name,
                 profile,
+                role_name: saved_meta.and_then(|m| m.role_name.clone()),
                 title,
                 status,
                 host_label,
@@ -1998,6 +2014,7 @@ impl AeraApp {
                             .min_w_0()
                             .flex()
                             .flex_col()
+                            .gap(px(1.0))
                             .child(
                                 div()
                                     .text_xs()
@@ -2016,15 +2033,86 @@ impl AeraApp {
                                     .whitespace_nowrap()
                                     .child(item.title.clone()),
                             )
-                            .child(
+                            .child(if let Some(role_name) = item.role_name.clone() {
+                                let agent_part = if let Some(prof) = item.profile.as_deref() {
+                                    format!("{} ({prof})", item.agent_name)
+                                } else {
+                                    item.agent_name.to_string()
+                                };
+                                let rel = if item.last_turn_at > 0 {
+                                    Some(format_relative_time_at(
+                                        item.last_turn_at,
+                                        now_unix_seconds(),
+                                    ))
+                                } else {
+                                    None
+                                };
+                                let where_when = match (item.worktree_branch.as_deref(), rel) {
+                                    (Some(branch), Some(r)) => Some(format!("{branch} · {r}")),
+                                    (Some(branch), None) => Some(branch.to_string()),
+                                    (None, Some(r)) => Some(r.into_owned()),
+                                    (None, None) => None,
+                                };
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.gutter_foreground)
+                                                    .child(agent_part),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.gutter_foreground)
+                                                    .child("·"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.accent)
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .child(role_name),
+                                            ),
+                                    )
+                                    .when_some(where_when, |col, line| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.gutter_foreground)
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .child(line),
+                                        )
+                                    })
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(theme.gutter_foreground)
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()
-                                    .child(item.subtitle.clone()),
-                            ),
+                                    .child(item.subtitle.clone())
+                                    .into_any_element()
+                            }),
                     ),
             )
             .when_some(status_label, |row, label| {
@@ -2523,6 +2611,8 @@ mod tests {
             updated_at,
             remote_host_id: None,
             last_seq: 1,
+            role_id: None,
+            role_name: None,
         }
     }
 
@@ -2549,6 +2639,7 @@ mod tests {
             worktree_branch: None,
             agent_name: "Claude".to_string(),
             profile: None,
+            role_name: Some("Performance Profiler".to_string()),
             title: "Active streaming turn".to_string(),
             status: ProjectAgentStatus::Streaming,
             is_remote: false,
@@ -2586,6 +2677,11 @@ mod tests {
         let times: Vec<i64> = group.agents.iter().map(|a| a.last_turn_at).collect();
         assert_eq!(times, vec![700, 600, 500, 450, 400]);
         assert_eq!(group.agents[2].status, ProjectAgentStatus::Streaming);
+        assert_eq!(
+            group.agents[2].role_name.as_deref(),
+            Some("Performance Profiler")
+        );
+        assert!(group.agents[2].matches_query("profiler"));
     }
 
     #[test]
@@ -2686,6 +2782,7 @@ mod tests {
                 worktree_branch: None,
                 agent_name: "Claude".to_string(),
                 profile: None,
+                role_name: None,
                 title: "New turn in alpha".to_string(),
                 status: ProjectAgentStatus::Streaming,
                 is_remote: false,

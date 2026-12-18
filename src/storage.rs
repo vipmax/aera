@@ -87,7 +87,9 @@ impl Database {
                 created_at     INTEGER NOT NULL,
                 updated_at     INTEGER NOT NULL,
                 remote_host_id TEXT,
-                last_seq       INTEGER NOT NULL DEFAULT 0
+                last_seq       INTEGER NOT NULL DEFAULT 0,
+                role_id        TEXT,
+                role_name      TEXT
             );
             CREATE TABLE IF NOT EXISTS agent_session_images (
                 hash      TEXT PRIMARY KEY,
@@ -163,6 +165,12 @@ impl Database {
                 "ALTER TABLE agent_sessions ADD COLUMN last_seq INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        if !existing_cols.contains("role_id") {
+            conn.execute("ALTER TABLE agent_sessions ADD COLUMN role_id TEXT", [])?;
+        }
+        if !existing_cols.contains("role_name") {
+            conn.execute("ALTER TABLE agent_sessions ADD COLUMN role_name TEXT", [])?;
         }
 
         Ok(Self { conn })
@@ -338,7 +346,7 @@ impl Database {
         let sql = format!(
             "SELECT id, agent_id, agent_name, profile, cwd, title,
                     message_count, prompt_count, created_at, updated_at,
-                    remote_host_id, last_seq
+                    remote_host_id, last_seq, role_id, role_name
              FROM agent_sessions
              {where_clause}
              ORDER BY updated_at DESC"
@@ -364,6 +372,8 @@ impl Database {
                 updated_at: row.get(9)?,
                 remote_host_id: row.get(10)?,
                 last_seq: u64::try_from(raw_last_seq).unwrap_or(0),
+                role_id: row.get(12)?,
+                role_name: row.get(13)?,
             });
         }
         Ok(sessions)
@@ -374,7 +384,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT id, agent_id, agent_name, profile, cwd, title,
                     message_count, prompt_count, created_at, updated_at,
-                    remote_host_id, last_seq
+                    remote_host_id, last_seq, role_id, role_name
              FROM agent_sessions
              WHERE id = ?1",
         )?;
@@ -399,6 +409,8 @@ impl Database {
             updated_at: row.get(9)?,
             remote_host_id: row.get(10)?,
             last_seq: u64::try_from(raw_last_seq).unwrap_or(0),
+            role_id: row.get(12)?,
+            role_name: row.get(13)?,
         }))
     }
 
@@ -520,9 +532,9 @@ impl Database {
             "INSERT INTO agent_sessions (
                 id, agent_id, agent_name, profile, cwd, title,
                 message_count, prompt_count, items_json, data_type, data, search_text,
-                created_at, updated_at, remote_host_id, last_seq
+                created_at, updated_at, remote_host_id, last_seq, role_id, role_name
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 agent_id       = excluded.agent_id,
                 agent_name     = excluded.agent_name,
@@ -537,7 +549,9 @@ impl Database {
                 search_text    = excluded.search_text,
                 updated_at     = excluded.updated_at,
                 remote_host_id = excluded.remote_host_id,
-                last_seq       = MAX(agent_sessions.last_seq, excluded.last_seq)",
+                last_seq       = MAX(agent_sessions.last_seq, excluded.last_seq),
+                role_id        = excluded.role_id,
+                role_name      = excluded.role_name",
             params![
                 session.id,
                 session.agent_id,
@@ -554,6 +568,8 @@ impl Database {
                 session.updated_at,
                 session.remote_host_id,
                 i64::try_from(session.last_seq).unwrap_or(i64::MAX),
+                session.role_id,
+                session.role_name,
             ],
         )?;
         tx.commit()
@@ -1402,6 +1418,8 @@ mod tests {
             updated_at: 200,
             remote_host_id: None,
             last_seq: 0,
+            role_id: Some("code-reviewer".to_string()),
+            role_name: Some("Code Reviewer".to_string()),
         };
         let s2 = SavedAgentSession {
             id: "sess-2".to_string(),
@@ -1417,6 +1435,8 @@ mod tests {
             updated_at: 300,
             remote_host_id: None,
             last_seq: 0,
+            role_id: None,
+            role_name: None,
         };
 
         db.upsert_agent_session(&s1).expect("insert s1");
@@ -1485,6 +1505,8 @@ mod tests {
             updated_at: 200,
             remote_host_id: None,
             last_seq: 0,
+            role_id: None,
+            role_name: None,
         };
         db.upsert_agent_session(&sess).expect("insert");
 
@@ -1540,6 +1562,8 @@ mod tests {
             updated_at: 200,
             remote_host_id: None,
             last_seq: 0,
+            role_id: None,
+            role_name: None,
         }
     }
 
@@ -1820,6 +1844,8 @@ mod tests {
             updated_at: 200,
             remote_host_id: Some("host-gpu".to_string()),
             last_seq: 42,
+            role_id: Some("perf-profiler".to_string()),
+            role_name: Some("Performance Profiler".to_string()),
         };
         db.upsert_agent_session(&sess).expect("upsert");
 

@@ -382,22 +382,23 @@ impl AgentPanel {
             let running_session_id = running_info.as_ref().map(|(sid, _, _, _)| *sid);
             let remote_live = remote_live_by_pid.get(item.id.as_str()).copied();
             let short_id: String = item.id.chars().take(8).collect();
-            let mut meta_line = if item.profile.is_empty() || item.profile == "Default" {
+            let agent_line = if item.profile.is_empty() || item.profile == "Default" {
                 item.agent_name.clone()
             } else {
                 format!("{} ({})", item.agent_name, item.profile)
             };
+            let mut where_parts: Vec<String> = Vec::new();
             let mut wt_branch_label: Option<String> = None;
             if let Some(ref hid) = item.remote_host_id {
                 let host_label = store_ref.remote_host_label(hid).unwrap_or(hid.as_str());
-                meta_line = format!("{meta_line} · {host_label}");
+                where_parts.push(host_label.to_string());
             } else if let Some(info) = remote_live {
                 let host_label = if info.host_label.is_empty() {
                     info.host_id.as_str()
                 } else {
                     info.host_label.as_str()
                 };
-                meta_line = format!("{meta_line} · {host_label}");
+                where_parts.push(host_label.to_string());
             }
             if !item.cwd.is_empty() {
                 let cwd_path = std::path::Path::new(&item.cwd);
@@ -415,9 +416,10 @@ impl AgentPanel {
                         .and_then(|n| n.to_str())
                         .filter(|s| !s.is_empty())
                         .unwrap_or(&item.cwd);
-                    meta_line = format!("{meta_line} · {project}");
+                    where_parts.push(project.to_string());
                 }
             }
+            let where_prefix = (!where_parts.is_empty()).then(|| where_parts.join(" · "));
             let time_line = format!("{short_id} · {}", format_relative_time(item.updated_at));
             let saved_id_for_click = item.id.clone();
             let remote_live_for_click = remote_live.cloned();
@@ -538,33 +540,57 @@ impl AgentPanel {
                             .child(
                                 div()
                                     .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.))
+                                    .gap(px(5.))
                                     .text_size(px(11.))
                                     .text_color(theme.muted)
-                                    .child(div().truncate().child(meta_line))
-                                    .when_some(wt_branch_label, |d, branch| {
-                                        d.child(div().flex_shrink_0().child("·"))
-                                            .child(
-                                                svg()
-                                                    .data(GIT_BRANCH_SVG)
-                                                    .size(px(11.))
-                                                    .flex_shrink_0()
-                                                    .text_color(theme.muted),
-                                            )
-                                            .child(div().truncate().child(branch))
+                                    .child(div().flex_shrink_0().child(agent_line))
+                                    .when_some(item.role_name.clone(), |d, rname| {
+                                        d.child(Self::render_session_role_badge(
+                                            SharedString::from(rname),
+                                            &theme,
+                                        ))
                                     }),
                             )
                             .child(
                                 div()
                                     .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
+                                    .gap(px(5.))
                                     .text_size(px(10.5))
                                     .text_color(theme.dim)
-                                    .child(div().truncate().child(time_line))
+                                    .when_some(where_prefix, |d, loc| {
+                                        d.child(
+                                            div()
+                                                .min_w_0()
+                                                .text_color(theme.muted)
+                                                .truncate()
+                                                .child(loc),
+                                        )
+                                        .child(div().flex_shrink_0().child("·"))
+                                    })
+                                    .when_some(wt_branch_label, |d, branch| {
+                                        d.child(
+                                            svg()
+                                                .data(GIT_BRANCH_SVG)
+                                                .size(px(10.5))
+                                                .flex_shrink_0()
+                                                .text_color(theme.muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_color(theme.muted)
+                                                .truncate()
+                                                .child(branch),
+                                        )
+                                        .child(div().flex_shrink_0().child("·"))
+                                    })
+                                    .child(div().flex_shrink_0().child(time_line))
                                     .when_some(remote_badge, |d, (label, is_accent)| {
                                         let color = if is_accent {
                                             theme.accent

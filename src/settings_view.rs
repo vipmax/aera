@@ -761,6 +761,11 @@ impl AeraApp {
                 .child(self.render_agent_system_prompt_control(scope_id, cx))
                 .into_any_element(),
 
+            SettingId::AgentRoles => card
+                .child(header)
+                .child(self.render_agent_roles_control(scope_id, cx))
+                .into_any_element(),
+
             SettingId::AgentDockBounce => card
                 .child(header)
                 .child(self.render_agent_dock_bounce_control(scope_id, cx))
@@ -2048,6 +2053,356 @@ impl AeraApp {
             .cursor(CursorStyle::PointingHand)
             .on_click(on_click)
             .child(div().size(px(12.0)).rounded(px(999.0)).bg(knob_color))
+    }
+
+    fn render_agent_roles_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let selected_id = self.settings_ui.selected_role_id.as_deref();
+        let is_creating = self.settings_ui.creating_new_role;
+
+        let mut role_chips = div().w_full().flex().flex_wrap().items_center().gap_1p5();
+        for role in &self.settings.agent_roles {
+            let active = !is_creating && selected_id == Some(role.id.as_str());
+            let rid = role.id.clone();
+            role_chips = role_chips.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-role-chip-{scope_id}-{}",
+                        role.id
+                    )))
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(7.0))
+                    .bg(if active {
+                        theme.accent.alpha(0.18)
+                    } else {
+                        theme.panel_bg()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme.accent.alpha(0.55)
+                    } else {
+                        theme.card_border()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_role_for_editing(&rid, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.88)
+                            })
+                            .child(role.name.clone()),
+                    ),
+            );
+        }
+
+        role_chips = role_chips
+            .child(
+                div()
+                    .id(("settings-role-new", scope_id))
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(7.0))
+                    .bg(if is_creating {
+                        theme.accent.alpha(0.18)
+                    } else {
+                        theme.button_bg()
+                    })
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(theme.button_hover_bg()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_new_role_draft(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent)
+                            .child("+ New Role"),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("settings-role-reset", scope_id))
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(7.0))
+                    .bg(theme.button_bg())
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(theme.button_hover_bg()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reset_default_roles(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.gutter_foreground)
+                            .child("Reset Defaults"),
+                    ),
+            );
+
+        let editor = (is_creating || selected_id.is_some()).then(|| {
+            let current_mode = self.settings_ui.role_draft_mode;
+
+            let mode_options = [
+                (aera_agent_chat::AgentSystemPromptMode::Append, "Append"),
+                (aera_agent_chat::AgentSystemPromptMode::Override, "Override"),
+            ];
+            let mut mode_row = div()
+                .flex()
+                .items_center()
+                .p(px(2.0))
+                .rounded(px(6.0))
+                .bg(theme.button_bg())
+                .gap(px(2.0));
+            for (idx, (mode, label)) in mode_options.into_iter().enumerate() {
+                let active = current_mode == mode;
+                mode_row = mode_row.child(
+                    div()
+                        .id(("settings-role-mode", scope_id * 10 + idx))
+                        .h(px(22.0))
+                        .px_2()
+                        .rounded(px(4.0))
+                        .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                        .flex()
+                        .items_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_role_draft_mode(mode, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active {
+                                    theme.accent
+                                } else {
+                                    theme.foreground.alpha(0.75)
+                                })
+                                .child(label),
+                        ),
+                );
+            }
+
+            let prompt_scroll = self.settings_ui.role_prompt_scroll_handle.clone();
+            let prompt_box = div()
+                .relative()
+                .w_full()
+                .rounded(px(6.0))
+                .bg(theme.background)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(("settings-role-prompt-box", scope_id))
+                        .w_full()
+                        .min_h(px(72.0))
+                        .max_h(px(160.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&prompt_scroll)
+                        .on_scroll(cx.listener(|this, _, _, cx| {
+                            if f32::from(this.settings_ui.role_prompt_scroll_handle.max_offset().y)
+                                > 0.5
+                            {
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .p_1p5()
+                        .cursor(CursorStyle::IBeam)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                let focus =
+                                    this.settings_ui.role_prompt_input.read(cx).focus_handle(cx);
+                                window.focus(&focus, cx);
+                            }),
+                        )
+                        .child(self.settings_ui.role_prompt_input.clone()),
+                )
+                .child(OverlayScrollbar::scroll(
+                    ("settings-role-prompt-scrollbar", scope_id),
+                    prompt_scroll,
+                    theme.foreground.alpha(0.30).into(),
+                ));
+
+            div()
+                .w_full()
+                .p_2p5()
+                .rounded(px(8.0))
+                .bg(theme.panel_bg())
+                .border_1()
+                .border_color(theme.card_border())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .bg(theme.background)
+                                .cursor(CursorStyle::IBeam)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        let focus = this
+                                            .settings_ui
+                                            .role_name_input
+                                            .read(cx)
+                                            .focus_handle(cx);
+                                        window.focus(&focus, cx);
+                                    }),
+                                )
+                                .child(self.settings_ui.role_name_input.clone()),
+                        )
+                        .child(mode_row),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.0))
+                        .bg(theme.background)
+                        .cursor(CursorStyle::IBeam)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                let focus =
+                                    this.settings_ui.role_desc_input.read(cx).focus_handle(cx);
+                                window.focus(&focus, cx);
+                            }),
+                        )
+                        .child(self.settings_ui.role_desc_input.clone()),
+                )
+                .child(prompt_box)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id(("settings-role-save", scope_id))
+                                        .h(px(26.0))
+                                        .px_2p5()
+                                        .rounded(px(6.0))
+                                        .bg(theme.accent.alpha(0.18))
+                                        .flex()
+                                        .items_center()
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(|s| s.bg(theme.accent.alpha(0.28)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_role_draft(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.accent)
+                                                .child(if is_creating {
+                                                    "Create Role"
+                                                } else {
+                                                    "Save Role"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(("settings-role-cancel", scope_id))
+                                        .h(px(26.0))
+                                        .px_2()
+                                        .rounded(px(6.0))
+                                        .bg(theme.button_bg())
+                                        .flex()
+                                        .items_center()
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(|s| s.bg(theme.button_hover_bg()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_role_editor(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.gutter_foreground)
+                                                .child("Close"),
+                                        ),
+                                ),
+                        )
+                        .when(!is_creating, |row| {
+                            row.child(
+                                div()
+                                    .id(("settings-role-delete", scope_id))
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .rounded(px(6.0))
+                                    .bg(theme.button_bg())
+                                    .flex()
+                                    .items_center()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(theme.diff_deleted_gutter.alpha(0.18)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.delete_selected_role(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.diff_deleted_gutter)
+                                            .child("Delete"),
+                                    ),
+                            )
+                        }),
+                )
+        });
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(role_chips)
+            .when_some(editor, gpui::ParentElement::child)
     }
 
     fn render_shortcuts_list(&self, query: &str) -> impl IntoElement {

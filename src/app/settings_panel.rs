@@ -93,6 +93,7 @@ impl AeraApp {
         let layout_widths = self.settings.chat_layout_widths();
         let smooth_scroll = self.settings.agent_chat_smooth_scroll;
         let system_prompt = self.settings.agent_system_prompt_config();
+        let roles = self.settings.agent_roles.clone();
         if let Some(viewer) = &self.image_viewer {
             let theme_for_viewer = chat_theme.clone();
             viewer.update(cx, |v, cx| v.set_theme(theme_for_viewer, cx));
@@ -102,6 +103,7 @@ impl AeraApp {
             store.set_layout_widths(layout_widths, cx);
             store.set_smooth_scroll_enabled(smooth_scroll, cx);
             store.set_system_prompt(system_prompt, cx);
+            store.set_roles(roles, cx);
         });
 
         let term_theme = terminal_theme_from(self.theme);
@@ -158,6 +160,8 @@ impl AeraApp {
         self.settings_ui
             .system_prompt_input
             .update(cx, |input, cx| input.set_value("", cx));
+        self.settings_ui.selected_role_id = None;
+        self.settings_ui.creating_new_role = false;
         self.agent_store.update(cx, |store, cx| {
             store.set_avatar_size(aera_agent_chat::avatar_settings::DEFAULT_AVATAR_SIZE, cx);
         });
@@ -442,6 +446,185 @@ impl AeraApp {
             .system_prompt_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.update_settings(cx, |s| s.agent_system_prompt.clear());
+    }
+
+    pub(crate) fn open_settings_for_roles(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui.popup_open = true;
+        self.settings_ui.search_open = true;
+        self.settings_ui
+            .search_input
+            .update(cx, |input, cx| input.set_value("Agent Roles", cx));
+        if self.settings_ui.selected_role_id.is_none()
+            && !self.settings_ui.creating_new_role
+            && let Some(first_id) = self.settings.agent_roles.first().map(|r| r.id.clone())
+        {
+            self.select_role_for_editing(&first_id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_role_for_editing(&mut self, role_id: &str, cx: &mut Context<Self>) {
+        if !self.settings_ui.creating_new_role
+            && self.settings_ui.selected_role_id.as_deref() == Some(role_id)
+        {
+            self.close_role_editor(cx);
+            return;
+        }
+        let Some(role) = self
+            .settings
+            .agent_roles
+            .iter()
+            .find(|r| r.id == role_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.settings_ui.selected_role_id = Some(role.id);
+        self.settings_ui.creating_new_role = false;
+        self.settings_ui.role_draft_mode = role.mode;
+        self.settings_ui
+            .role_name_input
+            .update(cx, |input, cx| input.set_value(role.name, cx));
+        self.settings_ui
+            .role_desc_input
+            .update(cx, |input, cx| input.set_value(role.description, cx));
+        self.settings_ui
+            .role_prompt_input
+            .update(cx, |input, cx| input.set_value(role.system_prompt, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn start_new_role_draft(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui.selected_role_id = None;
+        self.settings_ui.creating_new_role = true;
+        self.settings_ui.role_draft_mode = aera_agent_chat::AgentSystemPromptMode::Append;
+        self.settings_ui
+            .role_name_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.settings_ui
+            .role_desc_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.settings_ui
+            .role_prompt_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        cx.notify();
+    }
+
+    pub(crate) fn close_role_editor(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui.selected_role_id = None;
+        self.settings_ui.creating_new_role = false;
+        cx.notify();
+    }
+
+    pub(crate) fn set_role_draft_mode(
+        &mut self,
+        mode: aera_agent_chat::AgentSystemPromptMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_ui.role_draft_mode != mode {
+            self.settings_ui.role_draft_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn save_role_draft(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .settings_ui
+            .role_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            self.settings_ui.status = Some(SettingsStatusMessage {
+                text: "Role name cannot be empty".to_string(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        }
+        let description = self
+            .settings_ui
+            .role_desc_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let system_prompt = self
+            .settings_ui
+            .role_prompt_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let mode = self.settings_ui.role_draft_mode;
+
+        if self.settings_ui.creating_new_role {
+            let existing_ids: Vec<String> = self
+                .settings
+                .agent_roles
+                .iter()
+                .map(|r| r.id.clone())
+                .collect();
+            let new_id = aera_agent_chat::unique_role_id(&name, &existing_ids);
+            let role = aera_agent_chat::AgentRole {
+                id: new_id.clone(),
+                name: name.clone(),
+                description,
+                system_prompt,
+                mode,
+            };
+            self.settings_ui.creating_new_role = false;
+            self.settings_ui.selected_role_id = Some(new_id);
+            self.update_settings(cx, |s| s.agent_roles.push(role));
+            self.settings_ui.status = Some(SettingsStatusMessage {
+                text: format!("Created role “{name}”"),
+                is_error: false,
+            });
+        } else if let Some(editing_id) = self.settings_ui.selected_role_id.clone() {
+            self.update_settings(cx, |s| {
+                if let Some(role) = s.agent_roles.iter_mut().find(|r| r.id == editing_id) {
+                    role.name.clone_from(&name);
+                    role.description = description;
+                    role.system_prompt = system_prompt;
+                    role.mode = mode;
+                }
+            });
+            self.settings_ui.status = Some(SettingsStatusMessage {
+                text: format!("Saved role “{name}”"),
+                is_error: false,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn delete_selected_role(&mut self, cx: &mut Context<Self>) {
+        let Some(role_id) = self.settings_ui.selected_role_id.take() else {
+            return;
+        };
+        self.settings_ui.creating_new_role = false;
+        self.update_settings(cx, |s| {
+            s.agent_roles.retain(|r| r.id != role_id);
+        });
+        self.settings_ui.status = Some(SettingsStatusMessage {
+            text: "Deleted role".to_string(),
+            is_error: false,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn reset_default_roles(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui.selected_role_id = None;
+        self.settings_ui.creating_new_role = false;
+        self.update_settings(cx, |s| {
+            s.agent_roles = aera_agent_chat::default_agent_roles();
+        });
+        self.settings_ui.status = Some(SettingsStatusMessage {
+            text: "Restored 4 default roles".to_string(),
+            is_error: false,
+        });
+        cx.notify();
     }
 
     pub(crate) fn set_agent_dock_bounce(&mut self, mode: DockBounceMode, cx: &mut Context<Self>) {

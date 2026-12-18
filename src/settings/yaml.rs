@@ -1,4 +1,4 @@
-use aera_agent_chat::{AgentSystemPromptMode, clamp_optional_chat_width};
+use aera_agent_chat::{AgentRole, AgentSystemPromptMode, clamp_optional_chat_width};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{AppSettings, DockBounceMode, TerminalModeSetting};
@@ -38,9 +38,10 @@ impl From<YamlTerminalMode> for TerminalModeSetting {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum YamlSystemPromptMode {
+    #[default]
     Append,
     Override,
 }
@@ -155,6 +156,26 @@ fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T
 }
 
 #[derive(Serialize)]
+struct YamlAgentRoleExport<'a> {
+    id: &'a str,
+    name: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    description: &'a str,
+    system_prompt: &'a str,
+    mode: YamlSystemPromptMode,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct YamlAgentRoleImport {
+    id: String,
+    name: String,
+    description: String,
+    system_prompt: String,
+    mode: YamlSystemPromptMode,
+}
+
+#[derive(Serialize)]
 struct YamlExport<'a> {
     theme_id: &'a str,
     editor_font_size: f32,
@@ -168,6 +189,7 @@ struct YamlExport<'a> {
     agent_chat_smooth_scroll: bool,
     agent_system_prompt: &'a str,
     agent_system_prompt_mode: YamlSystemPromptMode,
+    agent_roles: Vec<YamlAgentRoleExport<'a>>,
     agent_dock_bounce: YamlDockBounceMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_avatar_size: Option<f32>,
@@ -202,6 +224,8 @@ struct YamlImport {
     agent_system_prompt: Option<Nullable<String>>,
     #[serde(deserialize_with = "some")]
     agent_system_prompt_mode: Option<YamlSystemPromptMode>,
+    #[serde(deserialize_with = "some")]
+    agent_roles: Option<Vec<YamlAgentRoleImport>>,
     #[serde(deserialize_with = "some")]
     agent_dock_bounce: Option<YamlDockBounceInput>,
     #[serde(deserialize_with = "some")]
@@ -244,6 +268,17 @@ pub(super) fn format_yaml_bundle(settings: &AppSettings, agent_avatar_size: Opti
         agent_chat_smooth_scroll: normalized.agent_chat_smooth_scroll,
         agent_system_prompt: &normalized.agent_system_prompt,
         agent_system_prompt_mode: normalized.agent_system_prompt_mode.into(),
+        agent_roles: normalized
+            .agent_roles
+            .iter()
+            .map(|r| YamlAgentRoleExport {
+                id: &r.id,
+                name: &r.name,
+                description: &r.description,
+                system_prompt: &r.system_prompt,
+                mode: r.mode.into(),
+            })
+            .collect(),
         agent_dock_bounce: normalized.agent_dock_bounce.into(),
         agent_avatar_size: clamped_avatar,
         restore_last_project: normalized.restore_last_project,
@@ -320,6 +355,19 @@ pub(super) fn parse_yaml_bundle(yaml: &str) -> Result<YamlSettingsBundle, String
     }
     if let Some(mode) = doc.agent_system_prompt_mode {
         settings.agent_system_prompt_mode = mode.into();
+        matched = true;
+    }
+    if let Some(roles) = doc.agent_roles {
+        settings.agent_roles = roles
+            .into_iter()
+            .map(|r| AgentRole {
+                id: r.id,
+                name: r.name,
+                description: r.description,
+                system_prompt: r.system_prompt,
+                mode: r.mode.into(),
+            })
+            .collect();
         matched = true;
     }
     if let Some(bounce) = doc.agent_dock_bounce {

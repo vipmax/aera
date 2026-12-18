@@ -286,6 +286,13 @@ pub(crate) struct SettingsUiState {
     pub(crate) shell_input: Entity<TextInput>,
     pub(crate) system_prompt_input: Entity<TextInput>,
     pub(crate) system_prompt_scroll_handle: gpui::ScrollHandle,
+    pub(crate) selected_role_id: Option<String>,
+    pub(crate) creating_new_role: bool,
+    pub(crate) role_name_input: Entity<TextInput>,
+    pub(crate) role_desc_input: Entity<TextInput>,
+    pub(crate) role_prompt_input: Entity<TextInput>,
+    pub(crate) role_prompt_scroll_handle: gpui::ScrollHandle,
+    pub(crate) role_draft_mode: aera_agent_chat::AgentSystemPromptMode,
     pub(crate) theme_picker_open: bool,
     pub(crate) theme_scroll_handle: gpui::ScrollHandle,
     pub(crate) scroll_handle: gpui::ScrollHandle,
@@ -703,6 +710,13 @@ impl AeraApp {
             },
         )
         .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, _: &aera_agent_chat::ManageRolesRequested, cx| {
+                this.open_settings_for_roles(cx);
+            },
+        )
+        .detach();
         cx.observe(&agent_store, |this, store, cx| {
             this.projects_panel.agent_store_revision =
                 this.projects_panel.agent_store_revision.wrapping_add(1);
@@ -754,12 +768,14 @@ impl AeraApp {
         let layout_widths = settings.chat_layout_widths();
         let smooth_scroll = settings.agent_chat_smooth_scroll;
         let system_prompt = settings.agent_system_prompt_config();
+        let initial_roles = settings.agent_roles.clone();
         agent_store.update(cx, |store, cx| {
             store.set_external_image_viewer(true, cx);
             store.set_theme(chat_theme, cx);
             store.set_layout_widths(layout_widths, cx);
             store.set_smooth_scroll_enabled(smooth_scroll, cx);
             store.set_system_prompt(system_prompt, cx);
+            store.set_roles(initial_roles, cx);
         });
 
         let mut repo_watcher = None;
@@ -998,6 +1014,22 @@ impl AeraApp {
         )
         .detach();
 
+        let role_name_input =
+            cx.new(|cx| TextInput::new("Role name (e.g. Code Reviewer)", cx).with_compact(true));
+        observe_text_notify(&role_name_input, cx);
+        let role_desc_input =
+            cx.new(|cx| TextInput::new("Short description (optional)", cx).with_compact(true));
+        observe_text_notify(&role_desc_input, cx);
+        let role_prompt_input = cx.new(|cx| {
+            TextInput::new("Instructions for this role… (Shift+Enter for newline)", cx)
+                .with_compact(true)
+        });
+        observe_text_notify(&role_prompt_input, cx);
+        cx.subscribe(&role_prompt_input, |this, _, _: &SubmitPrompt, cx| {
+            this.save_role_draft(cx);
+        })
+        .detach();
+
         let db_for_bounds = db.clone();
         let window_bounds_sub = cx.observe_window_bounds(window, move |this, window, cx| {
             if window.is_fullscreen() || !this.settings.remember_window_bounds {
@@ -1038,6 +1070,13 @@ impl AeraApp {
                 shell_input: settings_shell_input,
                 system_prompt_input: settings_system_prompt_input,
                 system_prompt_scroll_handle: gpui::ScrollHandle::new(),
+                selected_role_id: None,
+                creating_new_role: false,
+                role_name_input,
+                role_desc_input,
+                role_prompt_input,
+                role_prompt_scroll_handle: gpui::ScrollHandle::new(),
+                role_draft_mode: aera_agent_chat::AgentSystemPromptMode::Append,
                 theme_picker_open: false,
                 theme_scroll_handle: gpui::ScrollHandle::new(),
                 scroll_handle: gpui::ScrollHandle::new(),
@@ -1267,6 +1306,13 @@ impl AeraApp {
             },
         )
         .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, _: &aera_agent_chat::ManageRolesRequested, cx| {
+                this.open_settings_for_roles(cx);
+            },
+        )
+        .detach();
         cx.observe(&agent_store, |this, store, cx| {
             this.projects_panel.agent_store_revision =
                 this.projects_panel.agent_store_revision.wrapping_add(1);
@@ -1315,6 +1361,13 @@ impl AeraApp {
                 shell_input: cx.new(|cx| TextInput::new("Shell...", cx)),
                 system_prompt_input: cx.new(|cx| TextInput::new("System prompt...", cx)),
                 system_prompt_scroll_handle: gpui::ScrollHandle::new(),
+                selected_role_id: None,
+                creating_new_role: false,
+                role_name_input: cx.new(|cx| TextInput::new("Role name...", cx)),
+                role_desc_input: cx.new(|cx| TextInput::new("Role description...", cx)),
+                role_prompt_input: cx.new(|cx| TextInput::new("Role prompt...", cx)),
+                role_prompt_scroll_handle: gpui::ScrollHandle::new(),
+                role_draft_mode: aera_agent_chat::AgentSystemPromptMode::Append,
                 theme_picker_open: false,
                 theme_scroll_handle: gpui::ScrollHandle::new(),
                 scroll_handle: gpui::ScrollHandle::new(),

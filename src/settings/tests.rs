@@ -15,6 +15,7 @@ fn defaults_and_clamping_handle_invalid_inputs() {
         agent_chat_smooth_scroll: false,
         agent_system_prompt: "  Be concise.\nUse Rust.  ".to_string(),
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
+        agent_roles: Vec::new(),
         agent_dock_bounce: DockBounceMode::Continuous,
         restore_last_project: false,
         remember_window_bounds: true,
@@ -79,6 +80,7 @@ fn saves_and_loads_from_sqlite() {
         agent_chat_smooth_scroll: false,
         agent_system_prompt: "Always write unit tests.".to_string(),
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
+        agent_roles: Vec::new(),
         agent_dock_bounce: DockBounceMode::Off,
         restore_last_project: false,
         remember_window_bounds: false,
@@ -109,8 +111,12 @@ fn search_filters_by_keywords_and_theme_names() {
     assert_eq!(shell[0].id, SettingId::TerminalShell);
 
     let sys_prompt = filter_settings("system prompt");
-    assert_eq!(sys_prompt.len(), 1);
-    assert_eq!(sys_prompt[0].id, SettingId::AgentSystemPrompt);
+    assert!(
+        sys_prompt
+            .iter()
+            .any(|s| s.id == SettingId::AgentSystemPrompt)
+    );
+    assert!(sys_prompt.iter().any(|s| s.id == SettingId::AgentRoles));
 
     let dock_bounce = filter_settings("dock bounce");
     assert_eq!(dock_bounce.len(), 1);
@@ -148,6 +154,7 @@ fn yaml_round_trip_preserves_all_settings() {
         agent_chat_smooth_scroll: false,
         agent_system_prompt: "Line 1\nLine 2".to_string(),
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
+        agent_roles: aera_agent_chat::default_agent_roles(),
         agent_dock_bounce: DockBounceMode::Continuous,
         restore_last_project: false,
         remember_window_bounds: true,
@@ -391,4 +398,38 @@ fn markdown_preview_theme_from_builds_valid_themes_for_all_palettes() {
         assert!(md.font_size >= md.code_font_size, "{}", theme.id);
         assert!(md.scrollbar.a > 0.1, "{}", theme.id);
     }
+}
+
+#[test]
+fn agent_roles_roundtrip_yaml_json_and_search() {
+    for query in ["role", "roles", "reviewer", "valgrind", "profiler"] {
+        assert!(
+            filter_settings(query)
+                .iter()
+                .any(|s| s.id == SettingId::AgentRoles),
+            "expected query `{query}` to match SettingId::AgentRoles"
+        );
+    }
+
+    // Legacy JSON without `agent_roles` populates the 4 default roles.
+    let legacy = AppSettings::from_json_str(Some(r#"{"theme_id":"vesper"}"#));
+    assert_eq!(legacy.agent_roles.len(), 4);
+
+    // Explicit empty `agent_roles: []` stays empty instead of resurrecting defaults.
+    let empty = AppSettings::from_json_str(Some(r#"{"agent_roles":[]}"#));
+    assert_eq!(empty.agent_roles, Vec::new());
+
+    let custom = AppSettings {
+        agent_roles: vec![aera_agent_chat::AgentRole {
+            id: "boss".to_string(),
+            name: "Strict Reviewer".to_string(),
+            description: "Checks CPU and mem".to_string(),
+            system_prompt: "Audit every allocation".to_string(),
+            mode: aera_agent_chat::AgentSystemPromptMode::Override,
+        }],
+        ..AppSettings::default()
+    };
+    let yaml = custom.to_yaml(None);
+    let parsed = AppSettings::from_yaml(&yaml).expect("parse exported roles yaml");
+    assert_eq!(parsed.settings.agent_roles, custom.agent_roles);
 }

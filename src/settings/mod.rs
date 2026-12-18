@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use aera_agent_chat::{
-    AgentSystemPromptConfig, AgentSystemPromptMode, ChatLayoutWidths, ChatTheme,
-    clamp_optional_chat_width,
+    AgentRole, AgentSystemPromptConfig, AgentSystemPromptMode, ChatLayoutWidths, ChatTheme,
+    clamp_optional_chat_width, default_agent_roles, normalize_agent_roles,
 };
 use aera_markdown_preview::MarkdownPreviewTheme;
 use aera_multibuffer::MultiBufferTheme;
@@ -68,6 +68,8 @@ pub struct AppSettings {
     pub agent_chat_smooth_scroll: bool,
     pub agent_system_prompt: String,
     pub agent_system_prompt_mode: AgentSystemPromptMode,
+    #[serde(default = "default_agent_roles")]
+    pub agent_roles: Vec<AgentRole>,
     pub agent_dock_bounce: DockBounceMode,
     pub restore_last_project: bool,
     pub remember_window_bounds: bool,
@@ -88,6 +90,7 @@ impl Default for AppSettings {
             agent_chat_smooth_scroll: true,
             agent_system_prompt: String::new(),
             agent_system_prompt_mode: AgentSystemPromptMode::Append,
+            agent_roles: default_agent_roles(),
             agent_dock_bounce: DockBounceMode::Once,
             restore_last_project: true,
             remember_window_bounds: true,
@@ -127,6 +130,7 @@ impl AppSettings {
         self.agent_chat_text_width = clamp_optional_chat_width(self.agent_chat_text_width);
         self.agent_chat_tool_width = clamp_optional_chat_width(self.agent_chat_tool_width);
         self.agent_system_prompt = self.agent_system_prompt.trim().to_string();
+        self.agent_roles = normalize_agent_roles(self.agent_roles);
         self
     }
 

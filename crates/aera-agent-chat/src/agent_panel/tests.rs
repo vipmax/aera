@@ -550,6 +550,8 @@ fn restore_saved_acp_session_preserves_turn_diff_backend(cx: &mut TestAppContext
         items_json: "[]".to_string(),
         remote_host_id: None,
         last_seq: 0,
+        role_id: None,
+        role_name: None,
     };
 
     window.update(|window, cx| {
@@ -619,6 +621,8 @@ fn store_set_layout_widths_propagates_to_open_and_new_sessions(cx: &mut TestAppC
             items_json: "[]".to_string(),
             remote_host_id: None,
             last_seq: 0,
+            role_id: None,
+            role_name: None,
         };
         let restored_id = store.update(cx, |store, cx| {
             store.restore_saved_session(&saved, window, cx)
@@ -686,6 +690,8 @@ fn store_set_smooth_scroll_propagates_to_open_new_and_restored_sessions(cx: &mut
             items_json: r#"[{"author":"User","markdown":"hello"}]"#.to_string(),
             remote_host_id: None,
             last_seq: 0,
+            role_id: None,
+            role_name: None,
         };
         let restored_id = store.update(cx, |store, cx| {
             store.restore_saved_session(&saved, window, cx)
@@ -802,6 +808,8 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
             updated_at: 2000,
             remote_host_id: None,
             last_seq: 0,
+            role_id: None,
+            role_name: None,
         },
         SavedAgentSession {
             id: "older-id".to_string(),
@@ -817,6 +825,8 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
             updated_at: 1000,
             remote_host_id: None,
             last_seq: 0,
+            role_id: None,
+            role_name: None,
         },
     ]));
     let save_calls = Arc::new(AtomicUsize::new(0));
@@ -1184,6 +1194,8 @@ fn store_does_not_overwrite_saved_session_on_mismatched_acp_session_id(cx: &mut 
         updated_at: 1000,
         remote_host_id: None,
         last_seq: 0,
+        role_id: None,
+        role_name: None,
     }]));
     let save_calls = Arc::new(AtomicUsize::new(0));
     let saved_for_load = Arc::clone(&saved_store);
@@ -1814,6 +1826,8 @@ fn detached_remote_sessions_surface_in_panel_attach_dedup_and_kill(cx: &mut Test
                 updated_at: 200,
                 remote_host_id: Some("agy".to_string()),
                 last_seq: 17,
+                role_id: None,
+                role_name: None,
             })
         });
         s
@@ -2128,4 +2142,144 @@ fn launch_project_override_does_not_overwrite_workspace_worktrees(cx: &mut gpui:
     });
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
+fn agent_roles_select_keep_profile_and_open_menu(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::acp_registry::InstalledAgent;
+    use crate::roles::AgentRole;
+    use crate::{AgentSystemPromptMode, ManageRolesRequested};
+
+    cx.update(crate::init);
+
+    let saved_kv: Arc<Mutex<std::collections::BTreeMap<String, String>>> =
+        Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let saved_kv_cb = Arc::clone(&saved_kv);
+
+    let base_agent = InstalledAgent {
+        id: "claude-code".into(),
+        name: "Claude Code".into(),
+        version: "1.0.0".into(),
+        command: "claude".into(),
+        ..Default::default()
+    };
+    let work_agent = InstalledAgent {
+        id: "claude-code-work".into(),
+        name: "Claude Code".into(),
+        version: "1.0.0".into(),
+        command: "claude".into(),
+        profile: Some("Work".into()),
+        ..Default::default()
+    };
+
+    let mut initial_settings = std::collections::BTreeMap::new();
+    initial_settings.insert(
+        "acp_installed_agents".into(),
+        serde_json::to_string(&vec![base_agent.clone(), work_agent.clone()])
+            .expect("serialize installed"),
+    );
+
+    let store = cx.new(|cx| {
+        AgentSessionStore::new_with_settings(
+            initial_settings,
+            move |k, v| {
+                saved_kv_cb
+                    .lock()
+                    .expect("lock kv")
+                    .insert(k.to_string(), v.to_string());
+            },
+            cx,
+        )
+    });
+
+    let initial_selected_profile = store.read_with(cx, |s, _| {
+        s.agent_groups()
+            .into_iter()
+            .find(|g| g.root_id == "claude-code")
+            .expect("claude group")
+            .selected
+            .id
+    });
+
+    cx.update(|cx| {
+        store.update(cx, |s, cx| {
+            s.set_roles(
+                vec![AgentRole {
+                    id: "reviewer".into(),
+                    name: "Code Reviewer".into(),
+                    description: "Strict review".into(),
+                    system_prompt: "Review carefully".into(),
+                    mode: AgentSystemPromptMode::Append,
+                }],
+                cx,
+            );
+            s.select_role("claude-code", Some("reviewer"), cx);
+        });
+    });
+
+    store.read_with(cx, |s, _| {
+        assert_eq!(
+            s.selected_role_for("claude-code").map(|r| r.id.as_str()),
+            Some("reviewer")
+        );
+        // Selecting a role stays orthogonal to the card's chosen profile.
+        let group = s
+            .agent_groups()
+            .into_iter()
+            .find(|g| g.root_id == "claude-code")
+            .expect("claude group");
+        assert_eq!(group.selected.id, initial_selected_profile);
+    });
+    assert_eq!(
+        saved_kv
+            .lock()
+            .expect("kv")
+            .get("role:claude-code")
+            .map(String::as_str),
+        Some("reviewer")
+    );
+
+    // Opening role menu & emitting ManageRolesRequested works cleanly.
+    let manage_hits = Arc::new(AtomicUsize::new(0));
+    let manage_hits_cb = Arc::clone(&manage_hits);
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&store, move |_, _: &ManageRolesRequested, _| {
+            manage_hits_cb.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    panel.update_in(window, |p, window, cx| {
+        let anchor = gpui::point(gpui::px(40.), gpui::px(40.));
+        p.open_role_menu("claude-code".into(), anchor, cx);
+        assert!(p.role_menu.is_some());
+
+        p.open_work_in_menu(anchor, window, cx);
+        assert!(p.role_menu.is_none());
+        assert!(p.work_in_menu.is_some());
+
+        p.open_role_menu("claude-code".into(), anchor, cx);
+        assert!(p.role_menu.is_some());
+        assert!(p.work_in_menu.is_none());
+
+        p.open_project_menu(anchor, window, cx);
+        assert!(p.role_menu.is_none());
+        assert!(p.project_menu.is_some());
+
+        p.open_role_menu("claude-code".into(), anchor, cx);
+        assert!(p.role_menu.is_some());
+        assert!(p.project_menu.is_none());
+    });
+    window.run_until_parked();
+    panel.update_in(window, |p, _, cx| {
+        p.close_role_menu(cx);
+        assert!(p.role_menu.is_none());
+    });
+    cx.update(|cx| {
+        store.update(cx, AgentSessionStore::request_manage_roles);
+    });
+    assert_eq!(manage_hits.load(Ordering::Relaxed), 1);
 }

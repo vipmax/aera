@@ -3187,6 +3187,8 @@ fn projects_panel_groups_sessions_paginates_and_opens_target_project(
                     updated_at: i * 10,
                     remote_host_id: None,
                     last_seq: 1,
+                    role_id: None,
+                    role_name: None,
                 })
                 .collect();
             app.projects_panel.saved_sessions_loaded = true;
@@ -3479,6 +3481,8 @@ fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
                 updated_at: 20,
                 remote_host_id: None,
                 last_seq: 0,
+                role_id: None,
+                role_name: None,
             }];
             app.projects_panel.saved_sessions_loaded = true;
             (sid, copy_id)
