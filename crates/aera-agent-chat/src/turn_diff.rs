@@ -193,17 +193,27 @@ pub fn normalize_rel_path(raw: &str, working_dir: Option<&Path>) -> String {
     }
     if let Some(root) = working_dir {
         let p = Path::new(trimmed);
-        if p.is_absolute()
+        if (p.is_absolute() || p.has_root())
             && let Ok(rel) = p.strip_prefix(root)
         {
-            return rel.to_string_lossy().to_string();
+            let s = rel.to_string_lossy();
+            return if s.contains('\\') {
+                s.replace('\\', "/")
+            } else {
+                s.into_owned()
+            };
         }
-        if let Ok(canon_root) = root.canonicalize()
+        if let Ok(canon_root) = aera_ui::canonicalize_path(root)
             && p.is_absolute()
-            && let Ok(canon_p) = p.canonicalize()
+            && let Ok(canon_p) = aera_ui::canonicalize_path(p)
             && let Ok(rel) = canon_p.strip_prefix(&canon_root)
         {
-            return rel.to_string_lossy().to_string();
+            let s = rel.to_string_lossy();
+            return if s.contains('\\') {
+                s.replace('\\', "/")
+            } else {
+                s.into_owned()
+            };
         }
     }
     trimmed.to_string()

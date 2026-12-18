@@ -2088,17 +2088,27 @@ fn normalize_rel_path(raw: &str, working_dir: &Path) -> String {
         return String::new();
     }
     let p = Path::new(trimmed);
-    if p.is_absolute()
+    if (p.is_absolute() || p.has_root())
         && let Ok(rel) = p.strip_prefix(working_dir)
     {
-        return rel.to_string_lossy().into_owned();
+        let s = rel.to_string_lossy();
+        return if s.contains('\\') {
+            s.replace('\\', "/")
+        } else {
+            s.into_owned()
+        };
     }
     if let Ok(canon_root) = working_dir.canonicalize()
         && p.is_absolute()
         && let Ok(canon_p) = p.canonicalize()
         && let Ok(rel) = canon_p.strip_prefix(&canon_root)
     {
-        return rel.to_string_lossy().into_owned();
+        let s = rel.to_string_lossy();
+        return if s.contains('\\') {
+            s.replace('\\', "/")
+        } else {
+            s.into_owned()
+        };
     }
     trimmed.to_string()
 }

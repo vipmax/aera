@@ -106,6 +106,8 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Build Windows release binary
         run: cargo build --profile dist --locked --target x86_64-pc-windows-msvc
 

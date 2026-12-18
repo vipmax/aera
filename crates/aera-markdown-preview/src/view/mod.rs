@@ -439,7 +439,7 @@ impl MarkdownPreviewView {
         let decoded = percent_decode(candidate_str);
         let candidate_path = Path::new(&decoded);
 
-        let resolved = if candidate_path.is_absolute() {
+        let resolved = if candidate_path.is_absolute() || decoded.starts_with('/') {
             if let Some(stripped) = decoded.strip_prefix('/')
                 && let Some(root) = &self.workspace_root
             {
@@ -488,7 +488,7 @@ impl MarkdownPreviewView {
         let path_part = decoded.split('#').next().unwrap_or(&decoded);
         let path = Path::new(path_part);
 
-        let resolved = if path.is_absolute() {
+        let resolved = if path.is_absolute() || path_part.starts_with('/') {
             if let Some(stripped) = path_part.strip_prefix('/')
                 && let Some(root) = &self.workspace_root
             {
