@@ -19,8 +19,10 @@ dev:
     resources_dir="$contents_dir/Resources"
 
     mkdir -p "$macos_dir" "$resources_dir"
-    ln -f "$bin" "$macos_dir/aera" 2>/dev/null || cp -f "$bin" "$macos_dir/aera"
-    ln -f "assets/AppIcon.icns" "$resources_dir/AppIcon.icns" 2>/dev/null || cp -f "assets/AppIcon.icns" "$resources_dir/AppIcon.icns"
+    rm -f "$macos_dir/aera" "$resources_dir/AppIcon.icns"
+    cp -c "$bin" "$macos_dir/aera" 2>/dev/null || cp "$bin" "$macos_dir/aera"
+    chmod 755 "$macos_dir/aera"
+    cp -c "assets/AppIcon.icns" "$resources_dir/AppIcon.icns" 2>/dev/null || cp "assets/AppIcon.icns" "$resources_dir/AppIcon.icns"
     printf 'APPL????' > "$contents_dir/PkgInfo"
 
     version="$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
@@ -51,6 +53,8 @@ dev:
         <string>${version}</string>
         <key>CFBundleVersion</key>
         <string>${version}</string>
+        <key>LSApplicationCategoryType</key>
+        <string>public.app-category.developer-tools</string>
         <key>LSMinimumSystemVersion</key>
         <string>13.0</string>
         <key>NSHighResolutionCapable</key>
@@ -62,6 +66,8 @@ dev:
     EOF
 
     plutil -lint "$contents_dir/Info.plist" >/dev/null
+    codesign --force --deep --sign "-" "$app_dir"
+    touch "$app_dir"
     RUST_BACKTRACE=1 exec "$macos_dir/aera"
 
 # Build the standalone `aera-remote` daemon binary for the current host (`localhost` / local dev).
