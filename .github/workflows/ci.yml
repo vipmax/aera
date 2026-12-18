@@ -49,6 +49,23 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked
+      - name: Diagnose Windows ConPTY test
+        if: github.ref_name == 'windows'
+        shell: pwsh
+        run: |
+          Write-Host "OS: $([System.Environment]::OSVersion.VersionString)"
+          Write-Host "where conpty.dll: $((cmd /c 'where conpty.dll 2>&1') -join '; ')"
+          Write-Host "where powershell.exe: $((cmd /c 'where powershell.exe 2>&1') -join '; ')"
+          $env:RUST_BACKTRACE = "full"
+          cargo test -p aera-terminal --lib windows_conpty -- --nocapture --test-threads=1
+          $code = $LASTEXITCODE
+          Write-Host "ConPTY test exit code: $code (0x$($code.ToString('X8')))"
+          if ($code -ne 0) {
+            Write-Host "=== Recent Application Crash Events ==="
+            Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001} -MaxEvents 10 -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "[$($_.TimeCreated)] ID=$($_.Id)`n$($_.Message)`n---" }
+            exit $code
+          }
       - name: Test
         run: cargo test --workspace --locked
       - name: Build Windows dist binary
