@@ -777,61 +777,19 @@ impl BlockTerminalSession {
     }
 }
 
-/// Strips ANSI CSI (`ESC [ ... final`), OSC (`ESC ] ... BEL/ST`), and 2-byte ESC sequences.
+/// Strips VT/ANSI escape sequences using `vte` (zero-alloc fast path when no ESC byte is present).
 fn strip_ansi_escapes(input: &str) -> std::borrow::Cow<'_, str> {
+    struct PlainTextCollector(String);
+    impl vte::Perform for PlainTextCollector {
+        fn print(&mut self, c: char) {
+            self.0.push(c);
+        }
+    }
+
     if !input.as_bytes().contains(&0x1b) {
         return std::borrow::Cow::Borrowed(input);
     }
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    let mut plain_start = 0;
-    while i < bytes.len() {
-        if bytes[i] != 0x1b {
-            i += 1;
-            continue;
-        }
-        out.push_str(&input[plain_start..i]);
-        i += 1;
-        if i >= bytes.len() {
-            plain_start = i;
-            break;
-        }
-        match bytes[i] {
-            b'[' => {
-                // CSI sequence: ASCII parameters + intermediates + final byte in 0x40..=0x7E.
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii() && !(0x40..=0x7e).contains(&bytes[i]) {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i].is_ascii() {
-                    i += 1;
-                }
-            }
-            b']' => {
-                // OSC sequence: terminated by BEL (0x07) or ST (`ESC \`).
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == 0x07 {
-                        i += 1;
-                        break;
-                    }
-                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b if b.is_ascii() => {
-                i += 1;
-            }
-            _ => {}
-        }
-        plain_start = i;
-    }
-    if plain_start < input.len() {
-        out.push_str(&input[plain_start..]);
-    }
-    std::borrow::Cow::Owned(out)
+    let mut collector = PlainTextCollector(String::with_capacity(input.len()));
+    vte::Parser::new().advance(&mut collector, input.as_bytes());
+    std::borrow::Cow::Owned(collector.0)
 }
