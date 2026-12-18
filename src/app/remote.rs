@@ -1587,6 +1587,14 @@ impl AeraApp {
         }
     }
 
+    pub(crate) fn toolbar_remote_status(
+        &self,
+        remote: &RemoteProjectTarget,
+    ) -> ToolbarRemoteStatus {
+        let state = self.remote_host_meta.get(&remote.host_id).map(|m| &m.state);
+        toolbar_remote_status_from_state(state, &remote.host_name, &remote.remote_path, self.theme)
+    }
+
     pub(crate) fn restore_startup_remote_project_if_any(
         &mut self,
         startup_current: Option<&str>,
@@ -1677,6 +1685,85 @@ impl AeraApp {
         };
         window.focus(&focus, cx);
         cx.notify();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ToolbarRemoteStatus {
+    pub(crate) status_label: Option<String>,
+    pub(crate) status_color: gpui::Rgba,
+    pub(crate) highlight: bool,
+    pub(crate) can_reconnect: bool,
+    pub(crate) tooltip: String,
+}
+
+fn toolbar_remote_status_from_state(
+    state: Option<&ConnectionState>,
+    host_name: &str,
+    remote_path: &str,
+    theme: &Theme,
+) -> ToolbarRemoteStatus {
+    match state {
+        Some(ConnectionState::Connected { .. }) => ToolbarRemoteStatus {
+            status_label: None,
+            status_color: theme.diff_added_gutter,
+            highlight: false,
+            can_reconnect: false,
+            tooltip: format!("{host_name} • {remote_path}"),
+        },
+        Some(ConnectionState::Connecting { step }) => {
+            let label = if step.is_empty() {
+                "Connecting…".to_string()
+            } else {
+                step.clone()
+            };
+            ToolbarRemoteStatus {
+                tooltip: format!("{host_name} • {label}"),
+                status_label: Some(label),
+                status_color: theme.accent,
+                highlight: false,
+                can_reconnect: false,
+            }
+        }
+        Some(ConnectionState::Degraded { missed_heartbeats }) => ToolbarRemoteStatus {
+            status_label: Some(format!("Degraded ({missed_heartbeats})")),
+            status_color: theme.diff_modified_gutter,
+            highlight: true,
+            can_reconnect: true,
+            tooltip: format!("{host_name} • Degraded — Click to reconnect"),
+        },
+        Some(ConnectionState::Reconnecting { attempt, .. }) => ToolbarRemoteStatus {
+            status_label: Some(format!("Reconnecting… ({attempt})")),
+            status_color: theme.diff_modified_gutter,
+            highlight: true,
+            can_reconnect: true,
+            tooltip: format!("{host_name} • Reconnecting (attempt {attempt}) — Click to retry"),
+        },
+        Some(ConnectionState::ServerRestarted) => ToolbarRemoteStatus {
+            status_label: Some("Daemon restarted".to_string()),
+            status_color: theme.diff_modified_gutter,
+            highlight: true,
+            can_reconnect: true,
+            tooltip: format!("{host_name} • Daemon restarted — Click to reconnect"),
+        },
+        Some(ConnectionState::Failed { error }) => ToolbarRemoteStatus {
+            status_label: Some("Error".to_string()),
+            status_color: theme.diff_deleted_gutter,
+            highlight: true,
+            can_reconnect: true,
+            tooltip: if error.is_empty() {
+                format!("{host_name} • Connection error — Click to reconnect")
+            } else {
+                format!("{host_name} • {error} — Click to reconnect")
+            },
+        },
+        None | Some(ConnectionState::Disconnected) => ToolbarRemoteStatus {
+            status_label: Some("Offline".to_string()),
+            status_color: theme.gutter_foreground,
+            highlight: false,
+            can_reconnect: false,
+            tooltip: format!("{host_name} • Offline"),
+        },
     }
 }
 
@@ -2218,6 +2305,81 @@ mod tests {
             })),
             RemoteOpenAction::Connect
         );
+    }
+
+    #[test]
+    fn toolbar_remote_status_is_minimal_when_connected_and_highlighted_on_issues() {
+        use aera_remote::protocol::rpc::{RemoteArch, RemoteOs, RemotePlatform};
+
+        let theme = Theme::default_theme();
+
+        let connected = toolbar_remote_status_from_state(
+            Some(&ConnectionState::Connected {
+                daemon_boot_id: 1,
+                rtt_ms: 35,
+                platform: RemotePlatform {
+                    os: RemoteOs::Linux,
+                    arch: RemoteArch::X86_64,
+                },
+                remote_home: "/home/test".to_string(),
+            }),
+            "air",
+            "/srv/crawler-py",
+            theme,
+        );
+        assert_eq!(connected.status_label, None);
+        assert_eq!(connected.status_color, theme.diff_added_gutter);
+        assert!(!connected.highlight);
+        assert!(!connected.can_reconnect);
+        assert_eq!(connected.tooltip, "air • /srv/crawler-py");
+
+        let reconnecting = toolbar_remote_status_from_state(
+            Some(&ConnectionState::Reconnecting {
+                attempt: 2,
+                next_retry_ms: 1_000,
+            }),
+            "air",
+            "/srv/crawler-py",
+            theme,
+        );
+        assert_eq!(
+            reconnecting.status_label.as_deref(),
+            Some("Reconnecting… (2)")
+        );
+        assert_eq!(reconnecting.status_color, theme.diff_modified_gutter);
+        assert!(reconnecting.highlight);
+        assert!(reconnecting.can_reconnect);
+
+        let degraded = toolbar_remote_status_from_state(
+            Some(&ConnectionState::Degraded {
+                missed_heartbeats: 3,
+            }),
+            "air",
+            "/srv/crawler-py",
+            theme,
+        );
+        assert_eq!(degraded.status_label.as_deref(), Some("Degraded (3)"));
+        assert!(degraded.highlight);
+        assert!(degraded.can_reconnect);
+
+        let failed = toolbar_remote_status_from_state(
+            Some(&ConnectionState::Failed {
+                error: "auth denied".to_string(),
+            }),
+            "air",
+            "/srv/crawler-py",
+            theme,
+        );
+        assert_eq!(failed.status_label.as_deref(), Some("Error"));
+        assert_eq!(failed.status_color, theme.diff_deleted_gutter);
+        assert!(failed.highlight);
+        assert!(failed.can_reconnect);
+        assert!(failed.tooltip.contains("auth denied"));
+
+        let offline = toolbar_remote_status_from_state(None, "air", "/srv/crawler-py", theme);
+        assert_eq!(offline.status_label.as_deref(), Some("Offline"));
+        assert!(!offline.highlight);
+        assert!(!offline.can_reconnect);
     }
 
     fn test_ssh_entry(alias: &str) -> SshConfigHostEntry {

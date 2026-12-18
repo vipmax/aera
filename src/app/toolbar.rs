@@ -1,4 +1,5 @@
 use super::*;
+use crate::widgets::IconTooltip;
 
 fn format_install_progress_pct(
     progress: Option<f32>,
@@ -145,123 +146,153 @@ impl AeraApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .id("toolbar-project-picker")
-                            .h(px(26.0))
-                            .px(px(6.0))
-                            .rounded(px(7.0))
-                            .when(self.project_popover.open, |s| s.bg(theme.button_hover_bg()))
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .cursor(CursorStyle::PointingHand)
-                            .hover(|s| s.bg(theme.button_hover_bg()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_project_popover(window, cx);
-                                }),
-                            )
-                            .child(crate::icons::render_icon(
-                                Icon::Files,
-                                13.0,
-                                theme.gutter_active_foreground,
-                            ))
+                            .gap(px(2.0))
+                            .when_some(self.active_remote_project.as_ref(), |group, remote| {
+                                let status = self.toolbar_remote_status(remote);
+                                let host_id = remote.host_id.clone();
+                                let can_reconnect = status.can_reconnect;
+                                let highlight = status.highlight;
+                                let status_color = status.status_color;
+                                let tooltip = gpui::SharedString::from(status.tooltip);
+                                group
+                                    .child(
+                                        div()
+                                            .id("toolbar-remote-status")
+                                            .debug_selector(|| "toolbar-remote-status".to_string())
+                                            .h(px(26.0))
+                                            .px(px(6.0))
+                                            .rounded(px(7.0))
+                                            .when(highlight, |el| {
+                                                el.bg(status_color.alpha(0.14))
+                                                    .border_1()
+                                                    .border_color(status_color.alpha(0.32))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(move |s| {
+                                                if highlight {
+                                                    s.bg(status_color.alpha(0.22))
+                                                } else {
+                                                    s.bg(theme.button_hover_bg())
+                                                }
+                                            })
+                                            .tooltip(move |_, cx| {
+                                                IconTooltip::new(tooltip.clone(), theme, cx)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if can_reconnect {
+                                                    this.connect_remote_host(host_id.clone(), cx);
+                                                } else {
+                                                    this.open_remote_project_popover(window, cx);
+                                                }
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .bg(status_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground.alpha(0.85))
+                                                    .max_w(px(140.0))
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .child(remote.host_name.clone()),
+                                            )
+                                            .when_some(status.status_label, |el, label| {
+                                                let label_color = if highlight {
+                                                    status_color
+                                                } else {
+                                                    theme.gutter_foreground
+                                                };
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(
+                                                            theme.gutter_foreground.alpha(0.55),
+                                                        )
+                                                        .flex_shrink_0()
+                                                        .child("·"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(label_color)
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .child(label),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.gutter_foreground.alpha(0.45))
+                                            .flex_shrink_0()
+                                            .child("/"),
+                                    )
+                            })
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme.foreground)
-                                    .max_w(px(220.0))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(project_name),
-                            )
-                            .child(crate::icons::render_icon(
-                                Icon::ChevronDown,
-                                10.0,
-                                theme.gutter_foreground,
-                            )),
+                                    .id("toolbar-project-picker")
+                                    .h(px(26.0))
+                                    .px(px(6.0))
+                                    .rounded(px(7.0))
+                                    .when(self.project_popover.open, |s| {
+                                        s.bg(theme.button_hover_bg())
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(theme.button_hover_bg()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_project_popover(window, cx);
+                                        }),
+                                    )
+                                    .child(crate::icons::render_icon(
+                                        Icon::Files,
+                                        13.0,
+                                        theme.gutter_active_foreground,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(theme.foreground)
+                                            .max_w(px(220.0))
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(project_name),
+                                    )
+                                    .child(crate::icons::render_icon(
+                                        Icon::ChevronDown,
+                                        10.0,
+                                        theme.gutter_foreground,
+                                    )),
+                            ),
                     )
-                    .when_some(self.active_remote_project.as_ref(), |group, remote| {
-                        let (status_text, status_color, can_reconnect) =
-                            self.remote_host_status_summary(&remote.host_id);
-                        let (running_agents, pending_agents) =
-                            self.host_active_session_counts(&remote.host_id, cx);
-                        let host_id = remote.host_id.clone();
-                        let label = format!("{} • {status_text}", remote.host_name);
-                        group.child(
-                            div()
-                                .id("toolbar-remote-status")
-                                .debug_selector(|| "toolbar-remote-status".to_string())
-                                .h(px(24.0))
-                                .px(px(7.0))
-                                .rounded(px(7.0))
-                                .bg(theme.row_alt_bg())
-                                .border_1()
-                                .border_color(theme.gutter_foreground.alpha(0.22))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .cursor(CursorStyle::PointingHand)
-                                .hover(|s| s.bg(theme.button_hover_bg()))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if can_reconnect {
-                                        this.connect_remote_host(host_id.clone(), cx);
-                                    } else {
-                                        this.open_remote_project_popover(window, cx);
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .w(px(7.0))
-                                        .h(px(7.0))
-                                        .rounded_full()
-                                        .flex_shrink_0()
-                                        .bg(status_color),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.foreground.alpha(0.9))
-                                        .max_w(px(190.0))
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .child(label),
-                                )
-                                .when(running_agents > 0, |pill| {
-                                    pill.child(
-                                        div()
-                                            .px(px(4.5))
-                                            .rounded(px(4.0))
-                                            .bg(theme.accent.alpha(0.18))
-                                            .text_size(px(10.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.accent)
-                                            .child(format!("{running_agents} agent")),
-                                    )
-                                })
-                                .when(pending_agents > 0, |pill| {
-                                    pill.child(
-                                        div()
-                                            .px(px(4.5))
-                                            .rounded(px(4.0))
-                                            .bg(theme.diff_modified_gutter.alpha(0.2))
-                                            .text_size(px(10.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.diff_modified_gutter)
-                                            .child(format!("{pending_agents} pending")),
-                                    )
-                                }),
-                        )
-                    })
                     .when(has_branch, |group| {
                         group.child(
                             div()
