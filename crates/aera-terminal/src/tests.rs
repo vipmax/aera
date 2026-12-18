@@ -2255,16 +2255,6 @@ fn windows_conpty_powershell_executes_command_changes_dir_and_emits_osc_9280() {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             while let Ok(ev) = session.event_rx.try_recv() {
-                match &ev {
-                    PtyEvent::Output(bytes) => {
-                        let preview: String = String::from_utf8_lossy(bytes)
-                            .escape_debug()
-                            .take(400)
-                            .collect();
-                        eprintln!("[conpty-test] Output({}B): {preview}", bytes.len());
-                    }
-                    other => eprintln!("[conpty-test] Event: {other:?}"),
-                }
                 session.handle_pty_event(ev);
             }
             if pred(session) {
@@ -2279,21 +2269,14 @@ fn windows_conpty_powershell_executes_command_changes_dir_and_emits_osc_9280() {
     let root = aera_ui::canonicalize_path(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
     let sub = root.join("nested_dir");
     std::fs::create_dir_all(&sub).expect("create nested_dir");
-    eprintln!("[conpty-test] root={}", root.display());
 
     let mut session =
         BlockTerminalSession::new_with_shell(root.clone(), Some("powershell.exe".to_owned()));
-    eprintln!(
-        "[conpty-test] spawned session, shell_kind={:?}, has_pty={}",
-        session.shell_kind(),
-        session.has_pty()
-    );
     assert!(session.has_pty(), "PTY failed to spawn");
     assert_eq!(session.shell_kind(), ShellKind::Pwsh);
 
     // Execute a command (queued until init_script finishes and emits the initial prompt marker).
     session.execute("Write-Output 'aera-conpty-ok'");
-    eprintln!("[conpty-test] queued Write-Output");
     assert!(
         drain_until(&mut session, Duration::from_secs(20), |s| {
             s.blocks
@@ -2303,11 +2286,6 @@ fn windows_conpty_powershell_executes_command_changes_dir_and_emits_osc_9280() {
         "timed out waiting for PowerShell block completion; blocks={:?}, cwd={:?}",
         session.blocks.len(),
         session.current_directory
-    );
-    eprintln!(
-        "[conpty-test] block 0 done: exit={:?} output={:?}",
-        session.blocks[0].exit_code,
-        session.blocks[0].plain_output()
     );
     assert_eq!(session.blocks[0].exit_code, Some(0));
     assert!(
@@ -2326,7 +2304,6 @@ fn windows_conpty_powershell_executes_command_changes_dir_and_emits_osc_9280() {
     );
 
     // Change directory via Set-Location and verify prompt marker updates cwd.
-    eprintln!("[conpty-test] calling change_directory");
     session.change_directory(&sub);
     assert!(
         drain_until(&mut session, Duration::from_secs(15), |s| {
@@ -2337,16 +2314,11 @@ fn windows_conpty_powershell_executes_command_changes_dir_and_emits_osc_9280() {
         "timed out waiting for Set-Location; cwd={}",
         session.current_directory.display()
     );
-    eprintln!(
-        "[conpty-test] cwd updated to {}",
-        session.current_directory.display()
-    );
 
     // Native PowerShell 5.1 OSC 9280 completion (`[char]27` / `[char]7`).
     let req_id = session
         .request_native_completions("Get-ChildI")
         .expect("shell should be idle and support native completion");
-    eprintln!("[conpty-test] requested completions req_id={req_id}");
     let mut matched_batch = None;
     assert!(
         drain_until(&mut session, Duration::from_secs(15), |s| {
@@ -2361,7 +2333,6 @@ fn windows_conpty_powershell_executes_command_changes_dir_and_emits_osc_9280() {
         "timed out waiting for PowerShell OSC 9280 completion batch"
     );
     let batch = matched_batch.expect("completion batch");
-    eprintln!("[conpty-test] got {} completions", batch.items.len());
     assert!(
         batch
             .items
@@ -2370,5 +2341,4 @@ fn windows_conpty_powershell_executes_command_changes_dir_and_emits_osc_9280() {
         "expected Get-ChildItem in PowerShell completions, got {:?}",
         batch.items
     );
-    eprintln!("[conpty-test] assertions passed, dropping session");
 }

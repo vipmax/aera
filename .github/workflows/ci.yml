@@ -49,28 +49,6 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked
-      - name: Diagnose Windows ConPTY test
-        if: github.ref_name == 'windows'
-        shell: pwsh
-        run: |
-          Write-Host "OS: $([System.Environment]::OSVersion.VersionString)"
-          Write-Host "where conpty.dll: $((cmd /c 'where conpty.dll 2>&1') -join '; ')"
-          Write-Host "where powershell.exe: $((cmd /c 'where powershell.exe 2>&1') -join '; ')"
-          $env:RUST_BACKTRACE = "full"
-          Write-Host "=== 1) Single-threaded ConPTY test ==="
-          cargo test -p aera-terminal --lib windows_conpty -- --nocapture --test-threads=1
-          $code1 = $LASTEXITCODE
-          Write-Host "ConPTY single exit code: $code1 (0x$($code1.ToString('X8')))"
-          Write-Host "=== 2) Full aera-terminal lib tests (parallel) ==="
-          cargo test -p aera-terminal --lib -- --nocapture
-          $code2 = $LASTEXITCODE
-          Write-Host "aera-terminal parallel exit code: $code2 (0x$($code2.ToString('X8')))"
-          if ($code1 -ne 0 -or $code2 -ne 0) {
-            Write-Host "=== Recent Application Crash Events ==="
-            Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001} -MaxEvents 10 -ErrorAction SilentlyContinue |
-              ForEach-Object { Write-Host "[$($_.TimeCreated)] ID=$($_.Id)`n$($_.Message)`n---" }
-            exit $(if ($code2 -ne 0) { $code2 } else { $code1 })
-          }
       - name: Test
         run: cargo test --workspace --locked
       - name: Build Windows dist binary

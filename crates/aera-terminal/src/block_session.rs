@@ -799,12 +799,12 @@ fn strip_ansi_escapes(input: &str) -> std::borrow::Cow<'_, str> {
         }
         match bytes[i] {
             b'[' => {
-                // CSI sequence: parameters + intermediates + final byte in 0x40..=0x7E.
+                // CSI sequence: ASCII parameters + intermediates + final byte in 0x40..=0x7E.
                 i += 1;
-                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                while i < bytes.len() && bytes[i].is_ascii() && !(0x40..=0x7e).contains(&bytes[i]) {
                     i += 1;
                 }
-                if i < bytes.len() {
+                if i < bytes.len() && bytes[i].is_ascii() {
                     i += 1;
                 }
             }
@@ -823,9 +823,10 @@ fn strip_ansi_escapes(input: &str) -> std::borrow::Cow<'_, str> {
                     i += 1;
                 }
             }
-            _ => {
+            b if b.is_ascii() => {
                 i += 1;
             }
+            _ => {}
         }
         plain_start = i;
     }
