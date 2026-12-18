@@ -349,97 +349,94 @@ impl AeraApp {
                     .window_control_area(gpui::WindowControlArea::Drag),
             )
             .when(show_windows_controls, |bar| {
-                bar.child(Self::render_windows_caption_buttons(theme, is_maximized))
+                bar.child(Self::render_windows_caption_buttons(
+                    theme,
+                    window,
+                    is_maximized,
+                ))
             })
     }
 
-    fn render_windows_caption_buttons(theme: &Theme, is_maximized: bool) -> impl IntoElement {
+    fn windows_caption_font(window: &Window) -> &'static str {
+        static FONT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        FONT.get_or_init(|| {
+            if window
+                .text_system()
+                .all_font_names()
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("Segoe Fluent Icons"))
+            {
+                "Segoe Fluent Icons"
+            } else {
+                "Segoe MDL2 Assets"
+            }
+        })
+    }
+
+    fn render_windows_caption_buttons(
+        theme: &Theme,
+        window: &Window,
+        is_maximized: bool,
+    ) -> impl IntoElement {
         let icon_color = theme.foreground.alpha(0.85);
         let hover_bg = theme.button_hover_bg();
-        let close_hover_bg = gpui::rgb(0xC42B1C);
-        let close_hover_icon = gpui::rgb(0xFFFFFF);
+        let active_bg = theme.button_bg();
+        let close_bg = gpui::rgb(0x00E8_1123);
+        let close_active_bg = close_bg.alpha(0.8);
+        let close_text = gpui::rgb(0x00FF_FFFF);
+        let close_active_text = close_text.alpha(0.8);
+
+        let caption_btn = |id: &'static str, area: gpui::WindowControlArea, glyph: &'static str| {
+            let is_close = matches!(area, gpui::WindowControlArea::Close);
+            div()
+                .id(id)
+                .w(px(46.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .occlude()
+                .text_size(px(10.0))
+                .text_color(icon_color)
+                .window_control_area(area)
+                .hover(move |s| {
+                    if is_close {
+                        s.bg(close_bg).text_color(close_text)
+                    } else {
+                        s.bg(hover_bg)
+                    }
+                })
+                .active(move |s| {
+                    if is_close {
+                        s.bg(close_active_bg).text_color(close_active_text)
+                    } else {
+                        s.bg(active_bg)
+                    }
+                })
+                .child(glyph)
+        };
 
         div()
             .h_full()
             .flex_shrink_0()
             .flex()
             .items_stretch()
-            .child(
-                div()
-                    .id("win-caption-min")
-                    .w(px(46.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .window_control_area(gpui::WindowControlArea::Min)
-                    .hover(move |s| s.bg(hover_bg))
-                    .child(div().w(px(10.0)).h(px(1.0)).bg(icon_color)),
-            )
-            .child(
-                div()
-                    .id("win-caption-max")
-                    .w(px(46.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .window_control_area(gpui::WindowControlArea::Max)
-                    .hover(move |s| s.bg(hover_bg))
-                    .child(if is_maximized {
-                        div()
-                            .relative()
-                            .w(px(10.0))
-                            .h(px(10.0))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(0.0))
-                                    .right(px(0.0))
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .border_1()
-                                    .border_color(icon_color),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(0.0))
-                                    .left(px(0.0))
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .bg(theme.toolbar_bg())
-                                    .border_1()
-                                    .border_color(icon_color),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .w(px(9.0))
-                            .h(px(9.0))
-                            .border_1()
-                            .border_color(icon_color)
-                            .into_any_element()
-                    }),
-            )
-            .child(
-                div()
-                    .id("win-caption-close")
-                    .group("win-caption-close")
-                    .w(px(46.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .window_control_area(gpui::WindowControlArea::Close)
-                    .hover(move |s| s.bg(close_hover_bg))
-                    .child(
-                        crate::icons::render_icon(Icon::Close, 11.0, icon_color)
-                            .group_hover("win-caption-close", move |s| {
-                                s.text_color(close_hover_icon)
-                            }),
-                    ),
-            )
+            .font_family(Self::windows_caption_font(window))
+            .child(caption_btn(
+                "win-caption-min",
+                gpui::WindowControlArea::Min,
+                "\u{e921}",
+            ))
+            .child(caption_btn(
+                "win-caption-max",
+                gpui::WindowControlArea::Max,
+                if is_maximized { "\u{e923}" } else { "\u{e922}" },
+            ))
+            .child(caption_btn(
+                "win-caption-close",
+                gpui::WindowControlArea::Close,
+                "\u{e8bb}",
+            ))
     }
 
     fn render_update_badge(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
