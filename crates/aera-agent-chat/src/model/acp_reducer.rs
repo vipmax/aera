@@ -260,6 +260,7 @@ impl ChatSessionModel {
                 let mut last_was_last_in_turn = false;
                 if removed_count > 0 {
                     children.extend(self.items.drain((idx + 1)..remove_end));
+                    self.shift_cached_indices_after_splice(idx + 1, removed_count, 0);
                     if let Some(last) = children.last() {
                         last_was_last_in_turn = last.is_last_in_turn;
                     }
@@ -296,6 +297,7 @@ impl ChatSessionModel {
                 }
                 inserted_count = len;
                 self.items.splice((idx + 1)..=idx, children);
+                self.shift_cached_indices_after_splice(idx + 1, 0, inserted_count);
             }
             self.rebuild_tool_and_group_indices();
             return vec![
@@ -479,6 +481,7 @@ impl ChatSessionModel {
         let mut removed = false;
         while let Some(loading_idx) = self.items.iter().rposition(ChatBlockItem::is_loading) {
             self.items.remove(loading_idx);
+            self.shift_cached_indices_after_splice(loading_idx, 1, 0);
             removed = true;
             ops.push(ListOp::Splice {
                 range: loading_idx..loading_idx + 1,
@@ -655,6 +658,7 @@ impl ChatSessionModel {
             item.is_last_in_turn = false;
             let tid = (!item.tool_id().is_empty()).then(|| item.tool_id().to_string());
             self.items.insert(card_idx, item);
+            self.shift_cached_indices_after_splice(card_idx, 0, 1);
             self.recompute_turn_boundaries_around(card_idx..=(card_idx + 1));
             // Only the trailing `EditedFiles` card shifted from `card_idx` to `card_idx + 1`;
             // it has no `tool_id` and no earlier tool/group indices moved.

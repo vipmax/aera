@@ -2297,3 +2297,274 @@ fn restore_items_continues_mid_markdown_and_duplicate_tool_call_updates_in_place
     assert_eq!(agent_items[0].tool_title(), "Worked (1 shell)");
     assert_eq!(agent_items[1].raw_text(), "Это **4MQTT Flow**!");
 }
+
+#[test]
+fn collapsing_and_expanding_tool_group_mid_stream_preserves_streaming_blocks() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, TextContent, ToolCall, ToolCallStatus, ToolKind,
+    };
+
+    let mut model = ChatSessionModel::default();
+    let sid = SessionId::new("s-toggle-stream");
+    let _ = model.begin_user_and_agent_turn("check account");
+
+    for ix in 0..3 {
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::ToolCall(
+                ToolCall::new(format!("sh-{ix}"), format!("cmd {ix}"))
+                    .kind(ToolKind::Execute)
+                    .status(ToolCallStatus::Completed),
+            ),
+        ));
+    }
+
+    let group_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("tool group header");
+    // Expand the tool group before text streaming begins.
+    let _ = model.toggle_expanded(group_idx);
+    assert!(model.items[group_idx].expanded);
+
+    // Chunk 1 starts two blocks while the tool group is expanded.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "Current session details:\n\n- **Account",
+        )))),
+    ));
+
+    // User collapses `Worked (...)` mid-stream: items shrink by 3.
+    let _ = model.toggle_expanded(group_idx);
+    assert!(!model.items[group_idx].expanded);
+
+    // Chunk 2 finishes line 2 and starts line 3.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            ":** `user@example.com` (`consumer`)\n- **Profile:** **Default**",
+        )))),
+    ));
+
+    // User expands `Worked (...)` mid-stream: items grow by 3.
+    let _ = model.toggle_expanded(group_idx);
+    assert!(model.items[group_idx].expanded);
+
+    // Chunk 3 finishes line 3 and starts paragraph 4.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            " (`~/.config/agent`)\n\nWhich agent and OS are affected",
+        )))),
+    ));
+
+    // Collapse again and finish the trailing paragraph.
+    let _ = model.toggle_expanded(group_idx);
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            ", and what version is installed?",
+        )))),
+    ));
+    model.finish_acp_turn("end_turn");
+
+    let text_blocks: Vec<&str> = model
+        .items
+        .iter()
+        .filter(|b| b.author == AuthorRole::Agent && b.kind() != BlockKind::ToolGroup)
+        .map(ChatBlockItem::markdown)
+        .collect();
+    assert_eq!(
+        text_blocks,
+        vec![
+            "Current session details:",
+            "- **Account:** `user@example.com` (`consumer`)",
+            "- **Profile:** **Default** (`~/.config/agent`)",
+            "Which agent and OS are affected, and what version is installed?",
+        ]
+    );
+
+    // Re-expand the tool group and ensure none of its tool calls were overwritten.
+    let _ = model.toggle_expanded(group_idx);
+    let tool_titles: Vec<&str> = model
+        .items
+        .iter()
+        .filter(|b| b.kind() == BlockKind::ToolCall)
+        .map(ChatBlockItem::tool_title)
+        .collect();
+    assert_eq!(tool_titles, vec!["cmd 0", "cmd 1", "cmd 2"]);
+}
+
+#[test]
+fn splicing_earlier_items_mid_stream_updates_open_code_and_active_plan_indices() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionId,
+        TextContent, ToolCall, ToolCallStatus, ToolKind,
+    };
+
+    let mut model = ChatSessionModel::default();
+    let sid = SessionId::new("s-splice-code-plan");
+
+    // Turn 1 (user + agent with a tool call).
+    let _ = model.begin_user_and_agent_turn("first turn");
+    let first_agent_turn_id = model.current_turn_id;
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("t1", "read file")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+    model.finish_acp_turn("end_turn");
+
+    // Turn 2 starts streaming an open fenced code block.
+    let _ = model.begin_user_and_agent_turn("second turn");
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "```rust\nfn main() {",
+        )))),
+    ));
+
+    // Insert and then remove an EditedFiles summary on Turn 1 while Turn 2 is streaming.
+    let summary = crate::turn_diff::EditedFilesSummary {
+        files: vec![crate::turn_diff::EditedFileItem {
+            path: "src/lib.rs".to_string(),
+            additions: 2,
+            deletions: 0,
+        }],
+        raw_diff: None,
+        fallback_diffs: Vec::new(),
+        is_reverted: false,
+        checkpoint_reverted: false,
+        can_revert: false,
+        backend_state: None,
+    };
+    let _ = model.upsert_edited_files_for_turn(first_agent_turn_id, summary);
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "\n    println!(\"ok\");",
+        )))),
+    ));
+    let _ = model.remove_edited_files_for_turn(first_agent_turn_id);
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "\n}\n```",
+        )))),
+    ));
+
+    let code_blocks: Vec<&str> = model
+        .items
+        .iter()
+        .filter_map(ChatBlockItem::as_code)
+        .map(|cb| cb.code.as_str())
+        .collect();
+    assert_eq!(code_blocks, vec!["fn main() {\n    println!(\"ok\");\n}"]);
+
+    // Now test active Plan updates while toggling Turn 1's tool group above it.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::Plan(Plan::new(vec![PlanEntry::new(
+            "Step 1",
+            PlanEntryPriority::High,
+            PlanEntryStatus::InProgress,
+        )])),
+    ));
+    let group_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("turn 1 tool group");
+    let _ = model.toggle_expanded(group_idx);
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::Plan(Plan::new(vec![PlanEntry::new(
+            "Step 1",
+            PlanEntryPriority::High,
+            PlanEntryStatus::Completed,
+        )])),
+    ));
+
+    let plans: Vec<_> = model
+        .items
+        .iter()
+        .filter_map(ChatBlockItem::as_plan)
+        .collect();
+    assert_eq!(plans.len(), 1);
+    assert!(plans[0].lines[0].done);
+}
+
+#[test]
+fn collapsing_tool_group_once_mid_stream_does_not_truncate_remaining_lines() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, TextContent, ToolCall, ToolCallStatus, ToolKind,
+    };
+
+    let mut model = ChatSessionModel::default();
+    let sid = SessionId::new("s-collapse-once-stream");
+    let _ = model.begin_user_and_agent_turn("check account");
+
+    for ix in 0..5 {
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::ToolCall(
+                ToolCall::new(format!("sh-{ix}"), format!("cmd {ix}"))
+                    .kind(ToolKind::Execute)
+                    .status(ToolCallStatus::Completed),
+            ),
+        ));
+    }
+
+    let group_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("tool group header");
+    let _ = model.toggle_expanded(group_idx);
+
+    let send = |model: &mut ChatSessionModel, text: &str| {
+        model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(text),
+            ))),
+        ));
+    };
+
+    send(&mut model, "Current session details:\n\n- **Account");
+    // Collapse once and stay collapsed for all remaining chunks.
+    let _ = model.toggle_expanded(group_idx);
+    send(
+        &mut model,
+        ":** `user@example.com` (`consumer`)\n- **Profile:** **Default**",
+    );
+    send(&mut model, " (`~/.config/agent`)\n- **Quota:**");
+    send(
+        &mut model,
+        " 99% remaining\n\nWhich agent and OS are affected",
+    );
+    send(&mut model, ", and what version?");
+    model.finish_acp_turn("end_turn");
+
+    let text_blocks: Vec<&str> = model
+        .items
+        .iter()
+        .filter(|b| b.author == AuthorRole::Agent && b.kind() != BlockKind::ToolGroup)
+        .map(ChatBlockItem::markdown)
+        .collect();
+    assert_eq!(
+        text_blocks,
+        vec![
+            "Current session details:",
+            "- **Account:** `user@example.com` (`consumer`)",
+            "- **Profile:** **Default** (`~/.config/agent`)",
+            "- **Quota:** 99% remaining",
+            "Which agent and OS are affected, and what version?",
+        ]
+    );
+}

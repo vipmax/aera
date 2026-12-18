@@ -1114,6 +1114,28 @@ impl ChatSessionModel {
         }
     }
 
+    pub(super) fn shift_cached_indices_after_splice(
+        &mut self,
+        start: usize,
+        removed: usize,
+        inserted: usize,
+    ) {
+        if let Some(ix) = self.active_msg_start_idx {
+            if ix >= start + removed {
+                self.active_msg_start_idx = Some(ix - removed + inserted);
+            } else if ix >= start {
+                self.reset_active_message_state();
+            }
+        }
+        if let Some(ix) = self.active_plan_idx {
+            if ix >= start + removed {
+                self.active_plan_idx = Some(ix - removed + inserted);
+            } else if ix >= start {
+                self.active_plan_idx = None;
+            }
+        }
+    }
+
     fn bump_group_count(&mut self, category: &str) {
         if let Some((_, count)) = self
             .active_group_counts

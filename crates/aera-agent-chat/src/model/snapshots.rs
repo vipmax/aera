@@ -689,6 +689,7 @@ impl ChatSessionModel {
         let id = self.alloc_id();
         let item = ChatBlockItem::edited_files(id, turn_id, summary).with_turn_bounds(false, false);
         self.items.insert(insert_idx, item);
+        self.shift_cached_indices_after_splice(insert_idx, 0, 1);
         self.recompute_turn_boundaries_around(first_ix..=end_ix);
         self.rebuild_tool_and_group_indices();
         self.loading_placeholder_idx = self.items.iter().rposition(ChatBlockItem::is_loading);
@@ -720,6 +721,7 @@ impl ChatSessionModel {
             return Vec::new();
         }
         self.items.remove(idx);
+        self.shift_cached_indices_after_splice(idx, 1, 0);
         let bound_start = idx.saturating_sub(1);
         let bound_end = idx.min(self.items.len().saturating_sub(1));
         if !self.items.is_empty() {
