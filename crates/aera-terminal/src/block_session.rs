@@ -302,6 +302,11 @@ impl BlockTerminalSession {
         (&self.start_marker, &self.prompt_marker)
     }
 
+    #[cfg(test)]
+    pub(crate) const fn has_pty(&self) -> bool {
+        self.pty.is_some()
+    }
+
     pub const fn shell_kind(&self) -> ShellKind {
         self.shell_kind
     }

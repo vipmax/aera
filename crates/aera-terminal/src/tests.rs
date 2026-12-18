@@ -2248,6 +2248,16 @@ fn windows_conpty_powershell_executes_command_changes_dir_and_emits_osc_9280() {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             while let Ok(ev) = session.event_rx.try_recv() {
+                match &ev {
+                    PtyEvent::Output(bytes) => {
+                        let preview: String = String::from_utf8_lossy(bytes)
+                            .escape_debug()
+                            .take(400)
+                            .collect();
+                        eprintln!("[conpty-test] Output({}B): {preview}", bytes.len());
+                    }
+                    other => eprintln!("[conpty-test] Event: {other:?}"),
+                }
                 session.handle_pty_event(ev);
             }
             if pred(session) {
@@ -2267,9 +2277,11 @@ fn windows_conpty_powershell_executes_command_changes_dir_and_emits_osc_9280() {
     let mut session =
         BlockTerminalSession::new_with_shell(root.clone(), Some("powershell.exe".to_owned()));
     eprintln!(
-        "[conpty-test] spawned session, shell_kind={:?}",
-        session.shell_kind()
+        "[conpty-test] spawned session, shell_kind={:?}, has_pty={}",
+        session.shell_kind(),
+        session.has_pty()
     );
+    assert!(session.has_pty(), "PTY failed to spawn");
     assert_eq!(session.shell_kind(), ShellKind::Pwsh);
 
     // Execute a command (queued until init_script finishes and emits the initial prompt marker).
