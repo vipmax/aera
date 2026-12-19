@@ -3095,3 +3095,271 @@ fn test_read_only_tools_skip_compute_summary_and_external_watcher_drives_live_di
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[gpui::test]
+fn test_avatar_left_click_opens_context_menu_with_timestamp_and_avatar_settings(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton};
+
+    use crate::AuthorRole;
+    use crate::avatar_settings::AvatarPopoverTab;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        let reset = v.model.clear_for_replay();
+        v.apply_ops(vec![reset]);
+        v
+    });
+
+    let (user_turn_id, agent_turn_id, user_avatar_center, agent_avatar_center) =
+        cx.update(|window, cx| {
+            let (user_tid, agent_tid, av) = view.update(cx, |v, cx| {
+                let sid = agent_client_protocol::v1::schema::SessionId::new("s-avatar-ctx");
+                let (_, mut ops) = v.model.begin_user_and_agent_turn("hello avatar menu");
+                ops.extend(v.model.apply_acp_notification(
+                    agent_client_protocol::v1::schema::SessionNotification::new(
+                        sid,
+                        agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(
+                            agent_client_protocol::v1::schema::ContentChunk::new(
+                                agent_client_protocol::v1::schema::ContentBlock::Text(
+                                    agent_client_protocol::v1::schema::TextContent::new(
+                                        "agent reply text",
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ));
+                ops.extend(v.model.finish_acp_turn("Done"));
+                v.apply_ops(ops);
+                v.list_state.scroll_to_reveal_item(0);
+                let user_tid = v
+                    .model
+                    .items
+                    .iter()
+                    .find(|b| b.author == AuthorRole::User)
+                    .map(|b| b.turn_id)
+                    .expect("user turn");
+                let agent_tid = v
+                    .model
+                    .items
+                    .iter()
+                    .find(|b| b.author == AuthorRole::Agent)
+                    .map(|b| b.turn_id)
+                    .expect("agent turn");
+                cx.notify();
+                (user_tid, agent_tid, v.avatars.size)
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let (user_center, agent_center) = {
+                let v = view.read(cx);
+                let bounds = v.selection_state.rendered_row_bounds.borrow();
+                let user_row = bounds
+                    .iter()
+                    .find(|(idx, _)| *idx == 0)
+                    .map(|(_, b)| *b)
+                    .expect("user row bounds");
+                let agent_row = bounds
+                    .iter()
+                    .find(|(idx, _)| *idx == 1)
+                    .map(|(_, b)| *b)
+                    .expect("agent row bounds");
+                (
+                    gpui::point(
+                        user_row.origin.x + px(18.0 + av * 0.5),
+                        user_row.origin.y + px(14.0 + av * 0.5),
+                    ),
+                    gpui::point(
+                        agent_row.origin.x + px(18.0 + av * 0.5),
+                        agent_row.origin.y + px(av * 0.5),
+                    ),
+                )
+            };
+            (user_tid, agent_tid, user_center, agent_center)
+        });
+
+    assert_eq!(user_turn_id, 1);
+    assert_eq!(agent_turn_id, 2);
+
+    // 1. Left-clicking the user avatar opens the context menu (NOT the avatar popover directly),
+    //    showing both Avatar Settings and the message timestamp row.
+    cx.simulate_mouse_down(user_avatar_center, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(user_avatar_center, MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let menu = v
+            .overlays
+            .checkpoint_menu
+            .as_ref()
+            .expect("avatar left-click should open context menu");
+        assert_eq!(menu.turn_id, Some(user_turn_id));
+        assert_eq!(menu.role, AuthorRole::User);
+        assert!(
+            v.avatars.popover.is_none(),
+            "avatar left-click must not open avatar popover directly"
+        );
+    });
+    assert!(
+        cx.debug_bounds("checkpoint-menu-popover").is_some(),
+        "context menu popover should render"
+    );
+    assert!(
+        cx.debug_bounds("checkpoint-menu-timestamp").is_some(),
+        "message timestamp row should render in context menu"
+    );
+    let avatar_settings_bounds = cx
+        .debug_bounds("checkpoint-menu-avatar-settings")
+        .expect("Avatar Settings item should render");
+
+    // 2. Clicking Avatar Settings closes the context menu and opens the avatar popover on UserAvatar.
+    let settings_center = avatar_settings_bounds.center();
+    cx.simulate_mouse_down(settings_center, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(settings_center, MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.overlays.checkpoint_menu.is_none());
+        let pop = v
+            .avatars
+            .popover
+            .as_ref()
+            .expect("Avatar Settings should open avatar popover");
+        assert_eq!(pop.active_tab, AvatarPopoverTab::UserAvatar);
+    });
+
+    // Dismiss avatar popover with Escape.
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).avatars.popover.is_none());
+    });
+
+    // 3. Left-clicking the agent avatar opens the context menu for the agent turn,
+    //    and Avatar Settings opens on AgentAvatar.
+    cx.simulate_mouse_down(agent_avatar_center, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(agent_avatar_center, MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let menu = v
+            .overlays
+            .checkpoint_menu
+            .as_ref()
+            .expect("agent avatar click should open context menu");
+        assert_eq!(menu.turn_id, Some(agent_turn_id));
+        assert_eq!(menu.role, AuthorRole::Agent);
+    });
+    assert!(
+        cx.debug_bounds("checkpoint-menu-timestamp").is_some(),
+        "agent message timestamp row should render"
+    );
+    let agent_settings_center = cx
+        .debug_bounds("checkpoint-menu-avatar-settings")
+        .expect("Avatar Settings item on agent menu")
+        .center();
+    cx.simulate_mouse_down(
+        agent_settings_center,
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        agent_settings_center,
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.overlays.checkpoint_menu.is_none());
+        let pop = v
+            .avatars
+            .popover
+            .as_ref()
+            .expect("Avatar Settings should open avatar popover on AgentAvatar");
+        assert_eq!(pop.active_tab, AvatarPopoverTab::AgentAvatar);
+    });
+}
+
+#[gpui::test]
+fn test_think_tool_call_and_thought_block_render_in_multibuffer(cx: &mut TestAppContext) {
+    use crate::model::{
+        AuthorRole, BlockPayload, ChatBlockItem, ChatSessionModel, ListOp, ThoughtBlock, ToolBadge,
+        ToolCallBlock, ToolStatus,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (think_tool_id, legacy_thought_id) = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        view.update(cx, |v, cx| {
+            let mut model = ChatSessionModel::default();
+            let mut think_tool = ChatBlockItem::tool_call(
+                1001,
+                1,
+                ToolCallBlock {
+                    tool_id: "think-1".into(),
+                    badge: ToolBadge::Think,
+                    status: ToolStatus::Completed,
+                    title: "Inspecting diff".into(),
+                    detail: "Line one of reasoning\nLine two of reasoning".to_string(),
+                    diffs: Vec::new(),
+                    content_revision: 1,
+                },
+            )
+            .with_expanded(true);
+            think_tool.is_first_in_turn = true;
+            let legacy_thought = ChatBlockItem::new(
+                1002,
+                1,
+                AuthorRole::Agent,
+                BlockPayload::Thought(Box::new(ThoughtBlock {
+                    title: "Legacy thought".into(),
+                    detail: "Legacy thought body".into(),
+                })),
+            )
+            .with_expanded(true);
+            model.items = vec![think_tool, legacy_thought];
+            let count = model.items.len();
+            v.model = model;
+            v.apply_ops(vec![ListOp::Reset(count)]);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        (1001u64, 1002u64)
+    });
+
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        let cache = v.render_cache.tool_multibuffers.borrow();
+
+        let (_, think_mb) = cache
+            .get(&think_tool_id)
+            .expect("Think tool call should render inside MultiBufferView");
+        let think_dm = &think_mb.read(cx).display_map;
+        assert_eq!(think_dm.total_display_lines(), 2);
+        let think_buf = think_dm
+            .multi_buffer
+            .buffer_for_path("thought.txt")
+            .expect("thought.txt buffer for Think tool call");
+        assert_eq!(think_buf.line(0), Some("Line one of reasoning"));
+        assert_eq!(think_buf.line(1), Some("Line two of reasoning"));
+
+        let (_, legacy_mb) = cache
+            .get(&legacy_thought_id)
+            .expect("Legacy Thought block should render inside MultiBufferView");
+        let legacy_dm = &legacy_mb.read(cx).display_map;
+        assert_eq!(legacy_dm.total_display_lines(), 1);
+        let legacy_buf = legacy_dm
+            .multi_buffer
+            .buffer_for_path("thought.txt")
+            .expect("thought.txt buffer for legacy Thought block");
+        assert_eq!(legacy_buf.line(0), Some("Legacy thought body"));
+    });
+}

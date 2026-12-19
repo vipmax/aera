@@ -410,6 +410,7 @@ impl ChatView {
     ) {
         self.overlays.config_menu = None;
         self.overlays.selection_menu = None;
+        self.overlays.checkpoint_menu = None;
         let user_draft = self
             .avatars
             .user_avatar_bytes

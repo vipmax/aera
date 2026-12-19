@@ -59,7 +59,6 @@ impl ChatView {
             chat_view: cx.entity(),
             item_id: item.id,
             idx,
-            left_indent: px(0.),
             row_height: px(22.),
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
@@ -101,7 +100,6 @@ impl ChatView {
         };
         let t = &self.theme;
         let expanded = item.expanded;
-        let indented = item.group_id > 0;
         let (badge_bg, badge_fg) = match tool.badge {
             ToolBadge::Read => (t.success_bg, t.success),
             ToolBadge::Search => (t.info_bg, t.info),
@@ -120,11 +118,6 @@ impl ChatView {
             chat_view: cx.entity(),
             item_id: item.id,
             idx,
-            left_indent: if indented && !(expanded && has_body) {
-                px(10.)
-            } else {
-                px(0.)
-            },
             row_height: px(21.),
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
@@ -147,32 +140,15 @@ impl ChatView {
             return row.into_any_element();
         }
 
-        let body = if tool.badge == ToolBadge::Think && !has_diffs {
-            self.render_thought_detail(&tool.detail)
-        } else {
-            self.render_tool_multibuffer(item, cx)
-        };
+        let body = self.render_tool_multibuffer(item, cx);
 
         div()
             .w_full()
-            .when(indented, |d| d.pl(px(10.)))
             .flex()
             .flex_col()
             .gap(px(3.))
             .child(row)
             .child(body)
-            .into_any_element()
-    }
-
-    fn render_thought_detail(&self, detail: &str) -> AnyElement {
-        div()
-            .w_full()
-            .px(px(2.))
-            .py(px(4.))
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .text_color(self.theme.muted)
-            .child(detail.to_string())
             .into_any_element()
     }
 
@@ -192,7 +168,6 @@ impl ChatView {
             chat_view: cx.entity(),
             item_id: item.id,
             idx,
-            left_indent: px(0.),
             row_height: px(21.),
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
@@ -216,7 +191,7 @@ impl ChatView {
             .flex_col()
             .gap(px(3.))
             .child(row)
-            .child(self.render_thought_detail(&thought.detail))
+            .child(self.render_tool_multibuffer(item, cx))
             .into_any_element()
     }
 
@@ -608,36 +583,100 @@ pub(super) fn single_line_header(raw: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn prefixed_group_title(prefix: &str, rest: &str) -> Cow<'static, str> {
-    let mut out = String::with_capacity(prefix.len() + rest.len());
-    out.push_str(prefix);
-    out.push_str(rest);
+fn write_elapsed_secs(out: &mut String, secs: u32) {
+    use std::fmt::Write as _;
+    if secs < 60 {
+        let _ = write!(out, "{secs}s");
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            let _ = write!(out, "{mins}m");
+        } else {
+            let _ = write!(out, "{mins}m {rem}s");
+        }
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            let _ = write!(out, "{hours}h");
+        } else {
+            let _ = write!(out, "{hours}h {mins}m");
+        }
+    }
+}
+
+fn format_group_title_parts(
+    verb: &str,
+    rest: Option<&str>,
+    elapsed_secs: Option<u32>,
+) -> Cow<'static, str> {
+    let elapsed = elapsed_secs.filter(|&s| s > 0);
+    let extra = if elapsed.is_some() { 10 } else { 0 };
+    let rest_len = rest.map_or(0, |r| 1 + r.len());
+    let mut out = String::with_capacity(verb.len() + extra + rest_len);
+    out.push_str(verb);
+    if let Some(secs) = elapsed {
+        out.push(' ');
+        write_elapsed_secs(&mut out, secs);
+    }
+    if let Some(rest) = rest {
+        out.push(' ');
+        out.push_str(rest);
+    }
     Cow::Owned(out)
 }
 
+#[cfg(test)]
 pub(super) fn tool_group_display_title(tool_title: &str, is_active: bool) -> Cow<'_, str> {
+    tool_group_display_title_with_elapsed(tool_title, is_active, None)
+}
+
+pub(super) fn tool_group_display_title_with_elapsed(
+    tool_title: &str,
+    is_active: bool,
+    elapsed_secs: Option<u32>,
+) -> Cow<'_, str> {
+    let elapsed = elapsed_secs.filter(|&s| s > 0);
     if is_active {
         if let Some(rest) = tool_title
             .strip_prefix("Worked ")
             .or_else(|| tool_title.strip_prefix("worked "))
+            .or_else(|| tool_title.strip_prefix("Working "))
             .or_else(|| tool_title.strip_prefix("working "))
         {
-            return prefixed_group_title("Working ", rest);
+            if elapsed.is_none() && tool_title.starts_with("Working ") {
+                return Cow::Borrowed(tool_title);
+            }
+            return format_group_title_parts("Working", Some(rest), elapsed);
         }
-        if matches!(tool_title, "Worked" | "worked" | "working") {
-            return Cow::Borrowed("Working");
+        if matches!(tool_title, "Worked" | "worked" | "Working" | "working") {
+            if elapsed.is_none() {
+                return Cow::Borrowed("Working");
+            }
+            return format_group_title_parts("Working", None, elapsed);
         }
     } else {
         if let Some(rest) = tool_title
-            .strip_prefix("Working ")
+            .strip_prefix("Worked ")
+            .or_else(|| tool_title.strip_prefix("Working "))
             .or_else(|| tool_title.strip_prefix("working "))
             .or_else(|| tool_title.strip_prefix("worked "))
         {
-            return prefixed_group_title("Worked ", rest);
+            if elapsed.is_none() && tool_title.starts_with("Worked ") {
+                return Cow::Borrowed(tool_title);
+            }
+            return format_group_title_parts("Worked", Some(rest), elapsed);
         }
-        if matches!(tool_title, "Working" | "working" | "worked") {
-            return Cow::Borrowed("Worked");
+        if matches!(tool_title, "Worked" | "Working" | "working" | "worked") {
+            if elapsed.is_none() {
+                return Cow::Borrowed("Worked");
+            }
+            return format_group_title_parts("Worked", None, elapsed);
         }
+    }
+    if let Some(secs) = elapsed {
+        return format_group_title_parts(tool_title, None, Some(secs));
     }
     Cow::Borrowed(tool_title)
 }
@@ -834,22 +873,50 @@ impl ChatView {
         }
     }
 
+    fn item_multibuffer_cache_key(
+        item: &ChatBlockItem,
+    ) -> Option<crate::chat_view::ToolMultibufferCacheKey> {
+        if let Some(tool) = item.as_tool_call() {
+            Some((
+                tool.content_revision,
+                tool.diffs.len(),
+                tool.detail.len(),
+                tool.title.len(),
+            ))
+        } else {
+            item.as_thought().map(|thought| {
+                (
+                    u64::from(item.content_revision),
+                    0,
+                    thought.detail.len(),
+                    thought.title.len(),
+                )
+            })
+        }
+    }
+
+    fn build_item_multibuffer_map(
+        item: &ChatBlockItem,
+    ) -> Option<Arc<aera_multibuffer::DisplayMap>> {
+        if let Some(tool) = item.as_tool_call() {
+            Some(Self::build_tool_multibuffer_map(tool))
+        } else {
+            item.as_thought()
+                .map(|thought| build_tool_display_map("thought.txt", &thought.detail))
+        }
+    }
+
     fn render_tool_multibuffer(&self, item: &ChatBlockItem, cx: &mut Context<Self>) -> AnyElement {
-        let Some(tool) = item.as_tool_call() else {
+        let Some(cache_key) = Self::item_multibuffer_cache_key(item) else {
             return div().into_any_element();
         };
-        let cache_key: crate::chat_view::ToolMultibufferCacheKey = (
-            tool.content_revision,
-            tool.diffs.len(),
-            tool.detail.len(),
-            tool.title.len(),
-        );
 
         let mut cache = self.render_cache.tool_multibuffers.borrow_mut();
         let (view, total_display_lines, inline_quote_lines) =
             if let Some((cached_key, entity)) = cache.get_mut(&item.id) {
-                if *cached_key != cache_key {
-                    let dm = Self::build_tool_multibuffer_map(tool);
+                if *cached_key != cache_key
+                    && let Some(dm) = Self::build_item_multibuffer_map(item)
+                {
                     entity.update(cx, |v, cx| v.set_display_map(dm, cx));
                     *cached_key = cache_key;
                 }
@@ -858,7 +925,9 @@ impl ChatView {
                 let iq_lines = r.inline_quote_total_lines();
                 (entity.clone(), lines, iq_lines)
             } else {
-                let dm = Self::build_tool_multibuffer_map(tool);
+                let Some(dm) = Self::build_item_multibuffer_map(item) else {
+                    return div().into_any_element();
+                };
                 let theme = self.render_cache.tool_mb_theme.clone();
                 let line_h = theme.line_height;
                 let weak_chat = cx.weak_entity();

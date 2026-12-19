@@ -214,7 +214,8 @@ impl EventEmitter<AgentAttentionRequested> for ChatView {}
 
 #[derive(Clone, Debug)]
 pub(crate) struct CheckpointMenuState {
-    pub turn_id: i32,
+    pub turn_id: Option<i32>,
+    pub role: AuthorRole,
     pub anchor: Point<Pixels>,
 }
 
@@ -439,6 +440,7 @@ pub(crate) struct CachedToolHeader {
     pub(crate) raw_len: usize,
     pub(crate) raw_prefix: Box<str>,
     pub(crate) flag: bool,
+    pub(crate) elapsed_secs: Option<u32>,
     pub(crate) first_diff_path: Box<str>,
     pub(crate) diff_count: usize,
     pub(crate) added_lines: usize,
@@ -1633,8 +1635,9 @@ impl Render for ChatView {
         };
         let sticky_avatar_el = if sticky.is_sticking {
             Some(div().absolute().left(px(18.)).top(sticky.sticky_y).child(
-                self.render_avatar_with_aura(
-                    &sticky.active_role,
+                self.render_avatar_with_aura_for_turn(
+                    sticky.active_role,
+                    sticky.active_turn_id,
                     sticky_aura_state,
                     "chat-sticky-aura",
                     cx,

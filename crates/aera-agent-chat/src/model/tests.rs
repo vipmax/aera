@@ -2568,3 +2568,232 @@ fn collapsing_tool_group_once_mid_stream_does_not_truncate_remaining_lines() {
         ]
     );
 }
+
+#[test]
+fn tool_group_records_persists_and_restores_elapsed_seconds() {
+    use std::time::{Duration, Instant};
+
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, TextContent, ToolCall, ToolCallStatus, ToolKind,
+    };
+
+    let mut model = ChatSessionModel::default();
+    let sid = SessionId::new("s-group-elapsed");
+    let _ = model.begin_user_and_agent_turn("inspect repo");
+
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("sh-1", "git status")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+
+    let group_idx = model
+        .items
+        .iter()
+        .position(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("tool group header");
+    let group_id = model.items[group_idx].group_id;
+
+    // Simulate 14 seconds of active tool group work without sleeping.
+    model.active_group_started_at = Instant::now().checked_sub(Duration::from_secs(14));
+    assert!(
+        model
+            .tool_group_display_elapsed_secs(&model.items[group_idx])
+            .is_some_and(|secs| secs >= 14)
+    );
+
+    // First text chunk finalizes the active tool group and freezes its elapsed duration.
+    let ops = model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "Done.",
+        )))),
+    ));
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, ListOp::Remeasure(r) if r.contains(&group_idx)))
+    );
+    let frozen_secs = model.items[group_idx]
+        .tool_group_elapsed_secs()
+        .expect("elapsed_secs should be persisted on finalized tool group");
+    assert!(frozen_secs >= 14);
+    assert_eq!(model.items[group_idx].tool_title(), "Worked (1 shell)");
+
+    // Verify JSON serialization/deserialization preserves elapsed_secs.
+    let json = model.serialize_items();
+    let mut restored = ChatSessionModel::default();
+    let _ = restored.restore_items(&json);
+    let restored_group = restored
+        .items
+        .iter()
+        .find(|b| b.kind() == BlockKind::ToolGroup)
+        .expect("restored tool group");
+    assert_eq!(restored_group.tool_group_elapsed_secs(), Some(frozen_secs));
+
+    // Verify reconnect replay snapshot preserves elapsed_secs across fresh replay.
+    let snapshot = restored.tool_group_elapsed_snapshot();
+    assert_eq!(snapshot, vec![(group_id, frozen_secs)]);
+
+    let mut replayed = ChatSessionModel::default();
+    let _ = replayed.begin_user_and_agent_turn("inspect repo");
+    replayed.items.push(ChatBlockItem::tool_group(
+        99,
+        2,
+        group_id,
+        "Worked (1 shell)",
+    ));
+    replayed.restore_tool_group_elapsed(&snapshot);
+    assert_eq!(
+        replayed
+            .items
+            .last()
+            .and_then(ChatBlockItem::tool_group_elapsed_secs),
+        Some(frozen_secs)
+    );
+}
+
+#[test]
+fn turn_timestamps_record_persist_normalize_and_replay() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, TextContent, ToolCall, ToolCallStatus, ToolKind,
+    };
+
+    let mut model = ChatSessionModel::default();
+    let sid = SessionId::new("s-turn-ts");
+    let _ = model.begin_user_and_agent_turn("hello world");
+
+    let user_turn_id = model
+        .items
+        .iter()
+        .find(|b| b.author == AuthorRole::User)
+        .map(|b| b.turn_id)
+        .expect("user turn");
+    let agent_turn_id = model
+        .items
+        .iter()
+        .find(|b| b.author == AuthorRole::Agent)
+        .map(|b| b.turn_id)
+        .expect("agent loading turn");
+
+    // User turn gets a timestamp immediately; loading-only agent turn does not yet.
+    assert!(model.turn_timestamp(user_turn_id).is_some());
+    assert!(model.turn_timestamp(agent_turn_id).is_none());
+
+    // First real agent content stamps the agent turn.
+    let _ = model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("sh-1", "git status")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::Completed),
+        ),
+    ));
+    let _ = model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "All clean.",
+        )))),
+    ));
+    assert!(model.turn_timestamp(agent_turn_id).is_some());
+    assert_eq!(
+        model.turn_copy_text(user_turn_id, AuthorRole::User),
+        "hello world"
+    );
+    assert_eq!(
+        model.turn_copy_text(agent_turn_id, AuthorRole::Agent),
+        "All clean."
+    );
+
+    // Override with deterministic timestamps and verify JSON roundtrip.
+    model.set_turn_timestamp(user_turn_id, 1_766_100_000);
+    model.set_turn_timestamp(agent_turn_id, 1_766_100_045);
+
+    let json = model.serialize_items();
+    let mut restored = ChatSessionModel::default();
+    let _ = restored.restore_items(&json);
+    assert_eq!(restored.turn_timestamp(user_turn_id), Some(1_766_100_000));
+    assert_eq!(restored.turn_timestamp(agent_turn_id), Some(1_766_100_045));
+
+    // Verify reconnect replay does not invent timestamps for historical replay,
+    // and restore_turn_timestamps restores the saved values accurately.
+    let snapshot = restored.turn_timestamps_snapshot();
+    assert_eq!(snapshot.len(), 2);
+
+    let mut replayed = ChatSessionModel::default();
+    let _ = replayed.clear_for_replay();
+    replayed.set_replaying(true);
+    let _ = replayed.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "hello world",
+        )))),
+    ));
+    let _ = replayed.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "All clean.",
+        )))),
+    ));
+    replayed.set_replaying(false);
+    assert!(replayed.turn_timestamp(1).is_none());
+    assert!(replayed.turn_timestamp(2).is_none());
+
+    replayed.restore_turn_timestamps(&snapshot);
+    assert_eq!(replayed.turn_timestamp(1), Some(1_766_100_000));
+    assert_eq!(replayed.turn_timestamp(2), Some(1_766_100_045));
+
+    // Verify non-monotonic turn normalization remaps timestamps for both User & Agent turns.
+    let mut non_mono_ts = HashMap::new();
+    non_mono_ts.insert(5, 1_766_000_001);
+    non_mono_ts.insert(2, 1_766_000_002);
+    let corrupted = PersistedChatSession {
+        items: vec![
+            ChatBlockItem::text(1, 5, AuthorRole::User, TextKind::Paragraph, "first", None),
+            ChatBlockItem::text(2, 2, AuthorRole::Agent, TextKind::Paragraph, "second", None),
+        ],
+        turn_timestamps: non_mono_ts,
+        ..Default::default()
+    };
+    let corrupted_json = serde_json::to_string(&corrupted).expect("serialize");
+    let mut normalized = ChatSessionModel::default();
+    let _ = normalized.restore_items(&corrupted_json);
+    assert_eq!(normalized.turn_timestamp(1), Some(1_766_000_001));
+    assert_eq!(normalized.turn_timestamp(2), Some(1_766_000_002));
+}
+
+#[test]
+fn format_message_timestamp_parts_formats_same_day_same_year_and_past_year() {
+    use chrono::FixedOffset;
+
+    let utc_plus_3 = FixedOffset::east_opt(3 * 3600).expect("valid offset");
+    // 2026-12-19 02:54:00 +03:00 -> 2026-12-18 23:54:00 UTC
+    let now_ts = chrono::DateTime::parse_from_rfc3339("2026-12-19T02:54:00+03:00")
+        .expect("now")
+        .timestamp();
+
+    // 20s ago (same local day)
+    let (abs, rel) = format_message_timestamp_parts_in_tz(now_ts - 20, now_ts, &utc_plus_3);
+    assert_eq!(abs, "02:53");
+    assert_eq!(rel, "just now");
+
+    // 5m ago (same local day)
+    let (abs, rel) = format_message_timestamp_parts_in_tz(now_ts - 300, now_ts, &utc_plus_3);
+    assert_eq!(abs, "02:49");
+    assert_eq!(rel, "5m ago");
+
+    // 5h ago (previous local day, same year: 2026-12-18 21:54 +03:00)
+    let (abs, rel) = format_message_timestamp_parts_in_tz(now_ts - 5 * 3600, now_ts, &utc_plus_3);
+    assert_eq!(abs, "Dec 18, 21:54");
+    assert_eq!(rel, "5h ago");
+
+    // 1 year ago (different year: 2025-12-19 02:54 +03:00)
+    let prev_year_ts = chrono::DateTime::parse_from_rfc3339("2025-12-19T02:54:00+03:00")
+        .expect("prev year")
+        .timestamp();
+    let (abs, rel) = format_message_timestamp_parts_in_tz(prev_year_ts, now_ts, &utc_plus_3);
+    assert_eq!(abs, "Dec 19, 2025, 02:54");
+    assert_eq!(rel, "365d ago");
+}
