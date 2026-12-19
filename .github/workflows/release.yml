@@ -157,7 +157,8 @@ jobs:
             libxcb1-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
-            libvulkan1
+            libvulkan1 \
+            python3-pil
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -170,39 +171,122 @@ jobs:
       - name: Build Linux release binary
         run: cargo build --profile dist --locked --target x86_64-unknown-linux-gnu
 
-      - name: Package Linux tar.gz
+      - name: Package Linux tar.gz and .deb
         shell: bash
         run: |
           set -euo pipefail
           version="${{ needs.meta.outputs.version }}"
           bin="target/x86_64-unknown-linux-gnu/dist/aera"
           test -x "$bin"
+
+          # 1. Portable tar.gz archive (also used by the in-app self-updater)
           stage="dist/linux-stage"
           rm -rf "$stage"
           mkdir -p "$stage"
           cp "$bin" "$stage/aera"
           chmod 0755 "$stage/aera"
-          cp assets/app_icon_1024.png "$stage/aera.png"
-          cat > "$stage/aera.desktop" <<'EOF'
+          cp assets/app_icon_1024.png "$stage/dev.aera.app.png"
+          cat > "$stage/dev.aera.app.desktop" <<'EOF'
           [Desktop Entry]
           Name=Aera
           Comment=GPU-accelerated workspace and AI coding shell
           Exec=aera
-          Icon=aera
+          Icon=dev.aera.app
           Terminal=false
           Type=Application
           Categories=Development;IDE;
           StartupWMClass=dev.aera.app
           EOF
           archive="dist/Aera-${version}-linux-x86_64.tar.gz"
-          tar -czf "$archive" -C "$stage" aera aera.desktop aera.png
-          ls -lh "$bin" "$archive"
+          tar -czf "$archive" -C "$stage" aera dev.aera.app.desktop dev.aera.app.png
 
-      - name: Upload Linux artifact
+          # 2. Debian/Ubuntu .deb package with desktop entry and hicolor icons
+          deb_stage="dist/linux-deb"
+          rm -rf "$deb_stage"
+          mkdir -p \
+            "$deb_stage/DEBIAN" \
+            "$deb_stage/usr/bin" \
+            "$deb_stage/usr/share/applications" \
+            "$deb_stage/usr/share/icons/hicolor/32x32/apps" \
+            "$deb_stage/usr/share/icons/hicolor/128x128/apps" \
+            "$deb_stage/usr/share/icons/hicolor/256x256/apps" \
+            "$deb_stage/usr/share/icons/hicolor/512x512/apps" \
+            "$deb_stage/usr/share/icons/hicolor/512x512@2/apps"
+
+          cp "$bin" "$deb_stage/usr/bin/aera"
+          chmod 0755 "$deb_stage/usr/bin/aera"
+
+          cat > "$deb_stage/usr/share/applications/dev.aera.app.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=Aera
+          Comment=GPU-accelerated workspace and AI coding shell
+          Exec=/usr/bin/aera
+          Icon=dev.aera.app
+          Terminal=false
+          Type=Application
+          Categories=Development;IDE;
+          StartupWMClass=dev.aera.app
+          EOF
+          chmod 0644 "$deb_stage/usr/share/applications/dev.aera.app.desktop"
+
+          cp assets/app_icon_1024.png "$deb_stage/usr/share/icons/hicolor/512x512@2/apps/dev.aera.app.png"
+          python3 - "$deb_stage" <<'PY'
+          import sys
+          from pathlib import Path
+          from PIL import Image
+
+          root = Path(sys.argv[1]) / "usr/share/icons/hicolor"
+          img = Image.open("assets/app_icon_1024.png").convert("RGBA")
+          for px in (32, 128, 256, 512):
+              resized = img.resize((px, px), Image.Resampling.LANCZOS)
+              resized.save(root / f"{px}x{px}/apps/dev.aera.app.png", format="PNG")
+          PY
+          chmod 0644 "$deb_stage"/usr/share/icons/hicolor/*/apps/dev.aera.app.png
+
+          installed_kb="$(du -sk "$deb_stage/usr" | cut -f1)"
+          cat > "$deb_stage/DEBIAN/control" <<EOF
+          Package: aera
+          Version: ${version}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Installed-Size: ${installed_kb}
+          Maintainer: Aera Developers <noreply@github.com>
+          Homepage: https://github.com/vipmax/aera
+          Depends: libc6 (>= 2.39), libfontconfig1, libvulkan1, libwayland-client0, libx11-xcb1, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+          Recommends: mesa-vulkan-drivers
+          Description: GPU-accelerated, panel-based workspace and AI coding shell
+           Aera is a GPU-accelerated, panel-based workspace and AI coding shell built on GPUI.
+          EOF
+          chmod 0644 "$deb_stage/DEBIAN/control"
+
+          for hook in postinst postrm; do
+            cat > "$deb_stage/DEBIAN/$hook" <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+              gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || true
+          fi
+          if command -v update-desktop-database >/dev/null 2>&1; then
+              update-desktop-database -q /usr/share/applications || true
+          fi
+          EOF
+            chmod 0755 "$deb_stage/DEBIAN/$hook"
+          done
+
+          deb="dist/Aera-${version}-linux-x86_64.deb"
+          dpkg-deb --root-owner-group --build "$deb_stage" "$deb"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          ls -lh "$bin" "$archive" "$deb"
+
+      - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-linux
-          path: dist/Aera-${{ needs.meta.outputs.version }}-linux-*.tar.gz
+          path: |
+            dist/Aera-${{ needs.meta.outputs.version }}-linux-*.tar.gz
+            dist/Aera-${{ needs.meta.outputs.version }}-linux-*.deb
           if-no-files-found: error
 
   publish:
@@ -238,7 +322,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           : > SHA256SUMS.txt
-          for f in Aera-${{ needs.meta.outputs.version }}-*.dmg Aera-${{ needs.meta.outputs.version }}-*.tar.gz Aera-${{ needs.meta.outputs.version }}-*.zip aera-remote-*; do
+          for f in Aera-${{ needs.meta.outputs.version }}-*.dmg Aera-${{ needs.meta.outputs.version }}-*.tar.gz Aera-${{ needs.meta.outputs.version }}-*.zip Aera-${{ needs.meta.outputs.version }}-*.deb aera-remote-*; do
             [[ -e "$f" ]] || continue
             [[ "$f" == *.sha256 ]] && continue
             sha256sum "$f" >> SHA256SUMS.txt
@@ -246,6 +330,7 @@ jobs:
           test -s SHA256SUMS.txt
           grep -q "Aera-${{ needs.meta.outputs.version }}-windows-x86_64.zip" SHA256SUMS.txt
           grep -q "Aera-${{ needs.meta.outputs.version }}-linux-x86_64.tar.gz" SHA256SUMS.txt
+          grep -q "Aera-${{ needs.meta.outputs.version }}-linux-x86_64.deb" SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -268,10 +353,16 @@ jobs:
             - **Windows (`x86_64`)**: `Aera-${{ needs.meta.outputs.version }}-windows-x86_64.zip` — extract `aera.exe` to a folder of your choice and run it.
 
             ### Linux Installation
-            - **Linux (`x86_64`, Wayland / X11 + Vulkan)**: `Aera-${{ needs.meta.outputs.version }}-linux-x86_64.tar.gz` — extract `aera` (e.g. to `~/.local/bin/aera`) and run it. The archive also includes `aera.desktop` and `aera.png` for desktop launcher integration.
+            - **Ubuntu / Debian (`x86_64`, Wayland / X11 + Vulkan)**:
+              ```sh
+              sudo apt install ./Aera-${{ needs.meta.outputs.version }}-linux-x86_64.deb
+              ```
+              Installs `/usr/bin/aera`, desktop launcher (`dev.aera.app.desktop`), and application icons automatically.
+            - **Other distros (`x86_64`)**: `Aera-${{ needs.meta.outputs.version }}-linux-x86_64.tar.gz` — extract `aera` (e.g. to `~/.local/bin/aera`) and optionally copy `dev.aera.app.desktop` and `dev.aera.app.png` into `~/.local/share/`.
           files: |
             dist/Aera-${{ needs.meta.outputs.version }}-*.dmg
             dist/Aera-${{ needs.meta.outputs.version }}-*.tar.gz
             dist/Aera-${{ needs.meta.outputs.version }}-*.zip
+            dist/Aera-${{ needs.meta.outputs.version }}-*.deb
             dist/aera-remote-*
             dist/SHA256SUMS.txt
