@@ -110,9 +110,13 @@ pub(crate) fn item_replay_signature(item: &ChatBlockItem) -> u64 {
             hash_str_bytes(&mut h, &cb.lang);
             hash_str_bytes(&mut h, &cb.code);
         }
-        BlockPayload::ToolGroup { title } => {
+        BlockPayload::ToolGroup {
+            title,
+            elapsed_secs,
+        } => {
             hash_u64(&mut h, 3);
             hash_str_bytes(&mut h, title);
+            hash_u64(&mut h, u64::from(elapsed_secs.unwrap_or(0)));
         }
         BlockPayload::ToolCall(tc) => {
             hash_u64(&mut h, 4);
@@ -201,9 +205,13 @@ pub(crate) fn item_render_fingerprint(item: &ChatBlockItem) -> u64 {
             hash_str_identity(&mut h, &cb.lang);
             hash_str_identity(&mut h, &cb.code);
         }
-        BlockPayload::ToolGroup { title } => {
+        BlockPayload::ToolGroup {
+            title,
+            elapsed_secs,
+        } => {
             hash_u64(&mut h, 3);
             hash_str_identity(&mut h, title);
+            hash_u64(&mut h, u64::from(elapsed_secs.unwrap_or(0)));
         }
         BlockPayload::ToolCall(tc) => {
             hash_u64(&mut h, 4);
@@ -704,13 +712,15 @@ impl ChatView {
             .w_full()
             .min_w_0()
             .child(inner)
-            .child(
-                div()
-                    .absolute()
-                    .left(px(18.))
-                    .top(px(row_top_pad))
-                    .child(self.render_avatar_with_aura(&item.author, aura_state, aura_id, cx)),
-            )
+            .child(div().absolute().left(px(18.)).top(px(row_top_pad)).child(
+                self.render_avatar_with_aura_for_turn(
+                    item.author,
+                    Some(item.turn_id),
+                    aura_state,
+                    aura_id,
+                    cx,
+                ),
+            ))
             .into_any_element();
         crate::chat_view::TrackRowBounds::new(
             item.id,
@@ -1025,5 +1035,11 @@ mod tests {
         }
         let cfp2 = item_render_fingerprint(&code_item);
         assert_ne!(cfp1, cfp2);
+
+        let mut group_item = ChatBlockItem::tool_group(3, 1, 1, "Worked (2 shells)");
+        let gfp1 = item_render_fingerprint(&group_item);
+        assert!(group_item.set_tool_group_elapsed_secs(Some(15)));
+        let gfp2 = item_render_fingerprint(&group_item);
+        assert_ne!(gfp1, gfp2);
     }
 }

@@ -5,4 +5,4 @@
 /skills/
 /aera-rust/
 .DS_Store
-.idea/
+.*idea*/

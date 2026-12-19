@@ -26,6 +26,26 @@ impl ChatSessionModel {
         self.is_streaming && self.active_group_id == Some(group_id)
     }
 
+    #[must_use]
+    pub fn active_tool_group_elapsed_secs(&self, group_id: i32) -> Option<u32> {
+        if !self.is_tool_group_active(group_id) {
+            return None;
+        }
+        self.active_group_started_at
+            .and_then(|started| u32::try_from(started.elapsed().as_secs()).ok())
+            .filter(|&s| s > 0)
+    }
+
+    #[must_use]
+    pub fn tool_group_display_elapsed_secs(&self, item: &ChatBlockItem) -> Option<u32> {
+        if self.is_tool_group_active(item.group_id) {
+            self.active_tool_group_elapsed_secs(item.group_id)
+                .or_else(|| item.tool_group_elapsed_secs())
+        } else {
+            item.tool_group_elapsed_secs()
+        }
+    }
+
     fn matches_active_msg_key(&self, message_id: Option<&str>) -> bool {
         let Some(active) = self.active_msg_key.as_deref() else {
             return false;
@@ -122,6 +142,23 @@ impl ChatSessionModel {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    pub fn turn_copy_text(&self, turn_id: i32, role: AuthorRole) -> String {
+        if role == AuthorRole::User {
+            return self.user_turn_text(turn_id);
+        }
+        self.items
+            .iter()
+            .filter(|b| {
+                b.turn_id == turn_id
+                    && b.author == role
+                    && matches!(b.payload, BlockPayload::Text { .. } | BlockPayload::Code(_))
+            })
+            .map(|b| b.raw_text().trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     pub fn preceding_user_turn_text(&self, turn_id: i32) -> Option<String> {
@@ -260,6 +297,7 @@ impl ChatSessionModel {
                 let mut last_was_last_in_turn = false;
                 if removed_count > 0 {
                     children.extend(self.items.drain((idx + 1)..remove_end));
+                    self.shift_cached_indices_after_splice(idx + 1, removed_count, 0);
                     if let Some(last) = children.last() {
                         last_was_last_in_turn = last.is_last_in_turn;
                     }
@@ -296,6 +334,7 @@ impl ChatSessionModel {
                 }
                 inserted_count = len;
                 self.items.splice((idx + 1)..=idx, children);
+                self.shift_cached_indices_after_splice(idx + 1, 0, inserted_count);
             }
             self.rebuild_tool_and_group_indices();
             return vec![
@@ -329,9 +368,21 @@ impl ChatSessionModel {
             .map(|_| idx)
     }
 
-    pub(super) fn clear_active_tool_group(&mut self) {
+    pub(super) fn clear_active_tool_group(&mut self, ops: Option<&mut Vec<ListOp>>) {
+        if let Some(started) = self.active_group_started_at.take()
+            && let Some(header_idx) = self.active_group_header_idx
+            && let Some(secs) = u32::try_from(started.elapsed().as_secs())
+                .ok()
+                .filter(|&s| s > 0)
+            && let Some(header) = self.items.get_mut(header_idx)
+            && header.set_tool_group_elapsed_secs(Some(secs))
+            && let Some(ops) = ops
+        {
+            ops.push(ListOp::Remeasure(header_idx..header_idx + 1));
+        }
         self.active_group_id = None;
         self.active_group_header_idx = None;
+        self.active_group_started_at = None;
         self.active_group_counts.clear();
     }
 
@@ -451,6 +502,7 @@ impl ChatSessionModel {
             let gid = self.next_group_id;
             self.next_group_id += 1;
             self.active_group_id = Some(gid);
+            self.active_group_started_at = (!self.is_replaying).then(std::time::Instant::now);
             self.active_group_counts.clear();
             self.bump_group_count(cat);
             let group_title = self.format_group_title();
@@ -479,6 +531,7 @@ impl ChatSessionModel {
         let mut removed = false;
         while let Some(loading_idx) = self.items.iter().rposition(ChatBlockItem::is_loading) {
             self.items.remove(loading_idx);
+            self.shift_cached_indices_after_splice(loading_idx, 1, 0);
             removed = true;
             ops.push(ListOp::Splice {
                 range: loading_idx..loading_idx + 1,
@@ -560,15 +613,19 @@ impl ChatSessionModel {
         }
         self.is_streaming = false;
         self.status_text = status_text.into();
-        self.reset_turn_streaming_state_inner(preserve_loading);
+        self.reset_turn_streaming_state_inner(preserve_loading, Some(&mut ops));
         ops
     }
 
     pub(super) fn reset_turn_streaming_state(&mut self) {
-        self.reset_turn_streaming_state_inner(false);
+        self.reset_turn_streaming_state_inner(false, None);
     }
 
-    fn reset_turn_streaming_state_inner(&mut self, preserve_loading: bool) {
+    fn reset_turn_streaming_state_inner(
+        &mut self,
+        preserve_loading: bool,
+        ops: Option<&mut Vec<ListOp>>,
+    ) {
         self.reset_active_message_state();
         self.active_thought_id = None;
         self.active_thought_msg_key = None;
@@ -579,7 +636,7 @@ impl ChatSessionModel {
         if !preserve_loading {
             self.loading_placeholder_idx = None;
         }
-        self.clear_active_tool_group();
+        self.clear_active_tool_group(ops);
     }
 
     pub(super) fn begin_turn(&mut self, role: AuthorRole, ops: &mut Vec<ListOp>) {
@@ -590,12 +647,17 @@ impl ChatSessionModel {
             self.current_turn_id = self.next_turn_id;
             self.next_turn_id += 1;
             self.current_turn_role = Some(role);
-            self.reset_turn_streaming_state();
+            self.reset_turn_streaming_state_inner(false, Some(ops));
         }
     }
 
     pub(super) fn push_block(&mut self, mut item: ChatBlockItem, ops: &mut Vec<ListOp>) -> usize {
         if !item.is_loading() {
+            if !self.is_replaying {
+                self.turn_timestamps
+                    .entry(item.turn_id)
+                    .or_insert_with(super::unix_now_secs);
+            }
             let loading_idx = self
                 .loading_placeholder_idx
                 .take()
@@ -655,6 +717,7 @@ impl ChatSessionModel {
             item.is_last_in_turn = false;
             let tid = (!item.tool_id().is_empty()).then(|| item.tool_id().to_string());
             self.items.insert(card_idx, item);
+            self.shift_cached_indices_after_splice(card_idx, 0, 1);
             self.recompute_turn_boundaries_around(card_idx..=(card_idx + 1));
             // Only the trailing `EditedFiles` card shifted from `card_idx` to `card_idx + 1`;
             // it has no `tool_id` and no earlier tool/group indices moved.
@@ -939,7 +1002,7 @@ impl ChatSessionModel {
                 if let ContentBlock::Image(img) = &chunk.content {
                     self.finish_active_thought(&mut ops);
                     self.begin_turn(AuthorRole::User, &mut ops);
-                    self.clear_active_tool_group();
+                    self.clear_active_tool_group(Some(&mut ops));
                     let item = self.make_image_block(AuthorRole::User, &img.data, &img.mime_type);
                     self.push_block(item, &mut ops);
                 } else {
@@ -950,7 +1013,7 @@ impl ChatSessionModel {
                     }
                     self.finish_active_thought(&mut ops);
                     self.begin_turn(AuthorRole::User, &mut ops);
-                    self.clear_active_tool_group();
+                    self.clear_active_tool_group(Some(&mut ops));
                     self.push_user_text_blocks(&text, &mut ops);
                 }
             }
@@ -1044,7 +1107,7 @@ impl ChatSessionModel {
                 if let ContentBlock::Image(img) = &chunk.content {
                     self.finish_active_thought(&mut ops);
                     self.begin_turn(AuthorRole::Agent, &mut ops);
-                    self.clear_active_tool_group();
+                    self.clear_active_tool_group(Some(&mut ops));
                     self.reset_active_message_state();
                     let item = self.make_image_block(AuthorRole::Agent, &img.data, &img.mime_type);
                     self.push_block(item, &mut ops);
@@ -1063,7 +1126,7 @@ impl ChatSessionModel {
 
                 self.finish_active_thought(&mut ops);
                 self.begin_turn(AuthorRole::Agent, &mut ops);
-                self.clear_active_tool_group();
+                self.clear_active_tool_group(Some(&mut ops));
 
                 if !self.matches_active_msg_key(msg_id) {
                     self.reset_active_message_state();
@@ -1331,7 +1394,7 @@ impl ChatSessionModel {
             SessionUpdate::Plan(plan) => {
                 self.finish_active_thought(&mut ops);
                 self.begin_turn(AuthorRole::Agent, &mut ops);
-                self.clear_active_tool_group();
+                self.clear_active_tool_group(Some(&mut ops));
                 self.reset_active_message_state();
 
                 let all_done = !plan.entries.is_empty()

@@ -4,8 +4,9 @@ use serde::Serialize;
 
 use super::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ChatSessionModel, ListOp,
-    PersistedChatSession, SavedEditedFilesTurn, SavedUserCheckpoint, SavedUserTurnImages,
-    ToolBadge, ToolDiff, ToolStatus, decode_persisted_image, strip_injected_system_instructions,
+    PersistedChatSession, SavedEditedFilesTurn, SavedTurnTimestamp, SavedUserCheckpoint,
+    SavedUserTurnImages, ToolBadge, ToolDiff, ToolStatus, decode_persisted_image,
+    strip_injected_system_instructions,
 };
 
 #[derive(Serialize)]
@@ -13,6 +14,8 @@ struct PersistedChatSessionRef<'a> {
     items: Vec<&'a ChatBlockItem>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     checkpoints: &'a HashMap<i32, crate::turn_diff::TurnCheckpoint>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    turn_timestamps: &'a HashMap<i32, i64>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     collapsed_groups: &'a HashMap<i32, Vec<ChatBlockItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -33,6 +36,7 @@ impl ChatSessionModel {
         let snapshot = PersistedChatSessionRef {
             items: persistable,
             checkpoints: &self.checkpoints,
+            turn_timestamps: &self.turn_timestamps,
             collapsed_groups: &self.collapsed_groups,
             active_msg_key,
         };
@@ -135,6 +139,7 @@ impl ChatSessionModel {
         self.items = session.items;
         self.collapsed_groups = session.collapsed_groups;
         self.checkpoints = session.checkpoints;
+        self.turn_timestamps = session.turn_timestamps;
         self.next_turn_id = 1;
         self.normalize_turn_ids_monotonically();
         self.recompute_turn_boundaries();
@@ -192,6 +197,13 @@ impl ChatSessionModel {
             };
             self.active_group_id = Some(last_group_id);
             self.active_group_header_idx = Some(header_idx);
+            self.active_group_started_at = self.items[header_idx]
+                .tool_group_elapsed_secs()
+                .and_then(|secs| {
+                    std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(u64::from(secs)))
+                })
+                .or_else(|| Some(std::time::Instant::now()));
             self.active_group_counts.clear();
 
             let mut counts: Vec<(String, usize)> = Vec::new();
@@ -616,6 +628,7 @@ impl ChatSessionModel {
         }
 
         let mut old_checkpoints = std::mem::take(&mut self.checkpoints);
+        let mut old_timestamps = std::mem::take(&mut self.turn_timestamps);
         let mut new_turn = 0i32;
         let mut new_current_turn_id = self.current_turn_id;
         for (group_ix, group) in self
@@ -632,6 +645,9 @@ impl ChatSessionModel {
                 && let Some(cp) = old_checkpoints.remove(&old_turn)
             {
                 self.checkpoints.insert(new_turn, cp);
+            }
+            if let Some(ts) = old_timestamps.remove(&old_turn) {
+                self.turn_timestamps.insert(new_turn, ts);
             }
             for item in group {
                 item.turn_id = new_turn;
@@ -689,6 +705,7 @@ impl ChatSessionModel {
         let id = self.alloc_id();
         let item = ChatBlockItem::edited_files(id, turn_id, summary).with_turn_bounds(false, false);
         self.items.insert(insert_idx, item);
+        self.shift_cached_indices_after_splice(insert_idx, 0, 1);
         self.recompute_turn_boundaries_around(first_ix..=end_ix);
         self.rebuild_tool_and_group_indices();
         self.loading_placeholder_idx = self.items.iter().rposition(ChatBlockItem::is_loading);
@@ -720,6 +737,7 @@ impl ChatSessionModel {
             return Vec::new();
         }
         self.items.remove(idx);
+        self.shift_cached_indices_after_splice(idx, 1, 0);
         let bound_start = idx.saturating_sub(1);
         let bound_end = idx.min(self.items.len().saturating_sub(1));
         if !self.items.is_empty() {
@@ -1063,6 +1081,163 @@ impl ChatSessionModel {
         }
     }
 
+    pub fn turn_timestamps_snapshot(&self) -> Vec<SavedTurnTimestamp> {
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        let mut user_index = 0usize;
+        let mut agent_index = 0usize;
+        while idx < self.items.len() {
+            let turn_id = self.items[idx].turn_id;
+            let author = self.items[idx].author;
+            let start = idx;
+            while idx < self.items.len() && self.items[idx].turn_id == turn_id {
+                idx += 1;
+            }
+            let author_turn_index = match author {
+                AuthorRole::User => {
+                    let cur = user_index;
+                    user_index += 1;
+                    cur
+                }
+                AuthorRole::Agent => {
+                    let cur = agent_index;
+                    agent_index += 1;
+                    cur
+                }
+            };
+            let Some(&timestamp) = self.turn_timestamps.get(&turn_id).filter(|&&ts| ts > 0) else {
+                continue;
+            };
+            let text_signature = turn_text_signature(&self.items[start..idx]);
+            out.push(SavedTurnTimestamp {
+                author,
+                author_turn_index,
+                text_signature,
+                timestamp,
+            });
+        }
+        out
+    }
+
+    pub fn restore_turn_timestamps(&mut self, saved: &[SavedTurnTimestamp]) {
+        if saved.is_empty() {
+            return;
+        }
+        let mut replayed: Vec<(i32, AuthorRole, usize, String, bool)> = Vec::new();
+        let mut idx = 0usize;
+        let mut user_index = 0usize;
+        let mut agent_index = 0usize;
+        while idx < self.items.len() {
+            let turn_id = self.items[idx].turn_id;
+            let author = self.items[idx].author;
+            let start = idx;
+            while idx < self.items.len() && self.items[idx].turn_id == turn_id {
+                idx += 1;
+            }
+            let author_turn_index = match author {
+                AuthorRole::User => {
+                    let cur = user_index;
+                    user_index += 1;
+                    cur
+                }
+                AuthorRole::Agent => {
+                    let cur = agent_index;
+                    agent_index += 1;
+                    cur
+                }
+            };
+            let has_ts = self.turn_timestamps.contains_key(&turn_id);
+            let text_signature = turn_text_signature(&self.items[start..idx]);
+            replayed.push((turn_id, author, author_turn_index, text_signature, has_ts));
+        }
+        if replayed.is_empty() {
+            return;
+        }
+
+        let mut used = vec![false; replayed.len()];
+        let mut matched_saved = vec![false; saved.len()];
+
+        // Pass 1: exact (author, author_turn_index, text_signature)
+        for (s_ix, entry) in saved.iter().enumerate() {
+            if let Some((r_ix, &(turn_id, _, _, _, has_ts))) =
+                replayed
+                    .iter()
+                    .enumerate()
+                    .find(|(r_ix, (_, a, a_ix, sig, _))| {
+                        !used[*r_ix]
+                            && *a == entry.author
+                            && *a_ix == entry.author_turn_index
+                            && *sig == entry.text_signature
+                    })
+            {
+                used[r_ix] = true;
+                matched_saved[s_ix] = true;
+                if !has_ts {
+                    self.turn_timestamps.insert(turn_id, entry.timestamp);
+                }
+            }
+        }
+
+        // Pass 2: fallback by non-empty text_signature or author_turn_index
+        for (s_ix, entry) in saved.iter().enumerate() {
+            if matched_saved[s_ix] {
+                continue;
+            }
+            let found = if entry.text_signature.is_empty() {
+                None
+            } else {
+                replayed
+                    .iter()
+                    .enumerate()
+                    .find(|(r_ix, (_, a, _, sig, _))| {
+                        !used[*r_ix] && *a == entry.author && *sig == entry.text_signature
+                    })
+            }
+            .or_else(|| {
+                replayed
+                    .iter()
+                    .enumerate()
+                    .find(|(r_ix, (_, a, a_ix, _, _))| {
+                        !used[*r_ix] && *a == entry.author && *a_ix == entry.author_turn_index
+                    })
+            });
+            if let Some((r_ix, &(turn_id, _, _, _, has_ts))) = found {
+                used[r_ix] = true;
+                if !has_ts {
+                    self.turn_timestamps.insert(turn_id, entry.timestamp);
+                }
+            }
+        }
+    }
+
+    pub fn tool_group_elapsed_snapshot(&self) -> Vec<(i32, u32)> {
+        self.items
+            .iter()
+            .filter_map(|item| {
+                if item.kind() == BlockKind::ToolGroup {
+                    self.tool_group_display_elapsed_secs(item)
+                        .map(|secs| (item.group_id, secs))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn restore_tool_group_elapsed(&mut self, saved: &[(i32, u32)]) {
+        if saved.is_empty() {
+            return;
+        }
+        for item in &mut self.items {
+            if item.kind() == BlockKind::ToolGroup
+                && item.tool_group_elapsed_secs().is_none()
+                && let Some(&(_, secs)) = saved.iter().find(|&&(gid, _)| gid == item.group_id)
+            {
+                let _ = item.set_tool_group_elapsed_secs(Some(secs));
+            }
+        }
+    }
+
     pub fn expanded_state_snapshot(&self) -> (Vec<i32>, Vec<String>) {
         let mut groups = Vec::new();
         let mut tools = Vec::new();
@@ -1204,4 +1379,15 @@ fn push_item_markdown_source(item: &ChatBlockItem, out: &mut String) {
         BlockPayload::ThematicBreak => out.push_str("---"),
         _ => {}
     }
+}
+
+fn turn_text_signature(slice: &[ChatBlockItem]) -> String {
+    slice
+        .iter()
+        .filter(|b| !matches!(b.payload, BlockPayload::Image(_) | BlockPayload::Loading))
+        .map(|b| b.raw_text().trim())
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("\n")
 }

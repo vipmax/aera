@@ -264,9 +264,11 @@ impl ChatView {
             self.scroll.pending_reveal_inline_quote = None;
         }
         let _ = self.model.clear_for_replay();
+        self.model.set_replaying(true);
         for notif in std::mem::take(&mut self.acp.replay_buffer) {
             let _ = self.model.apply_acp_notification(notif);
         }
+        self.model.set_replaying(false);
         let _ = self.model.take_pending_snapshot_ops();
         let count = self.model.items.len();
         self.apply_ops(vec![ListOp::Reset(count)]);
@@ -486,6 +488,8 @@ impl ChatView {
                         let (prev_heights, prev_bounds, prev_gesture) =
                             self.list_state.snapshot_replay_state();
                         let (exp_groups, exp_tools) = self.model.expanded_state_snapshot();
+                        let saved_group_elapsed = self.model.tool_group_elapsed_snapshot();
+                        let saved_turn_timestamps = self.model.turn_timestamps_snapshot();
                         let saved_diffs = self.model.tool_diffs_snapshot();
                         let saved_user_images = self.model.user_images_snapshot();
                         let saved_checkpoints = self.model.user_checkpoints_snapshot();
@@ -539,9 +543,11 @@ impl ChatView {
                         self.render_cache.shaped_texts.borrow_mut().clear();
                         self.overlays.zoom_pill.clear();
                         let _ = self.model.clear_for_replay();
+                        self.model.set_replaying(true);
                         for notif in std::mem::take(&mut self.acp.replay_buffer) {
                             let _ = self.model.apply_acp_notification(notif);
                         }
+                        self.model.set_replaying(false);
                         let _ = self.model.take_pending_snapshot_ops();
                         self.model.restore_tool_diffs(&saved_diffs);
                         self.model.restore_user_images(&saved_user_images);
@@ -549,6 +555,8 @@ impl ChatView {
                         self.model.restore_user_checkpoints(&saved_checkpoints);
                         self.model.restore_edited_files(&saved_edited_files);
                         self.model.metadata_revision = prev_rev;
+                        self.model.restore_turn_timestamps(&saved_turn_timestamps);
+                        self.model.restore_tool_group_elapsed(&saved_group_elapsed);
                         let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
                         if !saved_draft_keys.is_empty()
                             || self

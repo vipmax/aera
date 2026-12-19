@@ -294,6 +294,8 @@ pub enum BlockPayload {
     Code(Box<CodeBlock>),
     ToolGroup {
         title: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_secs: Option<u32>,
     },
     ToolCall(Box<ToolCallBlock>),
     Thought(Box<ThoughtBlock>),
@@ -395,9 +397,16 @@ impl ChatBlockItem {
             AuthorRole::Agent,
             BlockPayload::ToolGroup {
                 title: title.into(),
+                elapsed_secs: None,
             },
         )
         .with_group_id(group_id)
+    }
+
+    #[must_use]
+    pub fn with_elapsed_secs(mut self, elapsed_secs: Option<u32>) -> Self {
+        let _ = self.set_tool_group_elapsed_secs(elapsed_secs);
+        self
     }
 
     #[must_use]
@@ -516,7 +525,7 @@ impl ChatBlockItem {
                 ..
             } => raw_override.as_deref().unwrap_or(markdown),
             BlockPayload::Code(code) => &code.code,
-            BlockPayload::ToolGroup { title } => title,
+            BlockPayload::ToolGroup { title, .. } => title,
             BlockPayload::ToolCall(tool) => &tool.title,
             BlockPayload::Thought(thought) => &thought.title,
             BlockPayload::Image(_) => "[image]",
@@ -538,7 +547,7 @@ impl ChatBlockItem {
     #[must_use]
     pub fn tool_title(&self) -> &str {
         match &self.payload {
-            BlockPayload::ToolGroup { title } => title,
+            BlockPayload::ToolGroup { title, .. } => title,
             BlockPayload::ToolCall(tool) => &tool.title,
             BlockPayload::Thought(thought) => &thought.title,
             BlockPayload::Plan(_) => "Execution Plan",
@@ -568,12 +577,32 @@ impl ChatBlockItem {
     #[must_use]
     pub fn as_tool_group_title_mut(&mut self) -> Option<&mut Box<str>> {
         match &mut self.payload {
-            BlockPayload::ToolGroup { title } => {
+            BlockPayload::ToolGroup { title, .. } => {
                 self.content_revision = self.content_revision.wrapping_add(1);
                 Some(title)
             }
             _ => None,
         }
+    }
+
+    #[must_use]
+    pub fn tool_group_elapsed_secs(&self) -> Option<u32> {
+        match &self.payload {
+            BlockPayload::ToolGroup { elapsed_secs, .. } => (*elapsed_secs).filter(|&s| s > 0),
+            _ => None,
+        }
+    }
+
+    pub fn set_tool_group_elapsed_secs(&mut self, next: Option<u32>) -> bool {
+        let normalized = next.filter(|&s| s > 0);
+        if let BlockPayload::ToolGroup { elapsed_secs, .. } = &mut self.payload
+            && *elapsed_secs != normalized
+        {
+            *elapsed_secs = normalized;
+            self.content_revision = self.content_revision.wrapping_add(1);
+            return true;
+        }
+        false
     }
 
     #[must_use]
@@ -682,7 +711,7 @@ impl ChatBlockItem {
                 }
             }
             BlockPayload::Code(code) => push_part(&code.code),
-            BlockPayload::ToolGroup { title } => push_part(title),
+            BlockPayload::ToolGroup { title, .. } => push_part(title),
             BlockPayload::ToolCall(tool) => {
                 push_part(&tool.title);
                 push_part(&tool.detail);
@@ -720,7 +749,7 @@ impl ChatBlockItem {
                 ..
             } => push_part(raw_override.as_deref().unwrap_or(markdown)),
             BlockPayload::Code(code) => push_part(&code.code),
-            BlockPayload::ToolGroup { title } => push_part(title),
+            BlockPayload::ToolGroup { title, .. } => push_part(title),
             BlockPayload::ToolCall(tool) => {
                 let title = tool.title.trim();
                 let detail = tool.detail.trim();
@@ -766,6 +795,8 @@ pub struct PersistedChatSession {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub checkpoints: HashMap<i32, crate::turn_diff::TurnCheckpoint>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub turn_timestamps: HashMap<i32, i64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub collapsed_groups: HashMap<i32, Vec<ChatBlockItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_msg_key: Option<String>,
@@ -806,6 +837,14 @@ pub struct SavedUserCheckpoint {
     pub user_index: usize,
     pub text_signature: String,
     pub checkpoint: crate::turn_diff::TurnCheckpoint,
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedTurnTimestamp {
+    pub author: AuthorRole,
+    pub author_turn_index: usize,
+    pub text_signature: String,
+    pub timestamp: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -920,10 +959,13 @@ pub struct ChatSessionModel {
     next_group_id: i32,
     active_group_id: Option<i32>,
     active_group_header_idx: Option<usize>,
+    active_group_started_at: Option<std::time::Instant>,
     active_group_counts: Vec<(String, usize)>,
     collapsed_groups: HashMap<i32, Vec<ChatBlockItem>>,
 
     checkpoints: HashMap<i32, crate::turn_diff::TurnCheckpoint>,
+    turn_timestamps: HashMap<i32, i64>,
+    is_replaying: bool,
 
     tool_index_by_id: HashMap<String, usize>,
     pending_edit_snapshots: HashMap<String, EditSnapshotSlot>,
@@ -964,9 +1006,12 @@ impl Default for ChatSessionModel {
             next_group_id: 1,
             active_group_id: None,
             active_group_header_idx: None,
+            active_group_started_at: None,
             active_group_counts: Vec::new(),
             collapsed_groups: HashMap::new(),
             checkpoints: HashMap::new(),
+            turn_timestamps: HashMap::new(),
+            is_replaying: false,
             tool_index_by_id: HashMap::new(),
             pending_edit_snapshots: HashMap::new(),
             pending_snapshot_ops: Vec::new(),
@@ -1063,12 +1108,31 @@ impl ChatSessionModel {
         self.next_group_id = 1;
         self.collapsed_groups.clear();
         self.checkpoints.clear();
+        self.turn_timestamps.clear();
         self.tool_index_by_id.clear();
         self.pending_edit_snapshots.clear();
         self.pending_snapshot_ops.clear();
         self.is_streaming = false;
         self.loading_placeholder_idx = None;
         ListOp::Reset(0)
+    }
+
+    pub fn set_replaying(&mut self, replaying: bool) {
+        self.is_replaying = replaying;
+    }
+
+    #[must_use]
+    pub fn turn_timestamp(&self, turn_id: i32) -> Option<i64> {
+        self.turn_timestamps
+            .get(&turn_id)
+            .copied()
+            .filter(|&ts| ts > 0)
+    }
+
+    pub fn set_turn_timestamp(&mut self, turn_id: i32, timestamp: i64) {
+        if timestamp > 0 {
+            self.turn_timestamps.insert(turn_id, timestamp);
+        }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -1082,7 +1146,7 @@ impl ChatSessionModel {
         self.finish_active_thought(&mut ops);
         self.remove_loading_placeholders(&mut ops);
         self.begin_turn(AuthorRole::Agent, &mut ops);
-        self.clear_active_tool_group();
+        self.clear_active_tool_group(Some(&mut ops));
         for block in split_markdown_blocks(&format!("**Error:** {message}")) {
             let item = self.make_text_block(AuthorRole::Agent, block);
             self.push_block(item, &mut ops);
@@ -1110,6 +1174,28 @@ impl ChatSessionModel {
                     self.active_group_header_idx = Some(idx);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    pub(super) fn shift_cached_indices_after_splice(
+        &mut self,
+        start: usize,
+        removed: usize,
+        inserted: usize,
+    ) {
+        if let Some(ix) = self.active_msg_start_idx {
+            if ix >= start + removed {
+                self.active_msg_start_idx = Some(ix - removed + inserted);
+            } else if ix >= start {
+                self.reset_active_message_state();
+            }
+        }
+        if let Some(ix) = self.active_plan_idx {
+            if ix >= start + removed {
+                self.active_plan_idx = Some(ix - removed + inserted);
+            } else if ix >= start {
+                self.active_plan_idx = None;
             }
         }
     }
@@ -1272,7 +1358,7 @@ fn item_search_snippet(item: &ChatBlockItem, query_lower: &str) -> Option<String
                 return Some(snippet);
             }
         }
-        BlockPayload::ToolGroup { title } => {
+        BlockPayload::ToolGroup { title, .. } => {
             if let Some(snippet) = snippet_from_text(title, query_lower) {
                 return Some(snippet);
             }
@@ -1443,4 +1529,49 @@ fn decode_persisted_image(
         });
     let img = Arc::new(gpui::Image::from_bytes(fmt, bytes));
     (Some(img), size)
+}
+
+pub(crate) fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Formats a message Unix timestamp (in seconds) into `(absolute_local_time, relative_age)`.
+///
+/// - Same local calendar day: `("02:54", "3m ago")`
+/// - Same local year: `("Dec 18, 21:10", "5h ago")`
+/// - Different year: `("Dec 18, 2025, 21:10", "365d ago")`
+#[must_use]
+pub fn format_message_timestamp_parts(timestamp: i64, now_ts: i64) -> (String, String) {
+    format_message_timestamp_parts_in_tz(timestamp, now_ts, &chrono::Local)
+}
+
+pub(crate) fn format_message_timestamp_parts_in_tz<Tz: chrono::TimeZone>(
+    timestamp: i64,
+    now_ts: i64,
+    tz: &Tz,
+) -> (String, String)
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use chrono::Datelike as _;
+
+    let relative = crate::agent_panel::format_relative_time_at(timestamp, now_ts).into_owned();
+    let Some(msg_utc) = chrono::DateTime::from_timestamp(timestamp, 0) else {
+        return (String::new(), relative);
+    };
+    let msg_local = msg_utc.with_timezone(tz);
+    let now_local = chrono::DateTime::from_timestamp(now_ts, 0).map(|dt| dt.with_timezone(tz));
+
+    let absolute = match now_local {
+        Some(now_dt) if msg_local.date_naive() == now_dt.date_naive() => {
+            msg_local.format("%H:%M").to_string()
+        }
+        Some(now_dt) if msg_local.year() == now_dt.year() => {
+            msg_local.format("%b %-d, %H:%M").to_string()
+        }
+        _ => msg_local.format("%b %-d, %Y, %H:%M").to_string(),
+    };
+    (absolute, relative)
 }

@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
-use super::tools::{single_line_header, tool_group_display_title};
+use super::tools::{
+    single_line_header, tool_group_display_title, tool_group_display_title_with_elapsed,
+};
 
 #[test]
 fn single_line_header_collapses_newlines_and_whitespace() {
@@ -48,6 +50,46 @@ fn tool_group_title_switches_between_working_and_worked() {
     assert_eq!(
         tool_group_display_title("working (9 shells)", false),
         "Worked (9 shells)"
+    );
+}
+
+#[test]
+fn tool_group_title_formats_elapsed_duration_for_active_and_finished_states() {
+    assert_eq!(
+        tool_group_display_title_with_elapsed("Worked (1 shell, 2 reads)", true, Some(0)),
+        "Working (1 shell, 2 reads)"
+    );
+    assert_eq!(
+        tool_group_display_title_with_elapsed("Worked (1 shell, 2 reads)", true, Some(12)),
+        "Working 12s (1 shell, 2 reads)"
+    );
+    assert_eq!(
+        tool_group_display_title_with_elapsed("Worked (1 shell, 2 reads)", false, Some(42)),
+        "Worked 42s (1 shell, 2 reads)"
+    );
+    assert_eq!(
+        tool_group_display_title_with_elapsed("Worked (3 shells)", false, Some(60)),
+        "Worked 1m (3 shells)"
+    );
+    assert_eq!(
+        tool_group_display_title_with_elapsed("Worked (3 shells)", false, Some(65)),
+        "Worked 1m 5s (3 shells)"
+    );
+    assert_eq!(
+        tool_group_display_title_with_elapsed("Worked (3 shells)", false, Some(3600)),
+        "Worked 1h (3 shells)"
+    );
+    assert_eq!(
+        tool_group_display_title_with_elapsed("Worked (3 shells)", false, Some(3905)),
+        "Worked 1h 5m (3 shells)"
+    );
+    assert_eq!(
+        tool_group_display_title_with_elapsed("Worked", false, Some(9)),
+        "Worked 9s"
+    );
+    assert_eq!(
+        tool_group_display_title_with_elapsed("Worked", true, Some(9)),
+        "Working 9s"
     );
 }
 

@@ -130,7 +130,11 @@ impl ProfileSpec {
         })
     }
 
-    /// Applies profile CLI flags and required default environment variables for `command`.
+    /// Applies profile CLI flags and isolation environment variables for `command`
+    /// when an explicit profile directory is configured (via `dir_env_key` or `cli_dir_flag`).
+    ///
+    /// Default profiles without an isolated profile directory are left untouched so
+    /// the CLI uses its native OS keyring / credential store.
     pub fn apply_to_launch(
         &self,
         command: &str,
@@ -140,18 +144,22 @@ impl ProfileSpec {
         let Some(cli) = self.cli_dir_flag.filter(|cli| cli.matches_binary(command)) else {
             return;
         };
+        let has_explicit_flag = cli.is_present(args);
+        let dir_from_env = env
+            .get(self.dir_env_key)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        if !has_explicit_flag && dir_from_env.is_none() {
+            return;
+        }
         for &(key, val) in self.extra_env {
             env.entry(key.to_string())
                 .or_insert_with(|| val.to_string());
         }
-        if !cli.is_present(args)
-            && let Some(dir) = env
-                .get(self.dir_env_key)
-                .map(|v| v.trim())
-                .filter(|v| !v.is_empty())
-        {
+        if !has_explicit_flag && let Some(dir) = dir_from_env {
             args.push(cli.flag.to_string());
-            args.push(dir.to_string());
+            args.push(dir);
         }
     }
 
@@ -437,7 +445,7 @@ mod tests {
         );
 
         let mut explicit_args = vec!["acp".to_string(), "--gemini_dir=/custom".to_string()];
-        let mut explicit_env = env.clone();
+        let mut explicit_env = BTreeMap::new();
         apply_launch_spec(
             None,
             "/Users/alice/aera/bin/antigravity-acp/1.5.29/antigravity",
@@ -445,6 +453,42 @@ mod tests {
             &mut explicit_env,
         );
         assert_eq!(explicit_args, vec!["acp", "--gemini_dir=/custom"]);
+        assert_eq!(
+            explicit_env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            explicit_env
+                .get("AGY_ACP_FORCE_FILE_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let mut default_args = vec!["acp".to_string(), "--process-per-session".to_string()];
+        let mut default_env = BTreeMap::new();
+        apply_launch_spec(
+            Some("antigravity-acp"),
+            "/Users/alice/aera/bin/antigravity-acp/1.5.32/antigravity",
+            &mut default_args,
+            &mut default_env,
+        );
+        assert_eq!(default_args, vec!["acp", "--process-per-session"]);
+        assert!(!default_env.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
+        assert!(!default_env.contains_key("AGY_ACP_FORCE_FILE_STORAGE"));
+
+        let mut blank_dir_args = vec!["acp".to_string(), "--process-per-session".to_string()];
+        let mut blank_dir_env = BTreeMap::from([("GEMINI_HOME".to_string(), "   ".to_string())]);
+        apply_launch_spec(
+            Some("antigravity-acp"),
+            r"C:\Users\max\aera\bin\antigravity-acp\1.5.32\cli_windows_x64.exe",
+            &mut blank_dir_args,
+            &mut blank_dir_env,
+        );
+        assert_eq!(blank_dir_args, vec!["acp", "--process-per-session"]);
+        assert!(!blank_dir_env.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
+        assert!(!blank_dir_env.contains_key("AGY_ACP_FORCE_FILE_STORAGE"));
 
         let mut legacy_args = Vec::new();
         let mut legacy_env = env.clone();

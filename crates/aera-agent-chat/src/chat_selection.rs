@@ -793,11 +793,7 @@ impl ChatView {
             .map_or(row_outer_inner_w, |w| {
                 row_outer_inner_w.min(px(w + text_pl + 12.0))
             });
-        let is_indented = kind == BlockKind::ToolCall && item.group_id > 0;
-        let left = row_bounds.origin.x
-            + px(18.)
-            + px(text_pl)
-            + if is_indented { px(10.) } else { px(0.) };
+        let left = row_bounds.origin.x + px(18.) + px(text_pl);
         let right = row_bounds.origin.x + px(18.) + wrapper_w - px(12.);
         if right <= left {
             return None;

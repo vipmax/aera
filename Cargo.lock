@@ -113,6 +113,7 @@ dependencies = [
  "aera-ui",
  "agent-client-protocol",
  "async-channel",
+ "chrono",
  "flate2",
  "futures",
  "gpui",

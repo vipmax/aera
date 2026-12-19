@@ -361,10 +361,24 @@ impl ChatView {
         if self.turn_diff.backend.is_none() || self.model.checkpoint_for_turn(turn_id).is_none() {
             return;
         }
+        self.open_avatar_context_menu(Some(turn_id), AuthorRole::User, anchor, cx);
+    }
+
+    pub(crate) fn open_avatar_context_menu(
+        &mut self,
+        turn_id: Option<i32>,
+        role: AuthorRole,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         self.overlays.config_menu = None;
         self.overlays.selection_menu = None;
         self.avatars.popover = None;
-        self.overlays.checkpoint_menu = Some(CheckpointMenuState { turn_id, anchor });
+        self.overlays.checkpoint_menu = Some(CheckpointMenuState {
+            turn_id,
+            role,
+            anchor,
+        });
         cx.notify();
     }
 
@@ -497,20 +511,66 @@ impl ChatView {
     ) -> AnyElement {
         let t = &self.theme;
         let turn_id = menu.turn_id;
+        let role = menu.role;
         let anchor = menu.anchor;
         let hover_bg = t.hover;
         let is_restoring = !self.turn_diff.restoring_checkpoint_turns.is_empty();
-        let can_undo_restore = self
-            .model
-            .checkpoint_for_turn(turn_id)
-            .is_some_and(|cp| cp.undo_restore_snapshot.is_some());
-        let msg_text = self.model.user_turn_text(turn_id);
+        let checkpoint_turn_id = turn_id.filter(|&tid| {
+            role == AuthorRole::User
+                && self.turn_diff.backend.is_some()
+                && self.model.checkpoint_for_turn(tid).is_some()
+        });
+        let can_undo_restore = checkpoint_turn_id.is_some_and(|tid| {
+            self.model
+                .checkpoint_for_turn(tid)
+                .is_some_and(|cp| cp.undo_restore_snapshot.is_some())
+        });
+        let msg_text = turn_id.map_or_default(|tid| self.model.turn_copy_text(tid, role));
+        let timestamp_parts = turn_id
+            .and_then(|tid| self.model.turn_timestamp(tid))
+            .map(|ts| {
+                crate::model::format_message_timestamp_parts(ts, crate::model::unix_now_secs())
+            });
+        let avatar_tab = match role {
+            AuthorRole::User => crate::avatar_settings::AvatarPopoverTab::UserAvatar,
+            AuthorRole::Agent => crate::avatar_settings::AvatarPopoverTab::AgentAvatar,
+        };
 
         let mut rows = div().flex().flex_col().gap(px(2.));
-        if can_undo_restore {
+        let mut has_previous_section = false;
+
+        if let Some(cp_turn_id) = checkpoint_turn_id {
+            if can_undo_restore {
+                rows = rows.child(
+                    div()
+                        .id("checkpoint-menu-undo-restore")
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(12.5))
+                        .text_color(if is_restoring { t.muted } else { t.info })
+                        .when(!is_restoring, |d| {
+                            d.hover(move |s| s.bg(hover_bg))
+                                .cursor(CursorStyle::PointingHand)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_checkpoint_menu(cx);
+                                    this.undo_restore_checkpoint_for_turn(cp_turn_id, cx);
+                                }))
+                        })
+                        .child(if is_restoring {
+                            "Undoing Restore..."
+                        } else {
+                            "Undo Restore"
+                        }),
+                );
+            }
             rows = rows.child(
                 div()
-                    .id("checkpoint-menu-undo-restore")
+                    .id("checkpoint-menu-restore")
                     .w_full()
                     .px(px(10.))
                     .py(px(6.))
@@ -519,69 +579,93 @@ impl ChatView {
                     .items_center()
                     .justify_between()
                     .text_size(px(12.5))
-                    .text_color(if is_restoring { t.muted } else { t.info })
+                    .text_color(if is_restoring { t.muted } else { t.fg })
                     .when(!is_restoring, |d| {
                         d.hover(move |s| s.bg(hover_bg))
                             .cursor(CursorStyle::PointingHand)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_checkpoint_menu(cx);
-                                this.undo_restore_checkpoint_for_turn(turn_id, cx);
+                                this.restore_checkpoint_for_turn(cp_turn_id, cx);
                             }))
                     })
                     .child(if is_restoring {
-                        "Undoing Restore..."
+                        "Restoring Checkpoint..."
                     } else {
-                        "Undo Restore"
+                        "Restore Checkpoint"
                     }),
             );
+            has_previous_section = true;
         }
+
+        if has_previous_section {
+            rows = rows.child(div().h(px(1.)).mx(px(6.)).my(px(2.)).bg(t.border));
+        }
+
+        if !msg_text.is_empty() {
+            rows = rows.child(
+                div()
+                    .id("checkpoint-menu-copy")
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.5))
+                    .text_color(t.fg)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor(CursorStyle::PointingHand)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(msg_text.clone()));
+                        this.close_checkpoint_menu(cx);
+                    }))
+                    .child("Copy Message"),
+            );
+        }
+
         rows = rows.child(
             div()
-                .id("checkpoint-menu-restore")
+                .id("checkpoint-menu-avatar-settings")
+                .debug_selector(|| "checkpoint-menu-avatar-settings".to_string())
                 .w_full()
                 .px(px(10.))
                 .py(px(6.))
                 .rounded(px(6.))
                 .flex()
                 .items_center()
-                .justify_between()
                 .text_size(px(12.5))
-                .text_color(if is_restoring { t.muted } else { t.fg })
-                .when(!is_restoring, |d| {
-                    d.hover(move |s| s.bg(hover_bg))
-                        .cursor(CursorStyle::PointingHand)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.close_checkpoint_menu(cx);
-                            this.restore_checkpoint_for_turn(turn_id, cx);
-                        }))
-                })
-                .child(if is_restoring {
-                    "Restoring Checkpoint..."
-                } else {
-                    "Restore Checkpoint"
-                }),
+                .text_color(t.fg)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor(CursorStyle::PointingHand)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_checkpoint_menu(cx);
+                    let popover_anchor = gpui::Point::new(anchor.x - px(24.), anchor.y + px(18.));
+                    this.open_avatar_popover_in_window(avatar_tab, popover_anchor, window, cx);
+                }))
+                .child("Avatar Settings"),
         );
-        if !msg_text.is_empty() {
+
+        if let Some((abs_time, rel_time)) = timestamp_parts {
+            let has_abs = !abs_time.is_empty();
             rows = rows
                 .child(div().h(px(1.)).mx(px(6.)).my(px(2.)).bg(t.border))
                 .child(
                     div()
-                        .id("checkpoint-menu-copy")
+                        .id("checkpoint-menu-timestamp")
+                        .debug_selector(|| "checkpoint-menu-timestamp".to_string())
                         .w_full()
                         .px(px(10.))
-                        .py(px(6.))
+                        .py(px(5.))
                         .rounded(px(6.))
                         .flex()
                         .items_center()
-                        .text_size(px(12.5))
-                        .text_color(t.fg)
-                        .hover(move |s| s.bg(hover_bg))
-                        .cursor(CursorStyle::PointingHand)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(msg_text.clone()));
-                            this.close_checkpoint_menu(cx);
-                        }))
-                        .child("Copy Message"),
+                        .gap(px(5.))
+                        .text_size(px(11.5))
+                        .when(has_abs, |d| {
+                            d.child(div().text_color(t.muted).child(abs_time))
+                                .child(div().text_color(t.dim).child("·"))
+                        })
+                        .child(div().text_color(t.dim).child(rel_time)),
                 );
         }
 
@@ -606,7 +690,8 @@ impl ChatView {
                     .child(
                         div()
                             .id("checkpoint-menu-popover")
-                            .w(px(210.))
+                            .debug_selector(|| "checkpoint-menu-popover".to_string())
+                            .w(px(228.))
                             .p(px(5.))
                             .rounded(px(10.))
                             .bg(t.surface_elevated)

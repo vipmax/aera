@@ -10,7 +10,8 @@ use gpui::{
 };
 
 use super::tools::{
-    diff_header_label, single_line_header, tool_group_display_title, tool_pill_icon_svg,
+    diff_header_label, single_line_header, tool_group_display_title_with_elapsed,
+    tool_pill_icon_svg,
 };
 use super::{
     CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, ChatView, THINK_PILL_ICON_SVG, ToolBadge,
@@ -60,7 +61,6 @@ pub(super) struct CompactToolRow {
     pub(super) chat_view: Entity<ChatView>,
     pub(super) item_id: u64,
     pub(super) idx: usize,
-    pub(super) left_indent: Pixels,
     pub(super) row_height: Pixels,
     pub(super) header_cache: Rc<RefCell<BoundedBlockCache<CachedToolHeader>>>,
     pub(super) badge_cache: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
@@ -110,13 +110,7 @@ impl Element for CompactToolRow {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let inner_bounds = Bounds::new(
-            point(bounds.origin.x + self.left_indent, bounds.origin.y),
-            size(
-                (bounds.size.width - self.left_indent).max(px(0.)),
-                bounds.size.height,
-            ),
-        );
+        let inner_bounds = bounds;
 
         self.ensure_header_cached(window, cx);
         self.ensure_badge_cached(window);
@@ -334,15 +328,18 @@ impl CompactToolRow {
                 ..
             } => {
                 let raw_src = item.tool_title();
+                let elapsed_secs = view.model.tool_group_display_elapsed_secs(item);
                 if let Some(entry) = headers.get(self.item_id)
                     && entry.kind == CachedToolHeaderKind::ToolGroup
                     && prefix_matches(entry, raw_src)
                     && entry.flag == is_active
+                    && entry.elapsed_secs == elapsed_secs
                     && entry.title_color == text_color
                 {
                     return;
                 }
-                let display = tool_group_display_title(raw_src, is_active);
+                let display =
+                    tool_group_display_title_with_elapsed(raw_src, is_active, elapsed_secs);
                 let title_text = SharedString::from(display.into_owned());
                 let title_font = aera_ui::monospace_font();
                 let full_title = shape_single_line(
@@ -359,6 +356,7 @@ impl CompactToolRow {
                         raw_len: raw_src.len(),
                         raw_prefix: slice_prefix(raw_src),
                         flag: is_active,
+                        elapsed_secs,
                         first_diff_path: Box::from(""),
                         diff_count: 0,
                         added_lines: 0,
@@ -456,6 +454,7 @@ impl CompactToolRow {
                         raw_len: raw_src.len(),
                         raw_prefix: slice_prefix(raw_src),
                         flag: has_diffs,
+                        elapsed_secs: None,
                         first_diff_path: Box::from(first_diff_path),
                         diff_count,
                         added_lines,
@@ -509,6 +508,7 @@ impl CompactToolRow {
                         raw_len: raw_src.len(),
                         raw_prefix: slice_prefix(raw_src),
                         flag: false,
+                        elapsed_secs: None,
                         first_diff_path: Box::from(""),
                         diff_count: 0,
                         added_lines: 0,

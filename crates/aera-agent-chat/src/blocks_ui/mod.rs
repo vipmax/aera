@@ -17,7 +17,6 @@ pub enum AuraState {
     Active,
     Fading,
 }
-use crate::avatar_settings::AvatarPopoverTab;
 use crate::chat_view::{
     CachedCodeBlock, CachedTableBlock, CachedTableCell, CachedTextBlock, ChatView, ClearSelection,
     ReviewDiffsRequested, StickyAvatarState, TableScrollEntry, TrackQuoteBounds, TrackRowBounds,
@@ -153,7 +152,7 @@ pub(crate) fn item_uses_mermaid(item: &ChatBlockItem) -> bool {
 
 impl ChatView {
     pub fn render_avatar(&self, role: &AuthorRole, cx: &mut Context<Self>) -> AnyElement {
-        self.render_avatar_with_aura(role, AuraState::Hidden, "avatar-static", cx)
+        self.render_avatar_with_aura_for_turn(*role, None, AuraState::Hidden, "avatar-static", cx)
     }
 
     pub fn render_avatar_with_aura(
@@ -163,11 +162,18 @@ impl ChatView {
         aura_id: impl Into<gpui::SharedString>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_avatar_with_aura_for_turn(*role, None, aura_state, aura_id, cx)
+    }
+
+    pub(crate) fn render_avatar_with_aura_for_turn(
+        &self,
+        role: AuthorRole,
+        turn_id: Option<i32>,
+        aura_state: AuraState,
+        aura_id: impl Into<gpui::SharedString>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let av = self.avatars.size;
-        let tab = match role {
-            AuthorRole::User => AvatarPopoverTab::UserAvatar,
-            AuthorRole::Agent => AvatarPopoverTab::AgentAvatar,
-        };
         let avatar_content: AnyElement = match role {
             AuthorRole::User => match &self.avatars.user_avatar {
                 Some(img_src) => img(img_src.clone())
@@ -192,19 +198,27 @@ impl ChatView {
             .rounded_full()
             .overflow_hidden()
             .flex_shrink_0()
-            .cursor(CursorStyle::Arrow)
+            .cursor(CursorStyle::PointingHand)
             .bg(self.theme.surface)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    let anchor = gpui::Point::new(ev.position.x - px(24.), ev.position.y + px(18.));
-                    this.open_avatar_popover_in_window(tab, anchor, window, cx);
+                    window.focus(&this.focus_handle, cx);
+                    this.open_avatar_context_menu(turn_id, role, ev.position, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.focus_handle, cx);
+                    this.open_avatar_context_menu(turn_id, role, ev.position, cx);
                 }),
             )
             .child(avatar_content);
 
-        if aura_state != AuraState::Hidden && *role == AuthorRole::Agent {
+        if aura_state != AuraState::Hidden && role == AuthorRole::Agent {
             div()
                 .relative()
                 .w(px(av))
@@ -392,53 +406,56 @@ impl ChatView {
         let user_turn_id = item.turn_id;
         let row_top_pad = if idx == 0 { 14.0 } else { 0.0 };
         let min_row_h = av + row_top_pad + f32::from(bottom_pad);
-        let row_div =
-            div()
-                .w_full()
-                .min_w_0()
-                .relative()
-                .when(has_user_checkpoint, |d| {
-                    d.on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                            if this.is_point_in_selection(ev.position) {
-                                return;
-                            }
-                            cx.stop_propagation();
-                            window.focus(&this.focus_handle, cx);
-                            this.open_checkpoint_menu(user_turn_id, ev.position, cx);
-                        }),
-                    )
-                })
-                .when(enforce_avatar_min_h, |d| d.min_h(px(min_row_h)))
-                .when(idx == 0, |d| d.pt(px(14.)))
-                .pb(bottom_pad)
-                .px(px(18.))
-                .when(show_inline_avatar, |d| {
-                    let aura_id =
-                        if aura_state != AuraState::Hidden && item.author == AuthorRole::Agent {
-                            SharedString::from(format!("chat-inline-aura-{}", item.turn_id))
-                        } else {
-                            SharedString::new_static("")
-                        };
-                    d.child(
-                        div().absolute().left(px(18.)).top(px(row_top_pad)).child(
-                            self.render_avatar_with_aura(&item.author, aura_state, aura_id, cx),
-                        ),
-                    )
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .when_some(max_content_width, |d, w| d.max_w(px(w + text_pl + 12.0)))
-                        .pl(px(text_pl))
-                        .pr(px(12.))
-                        .pt(body_top_pad)
-                        .flex()
-                        .flex_col()
-                        .child(body),
-                );
+        let row_div = div()
+            .w_full()
+            .min_w_0()
+            .relative()
+            .when(has_user_checkpoint, |d| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        if this.is_point_in_selection(ev.position) {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        window.focus(&this.focus_handle, cx);
+                        this.open_checkpoint_menu(user_turn_id, ev.position, cx);
+                    }),
+                )
+            })
+            .when(enforce_avatar_min_h, |d| d.min_h(px(min_row_h)))
+            .when(idx == 0, |d| d.pt(px(14.)))
+            .pb(bottom_pad)
+            .px(px(18.))
+            .when(show_inline_avatar, |d| {
+                let aura_id = if aura_state != AuraState::Hidden && item.author == AuthorRole::Agent
+                {
+                    SharedString::from(format!("chat-inline-aura-{}", item.turn_id))
+                } else {
+                    SharedString::new_static("")
+                };
+                d.child(div().absolute().left(px(18.)).top(px(row_top_pad)).child(
+                    self.render_avatar_with_aura_for_turn(
+                        item.author,
+                        Some(item.turn_id),
+                        aura_state,
+                        aura_id,
+                        cx,
+                    ),
+                ))
+            })
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .when_some(max_content_width, |d, w| d.max_w(px(w + text_pl + 12.0)))
+                    .pl(px(text_pl))
+                    .pr(px(12.))
+                    .pt(body_top_pad)
+                    .flex()
+                    .flex_col()
+                    .child(body),
+            );
         row_div.into_any_element()
     }
 
