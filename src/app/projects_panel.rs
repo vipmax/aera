@@ -30,10 +30,20 @@ fn cached_home_dir() -> Option<&'static str> {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum ProjectContextMenuTarget {
+    Project {
+        key: String,
+    },
+    Session {
+        target: ProjectAgentTarget,
+        current_title: SharedString,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct ProjectSessionContextMenu {
     pub(crate) project_kind: Arc<ProjectNodeKind>,
-    pub(crate) target: ProjectAgentTarget,
-    pub(crate) current_title: SharedString,
+    pub(crate) target: ProjectContextMenuTarget,
     pub(crate) position: gpui::Point<gpui::Pixels>,
 }
 
@@ -841,23 +851,82 @@ impl AeraApp {
         }
     }
 
-    pub(super) fn open_project_session_context_menu(
+    pub(super) fn open_project_context_menu(
         &mut self,
         project_kind: Arc<ProjectNodeKind>,
-        target: ProjectAgentTarget,
-        current_title: SharedString,
+        project_key: String,
         position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.file_context_menu = None;
         self.history.context_menu = None;
         self.projects_panel.context_menu = Some(ProjectSessionContextMenu {
             project_kind,
-            target,
-            current_title,
+            target: ProjectContextMenuTarget::Project { key: project_key },
             position,
         });
+        window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    pub(super) fn open_project_session_context_menu(
+        &mut self,
+        project_kind: Arc<ProjectNodeKind>,
+        target: ProjectAgentTarget,
+        current_title: SharedString,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_context_menu = None;
+        self.history.context_menu = None;
+        self.projects_panel.context_menu = Some(ProjectSessionContextMenu {
+            project_kind,
+            target: ProjectContextMenuTarget::Session {
+                target,
+                current_title,
+            },
+            position,
+        });
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_project_from_tree(
+        &mut self,
+        project_key: &str,
+        kind: &ProjectNodeKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.collapsed_projects.remove(project_key);
+        self.projects_panel.saved_limits.remove(project_key);
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        match kind {
+            ProjectNodeKind::Local { path } => {
+                self.remove_recent_project(path, cx);
+            }
+            ProjectNodeKind::Remote {
+                host_id,
+                remote_path,
+                ..
+            } => {
+                if let Some(id) = self
+                    .remote_projects
+                    .iter()
+                    .find(|p| p.host_id == *host_id && p.remote_path == *remote_path)
+                    .map(|p| p.id.clone())
+                {
+                    self.delete_remote_project_entry(&id, cx);
+                } else {
+                    self.project_popover
+                        .recent_project_mru
+                        .retain(|k| k != project_key);
+                    self.persist_projects();
+                    cx.notify();
+                }
+            }
+        }
     }
 
     pub(crate) fn close_project_session_context_menu(&mut self, cx: &mut Context<Self>) {
@@ -1815,11 +1884,13 @@ impl AeraApp {
         let theme = self.theme;
         let row_id_base = panel_id.index() * 10_000 + group_ix;
         let key_for_toggle = group.key.clone();
+        let key_for_menu = group.key.clone();
+        let kind_for_menu = Arc::clone(&group.kind);
         let kind_for_new = Arc::clone(&group.kind);
-        let chevron_icon = if group.collapsed {
-            Icon::ChevronRight
+        let folder_icon = if group.collapsed {
+            Icon::Folder
         } else {
-            Icon::ChevronDown
+            Icon::FolderOpen
         };
         let remote_status_color = match group.kind.as_ref() {
             ProjectNodeKind::Remote { host_id, .. } => Some(self.remote_host_status_color(host_id)),
@@ -1832,6 +1903,7 @@ impl AeraApp {
 
         let project_row = div()
             .id(("project-tree-row", row_id_base))
+            .debug_selector(move || format!("project-tree-row-{group_ix}"))
             .group("project-tree-row")
             .w_full()
             .px(px(6.0))
@@ -1845,6 +1917,19 @@ impl AeraApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_project_collapsed(&key_for_toggle, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_project_context_menu(
+                        Arc::clone(&kind_for_menu),
+                        key_for_menu.clone(),
+                        ev.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1864,8 +1949,8 @@ impl AeraApp {
                             .opacity(0.75)
                             .group_hover("project-tree-row", |s| s.opacity(1.0))
                             .child(crate::icons::render_icon(
-                                chevron_icon,
-                                12.0,
+                                folder_icon,
+                                14.0,
                                 theme.gutter_foreground,
                             )),
                     )
@@ -2129,13 +2214,14 @@ impl AeraApp {
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     this.open_project_session_context_menu(
                         Arc::clone(&kind_for_menu),
                         target_for_menu.clone(),
                         title_for_menu.clone(),
                         ev.position,
+                        window,
                         cx,
                     );
                 }),
@@ -2327,7 +2413,6 @@ impl AeraApp {
         let danger_color = theme.diff_deleted_gutter;
         let position = menu.position;
         let project_kind = menu.project_kind.clone();
-        let rename_title = menu.current_title.clone();
 
         let menu_item =
             |id: &'static str,
@@ -2368,74 +2453,174 @@ impl AeraApp {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
         match &menu.target {
-            ProjectAgentTarget::Running(session_id) => {
-                let session_id = *session_id;
-                let (copy_id, remote_kill) = {
-                    let store = self.agent_store.read(cx);
-                    let sess = store.get(session_id)?;
-                    let model_sid = sess.chat.read(cx).model.session_id.0.as_ref();
-                    let remote_sid = sess
-                        .persistent_id
-                        .clone()
-                        .or_else(|| (!model_sid.is_empty()).then(|| model_sid.to_string()));
-                    let copy_id = remote_sid
-                        .clone()
-                        .unwrap_or_else(|| sess.short_id.to_string());
-                    let remote_kill = sess.remote_host_id.clone().zip(remote_sid);
-                    (copy_id, remote_kill)
+            ProjectContextMenuTarget::Project { key } => {
+                let new_kind = project_kind.clone();
+                let remove_kind = project_kind.clone();
+                let remove_key = key.clone();
+                let copy_path = match project_kind.as_ref() {
+                    ProjectNodeKind::Local { path } => path.clone(),
+                    ProjectNodeKind::Remote { remote_path, .. } => remote_path.clone(),
                 };
-                let open_kind = project_kind;
-                let rename_title = rename_title.clone();
                 card = card
                     .child(menu_item(
-                        "project-ctx-open-session",
-                        "Open Session",
+                        "project-ctx-new-agent-session",
+                        "New Agent Session",
                         theme.foreground,
                         Box::new(move |this, window, cx| {
-                            this.open_project_agent_session(
-                                &open_kind,
-                                ProjectAgentTarget::Running(session_id),
-                                window,
-                                cx,
-                            );
+                            this.close_project_session_context_menu(cx);
+                            this.start_new_agent_in_project(&new_kind, window, cx);
                         }),
                     ))
                     .child(menu_item(
-                        "project-ctx-rename-session",
-                        "Rename Session",
-                        theme.foreground,
-                        Box::new(move |this, window, cx| {
-                            this.begin_project_session_rename(
-                                ProjectAgentTarget::Running(session_id),
-                                &rename_title,
-                                window,
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(menu_item(
-                        "project-ctx-copy-session-id",
-                        "Copy Session ID",
+                        "project-ctx-copy-project-path",
+                        "Copy Path",
                         theme.foreground,
                         Box::new(move |this, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
                             this.close_project_session_context_menu(cx);
                         }),
                     ))
                     .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
                     .child(menu_item(
-                        "project-ctx-close-session",
-                        "Close Session",
+                        "project-ctx-remove-project",
+                        "Remove from Projects",
                         danger_color,
                         Box::new(move |this, _, cx| {
                             this.close_project_session_context_menu(cx);
-                            this.agent_store.update(cx, |store, cx| {
-                                store.close_session(session_id, cx);
-                            });
+                            this.remove_project_from_tree(&remove_key, &remove_kind, cx);
                         }),
-                    ))
-                    .when_some(remote_kill, |c, (host_id, remote_sid)| {
-                        c.child(menu_item(
+                    ));
+            }
+            ProjectContextMenuTarget::Session {
+                target: session_target,
+                current_title: rename_title,
+            } => match session_target {
+                ProjectAgentTarget::Running(session_id) => {
+                    let session_id = *session_id;
+                    let (copy_id, remote_kill) = {
+                        let store = self.agent_store.read(cx);
+                        let sess = store.get(session_id)?;
+                        let model_sid = sess.chat.read(cx).model.session_id.0.as_ref();
+                        let remote_sid = sess
+                            .persistent_id
+                            .clone()
+                            .or_else(|| (!model_sid.is_empty()).then(|| model_sid.to_string()));
+                        let copy_id = remote_sid
+                            .clone()
+                            .unwrap_or_else(|| sess.short_id.to_string());
+                        let remote_kill = sess.remote_host_id.clone().zip(remote_sid);
+                        (copy_id, remote_kill)
+                    };
+                    let open_kind = project_kind;
+                    let rename_title = rename_title.clone();
+                    card = card
+                        .child(menu_item(
+                            "project-ctx-open-session",
+                            "Open Session",
+                            theme.foreground,
+                            Box::new(move |this, window, cx| {
+                                this.open_project_agent_session(
+                                    &open_kind,
+                                    ProjectAgentTarget::Running(session_id),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(menu_item(
+                            "project-ctx-rename-session",
+                            "Rename Session",
+                            theme.foreground,
+                            Box::new(move |this, window, cx| {
+                                this.begin_project_session_rename(
+                                    ProjectAgentTarget::Running(session_id),
+                                    &rename_title,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(menu_item(
+                            "project-ctx-copy-session-id",
+                            "Copy Session ID",
+                            theme.foreground,
+                            Box::new(move |this, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                                this.close_project_session_context_menu(cx);
+                            }),
+                        ))
+                        .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
+                        .child(menu_item(
+                            "project-ctx-close-session",
+                            "Close Session",
+                            danger_color,
+                            Box::new(move |this, _, cx| {
+                                this.close_project_session_context_menu(cx);
+                                this.agent_store.update(cx, |store, cx| {
+                                    store.close_session(session_id, cx);
+                                });
+                            }),
+                        ))
+                        .when_some(remote_kill, |c, (host_id, remote_sid)| {
+                            c.child(menu_item(
+                                "project-ctx-stop-remote-session",
+                                "Stop Remote Agent",
+                                danger_color,
+                                Box::new(move |this, _, cx| {
+                                    this.close_project_session_context_menu(cx);
+                                    this.agent_store.update(cx, |store, cx| {
+                                        store.kill_remote_session(&host_id, &remote_sid, cx);
+                                    });
+                                }),
+                            ))
+                        });
+                }
+                ProjectAgentTarget::RemoteLive(info) => {
+                    let info_for_open = info.clone();
+                    let info_for_rename = info.clone();
+                    let open_kind = project_kind;
+                    let copy_id = info.session_id.clone();
+                    let host_id = info.host_id.clone();
+                    let remote_sid = info.session_id.clone();
+                    let rename_title = rename_title.clone();
+                    card = card
+                        .child(menu_item(
+                            "project-ctx-attach-remote-session",
+                            "Attach Session",
+                            theme.foreground,
+                            Box::new(move |this, window, cx| {
+                                this.open_project_agent_session(
+                                    &open_kind,
+                                    ProjectAgentTarget::RemoteLive(info_for_open.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(menu_item(
+                            "project-ctx-rename-session",
+                            "Rename Session",
+                            theme.foreground,
+                            Box::new(move |this, window, cx| {
+                                this.begin_project_session_rename(
+                                    ProjectAgentTarget::RemoteLive(info_for_rename.clone()),
+                                    &rename_title,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(menu_item(
+                            "project-ctx-copy-session-id",
+                            "Copy Session ID",
+                            theme.foreground,
+                            Box::new(move |this, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                                this.close_project_session_context_menu(cx);
+                            }),
+                        ))
+                        .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
+                        .child(menu_item(
                             "project-ctx-stop-remote-session",
                             "Stop Remote Agent",
                             danger_color,
@@ -2445,120 +2630,63 @@ impl AeraApp {
                                     store.kill_remote_session(&host_id, &remote_sid, cx);
                                 });
                             }),
+                        ));
+                }
+                ProjectAgentTarget::Saved(saved) => {
+                    let saved_for_open = saved.clone();
+                    let saved_for_rename = saved.clone();
+                    let open_kind = project_kind;
+                    let copy_id = saved.id.clone();
+                    let delete_id = saved.id.clone();
+                    let rename_title = rename_title.clone();
+                    card = card
+                        .child(menu_item(
+                            "project-ctx-open-session",
+                            "Open Session",
+                            theme.foreground,
+                            Box::new(move |this, window, cx| {
+                                this.open_project_agent_session(
+                                    &open_kind,
+                                    ProjectAgentTarget::Saved(saved_for_open.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }),
                         ))
-                    });
-            }
-            ProjectAgentTarget::RemoteLive(info) => {
-                let info_for_open = info.clone();
-                let info_for_rename = info.clone();
-                let open_kind = project_kind;
-                let copy_id = info.session_id.clone();
-                let host_id = info.host_id.clone();
-                let remote_sid = info.session_id.clone();
-                let rename_title = rename_title.clone();
-                card = card
-                    .child(menu_item(
-                        "project-ctx-attach-remote-session",
-                        "Attach Session",
-                        theme.foreground,
-                        Box::new(move |this, window, cx| {
-                            this.open_project_agent_session(
-                                &open_kind,
-                                ProjectAgentTarget::RemoteLive(info_for_open.clone()),
-                                window,
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(menu_item(
-                        "project-ctx-rename-session",
-                        "Rename Session",
-                        theme.foreground,
-                        Box::new(move |this, window, cx| {
-                            this.begin_project_session_rename(
-                                ProjectAgentTarget::RemoteLive(info_for_rename.clone()),
-                                &rename_title,
-                                window,
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(menu_item(
-                        "project-ctx-copy-session-id",
-                        "Copy Session ID",
-                        theme.foreground,
-                        Box::new(move |this, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
-                            this.close_project_session_context_menu(cx);
-                        }),
-                    ))
-                    .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
-                    .child(menu_item(
-                        "project-ctx-stop-remote-session",
-                        "Stop Remote Agent",
-                        danger_color,
-                        Box::new(move |this, _, cx| {
-                            this.close_project_session_context_menu(cx);
-                            this.agent_store.update(cx, |store, cx| {
-                                store.kill_remote_session(&host_id, &remote_sid, cx);
-                            });
-                        }),
-                    ));
-            }
-            ProjectAgentTarget::Saved(saved) => {
-                let saved_for_open = saved.clone();
-                let saved_for_rename = saved.clone();
-                let open_kind = project_kind;
-                let copy_id = saved.id.clone();
-                let delete_id = saved.id.clone();
-                let rename_title = rename_title.clone();
-                card = card
-                    .child(menu_item(
-                        "project-ctx-open-session",
-                        "Open Session",
-                        theme.foreground,
-                        Box::new(move |this, window, cx| {
-                            this.open_project_agent_session(
-                                &open_kind,
-                                ProjectAgentTarget::Saved(saved_for_open.clone()),
-                                window,
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(menu_item(
-                        "project-ctx-rename-session",
-                        "Rename Session",
-                        theme.foreground,
-                        Box::new(move |this, window, cx| {
-                            this.begin_project_session_rename(
-                                ProjectAgentTarget::Saved(saved_for_rename.clone()),
-                                &rename_title,
-                                window,
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(menu_item(
-                        "project-ctx-copy-session-id",
-                        "Copy Session ID",
-                        theme.foreground,
-                        Box::new(move |this, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
-                            this.close_project_session_context_menu(cx);
-                        }),
-                    ))
-                    .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
-                    .child(menu_item(
-                        "project-ctx-delete-saved-session",
-                        "Delete Session",
-                        danger_color,
-                        Box::new(move |this, _, cx| {
-                            this.close_project_session_context_menu(cx);
-                            this.delete_saved_project_session(&delete_id, cx);
-                        }),
-                    ));
-            }
+                        .child(menu_item(
+                            "project-ctx-rename-session",
+                            "Rename Session",
+                            theme.foreground,
+                            Box::new(move |this, window, cx| {
+                                this.begin_project_session_rename(
+                                    ProjectAgentTarget::Saved(saved_for_rename.clone()),
+                                    &rename_title,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(menu_item(
+                            "project-ctx-copy-session-id",
+                            "Copy Session ID",
+                            theme.foreground,
+                            Box::new(move |this, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                                this.close_project_session_context_menu(cx);
+                            }),
+                        ))
+                        .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
+                        .child(menu_item(
+                            "project-ctx-delete-saved-session",
+                            "Delete Session",
+                            danger_color,
+                            Box::new(move |this, _, cx| {
+                                this.close_project_session_context_menu(cx);
+                                this.delete_saved_project_session(&delete_id, cx);
+                            }),
+                        ));
+                }
+            },
         }
 
         Some(

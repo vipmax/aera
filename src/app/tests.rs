@@ -3803,6 +3803,137 @@ fn projects_panel_session_context_menu_renames_running_and_saved_sessions(
 }
 
 #[gpui::test]
+fn projects_panel_context_menu_removes_local_and_remote_projects(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use gpui::Modifiers;
+
+    cx.update(init);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("aera-projects-remove-{stamp}"));
+    let local_dir = base.join("alpha-proj");
+    std::fs::create_dir_all(&local_dir).expect("local dir");
+    let canonical_local = aera_ui::canonicalize_path(&local_dir).unwrap_or(local_dir);
+    let local_key = canonical_local.to_string_lossy().to_string();
+
+    let (app, cx) =
+        cx.add_window_view(|window, cx| AeraApp::new_for_test(canonical_local.clone(), window, cx));
+    cx.update(|_window, cx| {
+        app.update(cx, |app, cx| {
+            app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+            app.project_popover.recent_projects.push(local_key.clone());
+            app.project_popover
+                .recent_project_mru
+                .push(local_key.clone());
+            app.projects_panel
+                .collapsed_projects
+                .insert(local_key.clone());
+            app.projects_panel
+                .saved_limits
+                .insert(local_key.clone(), 15);
+            app.remote_hosts.push(crate::storage::RemoteHostRecord {
+                id: "host-1".to_string(),
+                name: "devbox".to_string(),
+                ssh_target: "dev@devbox.example".to_string(),
+                port: Some(22),
+                identity_file: None,
+                extra_ssh_args: Vec::new(),
+                default_cwd: None,
+                auto_sync_profiles: false,
+                upload_binary_over_ssh: false,
+                last_connected_at: None,
+            });
+            app.remote_projects
+                .push(crate::storage::RemoteProjectRecord {
+                    id: "rproj-1".to_string(),
+                    host_id: "host-1".to_string(),
+                    remote_path: "/srv/app".to_string(),
+                    last_opened_at: 1,
+                });
+            let remote_key = crate::remote_acp::encode_remote_storage_key("host-1", "/srv/app");
+            app.project_popover.recent_project_mru.push(remote_key);
+            cx.notify();
+        });
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+
+    // Right-click the first project row with no prior focus, verify Escape closes the menu.
+    let first_row = cx
+        .debug_bounds("project-tree-row-0")
+        .expect("project row 0 bounds");
+    let first_pt = gpui::point(
+        first_row.origin.x + gpui::px(24.0),
+        first_row.origin.y + gpui::px(12.0),
+    );
+    cx.simulate_mouse_down(first_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(first_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("project-session-context-menu-card")
+            .is_some()
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("project-session-context-menu-card")
+            .is_none(),
+        "Escape must close project context menu even when no element had focus beforehand"
+    );
+
+    // Re-open the first project row and remove it via the context menu.
+    cx.simulate_mouse_down(first_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(first_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+
+    let remove_btn = cx
+        .debug_bounds("project-ctx-remove-project")
+        .expect("remove project menu item bounds");
+    cx.simulate_click(remove_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, cx| {
+        assert!(!app.project_popover.recent_projects.contains(&local_key));
+        assert!(!app.project_popover.recent_project_mru.contains(&local_key));
+        assert!(!app.projects_panel.collapsed_projects.contains(&local_key));
+        assert!(!app.projects_panel.saved_limits.contains_key(&local_key));
+        let groups = app.build_projects_tree(cx);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name.as_ref(), "app");
+    });
+
+    // Right-click the remaining remote project row and remove it too.
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let remote_row = cx
+        .debug_bounds("project-tree-row-0")
+        .expect("remote project row bounds");
+    let remote_pt = gpui::point(
+        remote_row.origin.x + gpui::px(24.0),
+        remote_row.origin.y + gpui::px(12.0),
+    );
+    cx.simulate_mouse_down(remote_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(remote_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+
+    let remove_btn = cx
+        .debug_bounds("project-ctx-remove-project")
+        .expect("remove remote project menu item bounds");
+    cx.simulate_click(remove_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.remote_projects.len(), 0);
+        assert_eq!(app.project_popover.recent_project_mru.len(), 0);
+        assert!(app.build_projects_tree(cx).is_empty());
+    });
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
 fn empty_panel_close_button_hides_panel_and_aligns_with_content_close(
     cx: &mut gpui::TestAppContext,
 ) {
