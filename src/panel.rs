@@ -4,9 +4,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, RenderOnce, SharedString, Styled, Window, canvas,
-    div, prelude::*, px,
+    AnyElement, App, Bounds, CursorStyle, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, RenderOnce, SharedString, Styled,
+    Window, canvas, div, prelude::*, px,
 };
 
 use crate::content::PanelContent;
@@ -53,6 +53,7 @@ pub struct PanelView {
     show_back: bool,
     show_icon: bool,
     title_override: Option<SharedString>,
+    focus_handle: Option<FocusHandle>,
 }
 
 impl PanelView {
@@ -77,7 +78,13 @@ impl PanelView {
             show_back: false,
             show_icon: true,
             title_override: None,
+            focus_handle: None,
         }
+    }
+
+    pub fn focus_handle(mut self, focus_handle: FocusHandle) -> Self {
+        self.focus_handle = Some(focus_handle);
+        self
     }
 
     /// Replaces the default placeholder list with a custom element.
@@ -269,7 +276,8 @@ impl RenderOnce for PanelView {
             .bg(self.theme.panel_bg())
             .capture_any_mouse_down(move |_, window, cx| {
                 on_focus(&PanelEvent::Focus(panel_id), window, cx);
-            });
+            })
+            .when_some(self.focus_handle.take(), |el, fh| el.track_focus(&fh));
         let container = if self.frame.fill {
             container.flex_1()
         } else {

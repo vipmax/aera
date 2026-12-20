@@ -15,8 +15,27 @@ fn format_install_progress_pct(
 }
 
 impl AeraApp {
-    pub(super) fn toggle_panel(&mut self, id: PanelId, cx: &mut Context<Self>) {
+    pub(super) fn restore_root_focus_if_panel_focused(
+        &self,
+        id: PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel_focus_handles[id.index()].contains_focused(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    pub(super) fn toggle_panel(
+        &mut self,
+        id: PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.workspace.toggle(id);
+        if !self.workspace.panel(id).visible {
+            self.restore_root_focus_if_panel_focused(id, window, cx);
+        }
         self.workspace.save();
         cx.notify();
     }
@@ -83,7 +102,7 @@ impl AeraApp {
             panel_icon(id, open),
             color,
             theme,
-            cx.listener(move |this, _, _, cx| this.toggle_panel(id, cx)),
+            cx.listener(move |this, _, window, cx| this.toggle_panel(id, window, cx)),
         )
         .icon_size(15.0)
         .frame(22.0, 22.0, 5.0)
@@ -714,9 +733,13 @@ impl AeraApp {
         layout: &Layout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let on_event: EventHandler = Rc::new(cx.listener(|this, event: &PanelEvent, _, cx| {
-            this.handle_panel_event(*event, cx);
-        }));
+        let on_event: EventHandler =
+            Rc::new(cx.listener(|this, event: &PanelEvent, window, cx| {
+                if let PanelEvent::Close(panel) = *event {
+                    this.restore_root_focus_if_panel_focused(panel, window, cx);
+                }
+                this.handle_panel_event(*event, cx);
+            }));
         let occupancy = self.workspace.occupancy();
         let center_visible = self.workspace.is_center_visible();
         let visible: Vec<(PanelId, _)> = PanelId::ALL
@@ -740,7 +763,8 @@ impl AeraApp {
                 self.theme,
                 occupancy,
                 Rc::clone(&on_event),
-            );
+            )
+            .focus_handle(self.panel_focus_handles[id.index()].clone());
             if state.content == Some(PanelContent::Agent)
                 && let Some(agent_panel) = &self.slots[id.index()].agent
             {

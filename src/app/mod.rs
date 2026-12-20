@@ -370,6 +370,7 @@ pub(crate) struct FilesPanelState {
 
 pub struct AeraApp {
     pub(crate) focus_handle: FocusHandle,
+    pub(crate) panel_focus_handles: [FocusHandle; 3],
     db: Option<AppDatabase>,
     pub(crate) workspace: Workspace,
     pub(crate) theme: &'static Theme,
@@ -1090,6 +1091,7 @@ impl AeraApp {
         let db_for_quit = db.clone();
         let mut app = Self {
             focus_handle: cx.focus_handle(),
+            panel_focus_handles: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             db: db.clone(),
             workspace: Workspace::from_startup(startup.panels, db),
             theme,
@@ -1382,6 +1384,7 @@ impl AeraApp {
 
         let app = Self {
             focus_handle: cx.focus_handle(),
+            panel_focus_handles: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             db: None,
             workspace: Workspace::default(),
             theme,
@@ -2061,14 +2064,14 @@ impl Render for AeraApp {
                     this.open_project(first.clone(), cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleLeftPanel, _, cx| {
-                this.toggle_panel(PanelId::Left, cx);
+            .on_action(cx.listener(|this, _: &ToggleLeftPanel, window, cx| {
+                this.toggle_panel(PanelId::Left, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleCenterPanel, _, cx| {
-                this.toggle_panel(PanelId::Center, cx);
+            .on_action(cx.listener(|this, _: &ToggleCenterPanel, window, cx| {
+                this.toggle_panel(PanelId::Center, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| {
-                this.toggle_panel(PanelId::Right, cx);
+            .on_action(cx.listener(|this, _: &ToggleRightPanel, window, cx| {
+                this.toggle_panel(PanelId::Right, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ResetPanels, _, cx| {
                 this.show_all_panels(cx);

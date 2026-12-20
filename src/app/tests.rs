@@ -4253,3 +4253,58 @@ fn remote_clean_file_reload_preserves_diff_baseline_when_sha_matches(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn toggle_center_panel_shortcut_restores_focus_so_it_reopens(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+
+    cx.update(init);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("aera-toggle-center-{stamp}"));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let canonical = aera_ui::canonicalize_path(&dir).unwrap_or_else(|_| dir.clone());
+
+    let (app, cx) =
+        cx.add_window_view(|window, cx| AeraApp::new_for_test(canonical.clone(), window, cx));
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+            app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
+            app.workspace.show_all();
+            app.workspace.hide(PanelId::Right);
+            cx.notify();
+        });
+        window.activate_window();
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    // Put focus inside the center panel (just like typing in the agent chat or editor).
+    cx.update(|window, cx| {
+        let center_fh = app.read(cx).panel_focus_handles[PanelId::Center.index()].clone();
+        window.focus(&center_fh, cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // First Cmd+2 / Ctrl+2 hides the center panel and must restore focus to AeraApp root.
+    cx.simulate_keystrokes("secondary-2");
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    app.read_with(cx, |app, _| {
+        assert!(!app.workspace.panel(PanelId::Center).visible);
+    });
+
+    // Second Cmd+2 / Ctrl+2 must bring the center panel back.
+    cx.simulate_keystrokes("secondary-2");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(app.workspace.panel(PanelId::Center).visible);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
