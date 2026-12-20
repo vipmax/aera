@@ -2,8 +2,10 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
   workflow_dispatch:
     inputs:
       tag:
@@ -13,6 +15,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,6 +31,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      should_release: ${{ steps.meta.outputs.should_release }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve and verify version
@@ -38,12 +45,13 @@ jobs:
             exit 1
           fi
           expected_tag="v${version}"
+          should_release="true"
 
           if [[ "${{ github.event_name }}" == "push" ]]; then
-            tag="${{ github.ref_name }}"
-            if [[ "$tag" != "$expected_tag" ]]; then
-              echo "Tag $tag does not match Cargo.toml version $expected_tag" >&2
-              exit 1
+            tag="$expected_tag"
+            if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+              echo "Tag $tag already exists; skipping automatic release for main push."
+              should_release="false"
             fi
           else
             tag="${{ inputs.tag }}"
@@ -52,53 +60,118 @@ jobs:
 
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "should_release=$should_release" >> "$GITHUB_OUTPUT"
 
-  build-macos:
-    name: Build macOS & Remote Daemons
+  build-macos-arm64:
+    name: Build macOS (arm64)
     needs: meta
+    if: needs.meta.outputs.should_release == 'true'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: dist-macos-arm64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      - uses: mlugg/setup-zig@v2
-
       - uses: taiki-e/install-action@just
-      - uses: taiki-e/install-action@cargo-zigbuild
 
       - name: Package macOS Apple Silicon (arm64)
         run: just package dist - aarch64-apple-darwin
 
+      - name: Build aera-remote daemon (macOS arm64)
+        run: just build-remote aarch64-apple-darwin dist
+
+      - name: Upload macOS arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            dist/Aera-${{ needs.meta.outputs.version }}-macos-arm64.dmg
+            dist/Aera-${{ needs.meta.outputs.version }}-macos-arm64.tar.gz
+            dist/aera-remote-aarch64-apple-darwin*
+          if-no-files-found: error
+
+  build-macos-x86_64:
+    name: Build macOS (x86_64)
+    needs: meta
+    if: needs.meta.outputs.should_release == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: dist-macos-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - uses: taiki-e/install-action@just
+
       - name: Package macOS Intel (x86_64)
         run: just package dist - x86_64-apple-darwin
 
-      - name: Build aera-remote daemon binaries
+      - name: Build aera-remote daemon (macOS x86_64)
+        run: just build-remote x86_64-apple-darwin dist
+
+      - name: Upload macOS x86_64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-x86_64
+          path: |
+            dist/Aera-${{ needs.meta.outputs.version }}-macos-x86_64.dmg
+            dist/Aera-${{ needs.meta.outputs.version }}-macos-x86_64.tar.gz
+            dist/aera-remote-x86_64-apple-darwin*
+          if-no-files-found: error
+
+  build-remote-linux:
+    name: Build Remote Daemons (Linux musl)
+    needs: meta
+    if: needs.meta.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: dist-remote-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - uses: mlugg/setup-zig@v2
+      - uses: taiki-e/install-action@just
+      - uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build Linux musl aera-remote binaries
         run: |
-          just build-remote aarch64-apple-darwin dist
-          just build-remote x86_64-apple-darwin dist
           just build-remote x86_64-unknown-linux-musl dist
           just build-remote aarch64-unknown-linux-musl dist
 
-      - name: Upload macOS & remote artifacts
+      - name: Upload Linux remote daemon artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-macos
-          path: |
-            dist/Aera-${{ needs.meta.outputs.version }}-*.dmg
-            dist/Aera-${{ needs.meta.outputs.version }}-*.tar.gz
-            dist/aera-remote-*
+          name: release-remote-linux
+          path: dist/aera-remote-*-unknown-linux-musl*
           if-no-files-found: error
 
   build-windows:
     name: Build Windows (x86_64)
     needs: meta
+    if: needs.meta.outputs.should_release == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -109,6 +182,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: dist-windows-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Build Windows release binary
@@ -141,6 +216,7 @@ jobs:
   build-linux:
     name: Build Linux (x86_64)
     needs: meta
+    if: needs.meta.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -166,6 +242,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: dist-linux-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Build Linux release binary
@@ -291,16 +369,35 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [meta, build-macos, build-windows, build-linux]
+    needs:
+      - meta
+      - build-macos-arm64
+      - build-macos-x86_64
+      - build-remote-linux
+      - build-linux
+      - build-windows
+    if: needs.meta.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Prepare dist directory
         run: rm -rf dist && mkdir -p dist
 
-      - name: Download macOS & remote artifacts
+      - name: Download macOS arm64 artifacts
         uses: actions/download-artifact@v4
         with:
-          name: release-macos
+          name: release-macos-arm64
+          path: dist
+
+      - name: Download macOS x86_64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-macos-x86_64
+          path: dist
+
+      - name: Download Linux remote daemon artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-remote-linux
           path: dist
 
       - name: Download Windows artifacts
@@ -328,15 +425,27 @@ jobs:
             sha256sum "$f" >> SHA256SUMS.txt
           done
           test -s SHA256SUMS.txt
-          grep -q "Aera-${{ needs.meta.outputs.version }}-windows-x86_64.zip" SHA256SUMS.txt
-          grep -q "Aera-${{ needs.meta.outputs.version }}-linux-x86_64.tar.gz" SHA256SUMS.txt
-          grep -q "Aera-${{ needs.meta.outputs.version }}-linux-x86_64.deb" SHA256SUMS.txt
+          for expected in \
+            "Aera-${{ needs.meta.outputs.version }}-macos-arm64.dmg" \
+            "Aera-${{ needs.meta.outputs.version }}-macos-arm64.tar.gz" \
+            "Aera-${{ needs.meta.outputs.version }}-macos-x86_64.dmg" \
+            "Aera-${{ needs.meta.outputs.version }}-macos-x86_64.tar.gz" \
+            "Aera-${{ needs.meta.outputs.version }}-windows-x86_64.zip" \
+            "Aera-${{ needs.meta.outputs.version }}-linux-x86_64.tar.gz" \
+            "Aera-${{ needs.meta.outputs.version }}-linux-x86_64.deb" \
+            "aera-remote-aarch64-apple-darwin.tar.gz" \
+            "aera-remote-x86_64-apple-darwin.tar.gz" \
+            "aera-remote-x86_64-unknown-linux-musl.tar.gz" \
+            "aera-remote-aarch64-unknown-linux-musl.tar.gz"; do
+            grep -q "  ${expected}$" SHA256SUMS.txt
+          done
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: Aera ${{ needs.meta.outputs.tag }}
           generate_release_notes: true
           body: |

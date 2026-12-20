@@ -76,14 +76,14 @@ build-remote-local profile="release":
 
 # Cross-compile and package the `aera-remote` daemon binary for a target triple into dist/.
 build-remote target="x86_64-unknown-linux-musl" profile="dist":
-    #!/usr/bin/env zsh
+    #!/usr/bin/env bash
     set -euo pipefail
 
     target_dir="${CARGO_TARGET_DIR:-target}"
     cargo_cmd=(build)
-    if [[ "{{target}}" == *-unknown-linux-musl && "$(uname -s)" == "Darwin" ]]; then
+    if [[ "{{target}}" == *-unknown-linux-musl ]]; then
         if ! command -v cargo-zigbuild >/dev/null 2>&1; then
-            printf 'Missing cargo-zigbuild for cross-compiling %s on macOS. Install: cargo install cargo-zigbuild\n' "{{target}}" >&2
+            printf 'Missing cargo-zigbuild for cross-compiling %s. Install: cargo install cargo-zigbuild\n' "{{target}}" >&2
             exit 1
         fi
         cargo_cmd=(zigbuild)
@@ -111,8 +111,15 @@ build-remote target="x86_64-unknown-linux-musl" profile="dist":
     COPYFILE_DISABLE=1 tar -czf "$tar_out" -C "$stage" aera-remote
     rm -rf "$stage"
 
-    (cd dist && shasum -a 256 "aera-remote-{{target}}" > "aera-remote-{{target}}.sha256")
-    (cd dist && shasum -a 256 "aera-remote-{{target}}.tar.gz" > "aera-remote-{{target}}.tar.gz.sha256")
+    sha256_file() {
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" > "$1.sha256"
+        else
+            shasum -a 256 "$1" > "$1.sha256"
+        fi
+    }
+
+    (cd dist && sha256_file "aera-remote-{{target}}" && sha256_file "aera-remote-{{target}}.tar.gz")
 
     printf 'BIN: %s\n' "$raw_out"
     printf 'TAR: %s\n' "$tar_out"
