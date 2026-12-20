@@ -338,6 +338,18 @@ impl std::fmt::Debug for PreparedInlineSlot {
 pub struct MultiBufferPrepaintState {
     pub hitbox: Hitbox,
     pub slots: Vec<PreparedInlineSlot>,
+    exact_content_h: f64,
+    total_content_h: f64,
+    viewport_h: f64,
+    max_scroll: f64,
+    code_viewport_w: f64,
+    max_scroll_x: f64,
+    prev_max_code_w: f64,
+    current_scroll: f64,
+    current_scroll_x: f64,
+    is_animating: bool,
+    scrollbar_opacity: f32,
+    scrollbar_x_opacity: f32,
 }
 
 impl std::fmt::Debug for MultiBufferPrepaintState {
@@ -388,22 +400,64 @@ impl Element for MultiBufferElement {
     ) -> Self::PrepaintState {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        let (current_scroll_y, slot_specs) = {
+        let line_height = self.theme.line_height;
+        let exact_content_h = self.display_map.total_height(line_height, HEADER_HEIGHT);
+        let total_content_h = exact_content_h.max(1.0);
+        let raw_viewport_h = f64::from(f32::from(bounds.size.height));
+        let viewport_h = if raw_viewport_h.is_finite() {
+            raw_viewport_h.max(0.0)
+        } else {
+            0.0
+        };
+        let max_scroll = if total_content_h.is_finite() {
+            (total_content_h - viewport_h).max(0.0)
+        } else {
+            0.0
+        };
+        let raw_width = f64::from(f32::from(bounds.size.width));
+        let code_viewport_w = if raw_width.is_finite() {
+            (raw_width - f64::from(GUTTER_WIDTH + CODE_LEFT_PADDING) - 24.0).max(1.0)
+        } else {
+            1.0
+        };
+
+        // Clamp scroll and advance animation before laying out inline quote slots so
+        // slots, code lines, and gutter icons always share the exact same scroll offset
+        // within a frame (no 1-frame overlap when an embedded multibuffer grows).
+        let (max_scroll_x, prev_max_code_w) = self.view.update(cx, |this, _| {
+            this.last_viewport_height = viewport_h;
+            this.target_scroll_y = clamp_finite_f64(this.target_scroll_y, 0.0, max_scroll);
+            this.current_scroll_y = clamp_finite_f64(this.current_scroll_y, 0.0, max_scroll);
+            let max_x = if this.max_code_width.is_finite() {
+                (this.max_code_width - code_viewport_w).max(0.0)
+            } else {
+                0.0
+            };
+            this.target_scroll_x = clamp_finite_f64(this.target_scroll_x, 0.0, max_x);
+            this.current_scroll_x = clamp_finite_f64(this.current_scroll_x, 0.0, max_x);
+            (max_x, this.max_code_width)
+        });
+
+        let (
+            current_scroll,
+            current_scroll_x,
+            is_animating,
+            scrollbar_opacity,
+            scrollbar_x_opacity,
+        ) = self.advance_scroll_animation(cx);
+
+        let slot_specs: Vec<_> = {
             let v = self.view.read(cx);
-            let specs: Vec<_> = v
-                .inline_quote_slots
+            v.inline_quote_slots
                 .iter()
                 .map(|s| (s.block.id, s.block.height_in_lines, s.render.clone()))
-                .collect();
-            (v.current_scroll_y, specs)
+                .collect()
         };
 
         let mut slots = Vec::new();
         if !slot_specs.is_empty() {
-            let line_height = self.theme.line_height;
-            let viewport_h = f64::from(f32::from(bounds.size.height));
             let slot_clip_bounds = if let Some((_, sticky_offset_y)) =
-                sticky_header_state(&self.display_map, current_scroll_y, line_height)
+                sticky_header_state(&self.display_map, current_scroll, line_height)
             {
                 let clip_top = (sticky_offset_y + HEADER_HEIGHT).max(0.0);
                 let next_h = (f32::from(bounds.size.height) - clip_top).max(0.0);
@@ -427,7 +481,7 @@ impl Element for MultiBufferElement {
                 let slot_y = self
                     .display_map
                     .y_for_line(range.start, line_height, HEADER_HEIGHT)
-                    - current_scroll_y;
+                    - current_scroll;
                 let slot_h_f = height_in_lines.max(1) as f32 * line_height;
                 if slot_y + f64::from(slot_h_f) < 0.0 || slot_y >= viewport_h {
                     continue;
@@ -485,7 +539,22 @@ impl Element for MultiBufferElement {
             }
         }
 
-        MultiBufferPrepaintState { hitbox, slots }
+        MultiBufferPrepaintState {
+            hitbox,
+            slots,
+            exact_content_h,
+            total_content_h,
+            viewport_h,
+            max_scroll,
+            code_viewport_w,
+            max_scroll_x,
+            prev_max_code_w,
+            current_scroll,
+            current_scroll_x,
+            is_animating,
+            scrollbar_opacity,
+            scrollbar_x_opacity,
+        }
     }
 
     fn paint(
@@ -500,40 +569,13 @@ impl Element for MultiBufferElement {
     ) {
         let line_height = self.theme.line_height;
         let total_lines = self.display_map.total_display_lines();
-        let exact_content_h = self.display_map.total_height(line_height, HEADER_HEIGHT);
-        let total_content_h = exact_content_h.max(1.0);
-        let raw_viewport_h = f64::from(f32::from(bounds.size.height));
-        let viewport_h = if raw_viewport_h.is_finite() {
-            raw_viewport_h.max(0.0)
-        } else {
-            0.0
-        };
-        let max_scroll = if total_content_h.is_finite() {
-            (total_content_h - viewport_h).max(0.0)
-        } else {
-            0.0
-        };
-        let raw_width = f64::from(f32::from(bounds.size.width));
-        let code_viewport_w = if raw_width.is_finite() {
-            (raw_width - f64::from(GUTTER_WIDTH + CODE_LEFT_PADDING) - 24.0).max(1.0)
-        } else {
-            1.0
-        };
-
-        // Clamp scroll if content shrank (e.g. after collapsing a file) or if values became non-finite
-        let (max_scroll_x, prev_max_code_w) = self.view.update(cx, |this, _| {
-            this.last_viewport_height = viewport_h;
-            this.target_scroll_y = clamp_finite_f64(this.target_scroll_y, 0.0, max_scroll);
-            this.current_scroll_y = clamp_finite_f64(this.current_scroll_y, 0.0, max_scroll);
-            let max_x = if this.max_code_width.is_finite() {
-                (this.max_code_width - code_viewport_w).max(0.0)
-            } else {
-                0.0
-            };
-            this.target_scroll_x = clamp_finite_f64(this.target_scroll_x, 0.0, max_x);
-            this.current_scroll_x = clamp_finite_f64(this.current_scroll_x, 0.0, max_x);
-            (max_x, this.max_code_width)
-        });
+        let exact_content_h = prepaint_state.exact_content_h;
+        let total_content_h = prepaint_state.total_content_h;
+        let viewport_h = prepaint_state.viewport_h;
+        let max_scroll = prepaint_state.max_scroll;
+        let code_viewport_w = prepaint_state.code_viewport_w;
+        let max_scroll_x = prepaint_state.max_scroll_x;
+        let prev_max_code_w = prepaint_state.prev_max_code_w;
 
         self.register_mouse_down_handler(
             bounds,
@@ -555,13 +597,11 @@ impl Element for MultiBufferElement {
         self.register_scroll_handler(&prepaint_state.hitbox, max_scroll, max_scroll_x, window);
         self.register_scrollbar_handlers(bounds, max_scroll, viewport_h, total_content_h, window);
 
-        let (
-            current_scroll,
-            current_scroll_x,
-            is_animating,
-            scrollbar_opacity,
-            scrollbar_x_opacity,
-        ) = self.advance_scroll_animation(cx);
+        let current_scroll = prepaint_state.current_scroll;
+        let current_scroll_x = prepaint_state.current_scroll_x;
+        let is_animating = prepaint_state.is_animating;
+        let scrollbar_opacity = prepaint_state.scrollbar_opacity;
+        let scrollbar_x_opacity = prepaint_state.scrollbar_x_opacity;
 
         if is_animating {
             window.request_animation_frame();

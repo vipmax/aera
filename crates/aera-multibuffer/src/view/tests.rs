@@ -3085,3 +3085,125 @@ fn test_sticky_header_occlusion_pauses_caret_blink(app_cx: &mut gpui::TestAppCon
         assert!(v.is_caret_painted_visible());
     });
 }
+
+#[gpui::test]
+fn test_inline_quote_slot_does_not_overlap_previous_line_when_viewport_grows(
+    app_cx: &mut gpui::TestAppContext,
+) {
+    use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+
+    struct SizedWrapper {
+        view: gpui::Entity<MultiBufferView>,
+        height: std::rc::Rc<std::cell::Cell<f32>>,
+    }
+    impl Render for SizedWrapper {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(500.0))
+                .h(px(self.height.get()))
+                .child(self.view.clone())
+        }
+    }
+
+    app_cx.update(crate::init);
+
+    let theme = Arc::new(MultiBufferTheme::default());
+    let line_h = theme.line_height;
+    let mut mb = MultiBuffer::new();
+    let lines = vec!["line 1".to_string(), String::new(), "line 3".to_string()];
+    let buf_id = mb.add_buffer(Buffer::new("thought.txt", lines, 1, 0, 0));
+    mb.add_excerpt(Excerpt::new(
+        buf_id,
+        "thought.txt",
+        FileDiffStatus::Modified,
+        0..3,
+        None,
+        true,
+    ));
+    let dm = Arc::new(DisplayMap::new(mb));
+    let viewport_h = std::rc::Rc::new(std::cell::Cell::new(HEADER_HEIGHT + line_h * 3.0));
+    let vp_for_root = std::rc::Rc::clone(&viewport_h);
+
+    let (root, cx) = app_cx.add_window_view(|_, cx| {
+        let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true));
+        SizedWrapper {
+            view,
+            height: vp_for_root,
+        }
+    });
+    let view = root.read_with(cx, |r, _| r.view.clone());
+
+    // Frame 1: embedded multibuffer fits header + 3 lines.
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.read_with(cx, |v, _| {
+        assert!((v.last_viewport_height - f64::from(HEADER_HEIGHT + line_h * 3.0)).abs() < 0.5);
+        assert!((v.current_scroll_y - 0.0).abs() < 0.01);
+    });
+
+    // Insert inline quote slot after line 3 (code offset 2). With stale last_viewport_height,
+    // ensure_display_line_visible(4) scrolls current_scroll_y/target_scroll_y to 1 line_h.
+    let render_fn: Arc<dyn Fn(&mut Window, &mut App) -> AnyElement + Send + Sync> =
+        Arc::new(move |_, _| {
+            div()
+                .debug_selector(|| "mb-inline-quote-slot".to_string())
+                .w_full()
+                .h(px(line_h))
+                .child("v")
+                .into_any_element()
+        });
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.insert_inline_quote_slot(
+                InlineQuoteSlot {
+                    block: InlineQuoteBlock {
+                        id: 99,
+                        excerpt_index: 0,
+                        after_code_offset: 2,
+                        height_in_lines: 1,
+                    },
+                    highlight: QuoteHighlightRange {
+                        block_id: 99,
+                        start_excerpt_index: 0,
+                        start_code_offset: 2,
+                        start_col: 0,
+                        end_excerpt_index: 0,
+                        end_code_offset: 2,
+                        end_col: 4,
+                    },
+                    render: render_fn,
+                },
+                cx,
+            );
+            assert!(
+                v.current_scroll_y > f64::from(line_h) * 0.5,
+                "precondition: stale viewport height scrolled down"
+            );
+        });
+        // ChatView grows the embedded container to fit header + 4 lines on the very next frame.
+        viewport_h.set(HEADER_HEIGHT + line_h * 4.0);
+        root.update(cx, |_, cx| cx.notify());
+        window.draw(cx).clear(cx);
+    });
+
+    let slot_bounds = cx
+        .debug_bounds("mb-inline-quote-slot")
+        .expect("inline quote slot painted on first frame after insert");
+    let expected_y = HEADER_HEIGHT + line_h * 3.0;
+    let (scroll_after, last_vp, total_h, slot_range) = view.read_with(cx, |v, _| {
+        (
+            v.current_scroll_y,
+            v.last_viewport_height,
+            v.display_map.total_height(line_h, HEADER_HEIGHT),
+            v.display_map.inline_block_display_range(99),
+        )
+    });
+    assert!(
+        (f32::from(slot_bounds.origin.y) - expected_y).abs() < 0.5,
+        "slot must sit on row 4 (y={expected_y}), not overlap row 3! got {slot_bounds:?} \
+         (scroll={scroll_after}, last_vp={last_vp}, total_h={total_h}, range={slot_range:?}, \
+          HEADER_HEIGHT={HEADER_HEIGHT}, line_h={line_h})"
+    );
+    view.read_with(cx, |v, _| {
+        assert!((v.current_scroll_y - 0.0).abs() < 0.01);
+    });
+}
