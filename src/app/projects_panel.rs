@@ -174,6 +174,7 @@ pub(crate) struct ProjectAgentItem {
     pub(crate) host_label: Option<SharedString>,
     pub(crate) worktree_branch: Option<SharedString>,
     pub(crate) last_turn_at: i64,
+    pub(crate) sort_at: i64,
     pub(crate) activity_seq: u64,
     pub(crate) subtitle_prefix: SharedString,
     pub(crate) subtitle: SharedString,
@@ -314,6 +315,7 @@ pub(crate) struct RunningSessionSeed {
     pub(crate) is_remote: bool,
     pub(crate) host_label: Option<String>,
     pub(crate) last_turn_at: i64,
+    pub(crate) sort_at: i64,
     pub(crate) activity_seq: u64,
 }
 
@@ -328,6 +330,7 @@ pub(crate) struct RemoteLiveSeed {
     pub(crate) status: ProjectAgentStatus,
     pub(crate) host_label: Option<String>,
     pub(crate) last_turn_at: i64,
+    pub(crate) sort_at: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -444,6 +447,7 @@ fn saved_seed_into_item(entry: SavedSessionSeed<'_>) -> ProjectAgentItem {
         host_label: entry.host_label.map(SharedString::from),
         worktree_branch,
         last_turn_at: saved.updated_at,
+        sort_at: saved.updated_at,
         activity_seq: 0,
         subtitle_prefix,
         subtitle,
@@ -460,8 +464,8 @@ fn cmp_saved_seeds_desc(a: &SavedSessionSeed<'_>, b: &SavedSessionSeed<'_>) -> s
 
 fn sort_project_agents(items: &mut [ProjectAgentItem]) {
     items.sort_by(|a, b| {
-        b.last_turn_at
-            .cmp(&a.last_turn_at)
+        b.sort_at
+            .cmp(&a.sort_at)
             .then_with(|| a.status.sort_rank().cmp(&b.status.sort_rank()))
             .then_with(|| b.activity_seq.cmp(&a.activity_seq))
             .then_with(|| a.dedup_key.cmp(&b.dedup_key))
@@ -507,6 +511,7 @@ pub(crate) fn assemble_projects_tree<'a>(
             host_label: sess.host_label.map(SharedString::from),
             worktree_branch: sess.worktree_branch.map(SharedString::from),
             last_turn_at: sess.last_turn_at,
+            sort_at: sess.sort_at,
             activity_seq: sess.activity_seq,
             subtitle_prefix,
             subtitle,
@@ -537,6 +542,7 @@ pub(crate) fn assemble_projects_tree<'a>(
             host_label: remote.host_label.map(SharedString::from),
             worktree_branch: None,
             last_turn_at: remote.last_turn_at,
+            sort_at: remote.sort_at,
             activity_seq: 0,
             subtitle_prefix,
             subtitle,
@@ -1357,6 +1363,7 @@ impl AeraApp {
                 )
             };
             let last_turn_at = if has_turn { sess.updated_at } else { 0 };
+            let sort_at = sess.updated_at;
             running_sessions.push(RunningSessionSeed {
                 id: sess.id,
                 persistent_id: sess.persistent_id.clone(),
@@ -1371,6 +1378,7 @@ impl AeraApp {
                 is_remote,
                 host_label,
                 last_turn_at,
+                sort_at,
                 activity_seq: sess.activity_seq(),
             });
         }
@@ -1435,10 +1443,11 @@ impl AeraApp {
             } else {
                 Some(info.host_label.clone())
             };
-            let last_turn_at = if info.status.is_busy() || info.pending_permissions > 0 {
-                saved_meta.map_or(now, |m| m.updated_at.max(now))
+            let last_turn_at = saved_meta.map_or(0, |m| m.updated_at);
+            let sort_at = if info.status.is_busy() || info.pending_permissions > 0 {
+                saved_meta.map_or(now, |m| m.updated_at)
             } else {
-                saved_meta.map_or(0, |m| m.updated_at)
+                last_turn_at
             };
             remote_live_sessions.push(RemoteLiveSeed {
                 info: info.clone(),
@@ -1450,6 +1459,7 @@ impl AeraApp {
                 status,
                 host_label,
                 last_turn_at,
+                sort_at,
             });
         }
 
@@ -2846,6 +2856,7 @@ mod tests {
             is_remote: false,
             host_label: None,
             last_turn_at: 500,
+            sort_at: 500,
             activity_seq: 9,
         }];
         let saved = vec![
@@ -2883,6 +2894,84 @@ mod tests {
             Some("Performance Profiler")
         );
         assert!(group.agents[2].matches_query("profiler"));
+    }
+
+    #[test]
+    fn new_empty_running_session_sorts_by_creation_time_without_turn_timestamp() {
+        let proj = "/tmp/repo-a";
+        let running = vec![RunningSessionSeed {
+            id: 1,
+            persistent_id: None,
+            model_session_id: "draft-1".to_string(),
+            project_key: proj.to_string(),
+            worktree_branch: None,
+            agent_name: "Google Antigravity".to_string(),
+            profile: None,
+            role_name: None,
+            title: "Google Antigravity #2".to_string(),
+            status: ProjectAgentStatus::Live,
+            is_remote: false,
+            host_label: None,
+            last_turn_at: 0,
+            sort_at: 800,
+            activity_seq: 2,
+        }];
+        let saved = vec![
+            sample_saved_record("s-1", proj, "Saved 1", 100),
+            sample_saved_record("s-2", proj, "Saved 2", 400),
+            sample_saved_record("s-3", proj, "Saved 3", 500),
+            sample_saved_record("s-4", proj, "Saved 4", 600),
+            sample_saved_record("s-5", proj, "Saved 5", 700),
+        ];
+
+        let groups = assemble_projects_tree(
+            vec![sample_project(proj, "repo-a", true)],
+            running,
+            Vec::new(),
+            saved_seeds(&saved),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+        );
+
+        let group = &groups[0];
+        assert_eq!(group.agents.len(), 5);
+        assert_eq!(group.remaining_saved_count, 1);
+        assert_eq!(group.agents[0].title, "Google Antigravity #2");
+        assert_eq!(group.agents[0].last_turn_at, 0);
+        assert_eq!(group.agents[0].subtitle.as_ref(), "Google Antigravity");
+        let tail_times: Vec<i64> = group.agents[1..].iter().map(|a| a.last_turn_at).collect();
+        assert_eq!(tail_times, vec![700, 600, 500, 400]);
+
+        // Once a newer turn happens in another session, it moves above the older empty chat.
+        let newer_saved = vec![sample_saved_record("s-6", proj, "Newer turn", 900)];
+        let after_newer_turn = assemble_projects_tree(
+            vec![sample_project(proj, "repo-a", true)],
+            vec![RunningSessionSeed {
+                id: 1,
+                persistent_id: None,
+                model_session_id: "draft-1".to_string(),
+                project_key: proj.to_string(),
+                worktree_branch: None,
+                agent_name: "Google Antigravity".to_string(),
+                profile: None,
+                role_name: None,
+                title: "Google Antigravity #2".to_string(),
+                status: ProjectAgentStatus::Live,
+                is_remote: false,
+                host_label: None,
+                last_turn_at: 0,
+                sort_at: 800,
+                activity_seq: 2,
+            }],
+            Vec::new(),
+            saved_seeds(&newer_saved),
+            &HashSet::new(),
+            &HashMap::new(),
+            "",
+        );
+        assert_eq!(after_newer_turn[0].agents[0].title, "Newer turn");
+        assert_eq!(after_newer_turn[0].agents[1].title, "Google Antigravity #2");
     }
 
     #[test]
@@ -2989,6 +3078,7 @@ mod tests {
                 is_remote: false,
                 host_label: None,
                 last_turn_at: 900,
+                sort_at: 900,
                 activity_seq: 1,
             }],
             Vec::new(),

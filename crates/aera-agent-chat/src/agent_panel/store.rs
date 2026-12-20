@@ -151,6 +151,7 @@ pub struct AgentSession {
     pub updated_at: i64,
     pub(super) activity_seq: u64,
     pub(super) last_seen_msg_count: usize,
+    pub(super) last_seen_prompt_count: usize,
     pub last_persisted_count: usize,
     pub last_persisted_tool_count: usize,
     pub last_persisted_revision: u64,
@@ -1309,6 +1310,7 @@ impl AgentSessionStore {
             is_auth_required,
             sid_mismatch,
             msg_count,
+            prompt_count,
             tool_count,
             metadata_rev,
             chat_sid,
@@ -1316,12 +1318,23 @@ impl AgentSessionStore {
         ) = {
             let view = chat.read(cx);
             let sess = &self.sessions[ix];
+            let msg_count = view.model.non_loading_item_count();
+            let prompt_count = if msg_count == sess.last_seen_msg_count {
+                sess.last_seen_prompt_count
+            } else {
+                view.model
+                    .items
+                    .iter()
+                    .filter(|item| item.author == AuthorRole::User && item.is_first_in_turn)
+                    .count()
+            };
             (
                 view.model.is_streaming,
                 view.acp.is_connecting,
                 view.acp.is_auth_required(),
                 sess.has_mismatched_acp_session_id(view),
-                view.model.non_loading_item_count(),
+                msg_count,
+                prompt_count,
                 view.model.counts().1,
                 view.model.metadata_revision,
                 view.model.session_id.0.clone(),
@@ -1339,6 +1352,7 @@ impl AgentSessionStore {
                 sess.created_at = now;
                 sess.updated_at = now;
                 sess.last_seen_msg_count = 0;
+                sess.last_seen_prompt_count = 0;
                 sess.last_persisted_count = 0;
                 sess.last_persisted_tool_count = 0;
                 sess.last_persisted_revision = 0;
@@ -1382,8 +1396,19 @@ impl AgentSessionStore {
         let (immediate_persist, metadata_only_persist) = {
             let next_seq = self.next_activity_seq.wrapping_add(1);
             let sess = &mut self.sessions[ix];
-            if msg_count != sess.last_seen_msg_count {
-                sess.last_seen_msg_count = msg_count;
+            // During a streaming turn, intermediate tool calls/thoughts/blocks must not float
+            // the session to the top; bump activity only when a new user prompt starts or
+            // when the turn finishes (`!is_streaming`).
+            let should_bump_activity = if is_streaming {
+                prompt_count > sess.last_seen_prompt_count
+            } else {
+                msg_count != sess.last_seen_msg_count || prompt_count != sess.last_seen_prompt_count
+            };
+            if should_bump_activity {
+                if !is_streaming {
+                    sess.last_seen_msg_count = msg_count;
+                }
+                sess.last_seen_prompt_count = prompt_count;
                 sess.updated_at = unix_now_secs();
                 sess.activity_seq = next_seq;
                 activity_bumped = true;
@@ -2602,6 +2627,7 @@ impl AgentSessionStore {
             updated_at: now,
             activity_seq,
             last_seen_msg_count: 0,
+            last_seen_prompt_count: 0,
             last_persisted_count: 0,
             last_persisted_tool_count: 0,
             last_persisted_revision: 0,
@@ -2822,6 +2848,7 @@ impl AgentSessionStore {
             updated_at: now,
             activity_seq,
             last_seen_msg_count: 0,
+            last_seen_prompt_count: 0,
             last_persisted_count: 0,
             last_persisted_tool_count: 0,
             last_persisted_revision: 0,
@@ -3069,6 +3096,7 @@ impl AgentSessionStore {
             updated_at: saved.updated_at,
             activity_seq,
             last_seen_msg_count: saved.message_count,
+            last_seen_prompt_count: saved.prompt_count,
             last_persisted_count: saved.message_count,
             last_persisted_tool_count: initial_tool_count,
             last_persisted_revision: initial_rev,
@@ -3229,6 +3257,7 @@ impl AgentSessionStore {
             updated_at: now,
             activity_seq,
             last_seen_msg_count: 0,
+            last_seen_prompt_count: 0,
             last_persisted_count: 0,
             last_persisted_tool_count: 0,
             last_persisted_revision: 0,

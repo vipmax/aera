@@ -968,6 +968,85 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn tool_calls_during_streaming_turn_do_not_bump_activity_or_reorder(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, cx) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let (sess_a, chat_a) = cx.update(|window, cx| {
+        let sess_a = store.update(cx, |s, cx| s.launch_mock_agent(window, cx));
+        let chat_a = store.read(cx).get(sess_a).expect("sess_a").chat.clone();
+        chat_a.update(cx, |chat, cx| {
+            let _ = chat.model.begin_user_and_agent_turn("first task");
+            chat.model.is_streaming = true;
+            cx.notify();
+        });
+        let _ = &panel;
+        (sess_a, chat_a)
+    });
+    cx.run_until_parked();
+
+    let sess_b = cx.update(|window, cx| store.update(cx, |s, cx| s.launch_mock_agent(window, cx)));
+    cx.run_until_parked();
+
+    let (seq_a_before, updated_a_before) = store.read_with(cx, |s, _| {
+        let a = s.get(sess_a).expect("sess_a");
+        let b = s.get(sess_b).expect("sess_b");
+        assert!(
+            b.activity_seq > a.activity_seq,
+            "session B should be newer than session A"
+        );
+        (a.activity_seq, a.updated_at)
+    });
+
+    // Simulate agent making tool calls while still streaming (turn not finished).
+    chat_a.update(cx, |chat, cx| {
+        use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate, ToolCall};
+        let sid = chat.model.session_id.clone();
+        let _ = chat.model.apply_acp_notification(SessionNotification::new(
+            sid.clone(),
+            SessionUpdate::ToolCall(ToolCall::new("tc-1", "read_file")),
+        ));
+        let _ = chat.model.apply_acp_notification(SessionNotification::new(
+            sid,
+            SessionUpdate::ToolCall(ToolCall::new("tc-2", "grep_search")),
+        ));
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    store.read_with(cx, |s, _| {
+        let a = s.get(sess_a).expect("sess_a");
+        let b = s.get(sess_b).expect("sess_b");
+        assert_eq!(
+            a.activity_seq, seq_a_before,
+            "tool calls during an active streaming turn must not bump activity_seq"
+        );
+        assert_eq!(
+            a.updated_at, updated_a_before,
+            "tool calls during an active streaming turn must not bump updated_at"
+        );
+        assert!(b.activity_seq > a.activity_seq);
+    });
+
+    // Once the turn finishes, activity_seq bumps and session A reflects completion.
+    chat_a.update(cx, |chat, cx| {
+        let _ = chat.model.finish_acp_turn("end_turn");
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    store.read_with(cx, |s, _| {
+        let a = s.get(sess_a).expect("sess_a");
+        let b = s.get(sess_b).expect("sess_b");
+        assert!(
+            a.activity_seq > b.activity_seq,
+            "finishing the turn must bump activity_seq above session B"
+        );
+    });
+}
+
+#[gpui::test]
 fn caret_blink_and_subsequent_typing_do_not_cascade_notifications(cx: &mut TestAppContext) {
     use std::cell::Cell;
     use std::rc::Rc;
