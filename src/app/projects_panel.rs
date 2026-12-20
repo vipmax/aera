@@ -1675,16 +1675,17 @@ impl AeraApp {
                             Icon::FolderOpen,
                             theme.gutter_foreground,
                             theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.browse_project_folder(cx);
+                            cx.listener(|this, _, window, cx| {
+                                this.open_project_popover(
+                                    super::remote::ProjectPopoverTab::Local,
+                                    window,
+                                    cx,
+                                );
                             }),
                         )
                         .icon_size(13.5)
                         .frame(22.0, 22.0, 5.0)
-                        .tooltip(
-                            format!("Open Project Folder ({})", aera_ui::shortcut_label!("O")),
-                            theme,
-                        ),
+                        .tooltip("Open Project…", theme),
                     ),
             )
     }
@@ -1808,10 +1809,14 @@ impl AeraApp {
                             .text_color(theme.accent)
                             .cursor(CursorStyle::PointingHand)
                             .hover(|s| s.bg(theme.accent.alpha(0.22)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.browse_project_folder(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_project_popover(
+                                    super::remote::ProjectPopoverTab::Local,
+                                    window,
+                                    cx,
+                                );
                             }))
-                            .child("Open Project Folder…"),
+                            .child("Open Project…"),
                     )
                 })
                 .into_any_element()
@@ -2446,6 +2451,7 @@ impl AeraApp {
             .border_1()
             .border_color(border_color)
             .shadow_lg()
+            .occlude()
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -2468,6 +2474,7 @@ impl AeraApp {
                         theme.foreground,
                         Box::new(move |this, window, cx| {
                             this.close_project_session_context_menu(cx);
+                            this.project_popover.close();
                             this.start_new_agent_in_project(&new_kind, window, cx);
                         }),
                     ))
@@ -2694,6 +2701,7 @@ impl AeraApp {
                 .id("project-session-context-menu-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(
                     MouseButton::Left,

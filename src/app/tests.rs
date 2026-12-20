@@ -3934,6 +3934,97 @@ fn projects_panel_context_menu_removes_local_and_remote_projects(cx: &mut gpui::
 }
 
 #[gpui::test]
+fn projects_popover_recent_row_context_menu_and_nested_escape(cx: &mut gpui::TestAppContext) {
+    use super::remote::ProjectPopoverTab;
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use gpui::Modifiers;
+
+    cx.update(init);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("aera-popover-ctx-{stamp}"));
+    let local_dir = base.join("alpha-proj");
+    std::fs::create_dir_all(&local_dir).expect("local dir");
+    let canonical_local = aera_ui::canonicalize_path(&local_dir).unwrap_or(local_dir);
+    let local_key = canonical_local.to_string_lossy().to_string();
+
+    let (app, cx) =
+        cx.add_window_view(|window, cx| AeraApp::new_for_test(canonical_local.clone(), window, cx));
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+            app.project_popover.recent_projects.push(local_key.clone());
+            app.project_popover
+                .recent_project_mru
+                .push(local_key.clone());
+            app.open_project_popover(ProjectPopoverTab::Recent, window, cx);
+        });
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+
+    let row = cx
+        .debug_bounds("recent-project-row-0")
+        .expect("recent project row bounds");
+    let pt = gpui::point(row.origin.x + gpui::px(24.0), row.origin.y + gpui::px(12.0));
+    cx.simulate_mouse_down(pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("project-ctx-remove-project").is_some());
+    assert!(cx.debug_bounds("project-ctx-open-session").is_none());
+
+    // First Escape closes only the context menu, keeping the popover open.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("project-session-context-menu-card")
+            .is_none()
+    );
+    app.read_with(cx, |app, _| {
+        assert!(app.project_popover.open);
+    });
+
+    // Second Escape closes the popover itself.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(!app.project_popover.open);
+    });
+
+    // Re-open popover and remove the project via right-click context menu.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_project_popover(ProjectPopoverTab::Recent, window, cx);
+        });
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+    let row = cx
+        .debug_bounds("recent-project-row-0")
+        .expect("recent project row bounds");
+    let pt = gpui::point(row.origin.x + gpui::px(24.0), row.origin.y + gpui::px(12.0));
+    cx.simulate_mouse_down(pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let remove_btn = cx
+        .debug_bounds("project-ctx-remove-project")
+        .expect("remove button bounds");
+    cx.simulate_click(remove_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.project_popover.recent_projects.len(), 0);
+        assert_eq!(app.project_popover.recent_project_mru.len(), 0);
+    });
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
 fn empty_panel_close_button_hides_panel_and_aligns_with_content_close(
     cx: &mut gpui::TestAppContext,
 ) {

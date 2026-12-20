@@ -1910,6 +1910,9 @@ impl Render for AeraApp {
                     if this.image_viewer.is_some() {
                         this.close_image_viewer(Some(window), cx);
                         cx.stop_propagation();
+                    } else if this.projects_panel.context_menu.is_some() {
+                        this.close_project_session_context_menu(cx);
+                        cx.stop_propagation();
                     } else if this.project_popover.open {
                         let had_focus = [
                             &this.project_popover.recent_filter_input,
@@ -1989,9 +1992,6 @@ impl Render for AeraApp {
                         cx.stop_propagation();
                     } else if this.file_context_menu.is_some() {
                         this.close_file_context_menu(cx);
-                        cx.stop_propagation();
-                    } else if this.projects_panel.context_menu.is_some() {
-                        this.close_project_session_context_menu(cx);
                         cx.stop_propagation();
                     } else if this.projects_panel.renaming_target.is_some() {
                         let had_focus = this

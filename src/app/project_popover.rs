@@ -14,7 +14,6 @@ pub(super) enum UnifiedRecentProject {
         name: String,
     },
     Remote {
-        id: String,
         host_id: String,
         host_name: String,
         remote_path: String,
@@ -64,27 +63,23 @@ impl AeraApp {
         self.current_project_name_cow().into_owned()
     }
 
-    pub(crate) fn toggle_project_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_project_popover(
+        &mut self,
+        tab: ProjectPopoverTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.branch_popover.open = false;
         self.settings_ui.popup_open = false;
-        if self.project_popover.open {
-            self.project_popover.close();
-            cx.notify();
-            return;
-        }
+        self.projects_panel.context_menu = None;
         self.project_popover.open = true;
         self.project_popover.error = None;
         self.refresh_all_connected_remote_sessions(cx);
         self.project_popover
             .recent_filter_input
             .update(cx, |input, cx| input.set_value("", cx));
-        self.project_popover.tab =
-            if self.project_popover.recent_projects.is_empty() && self.remote_projects.is_empty() {
-                ProjectPopoverTab::Local
-            } else {
-                ProjectPopoverTab::Recent
-            };
-        let focus = match self.project_popover.tab {
+        self.project_popover.tab = tab;
+        let focus = match tab {
             ProjectPopoverTab::Recent => self
                 .project_popover
                 .recent_filter_input
@@ -99,6 +94,23 @@ impl AeraApp {
         };
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    pub(crate) fn toggle_project_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_popover.open {
+            self.branch_popover.open = false;
+            self.settings_ui.popup_open = false;
+            self.project_popover.close();
+            cx.notify();
+            return;
+        }
+        let default_tab =
+            if self.project_popover.recent_projects.is_empty() && self.remote_projects.is_empty() {
+                ProjectPopoverTab::Local
+            } else {
+                ProjectPopoverTab::Recent
+            };
+        self.open_project_popover(default_tab, window, cx);
     }
 
     pub(super) fn close_project_popover(&mut self, cx: &mut Context<Self>) {
@@ -344,7 +356,6 @@ impl AeraApp {
             crate::remote_acp::encode_remote_storage_key(&proj.host_id, &proj.remote_path);
         let name = crate::remote_acp::remote_path_display_name(&proj.remote_path);
         UnifiedRecentProject::Remote {
-            id: proj.id.clone(),
             host_id: proj.host_id.clone(),
             host_name,
             remote_path: proj.remote_path.clone(),
@@ -686,10 +697,18 @@ impl AeraApp {
             .left_0()
             .right_0()
             .bottom_0()
+            .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close_project_popover(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_project_popover(cx);
+                }),
             )
             .child(
                 div()
@@ -704,10 +723,12 @@ impl AeraApp {
                     .border_1()
                     .border_color(border_color)
                     .shadow_lg()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                         cx.stop_propagation();
                         if let Some(first) = paths.paths().first()
@@ -733,7 +754,6 @@ impl AeraApp {
 
     fn render_project_popover_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let border_color = theme.gutter_foreground.alpha(0.24);
         let active_tab = self.project_popover.tab;
         let recent_count = self.total_recent_projects_count();
         let remote_hosts_count = self.remote_hosts.len();
@@ -820,8 +840,6 @@ impl AeraApp {
                     .p(px(2.0))
                     .rounded(px(7.0))
                     .bg(theme.row_alt_bg())
-                    .border_1()
-                    .border_color(border_color)
                     .gap(px(2.0))
                     .child(tab_button(
                         "project-tab-recent",
@@ -871,8 +889,6 @@ impl AeraApp {
                 .p(px(12.0))
                 .rounded(px(7.0))
                 .bg(theme.row_alt_bg())
-                .border_1()
-                .border_color(border_color)
                 .flex()
                 .flex_col()
                 .items_center()
@@ -959,8 +975,6 @@ impl AeraApp {
                     .px(px(8.0))
                     .rounded(px(6.0))
                     .bg(theme.row_alt_bg())
-                    .border_1()
-                    .border_color(border_color)
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -1059,11 +1073,11 @@ impl AeraApp {
             UnifiedRecentProject::Local { path, name } => {
                 let is_current = current_local_str == Some(path.as_str());
                 let path_for_open = PathBuf::from(&path);
-                let path_for_remove = path.clone();
+                let path_for_menu = path.clone();
+                let key_for_menu = path.clone();
                 div()
                     .id(("recent-project-row", ix))
                     .debug_selector(move || format!("recent-project-row-{ix}"))
-                    .group("recent-project-row")
                     .w_full()
                     .px(px(8.0))
                     .py(px(5.0))
@@ -1078,10 +1092,24 @@ impl AeraApp {
                     .justify_between()
                     .gap(px(8.0))
                     .cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.bg(theme.row_hover_bg()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_project(path_for_open.clone(), cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_project_context_menu(
+                                Arc::new(super::projects_panel::ProjectNodeKind::Local {
+                                    path: path_for_menu.clone(),
+                                }),
+                                key_for_menu.clone(),
+                                ev.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1125,44 +1153,9 @@ impl AeraApp {
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .when(is_current, |el| {
-                                el.child(crate::icons::render_icon(Icon::Check, 13.0, theme.accent))
-                            })
-                            .child(
-                                div()
-                                    .id(("remove-recent", ix))
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(0.0)
-                                    .group_hover("recent-project-row", |s| s.opacity(0.8))
-                                    .hover(|s| s.bg(theme.button_hover_bg()).opacity(1.0))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_recent_project(&path_for_remove, cx);
-                                    }))
-                                    .child(crate::icons::render_icon(
-                                        Icon::Close,
-                                        10.0,
-                                        theme.gutter_foreground,
-                                    )),
-                            ),
-                    )
                     .into_any_element()
             }
             UnifiedRecentProject::Remote {
-                id,
                 host_id,
                 host_name,
                 remote_path,
@@ -1171,16 +1164,24 @@ impl AeraApp {
             } => {
                 let is_current = current_remote_key == Some(storage_key.as_str());
                 let (_, status_color, _) = self.remote_host_status_summary(&host_id);
+                let is_connected = self.is_remote_host_connected(&host_id);
                 let (running, needs_approval) =
                     self.project_active_session_counts(&storage_key, cx);
                 let subtitle = format!("{host_name}:{remote_path}");
                 let hid = host_id.clone();
                 let rpath = remote_path.clone();
+                let menu_kind = Arc::new(super::projects_panel::ProjectNodeKind::Remote {
+                    host_id,
+                    host_name: host_name.clone(),
+                    remote_path,
+                    storage_key: storage_key.clone(),
+                    is_connected,
+                });
+                let key_for_menu = storage_key;
 
                 div()
                     .id(("recent-project-row", ix))
                     .debug_selector(move || format!("recent-project-row-{ix}"))
-                    .group("recent-project-row")
                     .w_full()
                     .px(px(8.0))
                     .py(px(5.0))
@@ -1195,10 +1196,22 @@ impl AeraApp {
                     .justify_between()
                     .gap(px(8.0))
                     .cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.bg(theme.row_hover_bg()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_remote_project(hid.clone(), &rpath, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_project_context_menu(
+                                Arc::clone(&menu_kind),
+                                key_for_menu.clone(),
+                                ev.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1300,40 +1313,6 @@ impl AeraApp {
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .when(is_current, |el| {
-                                el.child(crate::icons::render_icon(Icon::Check, 13.0, theme.accent))
-                            })
-                            .child(
-                                div()
-                                    .id(("remove-recent", ix))
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(0.0)
-                                    .group_hover("recent-project-row", |s| s.opacity(0.8))
-                                    .hover(|s| s.bg(theme.button_hover_bg()).opacity(1.0))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_remote_project_entry(&id, cx);
-                                    }))
-                                    .child(crate::icons::render_icon(
-                                        Icon::Close,
-                                        10.0,
-                                        theme.gutter_foreground,
-                                    )),
-                            ),
-                    )
                     .into_any_element()
             }
         }
@@ -1341,7 +1320,6 @@ impl AeraApp {
 
     fn render_local_project_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let border_color = theme.gutter_foreground.alpha(0.24);
         let has_input = !self
             .project_popover
             .path_input
@@ -1369,11 +1347,9 @@ impl AeraApp {
                     .px(px(8.0))
                     .rounded(px(7.0))
                     .bg(theme.row_alt_bg())
-                    .border_1()
-                    .border_color(if self.project_popover.error.is_some() {
-                        theme.diff_deleted_gutter.alpha(0.7)
-                    } else {
-                        border_color
+                    .when(self.project_popover.error.is_some(), |el| {
+                        el.border_1()
+                            .border_color(theme.diff_deleted_gutter.alpha(0.7))
                     })
                     .flex()
                     .items_center()
@@ -1397,8 +1373,6 @@ impl AeraApp {
                                 .py(px(3.0))
                                 .rounded(px(5.0))
                                 .bg(theme.accent.alpha(0.2))
-                                .border_1()
-                                .border_color(theme.accent.alpha(0.4))
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
@@ -1416,8 +1390,7 @@ impl AeraApp {
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
-                            .border_1()
-                            .border_color(border_color)
+                            .bg(theme.row_selected_bg())
                             .flex()
                             .items_center()
                             .gap(px(4.0))
@@ -1458,8 +1431,6 @@ impl AeraApp {
                     .py(px(8.0))
                     .rounded(px(6.0))
                     .bg(theme.row_alt_bg())
-                    .border_1()
-                    .border_color(border_color.alpha(0.5))
                     .text_size(px(10.5))
                     .text_color(theme.gutter_foreground)
                     .child("Tip: Drop a folder from Finder anywhere into this popover to open it."),
@@ -1584,11 +1555,9 @@ impl AeraApp {
                     .px(px(8.0))
                     .rounded(px(7.0))
                     .bg(theme.row_alt_bg())
-                    .border_1()
-                    .border_color(if self.project_popover.error.is_some() {
-                        theme.diff_deleted_gutter.alpha(0.7)
-                    } else {
-                        border_color
+                    .when(self.project_popover.error.is_some(), |el| {
+                        el.border_1()
+                            .border_color(theme.diff_deleted_gutter.alpha(0.7))
                     })
                     .flex()
                     .items_center()
@@ -1612,8 +1581,6 @@ impl AeraApp {
                                 .py(px(3.0))
                                 .rounded(px(5.0))
                                 .bg(theme.accent.alpha(0.22))
-                                .border_1()
-                                .border_color(theme.accent.alpha(0.45))
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
@@ -1635,13 +1602,7 @@ impl AeraApp {
                                 .bg(if browser_open {
                                     theme.accent.alpha(0.18)
                                 } else {
-                                    theme.panel_header_bg()
-                                })
-                                .border_1()
-                                .border_color(if browser_open {
-                                    theme.accent.alpha(0.45)
-                                } else {
-                                    border_color
+                                    theme.row_selected_bg()
                                 })
                                 .flex()
                                 .items_center()
