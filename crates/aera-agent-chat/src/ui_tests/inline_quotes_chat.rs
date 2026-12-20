@@ -1677,3 +1677,120 @@ fn test_multiline_inline_quote_reply_preserves_newlines_after_submit(cx: &mut Te
         other => panic!("unexpected ACP command: {other:?}"),
     }
 }
+
+#[gpui::test]
+fn test_inline_quote_keeps_separate_main_input_visible_in_composer(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpCommand;
+    use crate::selection::{ChatSelection, TextAnchor, plain_text_for_item};
+    use agent_client_protocol::v1::schema::ContentBlock;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        let _ = v
+            .model
+            .begin_user_and_agent_turn("Message with DataMatrix token.");
+        let _ = v.model.finish_acp_turn("end_turn");
+        v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
+        v
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let (target_ix, item_id, start, end) = cx.update(|_, cx| {
+        let v = view.read(cx);
+        let ix = v
+            .model
+            .items
+            .iter()
+            .position(|b| b.raw_text().contains("DataMatrix"))
+            .expect("target block");
+        let id = v.model.items[ix].id;
+        let plain = plain_text_for_item(&v.model.items[ix]).expect("plain text");
+        let s = plain.find("DataMatrix").expect("DataMatrix");
+        (ix, id, s, s + "DataMatrix".len())
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to_reveal_item(target_ix);
+            v.selection_state.selection = Some(ChatSelection {
+                anchor: TextAnchor {
+                    item_id,
+                    offset: start,
+                },
+                focus: TextAnchor {
+                    item_id,
+                    offset: end,
+                },
+            });
+            v.open_inline_quote_from_selection(window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    let draft_id = cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.queue.inline_quote_drafts.len(), 1);
+        assert_eq!(v.input_state.read(cx).value(), "");
+        v.queue.inline_quote_drafts[0].id
+    });
+
+    // Main input stays visible in composer_row strictly below the last quote draft input.
+    let quote_selector: &'static str =
+        Box::leak(format!("composer-iq-input-{draft_id}").into_boxed_str());
+    let quote_bounds = cx
+        .debug_bounds(quote_selector)
+        .expect("composer quote input bounds");
+    let main_bounds = cx
+        .debug_bounds("composer-main-input")
+        .expect("composer main input must stay visible when inline quote drafts exist");
+    assert!(
+        main_bounds.top() > quote_bounds.bottom(),
+        "main input ({main_bounds:?}) must sit below quote input ({quote_bounds:?})"
+    );
+
+    // Comment on the quote and type a separate overall message in main input.
+    cx.simulate_keystrokes("w h a t");
+    cx.update(|window, cx| {
+        let main_focus = view.read(cx).input_state.focus_handle(cx);
+        window.focus(&main_focus, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("o k");
+
+    cx.update(|window, cx| {
+        let v = view.read(cx);
+        let d = &v.queue.inline_quote_drafts[0];
+        assert_eq!(d.input.read(cx).value(), "what");
+        assert_eq!(d.composer_input.read(cx).value(), "what");
+        assert_eq!(v.input_state.read(cx).value(), "ok");
+        window.draw(cx).clear(cx);
+    });
+
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queue.inline_quote_drafts.is_empty());
+        assert_eq!(v.input_state.read(cx).value(), "");
+    });
+
+    match cmd_rx.try_recv().expect("ACP SendPrompt sent") {
+        AcpCommand::SendPrompt(blocks) => {
+            assert!(matches!(
+                blocks.first(),
+                Some(ContentBlock::Text(t))
+                    if t.text == "> Message with DataMatrix token.\n> (Focused on: \"DataMatrix\")\n\nwhat\n\nok"
+            ));
+        }
+        other => panic!("unexpected ACP command: {other:?}"),
+    }
+}

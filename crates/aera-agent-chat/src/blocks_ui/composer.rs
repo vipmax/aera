@@ -155,53 +155,69 @@ impl ChatView {
 
         let ordered_drafts = self.ordered_inline_quote_drafts();
         let has_inline_drafts = !ordered_drafts.is_empty();
-        let has_main_input_content = !self.input_state.read(cx).value().trim().is_empty()
-            || !self.input_state.read(cx).images().is_empty();
+        let t = &self.theme;
+        let main_input_border = t.border.opacity(0.6);
 
         let mut composer_blocks: Vec<AnyElement> = Vec::new();
         for draft in ordered_drafts {
             let draft_id = draft.id;
             let composer_input = draft.composer_input.clone();
-            composer_blocks.push(self.render_composer_quote_badge(draft, cx));
-            composer_blocks.push(
-                div()
-                    .id(("composer-iq-input", draft_id))
-                    .w_full()
-                    .min_w_0()
-                    .on_drop({
-                        let input = composer_input.clone();
-                        cx.listener(move |_, paths: &gpui::ExternalPaths, window, cx| {
-                            cx.stop_propagation();
-                            input.update(cx, |inp, cx| {
-                                inp.insert_image_paths(paths, window, cx);
-                            });
-                        })
-                    })
-                    .capture_action(cx.listener(move |this, _: &ClearSelection, window, cx| {
-                        this.dismiss_inline_quote(draft_id, Some(window), cx);
-                        cx.stop_propagation();
-                    }))
-                    .capture_key_down(cx.listener(
-                        move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                            if ev.keystroke.key == "escape" {
-                                this.dismiss_inline_quote(draft_id, Some(window), cx);
-                                cx.stop_propagation();
-                            }
-                        },
-                    ))
-                    .child(composer_input)
-                    .into_any_element(),
-            );
-        }
-        if !has_inline_drafts || has_main_input_content {
             composer_blocks.push(
                 div()
                     .w_full()
                     .min_w_0()
-                    .child(self.input_state.clone())
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(self.render_composer_quote_badge(draft, cx))
+                    .child(
+                        div()
+                            .id(("composer-iq-input", draft_id))
+                            .debug_selector(move || format!("composer-iq-input-{draft_id}"))
+                            .w_full()
+                            .min_w_0()
+                            .on_drop({
+                                let input = composer_input.clone();
+                                cx.listener(move |_, paths: &gpui::ExternalPaths, window, cx| {
+                                    cx.stop_propagation();
+                                    input.update(cx, |inp, cx| {
+                                        inp.insert_image_paths(paths, window, cx);
+                                    });
+                                })
+                            })
+                            .capture_action(cx.listener(
+                                move |this, _: &ClearSelection, window, cx| {
+                                    this.dismiss_inline_quote(draft_id, Some(window), cx);
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .capture_key_down(cx.listener(
+                                move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key == "escape" {
+                                        this.dismiss_inline_quote(draft_id, Some(window), cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child(composer_input),
+                    )
                     .into_any_element(),
             );
         }
+        composer_blocks.push(
+            div()
+                .debug_selector(|| "composer-main-input".to_string())
+                .w_full()
+                .min_w_0()
+                .when(has_inline_drafts, |d| {
+                    d.mt(px(2.))
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(main_input_border)
+                })
+                .child(self.input_state.clone())
+                .into_any_element(),
+        );
 
         let composer_div = div()
             .id("composer-row")
@@ -296,7 +312,7 @@ impl ChatView {
                                     .when_some(text_max_width, |d, w| d.max_w(px(w + 12.0)))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(4.))
+                                    .gap(px(if has_inline_drafts { 8. } else { 4. }))
                                     .children(composer_blocks),
                             ),
                     ),
