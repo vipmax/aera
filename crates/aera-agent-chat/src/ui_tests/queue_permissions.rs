@@ -1434,3 +1434,116 @@ fn test_elicitation_text_input_blink_does_not_rerender_chat_view(cx: &mut TestAp
     });
     assert!(chat_notifies.get() >= 1);
 }
+
+#[gpui::test]
+fn test_elicitation_long_question_title_wraps_within_card(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpEvent;
+    use crate::elicitation::{
+        ElicitationChoice, ElicitationField, ElicitationFieldKind, ElicitationRequestData,
+    };
+
+    cx.update(crate::init);
+    let (view, cx) = cx.add_window_view(ChatView::new);
+    cx.simulate_resize(gpui::size(px(640.), px(800.)));
+
+    let (reply_tx, _reply_rx) = async_channel::bounded(1);
+    let req = ElicitationRequestData::Form {
+        message: "The agent has a question.".into(),
+        title: None,
+        description: None,
+        fields: vec![ElicitationField {
+            key: "q1".into(),
+            title: "На ветке main уже было много незакоммиченных правок (всего 36 изменённых файлов, включая storage, inline_image, scroll, удаление docs/plans/* и переименование модулей). Как поступить?".into(),
+            description: Some("Длинное описание вопроса, которое тоже должно корректно переноситься внутри карточки и не выходить за её правую границу.".into()),
+            required: true,
+            kind: ElicitationFieldKind::SingleSelect {
+                choices: vec![
+                    ElicitationChoice {
+                        value: "branch".into(),
+                        title: "(Recommended) Закоммитить все текущие изменения в отдельную ветку и запушить её".into(),
+                        description: None,
+                    },
+                    ElicitationChoice {
+                        value: "main".into(),
+                        title: "Закоммитить все текущие изменения прямо в main и запушить в origin/main".into(),
+                        description: None,
+                    },
+                ],
+                default: None,
+            },
+        }],
+    };
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::ElicitationPrompt {
+                    request: req,
+                    reply: reply_tx,
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    let card_bounds = cx
+        .debug_bounds("elicitation-card")
+        .expect("elicitation card bounds");
+    let title_bounds = cx
+        .debug_bounds("elicit-group-title-0")
+        .expect("elicitation group title bounds");
+    let desc_bounds = cx
+        .debug_bounds("elicit-group-desc-0")
+        .expect("elicitation group description bounds");
+
+    assert!(
+        title_bounds.right() <= card_bounds.right() && title_bounds.size.height > px(24.),
+        "elicitation group title overflowed or failed to wrap: title={title_bounds:?}, card={card_bounds:?}"
+    );
+    assert!(
+        desc_bounds.right() <= card_bounds.right() && desc_bounds.size.height > px(20.),
+        "elicitation group description overflowed or failed to wrap: desc={desc_bounds:?}, card={card_bounds:?}"
+    );
+
+    // Short required title must stay sized to its text rather than stretching across the card.
+    let (reply_tx2, _reply_rx2) = async_channel::bounded(1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::ElicitationPrompt {
+                    request: ElicitationRequestData::Form {
+                        message: "Question".into(),
+                        title: None,
+                        description: None,
+                        fields: vec![ElicitationField {
+                            key: "short".into(),
+                            title: "Name?".into(),
+                            description: None,
+                            required: true,
+                            kind: ElicitationFieldKind::Text {
+                                format_hint: None,
+                                min_length: None,
+                                max_length: None,
+                                default: None,
+                            },
+                        }],
+                    },
+                    reply: reply_tx2,
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+    let short_card = cx
+        .debug_bounds("elicitation-card")
+        .expect("short elicitation card bounds");
+    let short_title = cx
+        .debug_bounds("elicit-group-title-0")
+        .expect("short elicitation title bounds");
+    assert!(
+        short_title.size.width < short_card.size.width * 0.5,
+        "short required title should hug its text: title={short_title:?}, card={short_card:?}"
+    );
+}

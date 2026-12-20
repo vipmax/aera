@@ -487,12 +487,15 @@ impl ChatView {
 
         div()
             .w_full()
+            .min_w_0()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -544,6 +547,7 @@ impl ChatView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(11.))
                     .text_color(t.dim)
                     .child(format!("{answered_count}/{total_steps} answered")),
@@ -572,6 +576,7 @@ impl ChatView {
 
         div()
             .w_full()
+            .min_w_0()
             .pt(px(9.))
             .border_t_1()
             .border_color(t.border.opacity(0.6))
@@ -754,6 +759,7 @@ impl ChatView {
                 } else {
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(12.))
@@ -815,11 +821,11 @@ impl ChatView {
 
         div()
             .id("elicitation-card")
+            .debug_selector(|| "elicitation-card".to_string())
             .w_full()
+            .min_w_0()
             .rounded(px(12.))
             .bg(t.surface)
-            .border_1()
-            .border_color(t.border)
             .px(px(15.))
             .py(px(13.))
             .flex()
@@ -828,18 +834,29 @@ impl ChatView {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(accent))
                             .child(
                                 div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(accent),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(muted)
@@ -848,6 +865,7 @@ impl ChatView {
                             .when_some(badge_label, |d, badge| {
                                 d.child(
                                     div()
+                                        .min_w_0()
                                         .px(px(6.))
                                         .py(px(1.))
                                         .rounded(px(4.))
@@ -855,6 +873,7 @@ impl ChatView {
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.dim)
+                                        .truncate()
                                         .child(badge),
                                 )
                             }),
@@ -862,6 +881,7 @@ impl ChatView {
                     .child(
                         div()
                             .id("elicit-cancel")
+                            .flex_shrink_0()
                             .px(px(8.))
                             .py(px(2.))
                             .rounded(px(5.))
@@ -908,6 +928,7 @@ impl ChatView {
                 d.child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .px(px(9.))
                         .py(px(6.))
                         .rounded(px(6.))
@@ -1034,6 +1055,7 @@ impl ChatView {
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .flex()
                             .items_start()
                             .justify_between()
@@ -1070,6 +1092,8 @@ impl ChatView {
                     .when_some(labels.description.as_ref(), |d, desc| {
                         d.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(px(11.))
                                 .line_height(px(15.5))
                                 .text_color(t.muted)
@@ -1141,12 +1165,15 @@ impl ChatView {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(9.))
                     .child(self.render_selection_indicator(is_multi, is_selected))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(12.5))
                             .font_weight(if is_selected {
                                 FontWeight::MEDIUM
@@ -1163,6 +1190,7 @@ impl ChatView {
                         div()
                             .id(("elicit-other-input-box", group_ix))
                             .w_full()
+                            .min_w_0()
                             .px(px(9.))
                             .py(px(6.))
                             .rounded(px(6.))
@@ -1201,11 +1229,15 @@ impl ChatView {
 
         let label_row = div()
             .w_full()
+            .min_w_0()
             .flex()
-            .items_center()
+            .items_start()
             .gap(px(5.))
             .child(
                 div()
+                    .debug_selector(move || format!("elicit-group-title-{group_ix}"))
+                    .min_w_0()
+                    .flex_shrink(1.)
                     .text_size(px(13.5))
                     .line_height(px(19.))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1215,7 +1247,9 @@ impl ChatView {
             .when(field.required, |d| {
                 d.child(
                     div()
+                        .flex_shrink_0()
                         .text_size(px(13.))
+                        .line_height(px(19.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.danger)
                         .child("*"),
@@ -1241,6 +1275,7 @@ impl ChatView {
                 };
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
@@ -1270,6 +1305,7 @@ impl ChatView {
                 let selected_set = elicit.draft.multi_values.get(&field.key);
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
@@ -1306,7 +1342,10 @@ impl ChatView {
                 let key_yes = field.key.clone();
                 let key_no = field.key.clone();
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .child(
@@ -1381,6 +1420,7 @@ impl ChatView {
                     div()
                         .id(("elicit-text-box", group_ix))
                         .w_full()
+                        .min_w_0()
                         .px(px(9.))
                         .py(px(6.))
                         .rounded(px(7.))
@@ -1403,6 +1443,7 @@ impl ChatView {
 
         div()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -1410,6 +1451,9 @@ impl ChatView {
             .when_some(group_labels.description.as_ref(), |d, desc| {
                 d.child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .debug_selector(move || format!("elicit-group-desc-{group_ix}"))
                         .text_size(px(11.5))
                         .line_height(px(16.))
                         .text_color(t.muted)
