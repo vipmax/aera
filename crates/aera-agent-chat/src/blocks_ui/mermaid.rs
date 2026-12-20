@@ -685,15 +685,21 @@ impl ChatView {
                     .child(
                         div()
                             .id(("copy-mermaid", item_id))
+                            .group("copy-mermaid-btn")
                             .p(px(4.))
                             .rounded(px(5.))
-                            .text_color(t.muted)
-                            .hover(move |s| s.bg(hover_bg).text_color(accent))
+                            .hover(move |s| s.bg(hover_bg))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(svg().data(COPY_SVG).size(px(13.)))
+                            .child(
+                                svg()
+                                    .data(COPY_SVG)
+                                    .size(px(13.))
+                                    .text_color(t.muted)
+                                    .group_hover("copy-mermaid-btn", move |s| s.text_color(accent)),
+                            )
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })

@@ -1372,14 +1372,14 @@ impl MarkdownPreviewView {
         div()
             .id(("md-copy-code", block_id))
             .debug_selector(move || format!("md-copy-code-{block_id}"))
+            .group("md-copy-code-btn")
             .p(px(4.0))
             .rounded(px(4.0))
             .cursor(CursorStyle::PointingHand)
             .flex()
             .items_center()
             .justify_center()
-            .text_color(text_color)
-            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -1387,7 +1387,14 @@ impl MarkdownPreviewView {
                 cx.stop_propagation();
                 this.copy_code_block(block_id, code.to_string(), cx);
             }))
-            .child(svg().data(icon_bytes).size(px(13.0)).flex_shrink_0())
+            .child(
+                svg()
+                    .data(icon_bytes)
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(text_color)
+                    .group_hover("md-copy-code-btn", move |s| s.text_color(hover_fg)),
+            )
             .into_any_element()
     }
 
