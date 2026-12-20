@@ -2862,3 +2862,70 @@ fn restore_tool_diffs_clears_stale_body_blob_when_restoring_loaded_diffs() {
     assert_eq!(restored_off.body_blob.as_deref(), Some("blob-hash"));
     assert!(restored_off.is_body_offloaded());
 }
+
+#[test]
+fn acp_reducer_handles_image_uri_blob_resource_and_image_resource_link() {
+    use agent_client_protocol::v1::schema::{
+        BlobResourceContents, ContentBlock, ContentChunk, EmbeddedResource,
+        EmbeddedResourceResource, ImageContent, ResourceLink, SessionId, SessionNotification,
+        SessionUpdate, TextContent,
+    };
+
+    let sid = SessionId::new("s-acp-images");
+    let mut model = ChatSessionModel::default();
+
+    // 1. ContentBlock::Image with empty data and URI produces a URI-backed ImageBlock directly.
+    let img_with_uri = ImageContent::new("", "image/jpeg").uri("file:///tmp/gen.jpg");
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Image(img_with_uri))),
+    ));
+    assert_eq!(model.items.len(), 1);
+    assert_eq!(model.items[0].kind(), BlockKind::Image);
+    let uri_blk = model.items[0].as_image().expect("image block");
+    assert_eq!(uri_blk.source_uri.as_deref(), Some("file:///tmp/gen.jpg"));
+    assert_eq!(uri_blk.display_title(AuthorRole::Agent).as_ref(), "gen.jpg");
+
+    // 2. ContentBlock::Resource with BlobResourceContents image MIME decodes into ImageBlock.
+    let png = tiny_png_bytes();
+    let blob = BlobResourceContents::new(encode_base64(&png), "file:///tmp/blob.png")
+        .mime_type("image/png".to_string());
+    let res = EmbeddedResource::new(EmbeddedResourceResource::BlobResourceContents(blob));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Resource(res))),
+    ));
+    assert_eq!(model.items.len(), 2);
+    assert_eq!(model.items[1].kind(), BlockKind::Image);
+    assert!(
+        model.items[1]
+            .as_image()
+            .and_then(|b| b.image.as_ref())
+            .is_some()
+    );
+
+    // 3. ContentBlock::ResourceLink to a raster image produces ImageBlock directly, even with
+    // brackets in the name or spaces in URI, and does not merge into a following text chunk.
+    let link = ResourceLink::new("portrait [v2].jpg", "file:///tmp/my portrait.jpg")
+        .mime_type("image/jpeg".to_string());
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::ResourceLink(link))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "done",
+        )))),
+    ));
+    assert_eq!(model.items.len(), 4);
+    assert_eq!(model.items[2].kind(), BlockKind::Image);
+    let link_blk = model.items[2].as_image().expect("resource link image");
+    assert_eq!(
+        link_blk.source_uri.as_deref(),
+        Some("file:///tmp/my portrait.jpg")
+    );
+    assert_eq!(link_blk.alt.as_deref(), Some("portrait [v2].jpg"));
+    assert_eq!(model.items[3].kind(), BlockKind::Text);
+    assert_eq!(model.items[3].markdown(), "done");
+}

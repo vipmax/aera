@@ -402,8 +402,7 @@ fn test_bottom_aligned_expand_and_scroll_over_image_zoom_pill(cx: &mut TestAppCo
             ImageBlock {
                 image: Some(gpui_img1),
                 size: Some((662, 160)),
-                data: None,
-                zoom: None,
+                ..Default::default()
             },
         )
         .with_turn_bounds(true, true);
@@ -414,8 +413,7 @@ fn test_bottom_aligned_expand_and_scroll_over_image_zoom_pill(cx: &mut TestAppCo
             ImageBlock {
                 image: Some(gpui_img2),
                 size: Some((1550, 784)),
-                data: None,
-                zoom: None,
+                ..Default::default()
             },
         )
         .with_turn_bounds(true, true);

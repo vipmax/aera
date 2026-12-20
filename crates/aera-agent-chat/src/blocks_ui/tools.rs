@@ -698,27 +698,20 @@ pub(super) fn tool_pill_icon_svg(badge: ToolBadge) -> &'static [u8] {
 }
 
 impl ChatView {
-    pub(super) fn render_image_block(
+    pub(super) fn render_zoomable_inline_image(
         &self,
-        item: &ChatBlockItem,
+        item_id: u64,
+        image: Arc<gpui::Image>,
+        size: (u32, u32),
+        raw_zoom: f32,
+        on_open: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(img_blk) = item.as_image() else {
-            return div().into_any_element();
-        };
-        let Some(image) = &img_blk.image else {
-            return div().into_any_element();
-        };
-        let item_id = item.id;
-        let (w, h) = img_blk.size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
+        let (w, h) = size;
         let (base_w, base_h) = fit_inline_image_size(w, h);
         let avail_w = self.inline_image_avail_width();
         let (min_z, max_z) = compute_inline_zoom_bounds(base_w, base_h, w, h, avail_w);
-        let zoom = img_blk
-            .zoom
-            .and_then(crate::inline_image::persisted_inline_zoom)
-            .unwrap_or(1.0)
-            .clamp(min_z, max_z);
+        let zoom = crate::inline_image::sanitized_inline_zoom(raw_zoom).clamp(min_z, max_z);
         let (disp_w, disp_h) = scaled_inline_image_size(w, h, zoom, avail_w);
         let can_zoom_out = zoom > min_z + 0.01;
         let can_zoom_in = zoom < max_z - 0.01;
@@ -726,7 +719,7 @@ impl ChatView {
 
         let image_source = crate::inline_image::BoundedInlineImageCache::image_source(
             Rc::clone(&self.render_cache.inline_images),
-            image.clone(),
+            image,
             crate::inline_image::InlineImageQuality::for_inline_zoom(zoom),
         );
         crate::inline_image::build_inline_image_container_with_source(image_source, disp_w, disp_h)
@@ -750,9 +743,7 @@ impl ChatView {
                     .inset_0()
                     .cursor(CursorStyle::Arrow)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_chat_image_viewer(item_id, Some(window), cx);
-                    })),
+                    .on_click(on_open),
             )
             .when(disp_w >= 84.0, |d| {
                 d.child(render_inline_image_zoom_pill(
@@ -785,6 +776,35 @@ impl ChatView {
                 ))
             })
             .into_any_element()
+    }
+
+    pub(super) fn render_image_block(
+        &self,
+        item: &ChatBlockItem,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(img_blk) = item.as_image() else {
+            return div().into_any_element();
+        };
+        let Some(image) = &img_blk.image else {
+            if img_blk.source_uri.is_some() {
+                return self.render_uri_image_block(item, img_blk, cx);
+            }
+            return div().into_any_element();
+        };
+        let item_id = item.id;
+        let size = img_blk.size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
+        let zoom = img_blk.zoom.unwrap_or(1.0);
+        self.render_zoomable_inline_image(
+            item_id,
+            image.clone(),
+            size,
+            zoom,
+            cx.listener(move |this, _, window, cx| {
+                this.open_chat_image_viewer(item_id, Some(window), cx);
+            }),
+            cx,
+        )
     }
 
     pub(super) fn render_plan_block(&self, item: &ChatBlockItem) -> AnyElement {

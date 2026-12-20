@@ -1586,6 +1586,84 @@ fn clicking_chat_file_link_opens_file_in_multibuffer_and_scrolls_to_line(
 }
 
 #[gpui::test]
+fn chat_image_file_link_opens_image_viewer_instead_of_multibuffer(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-chat-img-link-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let img_path = dir.join("generated.png");
+    let png_bytes = aera_agent_chat::decode_base64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    )
+    .expect("valid png base64");
+    std::fs::write(&img_path, &png_bytes).expect("write png");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
+        if !app.workspace.panel(PanelId::Center).visible {
+            app.workspace.toggle(PanelId::Center);
+        }
+        app
+    });
+    cx.run_until_parked();
+
+    app.update(cx, |app, cx| {
+        app.agent_store.update(cx, |_, cx| {
+            cx.emit(aera_agent_chat::OpenFileRequested {
+                path: img_path.to_string_lossy().to_string(),
+                line: None,
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.image_viewer.is_some(),
+            "clicking a raster image link in chat should open ImageViewerModal"
+        );
+        assert!(
+            !app.multi_buffer
+                .excerpts
+                .iter()
+                .any(|ex| ex.file_path.as_ref().ends_with("generated.png")),
+            "image link must not open inside multi_buffer"
+        );
+    });
+
+    // Opening a raster image directly via open_file_in_multibuffer (e.g. from the Files panel)
+    // should also route to ImageViewerModal instead of MultiBuffer.
+    app.update(cx, |app, cx| {
+        app.close_image_viewer(None, cx);
+        app.open_file_in_multibuffer(&img_path, "generated.png", cx);
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.image_viewer.is_some(),
+            "opening a raster image from Files panel should open ImageViewerModal"
+        );
+        assert!(
+            !app.multi_buffer
+                .excerpts
+                .iter()
+                .any(|ex| ex.file_path.as_ref().ends_with("generated.png")),
+            "image file must not open inside multi_buffer"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn settings_popup_toggles_without_replacing_panels_and_closes_on_escape(
     cx: &mut gpui::TestAppContext,
 ) {

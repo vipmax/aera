@@ -530,7 +530,7 @@ pub struct PlanBlock {
     pub lines: Vec<PlanLine>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ImageBlock {
     #[serde(skip)]
     pub image: Option<Arc<gpui::Image>>,
@@ -539,7 +539,50 @@ pub struct ImageBlock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<PersistedImage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_uri: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoom: Option<f32>,
+}
+
+impl ImageBlock {
+    #[must_use]
+    pub fn from_uri(uri: impl Into<Box<str>>, alt: Option<&str>) -> Self {
+        let alt = alt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Box::<str>::from);
+        Self {
+            image: None,
+            size: None,
+            data: None,
+            source_uri: Some(uri.into()),
+            alt,
+            zoom: None,
+        }
+    }
+
+    #[must_use]
+    pub fn display_title(&self, author: AuthorRole) -> gpui::SharedString {
+        if let Some(alt) = self.alt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return alt.to_string().into();
+        }
+        if let Some(uri) = self.source_uri.as_deref()
+            && let Some(crate::chat_selection::ChatLinkTarget::File { path, .. }) =
+                crate::chat_selection::classify_chat_link(uri)
+            && let Some(name) = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+        {
+            return name.to_string().into();
+        }
+        match author {
+            AuthorRole::User => gpui::SharedString::new_static("User image"),
+            AuthorRole::Agent => gpui::SharedString::new_static("Agent image"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1292,8 +1335,9 @@ mod tool_extract;
 
 use tool_extract::{
     apply_snapshot_diff, apply_tool_update_fields, extract_full_path, extract_text_from_block,
-    extract_tool_diffs, format_tool_detail, pluralize_group_category, push_text_from_block,
-    resolve_tool_title, short_file_label, tool_kind_group_label,
+    extract_tool_diffs, format_tool_detail, is_image_mime, is_raster_image_uri,
+    pluralize_group_category, push_text_from_block, resolve_tool_title, short_file_label,
+    tool_kind_group_label,
 };
 
 impl ChatSessionModel {
@@ -1501,8 +1545,25 @@ impl ChatSessionModel {
                     mime_type: mime_type.to_string(),
                     hash,
                 }),
+                source_uri: None,
+                alt: None,
                 zoom: None,
             },
+        )
+    }
+
+    fn make_uri_image_block(
+        &mut self,
+        role: AuthorRole,
+        uri: &str,
+        alt: Option<&str>,
+    ) -> ChatBlockItem {
+        let id = self.alloc_id();
+        ChatBlockItem::image(
+            id,
+            self.current_turn_id,
+            role,
+            ImageBlock::from_uri(uri.trim(), alt),
         )
     }
 
@@ -1559,6 +1620,12 @@ impl ChatSessionModel {
                 Some(&block.raw_text),
             ),
             ParsedBlockKind::ThematicBreak => ChatBlockItem::thematic_break(id, turn_id, role),
+            ParsedBlockKind::Image { alt, url } => ChatBlockItem::image(
+                id,
+                turn_id,
+                role,
+                ImageBlock::from_uri(url, Some(alt.as_str())),
+            ),
         }
     }
 }
@@ -1775,29 +1842,7 @@ pub fn clean_saved_session_title(raw_title: &str) -> Option<String> {
     clean_saved_session_title_str(raw_title).map(str::to_string)
 }
 
-fn image_format_from_mime_and_bytes(mime_type: &str, bytes: &[u8]) -> gpui::ImageFormat {
-    let mime_base = mime_type
-        .split(';')
-        .next()
-        .unwrap_or(mime_type)
-        .trim()
-        .to_ascii_lowercase();
-    match mime_base.as_str() {
-        "image/png" => gpui::ImageFormat::Png,
-        "image/jpeg" | "image/jpg" => gpui::ImageFormat::Jpeg,
-        "image/webp" => gpui::ImageFormat::Webp,
-        "image/gif" => gpui::ImageFormat::Gif,
-        "image/svg+xml" => gpui::ImageFormat::Svg,
-        _ => match image::guess_format(bytes) {
-            Ok(image::ImageFormat::Jpeg) => gpui::ImageFormat::Jpeg,
-            Ok(image::ImageFormat::WebP) => gpui::ImageFormat::Webp,
-            Ok(image::ImageFormat::Gif) => gpui::ImageFormat::Gif,
-            _ => gpui::ImageFormat::Png,
-        },
-    }
-}
-
-fn decode_persisted_image(
+pub(crate) fn decode_persisted_image(
     data: &str,
     mime_type: &str,
 ) -> (Option<Arc<gpui::Image>>, Option<(u32, u32)>) {
@@ -1814,7 +1859,7 @@ fn decode_persisted_image(
     } else {
         mime_type
     };
-    let fmt = image_format_from_mime_and_bytes(resolved_mime, &bytes);
+    let fmt = crate::inline_image::image_format_from_mime_and_bytes(resolved_mime, &bytes);
     let size = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()
         .ok()

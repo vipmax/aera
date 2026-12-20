@@ -462,6 +462,51 @@ impl ProjectBackend {
         }
     }
 
+    pub async fn read_file_bytes(
+        &self,
+        full_path: &Path,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Local(_) => {
+                use std::io::Read as _;
+                let file =
+                    std::fs::File::open(full_path).map_err(|_| "File not found".to_string())?;
+                let meta = file
+                    .metadata()
+                    .map_err(|_| "Failed to inspect file".to_string())?;
+                if !meta.is_file() {
+                    return Err("Path is not a file".to_string());
+                }
+                if meta.len() > max_bytes {
+                    return Err("File is too large".to_string());
+                }
+                let mut bytes =
+                    Vec::with_capacity(usize::try_from(meta.len().min(max_bytes)).unwrap_or(0));
+                file.take(max_bytes.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| "Failed to read file".to_string())?;
+                if bytes.len() as u64 > max_bytes {
+                    return Err("File is too large".to_string());
+                }
+                Ok(bytes)
+            }
+            Self::Remote(remote) => {
+                let client = Arc::clone(&remote.client);
+                let path_str = path_to_remote_string(full_path);
+                let res =
+                    spawn_on_tokio(async move { client.fs_read_file(path_str, max_bytes).await })
+                        .await
+                        .map_err(|err| err.to_string())?
+                        .map_err(|err| err.to_string())?;
+                if res.bytes.len() as u64 > max_bytes {
+                    return Err("File is too large".to_string());
+                }
+                Ok(res.bytes)
+            }
+        }
+    }
+
     pub async fn read_file_text(&self, full_path: &Path) -> Option<LoadedFile> {
         match self {
             Self::Local(_) => load_local_file_text(full_path),

@@ -2416,7 +2416,7 @@ fn rapid_inline_image_zoom_debounces_session_persistence_and_flushes_on_quit(
                         mime_type: "image/png".to_string(),
                         hash: None,
                     }),
-                    zoom: None,
+                    ..Default::default()
                 },
             )
             .with_turn_bounds(false, true),
@@ -3025,4 +3025,73 @@ fn rename_session_persists_custom_title_and_survives_restore(cx: &mut gpui::Test
         let restored = s.get(restored_id).expect("restored session");
         assert_eq!(restored.title(cx).as_ref(), "Restored Custom Title");
     });
+}
+
+#[gpui::test]
+fn cmd_n_cycles_through_open_sessions_and_wraps(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, cx) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let (id1, id2, id3) = cx.update(|window, cx| {
+        window.activate_window();
+        panel.update(cx, |p, cx| p.launch_mock_agent(window, cx));
+        let id1 = panel.read(cx).active_session_id().expect("id1");
+        panel.update(cx, |p, cx| p.launch_mock_agent(window, cx));
+        let id2 = panel.read(cx).active_session_id().expect("id2");
+        panel.update(cx, |p, cx| p.launch_mock_agent(window, cx));
+        let id3 = panel.read(cx).active_session_id().expect("id3");
+        panel.update(cx, |p, cx| p.open_session(id1, window, cx));
+        window.draw(cx).clear(cx);
+        (id1, id2, id3)
+    });
+
+    cx.simulate_keystrokes("secondary-n");
+    cx.run_until_parked();
+    assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id2));
+
+    cx.simulate_keystrokes("secondary-n");
+    cx.run_until_parked();
+    assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id3));
+
+    cx.simulate_keystrokes("secondary-n");
+    cx.run_until_parked();
+    assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id1));
+
+    cx.simulate_keystrokes("secondary-shift-n");
+    cx.run_until_parked();
+    assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id3));
+
+    cx.simulate_keystrokes("secondary-shift-n");
+    cx.run_until_parked();
+    assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id2));
+
+    cx.simulate_keystrokes("secondary-shift-n");
+    cx.run_until_parked();
+    assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id1));
+
+    cx.update(|window, cx| {
+        let active = store.read(cx).get(id1).expect("id1");
+        assert!(
+            active
+                .chat
+                .read(cx)
+                .input_focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+
+    // When the panel is on the empty picker view and focused, secondary-n opens the first session.
+    cx.update(|window, cx| {
+        panel.update(cx, |p, cx| {
+            p.active_session = None;
+            let focus = p.focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("secondary-n");
+    cx.run_until_parked();
+    assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id1));
 }

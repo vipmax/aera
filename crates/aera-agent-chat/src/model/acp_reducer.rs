@@ -4,9 +4,9 @@ use super::{
     PlanEntryStatus, PlanLine, PromptPart, SessionNotification, SessionUpdate, TextKind, ToolBadge,
     ToolCallBlock, ToolCallStatus, ToolDiff, ToolStatus, apply_snapshot_diff,
     apply_tool_update_fields, encode_base64, extract_full_path, extract_text_from_block,
-    extract_tool_diffs, format_tool_detail, paths_match_loose, push_text_from_block,
-    resolve_tool_title, split_user_markdown_blocks, strip_injected_system_instructions,
-    tool_kind_group_label,
+    extract_tool_diffs, format_tool_detail, is_image_mime, is_raster_image_uri, paths_match_loose,
+    push_text_from_block, resolve_tool_title, split_user_markdown_blocks,
+    strip_injected_system_instructions, tool_kind_group_label,
 };
 use crate::markdown::{ParsedBlock, ParsedBlockKind, split_markdown_blocks_tracked};
 
@@ -256,6 +256,8 @@ impl ChatSessionModel {
                                 mime_type: img.mime_type.to_string(),
                                 hash,
                             }),
+                            source_uri: None,
+                            alt: None,
                             zoom: crate::inline_image::persisted_inline_zoom(img.zoom),
                         },
                     );
@@ -1003,27 +1005,91 @@ impl ChatSessionModel {
         false
     }
 
+    fn prepare_turn_for_image(&mut self, role: AuthorRole, ops: &mut Vec<ListOp>) {
+        self.finish_active_thought(ops);
+        self.begin_turn(role, ops);
+        self.clear_active_tool_group(Some(ops));
+        if role == AuthorRole::Agent {
+            self.reset_active_message_state();
+        }
+    }
+
+    fn try_push_content_block_image(
+        &mut self,
+        role: AuthorRole,
+        block: &ContentBlock,
+        ops: &mut Vec<ListOp>,
+    ) -> bool {
+        use agent_client_protocol::v1::schema::EmbeddedResourceResource;
+
+        match block {
+            ContentBlock::Image(img) => {
+                if !img.data.trim().is_empty() {
+                    self.prepare_turn_for_image(role, ops);
+                    let item = self.make_image_block(role, &img.data, &img.mime_type);
+                    self.push_block(item, ops);
+                } else if let Some(uri) =
+                    img.uri.as_deref().map(str::trim).filter(|u| !u.is_empty())
+                {
+                    self.prepare_turn_for_image(role, ops);
+                    let item = self.make_uri_image_block(role, uri, None);
+                    self.push_block(item, ops);
+                }
+                true
+            }
+            ContentBlock::Resource(res) => match &res.resource {
+                EmbeddedResourceResource::BlobResourceContents(blob)
+                    if blob.mime_type.as_deref().is_some_and(is_image_mime)
+                        || is_raster_image_uri(&blob.uri) =>
+                {
+                    if !blob.blob.trim().is_empty() {
+                        self.prepare_turn_for_image(role, ops);
+                        let item = self.make_image_block(
+                            role,
+                            &blob.blob,
+                            blob.mime_type.as_deref().unwrap_or(""),
+                        );
+                        self.push_block(item, ops);
+                    } else if !blob.uri.trim().is_empty() {
+                        self.prepare_turn_for_image(role, ops);
+                        let item = self.make_uri_image_block(role, &blob.uri, None);
+                        self.push_block(item, ops);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            ContentBlock::ResourceLink(link)
+                if link.mime_type.as_deref().is_some_and(is_image_mime)
+                    || is_raster_image_uri(&link.uri) =>
+            {
+                if !link.uri.trim().is_empty() {
+                    self.prepare_turn_for_image(role, ops);
+                    let item = self.make_uri_image_block(role, &link.uri, Some(&link.name));
+                    self.push_block(item, ops);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn apply_acp_notification(&mut self, notif: SessionNotification) -> Vec<ListOp> {
         let mut ops = Vec::new();
         match notif.update {
             SessionUpdate::UserMessageChunk(chunk) => {
-                if let ContentBlock::Image(img) = &chunk.content {
-                    self.finish_active_thought(&mut ops);
-                    self.begin_turn(AuthorRole::User, &mut ops);
-                    self.clear_active_tool_group(Some(&mut ops));
-                    let item = self.make_image_block(AuthorRole::User, &img.data, &img.mime_type);
-                    self.push_block(item, &mut ops);
-                } else {
-                    let raw = extract_text_from_block(&chunk.content);
-                    let text = strip_injected_system_instructions(&raw);
-                    if text.trim().is_empty() {
-                        return ops;
-                    }
-                    self.finish_active_thought(&mut ops);
-                    self.begin_turn(AuthorRole::User, &mut ops);
-                    self.clear_active_tool_group(Some(&mut ops));
-                    self.push_user_text_blocks(&text, &mut ops);
+                if self.try_push_content_block_image(AuthorRole::User, &chunk.content, &mut ops) {
+                    return ops;
                 }
+                let raw = extract_text_from_block(&chunk.content);
+                let text = strip_injected_system_instructions(&raw);
+                if text.trim().is_empty() {
+                    return ops;
+                }
+                self.finish_active_thought(&mut ops);
+                self.begin_turn(AuthorRole::User, &mut ops);
+                self.clear_active_tool_group(Some(&mut ops));
+                self.push_user_text_blocks(&text, &mut ops);
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 self.begin_turn(AuthorRole::Agent, &mut ops);
@@ -1114,13 +1180,7 @@ impl ChatSessionModel {
                 }
             }
             SessionUpdate::AgentMessageChunk(chunk) => {
-                if let ContentBlock::Image(img) = &chunk.content {
-                    self.finish_active_thought(&mut ops);
-                    self.begin_turn(AuthorRole::Agent, &mut ops);
-                    self.clear_active_tool_group(Some(&mut ops));
-                    self.reset_active_message_state();
-                    let item = self.make_image_block(AuthorRole::Agent, &img.data, &img.mime_type);
-                    self.push_block(item, &mut ops);
+                if self.try_push_content_block_image(AuthorRole::Agent, &chunk.content, &mut ops) {
                     return ops;
                 }
                 if !content_block_has_text(&chunk.content) {
@@ -1522,6 +1582,12 @@ fn make_text_block_with_id(
             Some(&block.raw_text),
         ),
         ParsedBlockKind::ThematicBreak => ChatBlockItem::thematic_break(id, turn_id, role),
+        ParsedBlockKind::Image { alt, url } => ChatBlockItem::image(
+            id,
+            turn_id,
+            role,
+            ImageBlock::from_uri(url, Some(alt.as_str())),
+        ),
     }
 }
 
@@ -1593,6 +1659,10 @@ fn item_matches_parsed_block(existing: &ChatBlockItem, block: &ParsedBlock) -> b
                 && raw_override.as_deref().unwrap_or(markdown) == block.raw_text
         }
         (BlockPayload::ThematicBreak, ParsedBlockKind::ThematicBreak) => true,
+        (BlockPayload::Image(img), ParsedBlockKind::Image { alt, url }) => {
+            img.source_uri.as_deref() == Some(url.as_str())
+                && img.alt.as_deref().unwrap_or("") == alt.trim()
+        }
         _ => false,
     }
 }

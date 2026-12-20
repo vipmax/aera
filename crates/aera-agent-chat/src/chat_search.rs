@@ -409,6 +409,7 @@ mod tests {
             inline_images: Rc::new(RefCell::new(
                 crate::inline_image::BoundedInlineImageCache::new(),
             )),
+            markdown_images: RefCell::new(crate::blocks_ui::MarkdownImageCache::default()),
             text: RefCell::new(BoundedBlockCache::new()),
             code: RefCell::new(BoundedBlockCache::new()),
             table: RefCell::new(BoundedBlockCache::new()),

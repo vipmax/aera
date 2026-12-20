@@ -1559,8 +1559,7 @@ fn test_image_viewer_gallery_arrow_keys_and_buttons_in_chat(cx: &mut TestAppCont
                 ImageBlock {
                     image: Some(image),
                     size: Some((w, h)),
-                    data: None,
-                    zoom: None,
+                    ..Default::default()
                 },
             ));
         }
@@ -3363,4 +3362,140 @@ fn test_think_tool_call_and_thought_block_render_in_multibuffer(cx: &mut TestApp
             .expect("thought.txt buffer for legacy Thought block");
         assert_eq!(legacy_buf.line(0), Some("Legacy thought body"));
     });
+}
+
+#[gpui::test]
+fn test_markdown_local_jpeg_renders_and_opens_image_viewer(cx: &mut TestAppContext) {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+    };
+    use std::io::Cursor;
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-md-img-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let img_path = dir.join("silhouette.jpg");
+    let rgb = image::RgbImage::from_pixel(320, 200, image::Rgb([20, 40, 80]));
+    let mut jpg_bytes = Vec::new();
+    rgb.write_to(&mut Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
+        .expect("encode jpeg");
+    std::fs::write(&img_path, &jpg_bytes).expect("write jpeg");
+
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
+        v
+    });
+
+    let md = format!("Готово:\n\n![Силуэт в темноте]({})\n", img_path.display());
+    view.update(cx, |v, _| {
+        let sid = SessionId::new("s-md-img");
+        let ops = v.model.apply_acp_notification(SessionNotification::new(
+            sid,
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(md),
+            ))),
+        ));
+        v.apply_ops(ops);
+        let finish_ops = v.model.finish_acp_turn("end_turn");
+        v.apply_ops(finish_ops);
+    });
+
+    // First draw triggers background load; after run_until_parked, next draw paints the image.
+    cx.update(|window, cx| {
+        crate::inline_image::clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    let bounds = cx.update(|window, cx| {
+        crate::inline_image::clear_recorded_image_bounds();
+        window.refresh();
+        window.draw(cx).clear(cx);
+        crate::inline_image::take_recorded_image_bounds()
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        bounds.len(),
+        1,
+        "markdown JPEG should paint as an inline image"
+    );
+    assert!(f32::from(bounds[0].size.width) > 100.0);
+    assert!(f32::from(bounds[0].size.height) > 50.0);
+
+    // Zooming the markdown image updates its rendered size, persists in ImageBlock.zoom,
+    // participates in the chat image gallery, and resets cleanly back to 100%.
+    let img_item_id = view.read_with(cx, |v, _| {
+        let item = v
+            .model
+            .items
+            .iter()
+            .find(|it| it.kind() == crate::model::BlockKind::Image)
+            .expect("markdown image item should be a first-class BlockKind::Image");
+        let img = item.as_image().expect("image payload");
+        assert!(
+            img.image.is_some(),
+            "loaded bitmap should hydrate ImageBlock"
+        );
+        assert_eq!(img.alt.as_deref(), Some("Силуэт в темноте"));
+        item.id
+    });
+    view.update(cx, |v, cx| {
+        v.zoom_inline_image_by(
+            img_item_id,
+            crate::inline_image::INLINE_ZOOM_STEP,
+            crate::inline_image::INLINE_ZOOM_SNAP_CLICK,
+            cx,
+        );
+    });
+    let zoomed_bounds = cx.update(|window, cx| {
+        crate::inline_image::clear_recorded_image_bounds();
+        window.refresh();
+        window.draw(cx).clear(cx);
+        crate::inline_image::take_recorded_image_bounds()
+    });
+    assert_eq!(zoomed_bounds.len(), 1);
+    assert!(
+        f32::from(zoomed_bounds[0].size.width) > f32::from(bounds[0].size.width) + 1.0,
+        "zoomed markdown image should grow ({:?} -> {:?})",
+        bounds[0].size,
+        zoomed_bounds[0].size
+    );
+    view.read_with(cx, |v, _| {
+        let persisted_zoom = v
+            .model
+            .items
+            .iter()
+            .find(|it| it.id == img_item_id)
+            .and_then(|it| it.as_image())
+            .and_then(|img| img.zoom);
+        assert!(
+            persisted_zoom.is_some_and(|z| z > 1.05),
+            "markdown image zoom should be stored on ImageBlock for persistence"
+        );
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_chat_image_viewer(img_item_id, Some(window), cx);
+        });
+    });
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.overlays.image_viewer.is_some(),
+            "markdown image should participate in chat gallery ImageViewerModal"
+        );
+    });
+    view.update(cx, |v, cx| {
+        v.reset_inline_image_zoom(img_item_id, cx);
+    });
+    let reset_zoom = view.read_with(cx, |v, _| v.inline_image_zoom(img_item_id));
+    assert!((reset_zoom - 1.0).abs() < 0.001);
 }

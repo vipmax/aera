@@ -2232,7 +2232,7 @@ mod tests {
                             mime_type: "image/png".to_string(),
                             hash: None,
                         }),
-                        zoom: None,
+                        ..Default::default()
                     },
                 )
                 .with_turn_bounds(false, true),
@@ -3155,7 +3155,7 @@ mod tests {
                             mime_type: "image/png".to_string(),
                             hash: Some(hash),
                         }),
-                        zoom: None,
+                        ..Default::default()
                     },
                 )
                 .with_turn_bounds(true, true),

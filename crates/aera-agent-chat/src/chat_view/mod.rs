@@ -565,6 +565,7 @@ pub(crate) struct ChatRenderCache {
     pub(crate) last_pruned_image_state: Cell<(usize, usize, usize, usize)>,
     pub(crate) tool_mb_theme: Arc<aera_multibuffer::MultiBufferTheme>,
     pub(crate) inline_images: Rc<RefCell<BoundedInlineImageCache>>,
+    pub(crate) markdown_images: RefCell<crate::blocks_ui::MarkdownImageCache>,
     pub(crate) text: RefCell<BoundedBlockCache<CachedTextBlock>>,
     pub(crate) code: RefCell<BoundedBlockCache<CachedCodeBlock>>,
     pub(crate) table: RefCell<BoundedBlockCache<Rc<CachedTableBlock>>>,
@@ -616,6 +617,7 @@ impl ChatRenderCache {
         self.table_scrolls.borrow_mut().clear();
         self.mermaid.borrow_mut().clear(cx);
         self.inline_images.borrow_mut().clear(Some(cx));
+        self.markdown_images.borrow_mut().clear();
         self.mermaid_states.borrow_mut().clear();
         self.pending_mermaid_retain.set(false);
         self.tool_headers.borrow_mut().clear();
@@ -1096,10 +1098,7 @@ impl ChatView {
                 current_index = Some(items.len());
             }
             let (width, height) = img_blk.size.unwrap_or((0, 0));
-            let title = match item.author {
-                AuthorRole::User => SharedString::new_static("User image"),
-                AuthorRole::Agent => SharedString::new_static("Agent image"),
-            };
+            let title = img_blk.display_title(item.author);
             items.push(ImageViewerItem {
                 image: image.clone(),
                 width,
@@ -1187,6 +1186,9 @@ impl ChatView {
         let Some(img) = self.model.items[ix].as_image() else {
             return;
         };
+        if img.image.is_none() {
+            return;
+        }
         let (nat_w, nat_h) = img.size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
         let cur = img
             .zoom
@@ -1594,6 +1596,7 @@ impl ChatView {
                 last_pruned_image_state: Cell::new((0, 0, 0, 0)),
                 tool_mb_theme,
                 inline_images: Rc::new(RefCell::new(BoundedInlineImageCache::new())),
+                markdown_images: RefCell::new(crate::blocks_ui::MarkdownImageCache::default()),
                 text: RefCell::new(BoundedBlockCache::new()),
                 code: RefCell::new(BoundedBlockCache::new()),
                 table: RefCell::new(BoundedBlockCache::new()),

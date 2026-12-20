@@ -67,6 +67,8 @@ fn clone_item_for_persistence(item: &ChatBlockItem) -> ChatBlockItem {
                 image: img.image.clone(),
                 size: img.size,
                 data,
+                source_uri: img.source_uri.clone(),
+                alt: img.alt.clone(),
                 zoom: img.zoom,
             }))
         }
@@ -668,7 +670,7 @@ impl ChatSessionModel {
             let mut first_text_pos: Option<usize> = None;
             for (pos, item) in slice.iter().enumerate() {
                 if let Some(img) = item.as_image() {
-                    if img.image.is_some() || img.data.is_some() {
+                    if img.image.is_some() || img.data.is_some() || img.source_uri.is_some() {
                         if first_image_pos.is_none() {
                             first_image_pos = Some(pos);
                         }

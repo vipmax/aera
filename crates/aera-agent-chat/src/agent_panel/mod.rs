@@ -10,12 +10,33 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Bounds, Context, CursorStyle, Entity,
-    Focusable as _, FontWeight, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Subscription, WeakEntity, Window, canvas, div,
-    prelude::*, px, svg,
+    AnyElement, AnyView, App, AppContext as _, Bounds, Context, CursorStyle, Entity, FocusHandle,
+    Focusable, FontWeight, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Subscription, WeakEntity, Window, actions, canvas, div, prelude::*,
+    px, svg,
 };
+
+actions!(agent_panel, [NextSession, PrevSession]);
+
+const AGENT_PANEL_KEY_CONTEXT: &str = "AgentPanel";
+
+pub fn bind_agent_panel_keys(cx: &mut App) {
+    cx.bind_keys([
+        aera_ui::key_binding(
+            cx,
+            "secondary-n",
+            NextSession,
+            Some(AGENT_PANEL_KEY_CONTEXT),
+        ),
+        aera_ui::key_binding(
+            cx,
+            "secondary-shift-n",
+            PrevSession,
+            Some(AGENT_PANEL_KEY_CONTEXT),
+        ),
+    ]);
+}
 
 use crate::acp_registry::InstalledAgent;
 use crate::aura::render_agent_aura;
@@ -174,6 +195,7 @@ struct CachedSessionsSearch {
 pub struct AgentPanel {
     pub(super) store: Entity<AgentSessionStore>,
     self_handle: WeakEntity<Self>,
+    focus_handle: FocusHandle,
     pub(super) active_session: Option<usize>,
     pub(super) last_selected: Option<usize>,
     pub(super) context_menu: Option<SessionContextMenu>,
@@ -222,6 +244,12 @@ impl std::fmt::Debug for AgentPanel {
             .field("active_session", &self.active_session)
             .field("last_selected", &self.last_selected)
             .finish_non_exhaustive()
+    }
+}
+
+impl Focusable for AgentPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 
@@ -334,6 +362,7 @@ impl AgentPanel {
         Self {
             store,
             self_handle: cx.weak_entity(),
+            focus_handle: cx.focus_handle(),
             active_session: None,
             last_selected: None,
             context_menu: None,
@@ -1048,6 +1077,43 @@ impl AgentPanel {
             self.last_selected = Some(id);
             cx.notify();
         }
+    }
+
+    fn cycle_session(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let target_id = {
+            let store = self.store.read(cx);
+            let sessions = store.sessions();
+            if sessions.is_empty() {
+                return;
+            }
+            if let Some(active) = self.active_session
+                && let Some(ix) = sessions.iter().position(|s| s.id == active)
+            {
+                let next_ix = if forward {
+                    (ix + 1) % sessions.len()
+                } else {
+                    (ix + sessions.len() - 1) % sessions.len()
+                };
+                sessions[next_ix].id
+            } else if forward {
+                sessions[0].id
+            } else {
+                sessions[sessions.len() - 1].id
+            }
+        };
+        if self.active_session != Some(target_id) {
+            self.open_session(target_id, window, cx);
+        }
+    }
+
+    /// Switches to the next open running session in order, wrapping around.
+    pub fn next_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_session(true, window, cx);
+    }
+
+    /// Switches to the previous open running session in order, wrapping around.
+    pub fn prev_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_session(false, window, cx);
     }
 
     /// Attaches to a live remote session running on a connected host and opens it here.
@@ -1868,10 +1934,10 @@ pub(super) fn render_tab_label(
 
 impl Render for AgentPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(id) = self.active_session
+        let content = if let Some(id) = self.active_session
             && let Some(session) = self.store.read(cx).get(id)
         {
-            return div()
+            div()
                 .relative()
                 .size_full()
                 .min_w_0()
@@ -1884,8 +1950,31 @@ impl Render for AgentPanel {
                 .when_some(self.context_menu.as_ref(), |d, menu| {
                     d.child(self.render_context_menu(menu, cx))
                 })
-                .into_any_element();
-        }
-        self.render_empty(cx).into_any_element()
+                .into_any_element()
+        } else {
+            self.render_empty(cx).into_any_element()
+        };
+
+        div()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .track_focus(&self.focus_handle)
+            .key_context(AGENT_PANEL_KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &NextSession, window, cx| {
+                this.next_session(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevSession, window, cx| {
+                this.prev_session(window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.active_session.is_none() {
+                        window.focus(&this.focus_handle, cx);
+                    }
+                }),
+            )
+            .child(content)
     }
 }

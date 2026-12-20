@@ -37,6 +37,7 @@ pub enum ParsedBlockKind {
     Code,
     Table,
     ThematicBreak,
+    Image { alt: String, url: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +282,24 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
             continue;
         }
 
+        if let Some((alt, url)) = parse_standalone_markdown_image(trimmed) {
+            blocks.push(TrackedParsedBlock {
+                block: ParsedBlock {
+                    kind: ParsedBlockKind::Image {
+                        alt: alt.to_string(),
+                        url: url.to_string(),
+                    },
+                    markdown: trimmed.to_string(),
+                    raw_text: alt.to_string(),
+                    code_lang: String::new(),
+                    fence_closed: true,
+                },
+                start_byte: block_start,
+            });
+            i += 1;
+            continue;
+        }
+
         if let Some((bullet, item_first)) = strip_list_prefix(trimmed) {
             let mut raw_joined = String::from(item_first);
             i += 1;
@@ -359,6 +378,7 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
                 || strip_heading(next_trim).is_some()
                 || strip_quote_prefix(next_trim).is_some()
                 || is_thematic_break(next_trim)
+                || parse_standalone_markdown_image(next_trim).is_some()
                 || strip_list_prefix(next_trim).is_some()
                 || is_table_start_slices(&lines, i)
             {
@@ -810,5 +830,21 @@ mod tests {
                 tracked[ix..].iter().map(|t| t.block.clone()).collect();
             assert_eq!(suffix, expected, "suffix mismatch at block {ix}");
         }
+    }
+
+    #[test]
+    fn standalone_markdown_image_splits_from_adjacent_prose() {
+        let md = "Готово:\n![Силуэт](/tmp/silhouette.jpg)\nФайл готов.";
+        let blocks = split_markdown_blocks(md);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].markdown, "Готово:");
+        assert_eq!(
+            blocks[1].kind,
+            ParsedBlockKind::Image {
+                alt: "Силуэт".to_string(),
+                url: "/tmp/silhouette.jpg".to_string(),
+            }
+        );
+        assert_eq!(blocks[2].markdown, "Файл готов.");
     }
 }

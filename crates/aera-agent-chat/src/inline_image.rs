@@ -924,15 +924,169 @@ pub struct InlineImage {
     pub zoom: f32,
 }
 
-pub(crate) fn image_spec_from_path(path: &Path) -> Option<(&'static str, ImageFormat)> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
+/// Hard cap on local or remote markdown image size (25 MiB) to guard against accidental huge reads.
+pub const MAX_MARKDOWN_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+
+/// File identity stamp `(modified_time, byte_len)` used to detect overwritten local images.
+pub(crate) type LocalImageStamp = (std::time::SystemTime, u64);
+
+fn raster_image_spec_from_ext(ext: &str) -> Option<(&'static str, ImageFormat)> {
+    match ext.to_ascii_lowercase().as_str() {
         "png" => Some(("image/png", ImageFormat::Png)),
         "jpg" | "jpeg" => Some(("image/jpeg", ImageFormat::Jpeg)),
         "webp" => Some(("image/webp", ImageFormat::Webp)),
         "gif" => Some(("image/gif", ImageFormat::Gif)),
+        "bmp" => Some(("image/bmp", ImageFormat::Bmp)),
+        "ico" => Some(("image/x-icon", ImageFormat::Ico)),
+        "tif" | "tiff" => Some(("image/tiff", ImageFormat::Tiff)),
         _ => None,
     }
+}
+
+pub(crate) fn image_spec_from_path(path: &Path) -> Option<(&'static str, ImageFormat)> {
+    raster_image_spec_from_ext(path.extension()?.to_str()?)
+}
+
+/// Returns `true` if `path` has a recognized raster image extension (excludes `.svg` so text
+/// links to SVGs can still open in the editor).
+#[must_use]
+pub fn is_raster_image_path(path: &Path) -> bool {
+    image_spec_from_path(path).is_some()
+}
+
+pub(crate) fn gpui_format_from_mime(mime: &str) -> Option<ImageFormat> {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
+        "image/webp" => Some(ImageFormat::Webp),
+        "image/gif" => Some(ImageFormat::Gif),
+        "image/bmp" | "image/x-ms-bmp" => Some(ImageFormat::Bmp),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some(ImageFormat::Ico),
+        "image/tiff" => Some(ImageFormat::Tiff),
+        "image/svg+xml" => Some(ImageFormat::Svg),
+        _ => None,
+    }
+}
+
+fn gpui_format_from_image_crate(fmt: image::ImageFormat) -> Option<ImageFormat> {
+    match fmt {
+        image::ImageFormat::Png => Some(ImageFormat::Png),
+        image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
+        image::ImageFormat::WebP => Some(ImageFormat::Webp),
+        image::ImageFormat::Gif => Some(ImageFormat::Gif),
+        image::ImageFormat::Bmp => Some(ImageFormat::Bmp),
+        image::ImageFormat::Ico => Some(ImageFormat::Ico),
+        image::ImageFormat::Tiff => Some(ImageFormat::Tiff),
+        _ => None,
+    }
+}
+
+pub(crate) fn image_format_from_mime_and_bytes(mime_type: &str, bytes: &[u8]) -> ImageFormat {
+    gpui_format_from_mime(mime_type)
+        .or_else(|| {
+            image::guess_format(bytes)
+                .ok()
+                .and_then(gpui_format_from_image_crate)
+        })
+        .unwrap_or(ImageFormat::Png)
+}
+
+/// Validates and measures raw image bytes (capped at [`MAX_MARKDOWN_IMAGE_BYTES`]) without
+/// decoding the full bitmap on the calling thread.
+pub fn decode_image_bytes(
+    bytes: Vec<u8>,
+    path_hint: Option<&Path>,
+    mime_hint: Option<&str>,
+) -> Result<(Arc<Image>, u32, u32), String> {
+    if bytes.is_empty() {
+        return Err("Image file is empty".to_string());
+    }
+    if bytes.len() as u64 > MAX_MARKDOWN_IMAGE_BYTES {
+        return Err("Image file is too large".to_string());
+    }
+
+    let is_svg = mime_hint
+        .and_then(gpui_format_from_mime)
+        .is_some_and(|fmt| fmt == ImageFormat::Svg)
+        || path_hint
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    if is_svg {
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Err("Invalid SVG image".to_string());
+        };
+        if !text.contains("<svg") {
+            return Err("Invalid SVG image".to_string());
+        }
+        let (w, h) = INLINE_IMAGE_FALLBACK_SIZE;
+        return Ok((Arc::new(Image::from_bytes(ImageFormat::Svg, bytes)), w, h));
+    }
+
+    let format = image::guess_format(&bytes)
+        .ok()
+        .and_then(gpui_format_from_image_crate)
+        .or_else(|| mime_hint.and_then(gpui_format_from_mime))
+        .or_else(|| path_hint.and_then(image_spec_from_path).map(|(_, f)| f))
+        .ok_or_else(|| "Unsupported image format".to_string())?;
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|_| "Invalid image data".to_string())?
+        .into_dimensions()
+        .map_err(|_| "Invalid image data".to_string())?;
+    Ok((
+        Arc::new(Image::from_bytes(format, bytes)),
+        w.max(1),
+        h.max(1),
+    ))
+}
+
+pub(crate) fn local_image_stamp(path: &Path) -> Option<LocalImageStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file()
+        .then(|| meta.modified().ok().map(|m| (m, meta.len())))
+        .flatten()
+}
+
+pub(crate) fn load_local_image_with_stamp(
+    path: &Path,
+) -> Result<(Arc<Image>, u32, u32, Option<LocalImageStamp>), String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(|_| "Image not found".to_string())?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "Failed to inspect image".to_string())?;
+    if !meta.is_file() {
+        return Err("Image path is not a file".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("Image file is empty".to_string());
+    }
+    if meta.len() > MAX_MARKDOWN_IMAGE_BYTES {
+        return Err("Image file is too large".to_string());
+    }
+    let stamp = meta.modified().ok().map(|m| (m, meta.len()));
+    let cap = usize::try_from(meta.len().min(MAX_MARKDOWN_IMAGE_BYTES)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(MAX_MARKDOWN_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Failed to read image".to_string())?;
+    let (image, w, h) = decode_image_bytes(bytes, Some(path), None)?;
+    Ok((image, w, h, stamp))
+}
+
+/// Reads a local image file from disk (capped at [`MAX_MARKDOWN_IMAGE_BYTES`]) and measures its
+/// pixel dimensions without decoding the full bitmap on the calling thread.
+pub fn load_local_image(path: &Path) -> Result<(Arc<Image>, u32, u32), String> {
+    let (image, w, h, _) = load_local_image_with_stamp(path)?;
+    Ok((image, w, h))
 }
 
 pub(crate) fn canonical_mime_for_format(format: ImageFormat, fallback: &str) -> SharedString {
@@ -941,8 +1095,11 @@ pub(crate) fn canonical_mime_for_format(format: ImageFormat, fallback: &str) -> 
         ImageFormat::Jpeg => SharedString::new_static("image/jpeg"),
         ImageFormat::Webp => SharedString::new_static("image/webp"),
         ImageFormat::Gif => SharedString::new_static("image/gif"),
+        ImageFormat::Bmp => SharedString::new_static("image/bmp"),
+        ImageFormat::Ico => SharedString::new_static("image/x-icon"),
+        ImageFormat::Tiff => SharedString::new_static("image/tiff"),
         ImageFormat::Svg => SharedString::new_static("image/svg+xml"),
-        _ => fallback.to_string().into(),
+        ImageFormat::Pnm => fallback.to_string().into(),
     }
 }
 

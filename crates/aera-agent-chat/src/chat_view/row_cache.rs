@@ -151,6 +151,18 @@ pub(crate) fn item_replay_signature(item: &ChatBlockItem) -> u64 {
             } else {
                 hash_bool(&mut h, false);
             }
+            if let Some(uri) = img.source_uri.as_deref() {
+                hash_bool(&mut h, true);
+                hash_str_bytes(&mut h, uri);
+            } else {
+                hash_bool(&mut h, false);
+            }
+            if let Some(alt) = img.alt.as_deref() {
+                hash_bool(&mut h, true);
+                hash_str_bytes(&mut h, alt);
+            } else {
+                hash_bool(&mut h, false);
+            }
             hash_u64(&mut h, u64::from(img.zoom.map_or(u32::MAX, f32::to_bits)));
         }
         BlockPayload::EditedFiles(ef) => {
@@ -243,6 +255,18 @@ pub(crate) fn item_render_fingerprint(item: &ChatBlockItem) -> u64 {
                 hash_bool(&mut h, true);
                 hash_u64(&mut h, u64::from(w));
                 hash_u64(&mut h, u64::from(ht));
+            } else {
+                hash_bool(&mut h, false);
+            }
+            if let Some(uri) = img.source_uri.as_deref() {
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, uri);
+            } else {
+                hash_bool(&mut h, false);
+            }
+            if let Some(alt) = img.alt.as_deref() {
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, alt);
             } else {
                 hash_bool(&mut h, false);
             }
@@ -684,7 +708,12 @@ impl ChatView {
         if item_uses_mermaid(item) {
             return false;
         }
-        if kind == BlockKind::Image && self.inline_image_zoom_pill_visible(item.id) {
+        if kind == BlockKind::Image
+            && (self.inline_image_zoom_pill_visible(item.id)
+                || item
+                    .as_image()
+                    .is_some_and(|img| img.image.is_none() && img.source_uri.is_some()))
+        {
             return false;
         }
         !self

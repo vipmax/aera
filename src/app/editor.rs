@@ -1507,6 +1507,10 @@ impl AeraApp {
         ) else {
             return;
         };
+        if aera_agent_chat::is_raster_image_path(&full_path) {
+            self.open_image_file(&full_path, cx);
+            return;
+        }
         let rel_path = relative_display_path(
             &full_path,
             self.repo_root.as_deref(),
@@ -1524,6 +1528,57 @@ impl AeraApp {
         self.open_file_in_multibuffer_at(&full_path, &rel_path, target_line, cx);
     }
 
+    pub(super) fn open_image_file(&mut self, full_path: &Path, cx: &mut Context<Self>) {
+        let title = full_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| gpui::SharedString::from(s.to_string()));
+        let img_path = full_path.to_path_buf();
+        let backend = self.active_project_backend();
+        let root_gen = self.files.tree.root_generation();
+        cx.spawn(async move |this, cx| {
+            let loaded = match backend {
+                Some(ref backend) if backend.is_remote() => {
+                    match backend
+                        .read_file_bytes(&img_path, aera_agent_chat::MAX_MARKDOWN_IMAGE_BYTES)
+                        .await
+                    {
+                        Ok(bytes) => {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    aera_agent_chat::decode_image_bytes(
+                                        bytes,
+                                        Some(&img_path),
+                                        None,
+                                    )
+                                })
+                                .await
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                _ => {
+                    cx.background_executor()
+                        .spawn(async move { aera_agent_chat::load_local_image(&img_path) })
+                        .await
+                }
+            };
+            let Ok((image, width, height)) = loaded else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.files.tree.root_generation() != root_gen {
+                    return;
+                }
+                app.open_image_viewer(
+                    aera_agent_chat::OpenImageViewerRequested::single(image, width, height, title),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open_file_in_multibuffer_at(
         &mut self,
         full_path: &Path,
@@ -1531,6 +1586,10 @@ impl AeraApp {
         target_line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        if aera_agent_chat::is_raster_image_path(full_path) {
+            self.open_image_file(full_path, cx);
+            return;
+        }
         let panel_id = self.target_editor_panel(cx);
         self.open_file_in_multibuffer_in_panel(panel_id, full_path, rel_path, target_line, cx);
     }
@@ -1543,6 +1602,10 @@ impl AeraApp {
         target_line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        if aera_agent_chat::is_raster_image_path(full_path) {
+            self.open_image_file(full_path, cx);
+            return;
+        }
         self.file_context_menu = None;
         let idx = panel_id.index();
         self.slots[idx].markdown_preview = None;
@@ -1904,7 +1967,8 @@ pub(super) fn resolve_chat_file_path(
     if trimmed.is_empty() {
         return None;
     }
-    let candidate = Path::new(trimmed);
+    let expanded = aera_ui::expand_tilde(trimmed);
+    let candidate = expanded.as_path();
     let bases = [repo_root, project_path, files_root];
     if candidate.is_absolute() {
         let normalized = normalize_chat_path(candidate);

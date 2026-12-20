@@ -306,40 +306,47 @@ fn parse_inline_span(
     let font_style = ctx.italic.then_some(FontStyle::Italic);
 
     while i < bytes.len() {
+        if bytes[i] == b'!'
+            && bytes.get(i + 1) == Some(&b'[')
+            && let Some((alt, url, consumed)) =
+                parse_markdown_image(&src[i..], ctx.allow_incomplete_links)
+        {
+            // Complete inline images inside mixed prose fall back to a clickable link
+            // so the user never sees a stray leading `!`.
+            let display = if url.is_some() && alt.is_empty() {
+                "image"
+            } else {
+                alt
+            };
+            push_inline_link_span(
+                display,
+                url,
+                url.is_some(),
+                ctx.link_color,
+                font_weight,
+                font_style,
+                plain,
+                highlights.as_deref_mut(),
+                links.as_deref_mut(),
+            );
+            i += consumed;
+            continue;
+        }
         if bytes[i] == b'['
             && let Some((label, url, consumed)) =
                 parse_markdown_link(&src[i..], ctx.allow_incomplete_links)
         {
-            let start = plain.len();
-            plain.push_str(label);
-            let end = plain.len();
-            if start < end {
-                if let Some(hl) = highlights.as_deref_mut() {
-                    let link_color = ctx.link_color;
-                    hl.push((
-                        start..end,
-                        HighlightStyle {
-                            color: Some(link_color),
-                            font_weight,
-                            font_style,
-                            underline: Some(UnderlineStyle {
-                                thickness: px(1.),
-                                color: Some(link_color),
-                                wavy: false,
-                            }),
-                            ..Default::default()
-                        },
-                    ));
-                }
-                if let Some(url) = url
-                    && let Some(lnks) = links.as_deref_mut()
-                {
-                    lnks.push(MarkdownLink {
-                        range: start..end,
-                        url: url.to_string(),
-                    });
-                }
-            }
+            push_inline_link_span(
+                label,
+                url,
+                true,
+                ctx.link_color,
+                font_weight,
+                font_style,
+                plain,
+                highlights.as_deref_mut(),
+                links.as_deref_mut(),
+            );
             i += consumed;
             continue;
         }
@@ -450,8 +457,98 @@ fn parse_inline_span(
     }
 }
 
-fn parse_markdown_link(input: &str, allow_incomplete: bool) -> Option<(&str, Option<&str>, usize)> {
-    let rest = input.strip_prefix('[')?;
+#[allow(clippy::too_many_arguments)]
+fn push_inline_link_span(
+    label: &str,
+    url: Option<&str>,
+    underline: bool,
+    link_color: Hsla,
+    font_weight: Option<FontWeight>,
+    font_style: Option<FontStyle>,
+    plain: &mut String,
+    highlights: Option<&mut HighlightRuns>,
+    links: Option<&mut Vec<MarkdownLink>>,
+) {
+    let start = plain.len();
+    plain.push_str(label);
+    let end = plain.len();
+    if start >= end {
+        return;
+    }
+    if let Some(hl) = highlights {
+        hl.push((
+            start..end,
+            HighlightStyle {
+                color: Some(link_color),
+                font_weight,
+                font_style,
+                underline: underline.then_some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(link_color),
+                    wavy: false,
+                }),
+                ..Default::default()
+            },
+        ));
+    }
+    if let Some(url) = url
+        && let Some(lnks) = links
+    {
+        lnks.push(MarkdownLink {
+            range: start..end,
+            url: url.to_string(),
+        });
+    }
+}
+
+/// Parses a standalone `CommonMark` image (`![alt](url)`, optional `<url>` and title).
+/// Returns `(alt, url)` only when the entire trimmed input is a single image.
+#[must_use]
+pub fn parse_standalone_markdown_image(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim();
+    let (alt, url, consumed) = parse_markdown_image(trimmed, false)?;
+    (consumed == trimmed.len()).then_some((alt, url?))
+}
+
+fn find_closing_paren_after_optional_title(after_url: &str) -> Option<usize> {
+    let bytes = after_url.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b')' {
+        return Some(i);
+    }
+    let quote = bytes[i];
+    if !matches!(quote, b'"' | b'\'') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' => return None,
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b if b == quote => {
+                i += 1;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                return (bytes.get(i) == Some(&b')')).then_some(i);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn parse_bracketed_destination(
+    rest: &str,
+    prefix_len: usize,
+    allow_incomplete: bool,
+) -> Option<(&str, Option<&str>, usize)> {
     let mut label_end = None;
     let mut i = 0;
     let bytes = rest.as_bytes();
@@ -469,23 +566,92 @@ fn parse_markdown_link(input: &str, allow_incomplete: bool) -> Option<(&str, Opt
     let label_end = label_end?;
     let raw_label = &rest[..label_end];
     let after_bracket = &rest[label_end + 1..];
-    let url_start = after_bracket.strip_prefix('(')?;
+    let raw_inner = after_bracket.strip_prefix('(')?;
+    let leading_ws = raw_inner.len() - raw_inner.trim_start_matches([' ', '\t']).len();
+    let url_start = &raw_inner[leading_ws..];
+
+    if let Some(angle_rest) = url_start.strip_prefix('<') {
+        let mut url_end = None;
+        for (idx, b) in angle_rest.bytes().enumerate() {
+            match b {
+                b'\n' | b'\r' | b'<' => return None,
+                b'>' => {
+                    url_end = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(url_end) = url_end else {
+            return (allow_incomplete && !raw_label.is_empty()).then_some((
+                raw_label,
+                None,
+                prefix_len + rest.len(),
+            ));
+        };
+        let url = angle_rest[..url_end].trim();
+        let after_angle = &angle_rest[url_end + 1..];
+        let close_idx = find_closing_paren_after_optional_title(after_angle)?;
+        if url.is_empty() {
+            return None;
+        }
+        let consumed =
+            prefix_len + label_end + 1 + 1 + leading_ws + 1 + url_end + 1 + close_idx + 1;
+        return Some((raw_label, Some(url), consumed));
+    }
+
     let mut depth = 1usize;
-    let mut url_end = None;
+    let mut close_idx = None;
+    let mut dest_end = None;
     for (idx, b) in url_start.bytes().enumerate() {
         match b {
-            b'\n' | b'\r' | b' ' | b'\t' => return None,
+            b'\n' | b'\r' => return None,
+            b' ' | b'\t' if depth == 1 => {
+                let rel_close = find_closing_paren_after_optional_title(&url_start[idx..])?;
+                dest_end = Some(idx);
+                close_idx = Some(idx + rel_close);
+                break;
+            }
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
                 if depth == 0 {
-                    url_end = Some(idx);
+                    dest_end = Some(idx);
+                    close_idx = Some(idx);
                     break;
                 }
             }
             _ => {}
         }
     }
+    let (Some(dest_end), Some(close_idx)) = (dest_end, close_idx) else {
+        // Streaming link/image whose URL has started (`[label](partial...`) without `)`:
+        // render `label` cleanly without flashing raw `(file:///...)`.
+        return (allow_incomplete && !raw_label.is_empty()).then_some((
+            raw_label,
+            None,
+            prefix_len + rest.len(),
+        ));
+    };
+    let url = &url_start[..dest_end];
+    if url.is_empty() {
+        return None;
+    }
+    let consumed = prefix_len + label_end + 1 + 1 + leading_ws + close_idx + 1;
+    Some((raw_label, Some(url), consumed))
+}
+
+fn parse_markdown_image(
+    input: &str,
+    allow_incomplete: bool,
+) -> Option<(&str, Option<&str>, usize)> {
+    let rest = input.strip_prefix("![")?;
+    parse_bracketed_destination(rest, 2, allow_incomplete)
+}
+
+fn parse_markdown_link(input: &str, allow_incomplete: bool) -> Option<(&str, Option<&str>, usize)> {
+    let rest = input.strip_prefix('[')?;
+    let (raw_label, url, consumed) = parse_bracketed_destination(rest, 1, allow_incomplete)?;
     let label = raw_label
         .strip_prefix('`')
         .and_then(|s| s.strip_suffix('`'))
@@ -495,21 +661,10 @@ fn parse_markdown_link(input: &str, allow_incomplete: bool) -> Option<(&str, Opt
                 .and_then(|s| s.strip_suffix("**"))
         })
         .unwrap_or(raw_label);
-
-    if let Some(url_end) = url_end {
-        let url = &url_start[..url_end];
-        if url.is_empty() {
-            return None;
-        }
-        let consumed = 1 + label_end + 1 + 1 + url_end + 1;
-        Some((label, Some(url), consumed))
-    } else if allow_incomplete && !label.is_empty() {
-        // Streaming link whose URL has started (`[label](partial...`) but `)` has not arrived yet:
-        // render `label` cleanly without flashing raw `(file:///...)` until the closing paren arrives.
-        Some((label, None, input.len()))
-    } else {
-        None
+    if url.is_none() && label.is_empty() {
+        return None;
     }
+    Some((label, url, consumed))
 }
 
 #[cfg(test)]
@@ -603,5 +758,56 @@ mod tests {
             parse_markdown_inline_with_links("Use `purple` here", gpui::black(), gpui::black());
         assert_eq!(hl.len(), 1);
         assert_eq!(hl[0].1.background_color, None);
+    }
+
+    #[test]
+    fn parses_standalone_and_streaming_markdown_images() {
+        assert_eq!(
+            parse_standalone_markdown_image("![Силуэт](/Users/max/a/img.jpg)"),
+            Some(("Силуэт", "/Users/max/a/img.jpg"))
+        );
+        assert_eq!(
+            parse_standalone_markdown_image("![alt](<file:///tmp/my image.png> \"Title (1)\")"),
+            Some(("alt", "file:///tmp/my image.png"))
+        );
+        assert_eq!(
+            parse_standalone_markdown_image("![alt](/tmp/foo(1).jpg \"Figure (a)\")"),
+            Some(("alt", "/tmp/foo(1).jpg"))
+        );
+        assert_eq!(
+            parse_standalone_markdown_image("prefix ![alt](/tmp/a.png)"),
+            None
+        );
+        assert_eq!(
+            parse_standalone_markdown_image("![alt](/tmp/a.png) suffix"),
+            None
+        );
+
+        let (plain_link_spaces, _, links_spaces) = parse_markdown_inline_with_links(
+            "Open [report](<file:///tmp/my report.md> \"Q1 (final)\")",
+            gpui::black(),
+            gpui::black(),
+        );
+        assert_eq!(plain_link_spaces, "Open report");
+        assert_eq!(links_spaces.len(), 1);
+        assert_eq!(links_spaces[0].url, "file:///tmp/my report.md");
+
+        let (plain_stream, _, links_stream) = parse_markdown_inline_with_links_streaming(
+            "![Силуэт](/Users/max/profile/img.jp",
+            gpui::black(),
+            gpui::black(),
+            true,
+        );
+        assert_eq!(plain_stream, "Силуэт");
+        assert_eq!(links_stream, []);
+
+        let (plain_mixed, _, links_mixed) = parse_markdown_inline_with_links(
+            "See ![preview](file:///tmp/a.png) now",
+            gpui::black(),
+            gpui::black(),
+        );
+        assert_eq!(plain_mixed, "See preview now");
+        assert_eq!(links_mixed.len(), 1);
+        assert_eq!(links_mixed[0].url, "file:///tmp/a.png");
     }
 }

@@ -1102,6 +1102,26 @@ pub(super) fn parse_unified_diff(text: &str, fallback_path: &str) -> Option<Vec<
     (!diffs.is_empty()).then_some(diffs)
 }
 
+pub(super) fn is_image_mime(mime: &str) -> bool {
+    crate::inline_image::gpui_format_from_mime(mime).is_some()
+        || mime
+            .split(';')
+            .next()
+            .unwrap_or(mime)
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("image/")
+}
+
+pub(super) fn is_raster_image_uri(uri: &str) -> bool {
+    match crate::chat_selection::classify_chat_link(uri) {
+        Some(crate::chat_selection::ChatLinkTarget::File { path, .. }) => {
+            crate::inline_image::is_raster_image_path(std::path::Path::new(&path))
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn push_text_from_block(block: &ContentBlock, dst: &mut String) {
     match block {
         ContentBlock::Text(t) => dst.push_str(&t.text),

@@ -67,6 +67,9 @@ pub use elicitation::{
 pub use image_viewer::{
     ImageViewerClosed, ImageViewerItem, ImageViewerModal, OpenImageViewerRequested, ZoomMode,
 };
+pub use inline_image::{
+    MAX_MARKDOWN_IMAGE_BYTES, decode_image_bytes, is_raster_image_path, load_local_image,
+};
 pub use model::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ConfigOptionValue, ImageBlock,
     OffloadedToolBody, PersistedChatSession, PersistedImage, PlanBlock, PreparedToolBlob,
@@ -91,6 +94,7 @@ pub fn init(cx: &mut App) {
     aera_ui::init(cx);
     text_input::bind_keys(cx);
     chat_view::bind_chat_keys(cx);
+    agent_panel::bind_agent_panel_keys(cx);
 }
 
 #[cfg(test)]

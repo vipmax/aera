@@ -135,12 +135,14 @@ struct CachedCodeRender {
 
 mod compact_tool_row;
 mod composer;
+mod markdown_image;
 mod mermaid;
 #[cfg(test)]
 mod tests;
 mod tools;
 
 pub(crate) use compact_tool_row::compute_review_chip_bounds;
+pub(crate) use markdown_image::MarkdownImageCache;
 pub(crate) use mermaid::{MermaidBlockViewState, mermaid_theme_from_chat};
 pub use tools::build_review_display_map;
 
