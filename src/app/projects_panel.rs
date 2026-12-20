@@ -1805,7 +1805,6 @@ impl AeraApp {
         let theme = self.theme;
         let row_id_base = panel_id.index() * 10_000 + group_ix;
         let key_for_toggle = group.key.clone();
-        let kind_for_open = Arc::clone(&group.kind);
         let kind_for_new = Arc::clone(&group.kind);
         let chevron_icon = if group.collapsed {
             Icon::ChevronRight
@@ -1816,6 +1815,10 @@ impl AeraApp {
             ProjectNodeKind::Remote { host_id, .. } => Some(self.remote_host_status_color(host_id)),
             ProjectNodeKind::Local { .. } => None,
         };
+        let remote_host_name = match group.kind.as_ref() {
+            ProjectNodeKind::Remote { host_name, .. } => Some(host_name.clone()),
+            ProjectNodeKind::Local { .. } => None,
+        };
 
         let project_row = div()
             .id(("project-tree-row", row_id_base))
@@ -1824,19 +1827,13 @@ impl AeraApp {
             .px(px(6.0))
             .py(px(5.0))
             .rounded(px(6.0))
-            .bg(if group.is_current {
-                theme.row_selected_bg()
-            } else {
-                gpui::transparent_black().into()
-            })
             .flex()
             .items_center()
             .justify_between()
             .gap(px(6.0))
             .cursor(CursorStyle::PointingHand)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.switch_workspace_to_project_kind(&kind_for_open, cx);
-                cx.notify();
+                this.toggle_project_collapsed(&key_for_toggle, cx);
             }))
             .child(
                 div()
@@ -1847,7 +1844,6 @@ impl AeraApp {
                     .gap(px(4.0))
                     .child(
                         div()
-                            .id(("project-chevron", row_id_base))
                             .w(px(18.0))
                             .h(px(18.0))
                             .rounded(px(4.0))
@@ -1855,53 +1851,13 @@ impl AeraApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(theme.button_hover_bg()))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_project_collapsed(&key_for_toggle, cx);
-                            }))
+                            .opacity(0.75)
+                            .group_hover("project-tree-row", |s| s.opacity(1.0))
                             .child(crate::icons::render_icon(
                                 chevron_icon,
                                 12.0,
                                 theme.gutter_foreground,
                             )),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(crate::icons::render_icon(
-                                if group.kind.is_remote() {
-                                    Icon::Folder
-                                } else {
-                                    Icon::FolderOpen
-                                },
-                                14.0,
-                                if group.is_current {
-                                    theme.accent
-                                } else {
-                                    theme.gutter_foreground
-                                },
-                            ))
-                            .when_some(remote_status_color, |el, dot_color| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .right(px(-1.5))
-                                        .bottom(px(-1.5))
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(dot_color)
-                                        .border_1()
-                                        .border_color(theme.panel_bg()),
-                                )
-                            }),
                     )
                     .child(
                         div()
@@ -1928,7 +1884,17 @@ impl AeraApp {
                                             .whitespace_nowrap()
                                             .child(group.name.clone()),
                                     )
-                                    .when(group.kind.is_remote(), |el| {
+                                    .when_some(remote_status_color, |el, dot_color| {
+                                        el.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(dot_color),
+                                        )
+                                    })
+                                    .when_some(remote_host_name, |el, host_name| {
                                         el.child(
                                             div()
                                                 .px(px(4.0))
@@ -1939,6 +1905,22 @@ impl AeraApp {
                                                 .text_color(theme.accent)
                                                 .flex_shrink_0()
                                                 .child("SSH"),
+                                        )
+                                        .when(
+                                            !host_name.is_empty(),
+                                            |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(4.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(theme.accent.alpha(0.14))
+                                                        .text_size(px(9.0))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme.accent)
+                                                        .flex_shrink_0()
+                                                        .child(host_name),
+                                                )
+                                            },
                                         )
                                     }),
                             )
@@ -1968,7 +1950,7 @@ impl AeraApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .opacity(0.6)
+                            .opacity(0.0)
                             .group_hover("project-tree-row", |s| s.opacity(1.0))
                             .hover(|s| s.bg(theme.button_hover_bg()))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2009,7 +1991,6 @@ impl AeraApp {
                 }
                 let remaining = group.remaining_saved_count;
                 div()
-                    .pl(px(18.0))
                     .flex()
                     .flex_col()
                     .gap(px(1.5))
@@ -2025,7 +2006,7 @@ impl AeraApp {
                         col.child(
                             div()
                                 .id(("project-show-more", row_id_base))
-                                .ml(px(8.0))
+                                .ml(px(20.0))
                                 .px(px(8.0))
                                 .py(px(4.0))
                                 .rounded(px(5.0))
@@ -2115,12 +2096,10 @@ impl AeraApp {
             .id(("project-agent-row", row_id))
             .debug_selector(move || format!("project-agent-row-{row_id}"))
             .w_full()
-            .pl(px(7.0))
+            .pl(px(8.0))
             .pr(px(6.0))
             .py(px(4.5))
             .rounded(px(6.0))
-            .border_l_1()
-            .border_color(theme.gutter_foreground.alpha(0.20))
             .bg(if is_active_in_agent_panel {
                 theme.row_selected_bg()
             } else {
@@ -2151,150 +2130,142 @@ impl AeraApp {
                     );
                 }),
             )
+            .child(if item.status.is_live() {
+                Self::render_project_status_indicator(row_id, item.status, dot_color, theme)
+            } else {
+                div()
+                    .w(px(STATUS_INDICATOR_SIZE))
+                    .h(px(STATUS_INDICATOR_SIZE))
+                    .flex_shrink_0()
+                    .into_any_element()
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(Self::render_project_status_indicator(
-                        row_id,
-                        item.status,
-                        dot_color,
-                        theme,
-                    ))
-                    .child(
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(if is_renaming {
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .id(("project-session-rename", row_id))
+                            .debug_selector(move || format!("project-session-rename-{row_id}"))
+                            .w_full()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(theme.row_alt_bg())
+                            .border_1()
+                            .border_color(theme.accent.alpha(0.65))
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(self.projects_panel.rename_input.clone())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_xs()
+                            .font_weight(if item.status.is_live() {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if item.status.is_live() {
+                                theme.foreground
+                            } else {
+                                theme.foreground.alpha(0.84)
+                            })
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(item.title.clone())
+                            .into_any_element()
+                    })
+                    .child(if let Some(role_name) = item.role_name.clone() {
+                        let agent_part = if let Some(prof) = item.profile.as_deref() {
+                            format!("{} ({prof})", item.agent_name)
+                        } else {
+                            item.agent_name.to_string()
+                        };
+                        let rel = if item.last_turn_at > 0 {
+                            Some(format_relative_time_at(
+                                item.last_turn_at,
+                                now_unix_seconds(),
+                            ))
+                        } else {
+                            None
+                        };
+                        let where_when = match (item.worktree_branch.as_deref(), rel) {
+                            (Some(branch), Some(r)) => Some(format!("{branch} · {r}")),
+                            (Some(branch), None) => Some(branch.to_string()),
+                            (None, Some(r)) => Some(r.into_owned()),
+                            (None, None) => None,
+                        };
+                        div()
+                            .w_full()
                             .flex()
                             .flex_col()
                             .gap(px(1.0))
-                            .child(if is_renaming {
-                                div()
-                                    .id(("project-session-rename", row_id))
-                                    .debug_selector(move || {
-                                        format!("project-session-rename-{row_id}")
-                                    })
-                                    .w_full()
-                                    .px(px(4.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme.row_alt_bg())
-                                    .border_1()
-                                    .border_color(theme.accent.alpha(0.65))
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(|_, _, cx| cx.stop_propagation())
-                                    .child(self.projects_panel.rename_input.clone())
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .text_xs()
-                                    .font_weight(if item.status.is_live() {
-                                        gpui::FontWeight::MEDIUM
-                                    } else {
-                                        gpui::FontWeight::NORMAL
-                                    })
-                                    .text_color(if item.status.is_live() {
-                                        theme.foreground
-                                    } else {
-                                        theme.foreground.alpha(0.84)
-                                    })
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(item.title.clone())
-                                    .into_any_element()
-                            })
-                            .child(if let Some(role_name) = item.role_name.clone() {
-                                let agent_part = if let Some(prof) = item.profile.as_deref() {
-                                    format!("{} ({prof})", item.agent_name)
-                                } else {
-                                    item.agent_name.to_string()
-                                };
-                                let rel = if item.last_turn_at > 0 {
-                                    Some(format_relative_time_at(
-                                        item.last_turn_at,
-                                        now_unix_seconds(),
-                                    ))
-                                } else {
-                                    None
-                                };
-                                let where_when = match (item.worktree_branch.as_deref(), rel) {
-                                    (Some(branch), Some(r)) => Some(format!("{branch} · {r}")),
-                                    (Some(branch), None) => Some(branch.to_string()),
-                                    (None, Some(r)) => Some(r.into_owned()),
-                                    (None, None) => None,
-                                };
+                            .child(
                                 div()
                                     .w_full()
+                                    .min_w_0()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
+                                    .items_center()
+                                    .gap(px(4.0))
                                     .child(
                                         div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_size(px(10.0))
-                                                    .text_color(theme.gutter_foreground)
-                                                    .child(agent_part),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_size(px(10.0))
-                                                    .text_color(theme.gutter_foreground)
-                                                    .child("·"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .text_size(px(10.0))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.accent)
-                                                    .overflow_hidden()
-                                                    .text_ellipsis()
-                                                    .whitespace_nowrap()
-                                                    .child(role_name),
-                                            ),
+                                            .flex_shrink_0()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.gutter_foreground)
+                                            .child(agent_part),
                                     )
-                                    .when_some(where_when, |col, line| {
-                                        col.child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(theme.gutter_foreground)
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .child(line),
-                                        )
-                                    })
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(theme.gutter_foreground)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(item.subtitle.clone())
-                                    .into_any_element()
-                            }),
-                    ),
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.gutter_foreground)
+                                            .child("·"),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.gutter_foreground)
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(role_name),
+                                    ),
+                            )
+                            .when_some(where_when, |col, line| {
+                                col.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.gutter_foreground)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(line),
+                                )
+                            })
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.gutter_foreground)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(item.subtitle.clone())
+                            .into_any_element()
+                    }),
             )
             .when_some(status_label, |row, label| {
                 row.child(
@@ -2313,23 +2284,26 @@ impl AeraApp {
                         .child(label),
                 )
             })
-            .when(status_label.is_none() && item.is_remote, |row| {
-                row.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(4.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(theme.gutter_foreground.alpha(0.12))
-                        .text_size(px(9.0))
-                        .text_color(theme.gutter_foreground)
-                        .child(
-                            item.host_label
-                                .clone()
-                                .unwrap_or_else(|| SharedString::from("Remote")),
-                        ),
-                )
-            })
+            .when(
+                status_label.is_none() && item.is_remote && !project_kind.is_remote(),
+                |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(theme.gutter_foreground.alpha(0.12))
+                            .text_size(px(9.0))
+                            .text_color(theme.gutter_foreground)
+                            .child(
+                                item.host_label
+                                    .clone()
+                                    .unwrap_or_else(|| SharedString::from("Remote")),
+                            ),
+                    )
+                },
+            )
     }
 
     pub(crate) fn render_project_session_context_menu(
